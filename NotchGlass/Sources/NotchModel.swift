@@ -66,6 +66,50 @@ private enum HistoryTurnStore {
         return c
     }()
 
+    /// The cache serves repeated reads close together (a streaming round
+    /// rebasing on every chunk, one pass over several threads). Every thread
+    /// but the main one is dropped `idleRelease` seconds after the last read or
+    /// write. NSCache never evicts without memory pressure, and launch alone
+    /// reads the main thread and every sub-thread (`upgradeSubThreadReports`),
+    /// so without this six full transcripts stayed resident for the life of the
+    /// process. The main thread stays: the resting notch's peek and the
+    /// menu-bar card read it on every redraw.
+    private static let idleRelease: TimeInterval = 20
+    private nonisolated(unsafe) static var releaseWork: DispatchWorkItem?
+    private nonisolated(unsafe) static var keys = Set<String>()
+    private nonisolated(unsafe) static var pinnedKey: String?
+    private static let releaseLock = NSLock()
+
+    private nonisolated static func remember(_ key: String, pinned: Bool) {
+        releaseLock.lock()
+        defer { releaseLock.unlock() }
+        keys.insert(key)
+        if pinned { pinnedKey = key }
+        releaseWork?.cancel()
+        let work = DispatchWorkItem { releaseUnpinned() }
+        releaseWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + idleRelease, execute: work)
+    }
+
+    private nonisolated static func releaseUnpinned() {
+        releaseLock.lock()
+        defer { releaseLock.unlock() }
+        for key in keys where key != pinnedKey {
+            cache.removeObject(forKey: key as NSString)
+        }
+        keys = pinnedKey.map { [$0] } ?? []
+    }
+
+    #if DEBUG
+    // TEMP memory census.
+    nonisolated static func debugCount() -> String {
+        releaseLock.lock()
+        defer { releaseLock.unlock() }
+        return keys.filter { cache.object(forKey: $0 as NSString) != nil }.map { String($0.prefix(8)) }
+            .joined(separator: ",")
+    }
+    #endif
+
     nonisolated static var directory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
                                             in: .userDomainMask).first!
@@ -77,11 +121,16 @@ private enum HistoryTurnStore {
         directory.appendingPathComponent(id.uuidString + ".json")
     }
 
-    nonisolated static func load(id: UUID) -> [NotchModel.Turn]? {
-        let key = id.uuidString as NSString
-        if let hit = cache.object(forKey: key) { return hit.turns }
+    /// `pinned`: the main thread, kept past the idle release.
+    nonisolated static func load(id: UUID, pinned: Bool = false) -> [NotchModel.Turn]? {
+        let key = id.uuidString
+        if let hit = cache.object(forKey: key as NSString) {
+            remember(key, pinned: pinned)
+            return hit.turns
+        }
         guard let turns = loadUncached(id: id) else { return nil }
-        cache.setObject(Box(turns), forKey: key)
+        cache.setObject(Box(turns), forKey: key as NSString)
+        remember(key, pinned: pinned)
         return turns
     }
 
@@ -99,6 +148,7 @@ private enum HistoryTurnStore {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         guard (try? data.write(to: url, options: .atomic)) != nil else { return false }
         cache.setObject(Box(turns), forKey: id.uuidString as NSString)
+        remember(id.uuidString, pinned: false)
         return true
     }
 
@@ -407,6 +457,164 @@ final class NotchModel: ObservableObject {
         /// threads guide), not one the user sent or a model answered. Drawn like
         /// any other turn, never sent to the model. Persisted.
         var isLocal: Bool = false
+        /// Structured localization spec for local guided/proactive turns, so
+        /// switching App Language updates existing guide bubbles live instead
+        /// of freezing them in the language active when the guide ran.
+        var localizedParts: [LocalizedPart]? = nil
+
+        struct LocalizedPart: Codable, Equatable {
+            enum Arg: Codable, Equatable {
+                case string(String)
+                case int(Int)
+            }
+            var key: String?
+            var literal: String?
+            var args: [Arg] = []
+
+            static func key(_ key: String, _ args: Arg...) -> LocalizedPart {
+                LocalizedPart(key: key, literal: nil, args: args)
+            }
+
+            static func raw(_ text: String) -> LocalizedPart {
+                LocalizedPart(key: nil, literal: text, args: [])
+            }
+
+            var resolved: String {
+                if let literal { return literal }
+                guard let key else { return "" }
+                let template = Localization.shared.string(key)
+                guard !args.isEmpty else { return template }
+                let cArgs: [CVarArg] = args.map {
+                    switch $0 {
+                    case .string(let s): return s as NSString
+                    case .int(let n): return Int64(n)
+                    }
+                }
+                return String(format: template, arguments: cArgs)
+            }
+        }
+
+        static func local(role: String, parts: [LocalizedPart], streaming: Bool = false) -> Turn {
+            var turn = Turn(role: role,
+                            text: parts.map(\.resolved).joined(separator: "\n\n"),
+                            streaming: streaming)
+            turn.isLocal = true
+            turn.localizedParts = parts
+            return turn
+        }
+
+        /// The text to draw on screen: resolves `localizedParts` live in the
+        /// active language, or maps known legacy English local turns saved
+        /// before `localizedParts` existed.
+        var displayText: String {
+            if let localizedParts, !localizedParts.isEmpty {
+                return localizedParts.map(\.resolved).joined(separator: "\n\n")
+            }
+            if isLocal, let migrated = Self.resolveLegacyLocalText(text) {
+                return migrated
+            }
+            return text
+        }
+
+        private static let legacyLocalExactKeys: [String: String] = {
+            let keys = [
+                "welcome.invite", "welcome.b.open", "welcome.b.search",
+                "welcome.b.memory", "welcome.b.commands", "welcome.b.audit",
+                "welcome.bye", "welcome.offer.login", "welcome.done.login",
+                "welcome.failed.login", "welcome.turnOn", "welcome.skip",
+                "unifiedIntro.start", "unifiedIntro.b2", "unifiedIntro.b3",
+                "unifiedIntro.switched.free", "unifiedIntro.switched", "unifiedIntro.free",
+                "unifiedIntro.end", "unifiedIntro.separate", "unifiedIntro.reply.separate",
+                "autoRetire.invite", "autoRetire.continue", "autoRetire.b1", "autoRetire.choose",
+                "paidCutoff.b1", "paidCutoff.b2",
+                "menuBar.cardTip", "license.thread.thanks", "feedback.issueSent",
+            ]
+            var map: [String: String] = [
+                // Pre-0.9.3x wording before Audit moved under Privacy.
+                "Settings → Audit lists every request I send: the model, where it was sent, how long it took, and the tokens it used. The record stays on this Mac.": "welcome.b.audit",
+            ]
+            for key in keys {
+                if let en = Strings.en[key] { map[en] = key }
+            }
+            return map
+        }()
+
+        private static func resolveLegacyLocalText(_ raw: String) -> String? {
+            let parts = raw.components(separatedBy: "\n\n")
+            var matched = false
+            let resolved = parts.map { part -> String in
+                if let key = legacyLocalExactKeys[part] {
+                    matched = true
+                    return L(key)
+                }
+                if part.hasPrefix("Your "), part.hasSuffix(" welcome gift pays for the answers.") {
+                    let amount = String(part.dropFirst("Your ".count).dropLast(" welcome gift pays for the answers.".count))
+                    matched = true
+                    return L("welcome.gift", amount)
+                }
+                if part.hasPrefix("Your "), part.hasSuffix("-day free trial has started. Everything works until it ends.") {
+                    let numStr = String(part.dropFirst("Your ".count).dropLast("-day free trial has started. Everything works until it ends.".count))
+                    if let days = Int(numStr) {
+                        matched = true
+                        return L("welcome.trial", days)
+                    }
+                }
+                if part.hasPrefix("Notchi "), part.hasSuffix(" is here. Shall we take a look at what's new?") {
+                    let version = String(part.dropFirst("Notchi ".count).dropLast(" is here. Shall we take a look at what's new?".count))
+                    matched = true
+                    return L("unifiedIntro.invite", version)
+                }
+                if part.hasPrefix("Notchi "), let range = part.range(of: " adds Audit.") {
+                    let version = String(part[part.index(part.startIndex, offsetBy: "Notchi ".count)..<range.lowerBound])
+                    matched = true
+                    return L("auditIntro.invite", version)
+                }
+                if part.hasSuffix(" adds unified threads. Everything you ask in the notch now goes into one conversation, like this one.") {
+                    let version = String(part.dropLast(" adds unified threads. Everything you ask in the notch now goes into one conversation, like this one.".count))
+                    matched = true
+                    return L("unifiedIntro.b1", version)
+                }
+                if part.hasPrefix("This conversation uses "), part.hasSuffix(", an official Notchi model served by a US provider.") {
+                    let name = String(part.dropFirst("This conversation uses ".count).dropLast(", an official Notchi model served by a US provider.".count))
+                    matched = true
+                    return L("unifiedIntro.about", name)
+                }
+                if part.hasPrefix("End tour (keep using "), part.hasSuffix(")") {
+                    let name = String(part.dropFirst("End tour (keep using ".count).dropLast(1))
+                    matched = true
+                    return L("unifiedIntro.endKeeping", name)
+                }
+                if part.hasPrefix("OK. This conversation stays on "), part.hasSuffix(".") {
+                    let name = String(part.dropFirst("OK. This conversation stays on ".count).dropLast(1))
+                    matched = true
+                    return L("unifiedIntro.reply.auto", name)
+                }
+                if part.hasPrefix("OK. This conversation now uses "), part.hasSuffix(".") {
+                    let name = String(part.dropFirst("OK. This conversation now uses ".count).dropLast(1))
+                    matched = true
+                    return L("unifiedIntro.reply.previous", name)
+                }
+                if part.hasPrefix("Auto currently uses "), part.hasSuffix(", served by a US provider. From now on, the model list shows each model by its own name.") {
+                    let name = String(part.dropFirst("Auto currently uses ".count).dropLast(", served by a US provider. From now on, the model list shows each model by its own name.".count))
+                    matched = true
+                    return L("autoRetire.b2", name)
+                }
+                if part.hasPrefix("OK. "), part.hasSuffix(" is now your default. You can change it anytime in Settings → Model.") {
+                    let name = String(part.dropFirst("OK. ".count).dropLast(" is now your default. You can change it anytime in Settings → Model.".count))
+                    matched = true
+                    return L("autoRetire.reply", name)
+                }
+                if part.hasPrefix("Use "), !part.contains("\n") {
+                    let name = String(part.dropFirst("Use ".count))
+                    if !name.isEmpty {
+                        matched = true
+                        return L("autoRetire.use", name)
+                    }
+                }
+                return part
+            }
+            return matched ? resolved.joined(separator: "\n\n") : nil
+        }
         /// True on an *assistant* turn Notchi wrote on its own (`ProactiveEngine`):
         /// a due reminder, a starting event, a follow-up. Unlike a local turn
         /// it reaches the model, as a note on the user's next message
@@ -500,7 +708,7 @@ final class NotchModel: ObservableObject {
         // its whole thread down with it. `decodeIfPresent` + defaults is what keeps old saved conversations
         // loadable. `role`/`text` are required — every saved turn has them.
         // `toolActivity` is deliberately absent: it's runtime-only UI state.
-        enum CodingKeys: String, CodingKey { case id, role, text, streaming, hidesUserBubble, usedClipboard, sources, isError, regenModel, answerModel, imageFiles, isAgent, agentLog, reasoning, loopRound, loopID, reaction, fromTelegram, fromSignal, sharedLinks, isLocal, captures, sentAt, interrupted, example, licenseCard, toolTrail, folders, proactive, savedOnly, threadLink, threadReport }
+        enum CodingKeys: String, CodingKey { case id, role, text, streaming, hidesUserBubble, usedClipboard, sources, isError, regenModel, answerModel, imageFiles, isAgent, agentLog, reasoning, loopRound, loopID, reaction, fromTelegram, fromSignal, sharedLinks, isLocal, localizedParts, captures, sentAt, interrupted, example, licenseCard, toolTrail, folders, proactive, savedOnly, threadLink, threadReport }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -525,6 +733,7 @@ final class NotchModel: ObservableObject {
             fromSignal   = try c.decodeIfPresent(Bool.self, forKey: .fromSignal) ?? false
             sharedLinks  = try c.decodeIfPresent([String].self, forKey: .sharedLinks) ?? []
             isLocal      = try c.decodeIfPresent(Bool.self, forKey: .isLocal) ?? false
+            localizedParts = try? c.decodeIfPresent([LocalizedPart].self, forKey: .localizedParts)
             // `try?`: a local build briefly stored bare kinds here; an unreadable
             // value drops the line rather than the whole history list.
             captures     = (try? c.decodeIfPresent([Capture].self, forKey: .captures)) ?? []
@@ -714,7 +923,7 @@ final class NotchModel: ObservableObject {
         var conversation: [Turn] {
             guard source.isThread else { return [] }
             if let turns { return turns }
-            if storedTurnsOnDisk, let loaded = HistoryTurnStore.load(id: id) {
+            if storedTurnsOnDisk, let loaded = HistoryTurnStore.load(id: id, pinned: mainThread) {
                 return loaded
             }
             return [
@@ -927,6 +1136,9 @@ final class NotchModel: ObservableObject {
     /// The result header's trailing chips read it so they can rest INVISIBLE and
     /// fade in only under the cursor — at a glance the answer is all there is.
     @Published var pointerInside = false
+    /// Displays whose menu bar is set to hide (`visibleFrame` reaches the top
+    /// edge). There the resting capsule hides too and shows on hover.
+    @Published var menuBarHiddenDisplays: Set<CGDirectDisplayID> = []
 
     /// Mirrors `HoverSensitivity.current` so the island's SwiftUI tree re-renders
     /// when the level changes. The persisted value stays the source of truth (the
@@ -1826,16 +2038,12 @@ final class NotchModel: ObservableObject {
     /// component keeps it out of the test at every level.
     ///
     /// The cone comes from `HoverSensitivity.blockedAngle` (degrees off
-    /// horizontal); only the speed floor is tuning that lives here. The levels
-    /// nest on both axes —
-    /// `.low` takes the wider cone AND the lower floor — so lowering the setting
-    /// can only ever defer more entries, never fewer.
+    /// horizontal); only the speed floor is tuning that lives here.
     private static func isMenuBarSweep(_ v: CGVector, at sensitivity: HoverSensitivity) -> Bool {
         let minSpeed: CGFloat
         switch sensitivity {
         case .instant:  return false
         case .balanced: minSpeed = 900
-        case .low:      minSpeed = 150
         // Unreachable — `hoverEntered` peels `.click` off before the gate — but
         // "every approach is refused" is the honest answer for the level, and it
         // keeps the nesting property true if another caller ever appears.
@@ -2467,7 +2675,45 @@ final class NotchModel: ObservableObject {
 
     /// `ChatLoopManager` starts rounds through the ordinary chat pipeline; wire
     /// it once at launch so a restored loop can fire before the next `/loop`.
+    #if DEBUG
+    // TEMP memory census: which fields hold full transcripts.
+    private var memCensusTimer: Timer?
+    func startMemCensus() {
+        guard memCensusTimer == nil else { return }
+        memCensusTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.writeMemCensus() }
+        }
+        writeMemCensus()
+    }
+    private func writeMemCensus() {
+        func short(_ id: UUID) -> String { String(id.uuidString.prefix(8)) }
+        func bytes(_ t: [Turn]) -> Int {
+            t.reduce(0) { $0 + $1.text.utf8.count + ($1.reasoning?.utf8.count ?? 0)
+                + ($1.agentLog?.reduce(0) { $0 + "\($1)".utf8.count } ?? 0) }
+        }
+        var lines = ["\(Date()) thread=\(short(threadHistoryID)) turns=\(turns.count)/\(bytes(turns) / 1024)KB"]
+        for item in history where item.turns != nil {
+            lines.append("  inline \(short(item.id)) \(item.turns!.count)/\(bytes(item.turns!) / 1024)KB")
+        }
+        for r in inFlightRounds { lines.append("  inflight \(short(r.threadID)) \(r.thread.count)") }
+        for (id, s) in detachedThreadStores { lines.append("  detached \(short(id)) \(s.turns.count)") }
+        if let p = parkedSession { lines.append("  parked \(short(p.threadHistoryID)) \(p.turns.count)/\(bytes(p.turns) / 1024)KB") }
+        lines.append("  subThreadReports \(subThreadReports.count) cache=\(HistoryTurnStore.debugCount())")
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Notchi/mem-census.log")
+        let text = lines.joined(separator: "\n") + "\n"
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile(); h.write(Data(text.utf8)); try? h.close()
+        } else {
+            try? Data(text.utf8).write(to: url)
+        }
+    }
+    #endif
+
     private func bindChatLoops() {
+        #if DEBUG
+        startMemCensus()
+        #endif
         let manager = ChatLoopManager.shared
         manager.runRound = { [weak self] threadID, prompt, round, loopID in
             self?.runChatLoopRound(threadID: threadID, prompt: prompt, round: round,
@@ -2475,6 +2721,11 @@ final class NotchModel: ObservableObject {
         }
         manager.isThreadBusy = { [weak self] id in
             self?.inFlightRounds.contains { $0.threadID == id } ?? false
+        }
+        manager.reportsInMainThread = { [weak self] id in
+            guard let self else { return false }
+            return self.history.contains(where: { $0.mainThread && $0.source == .ask })
+                && !(self.history.first(where: { $0.id == id })?.mainThread ?? false)
         }
     }
 
@@ -4048,6 +4299,7 @@ final class NotchModel: ObservableObject {
                 refreshAI = true
             case .searchAPIKey(let backend, let key):
                 switch backend {
+                case .notchi:   break
                 case .exa:      APIKeyStore.saveExaKey(key)
                 case .keenable: APIKeyStore.saveKeenableKey(key)
                 case .anysearch: APIKeyStore.saveAnySearchKey(key)
@@ -4674,16 +4926,16 @@ final class NotchModel: ObservableObject {
         case "search", "search_backend", "search_api_key":
             // Search lives inside Model now — its rows are a group on that pane.
             return "model"
-        case "general", "app_language", "launch_at_login", "dock_icon", "menu_bar_icon",
+        case "general", "app_language", "launch_at_login",
              "proxy", "weather_city", "capture", "notes", "note_destination", "notes_folder":
             return "general"
-        case "chat", "emoji_reactions", "link_check", "run_commands", "message_sounds", "custom_instructions":
+        case "chat", "emoji_reactions", "link_check", "run_commands", "custom_instructions":
             return "chat"
         case "shortcuts", "summon_shortcut", "action_shortcut", "prompt_shortcut",
              "copy_sense", "selection_context":
             return "shortcuts"
         case "appearance", "display_placement",
-             "hover_sensitivity", "force_click":
+             "hover_sensitivity", "force_click", "dock_icon", "menu_bar_icon", "message_sounds":
             return "appearance"
         case "stats", "usage", "statistics":
             return "stats"
@@ -4709,7 +4961,7 @@ final class NotchModel: ObservableObject {
         case "general":    section = .general
         case "appearance": section = .appearance
         case "shortcuts":  section = .shortcuts
-        case "stats":      section = .stats
+        case "stats", "audit", "privacy": section = .privacy
         case "about":      section = .about
         default: return false
         }
@@ -4861,8 +5113,10 @@ final class NotchModel: ObservableObject {
                         .placement(newValue), noOp: newValue == DisplayPlacement.current)
 
         case "hover_sensitivity":
-            guard let newValue = HoverSensitivity(rawValue: Self.settingToken(value)) else {
-                throw invalidValue(setting, "low, balanced, or instant")
+            let token = Self.settingToken(value)
+            // `low` was merged into `balanced`.
+            guard let newValue = HoverSensitivity(rawValue: token == "low" ? "balanced" : token) else {
+                throw invalidValue(setting, "click, balanced, or instant")
             }
             return made(setting, L("general.hoverSensitivity"), newValue.label,
                         .hoverSensitivity(newValue), noOp: newValue == HoverSensitivity.current)
@@ -4996,10 +5250,11 @@ final class NotchModel: ObservableObject {
 
         case "search_backend":
             guard let backend = Self.parseSearchBackend(value) else {
-                throw invalidValue(setting, "native, keenable, exa, anysearch, or deepseek")
+                throw invalidValue(setting, "native, notchi, keenable, exa, anysearch, or deepseek")
             }
             let shown: String
             switch backend {
+            case .notchi:   shown = L("search.backend.notchi")
             case .exa:      shown = "Exa"
             case .keenable: shown = "Keenable"
             case .anysearch: shown = "AnySearch"
@@ -5016,6 +5271,7 @@ final class NotchModel: ObservableObject {
             }
             let hasEnv: Bool
             switch backend {
+            case .notchi:    hasEnv = false
             case .exa:       hasEnv = APIKeyStore.hasExaEnvOverride()
             case .keenable:  hasEnv = APIKeyStore.hasKeenableEnvOverride()
             case .anysearch: hasEnv = APIKeyStore.hasAnySearchEnvOverride()
@@ -5028,6 +5284,7 @@ final class NotchModel: ObservableObject {
             let key = Self.isClearToken(value) ? "" : value
             let stored: String
             switch backend {
+            case .notchi:    stored = ""
             case .exa:       stored = APIKeyStore.storedExaKey()
             case .keenable:  stored = APIKeyStore.storedKeenableKey()
             case .anysearch: stored = APIKeyStore.storedAnySearchKey()
@@ -5635,6 +5892,7 @@ final class NotchModel: ObservableObject {
     private static func parseSearchBackend(_ raw: String) -> APIKeyStore.SearchBackend?? {
         switch settingToken(raw) {
         case "native", "default", "provider", "auto": return .some(nil)
+        case "notchi": return .some(.notchi)
         case "exa": return .some(.exa)
         case "keenable": return .some(.keenable)
         case "anysearch", "any_search": return .some(.anysearch)
@@ -6868,29 +7126,27 @@ final class NotchModel: ObservableObject {
         }
 
         let version = Self.unifiedIntroVersion
-        var invite = Turn(role: "assistant", text: L("unifiedIntro.invite", version))
-        invite.isLocal = true
-        var start = Turn(role: "user", text: L("unifiedIntro.start"))
-        start.isLocal = true
+        let invite = Turn.local(role: "assistant", parts: [.key("unifiedIntro.invite", .string(version))])
+        var start = Turn.local(role: "user", parts: [.key("unifiedIntro.start")])
         // A round of its own, so copies made before it are not drawn
         // under it (`copyThreadMarks`).
         start.sentAt = Date()
-        let bubbles = [
-            L("unifiedIntro.b1", version),
-            L("unifiedIntro.b2"),
-            L("unifiedIntro.b3"),
-            Self.unifiedIntroLink,
-            L("unifiedIntro.about", Self.unifiedIntroAutoName),
-        ] + Self.unifiedIntroCost(switched: intro.previous != nil)
-        var answer = Turn(role: "assistant", text: bubbles[..<2].joined(separator: "\n\n"),
-                          streaming: true)
-        answer.isLocal = true
+        let bubbleParts: [Turn.LocalizedPart] = [
+            .key("unifiedIntro.b1", .string(version)),
+            .key("unifiedIntro.b2"),
+            .key("unifiedIntro.b3"),
+            .raw(Self.unifiedIntroLink),
+            .key("unifiedIntro.about", .string(Self.unifiedIntroAutoName)),
+        ] + Self.unifiedIntroCostParts(switched: intro.previous != nil)
+        let bubbles = bubbleParts.map(\.resolved)
+        var answer = Turn.local(role: "assistant", parts: Array(bubbleParts[..<2]), streaming: true)
         answer.sharedLinks = [Self.unifiedIntroLink]
 
         // One main thread: the guide's row takes the flag from any older one.
         for i in history.indices where history[i].mainThread { history[i].mainThread = false }
         let id = UUID()
         var settled = answer
+        settled.localizedParts = bubbleParts
         settled.text = bubbles.joined(separator: "\n\n")
         settled.streaming = false
         var item = HistoryItem(id: id, q: start.text, a: settled.text, t: Date(),
@@ -6906,7 +7162,7 @@ final class NotchModel: ObservableObject {
         intro.threadID = id
         intro.answerID = answer.id
         unifiedIntro = intro
-        streamUnifiedIntro(answer.id, bubbles: bubbles, written: 2)
+        streamUnifiedIntro(answer.id, bubbles: bubbles, parts: bubbleParts, written: 2)
         reactToGuideLine(start.id, threadID: id, emoji: "👌")
     }
 
@@ -6951,7 +7207,9 @@ final class NotchModel: ObservableObject {
     /// and lands the last one when the stream ends.
     /// `onEnd` runs once the last bubble is in, or when the answer has left the
     /// screen.
-    private func streamUnifiedIntro(_ id: UUID, bubbles: [String], written: Int,
+    private func streamUnifiedIntro(_ id: UUID, bubbles: [String],
+                                    parts: [Turn.LocalizedPart]? = nil,
+                                    written: Int,
                                     pace: ((String) -> TimeInterval)? = nil,
                                     onEnd: (() -> Void)? = nil) {
         let bubble = bubbles[written - 2]
@@ -6962,8 +7220,14 @@ final class NotchModel: ObservableObject {
                 return
             }
             if written < bubbles.count {
-                self.turns[i].text = bubbles[..<(written + 1)].joined(separator: "\n\n")
-                self.streamUnifiedIntro(id, bubbles: bubbles, written: written + 1,
+                if let parts {
+                    let slice = Array(parts[..<(written + 1)])
+                    self.turns[i].localizedParts = slice
+                    self.turns[i].text = slice.map(\.resolved).joined(separator: "\n\n")
+                } else {
+                    self.turns[i].text = bubbles[..<(written + 1)].joined(separator: "\n\n")
+                }
+                self.streamUnifiedIntro(id, bubbles: bubbles, parts: parts, written: written + 1,
                                         pace: pace, onEnd: onEnd)
             } else {
                 self.turns[i].streaming = false
@@ -6989,12 +7253,12 @@ final class NotchModel: ObservableObject {
 
     /// The guide's last bubble: that Auto is now the default model, and that
     /// the gift pays for it. Empty when neither applies.
-    private static func unifiedIntroCost(switched: Bool) -> [String] {
+    private static func unifiedIntroCostParts(switched: Bool) -> [Turn.LocalizedPart] {
         let gift = NoNoAccount.shared.snapshot?.hasGift == true
         switch (switched, gift) {
-        case (true, true): return [L("unifiedIntro.switched.free")]
-        case (true, false): return [L("unifiedIntro.switched")]
-        case (false, true): return [L("unifiedIntro.free")]
+        case (true, true): return [.key("unifiedIntro.switched.free")]
+        case (true, false): return [.key("unifiedIntro.switched")]
+        case (false, true): return [.key("unifiedIntro.free")]
         case (false, false): return []
         }
     }
@@ -7008,33 +7272,31 @@ final class NotchModel: ObservableObject {
     /// line, and the app answers it.
     func finishUnifiedIntro(_ ending: UnifiedIntroEnding) {
         guard var intro = unifiedIntro, let threadID = intro.threadID else { return }
-        let line: String
-        let reply: String
+        let linePart: Turn.LocalizedPart
+        let replyPart: Turn.LocalizedPart
         switch ending {
         case .end:
-            line = L("unifiedIntro.end")
-            reply = L("unifiedIntro.reply.auto", Self.unifiedIntroAutoName)
+            linePart = .key("unifiedIntro.end")
+            replyPart = .key("unifiedIntro.reply.auto", .string(Self.unifiedIntroAutoName))
         case .previous:
             guard let previous = intro.previous else { return }
             restoreAskModel(previous)
-            line = L("unifiedIntro.endKeeping", previous.name)
-            reply = L("unifiedIntro.reply.previous", previous.name)
+            linePart = .key("unifiedIntro.endKeeping", .string(previous.name))
+            replyPart = .key("unifiedIntro.reply.previous", .string(previous.name))
         case .separate:
             guard unifiedThreadsEnabled else { return }
-            line = L("unifiedIntro.separate")
-            reply = L("unifiedIntro.reply.separate")
+            linePart = .key("unifiedIntro.separate")
+            replyPart = .key("unifiedIntro.reply.separate")
         }
 
-        var question = Turn(role: "user", text: line)
-        question.isLocal = true
+        var question = Turn.local(role: "user", parts: [linePart])
         question.sentAt = Date()
-        var answer = Turn(role: "assistant", text: reply, streaming: true)
-        answer.isLocal = true
+        let answer = Turn.local(role: "assistant", parts: [replyPart], streaming: true)
         if let i = history.firstIndex(where: { $0.id == threadID }) {
             var settled = answer
             settled.streaming = false
             history[i].turns = history[i].conversation + [question, settled]
-            history[i].a = reply
+            history[i].a = answer.text
             saveHistory()
         }
         guard ending == .separate else {
@@ -7044,7 +7306,7 @@ final class NotchModel: ObservableObject {
             if threadHistoryID == threadID { newChat() }
             return
         }
-        if threadHistoryID == threadID { turns += [question, answer] }
+        if mode == .result, threadHistoryID == threadID { turns += [question, answer] }
         unifiedThreadsEnabled = false
         intro.answerID = answer.id
         unifiedIntro = intro
@@ -7137,20 +7399,18 @@ final class NotchModel: ObservableObject {
     /// answer landing bubble by bubble.
     func startAutoRetire() {
         guard var guide = autoRetire, guide.threadID == nil else { return }
-        var invite = Turn(role: "assistant", text: L("autoRetire.invite"))
-        invite.isLocal = true
-        var start = Turn(role: "user", text: L("autoRetire.continue"))
-        start.isLocal = true
+        let invite = Turn.local(role: "assistant", parts: [.key("autoRetire.invite")])
+        var start = Turn.local(role: "user", parts: [.key("autoRetire.continue")])
         start.sentAt = Date()
-        let bubbles = [
-            L("autoRetire.b1"),
-            L("autoRetire.b2", Self.autoRetireName(Self.autoRetireAutoUpstream)),
-            L("autoRetire.choose"),
+        let bubbleParts: [Turn.LocalizedPart] = [
+            .key("autoRetire.b1"),
+            .key("autoRetire.b2", .string(Self.autoRetireName(Self.autoRetireAutoUpstream))),
+            .key("autoRetire.choose"),
         ]
-        var answer = Turn(role: "assistant", text: bubbles[..<2].joined(separator: "\n\n"),
-                          streaming: true)
-        answer.isLocal = true
+        let bubbles = bubbleParts.map(\.resolved)
+        let answer = Turn.local(role: "assistant", parts: Array(bubbleParts[..<2]), streaming: true)
         var settled = answer
+        settled.localizedParts = bubbleParts
         settled.text = bubbles.joined(separator: "\n\n")
         settled.streaming = false
 
@@ -7187,7 +7447,7 @@ final class NotchModel: ObservableObject {
         guide.threadID = item.id
         guide.answerID = answer.id
         autoRetire = guide
-        streamUnifiedIntro(answer.id, bubbles: bubbles, written: 2)
+        streamUnifiedIntro(answer.id, bubbles: bubbles, parts: bubbleParts, written: 2)
     }
 
     /// Show the guide's choices under `answerID`.
@@ -7203,11 +7463,9 @@ final class NotchModel: ObservableObject {
         guard let guide = autoRetire, let threadID = guide.threadID else { return }
         ModelCatalogStore.select(provider: .nono, model: modelID)
         let name = Self.autoRetireName(modelID)
-        var question = Turn(role: "user", text: L("autoRetire.use", name))
-        question.isLocal = true
+        var question = Turn.local(role: "user", parts: [.key("autoRetire.use", .string(name))])
         question.sentAt = Date()
-        var answer = Turn(role: "assistant", text: L("autoRetire.reply", name), streaming: true)
-        answer.isLocal = true
+        let answer = Turn.local(role: "assistant", parts: [.key("autoRetire.reply", .string(name))], streaming: true)
         if let i = history.firstIndex(where: { $0.id == threadID }) {
             var settled = answer
             settled.streaming = false
@@ -7216,7 +7474,7 @@ final class NotchModel: ObservableObject {
             saveHistory()
         }
         autoRetire = nil
-        if threadHistoryID == threadID { turns += [question, answer] }
+        if mode == .result, threadHistoryID == threadID { turns += [question, answer] }
         settleUnifiedIntroTurn(answer.id)
     }
 
@@ -7249,17 +7507,20 @@ final class NotchModel: ObservableObject {
     enum WelcomeOffer: CaseIterable {
         case launchAtLogin
 
-        var question: String {
+        var questionKey: String {
             switch self {
-            case .launchAtLogin: return L("welcome.offer.login")
+            case .launchAtLogin: return "welcome.offer.login"
             }
         }
 
-        var done: String {
+        var doneKey: String {
             switch self {
-            case .launchAtLogin: return L("welcome.done.login")
+            case .launchAtLogin: return "welcome.done.login"
             }
         }
+
+        var question: String { L(questionKey) }
+        var done: String { L(doneKey) }
     }
 
     /// What the guide shows Notchi doing, each as a question and the answer it
@@ -7267,7 +7528,8 @@ final class NotchModel: ObservableObject {
     enum WelcomeExample: String, Codable, CaseIterable {
         case search, memory, commands
 
-        var intro: String { L("welcome.b.\(rawValue)") }
+        var introKey: String { "welcome.b.\(rawValue)" }
+        var intro: String { L(introKey) }
         var question: String { L("welcome.ex.\(rawValue).q") }
         var answer: String { L("welcome.ex.\(rawValue).a") }
 
@@ -7348,10 +7610,8 @@ final class NotchModel: ObservableObject {
     /// let its messages land one at a time.
     func startWelcomeGuide() {
         guard var guide = welcomeGuide, guide.threadID == nil else { return }
-        var invite = Turn(role: "assistant", text: L("welcome.invite"))
-        invite.isLocal = true
-        var start = Turn(role: "user", text: L("unifiedIntro.start"))
-        start.isLocal = true
+        let invite = Turn.local(role: "assistant", parts: [.key("welcome.invite")])
+        var start = Turn.local(role: "user", parts: [.key("unifiedIntro.start")])
         start.sentAt = Date()
 
         for i in history.indices where history[i].mainThread { history[i].mainThread = false }
@@ -7386,29 +7646,26 @@ final class NotchModel: ObservableObject {
                 + (sameTopic ? Self.welcomeTopicGap.within : Self.welcomeTopicGap.between)
             messages.append((turn, delay))
         }
-        next(Self.welcomeLine(L("welcome.b.open")))
+        next(Turn.local(role: "assistant", parts: [.key("welcome.b.open")]))
         for example in WelcomeExample.allCases {
-            next(Self.welcomeLine(example.intro))
+            next(Turn.local(role: "assistant", parts: [.key(example.introKey)]))
             var card = Turn(role: "assistant", text: "")
             card.isLocal = true
             card.example = example
             next(card, sameTopic: true)
         }
-        next(Self.welcomeLine(L("welcome.b.audit")))
-        if let gift = NoNoAccount.shared.snapshot?.gift, gift.remainingUSD > 0 {
-            next(Self.welcomeLine(L("welcome.gift", InlineSettingsView.moneyCharged(gift.remainingUSD))))
-        }
+        next(Turn.local(role: "assistant", parts: [.key("welcome.b.audit")]))
         // In the trial: that it is running, then the purchase, as the
         // passport's right page has it (`WelcomeLicenseCard`).
         let license = NotchiLicense.shared
         if license.needsPurchase, !license.locked {
-            next(Self.welcomeLine(L("welcome.trial", license.trialDays)))
+            next(Turn.local(role: "assistant", parts: [.key("welcome.trial", .int(license.trialDays))]))
             var card = Turn(role: "assistant", text: "")
             card.isLocal = true
             card.licenseCard = true
             next(card, sameTopic: true)
         }
-        next(Self.welcomeLine(guide.offer?.question ?? L("welcome.bye")))
+        next(Turn.local(role: "assistant", parts: [.key(guide.offer?.questionKey ?? "welcome.bye")]))
         landWelcomeMessages(messages[...], threadID: id)
     }
 
@@ -7496,7 +7753,7 @@ final class NotchModel: ObservableObject {
             }
             saveHistory()
         }
-        if threadHistoryID == threadID { turns += added }
+        if mode == .result, threadHistoryID == threadID { turns += added }
     }
 
     /// Show the guide's choices under `answerID`.
@@ -7519,15 +7776,13 @@ final class NotchModel: ObservableObject {
             }
         }
         guide.offers.removeFirst()
-        var bubbles: [String] = []
-        if turnOn { bubbles.append(turnedOn ? offer.done : L("welcome.failed.login")) }
-        bubbles.append(guide.offer?.question ?? L("welcome.bye"))
+        var replyParts: [Turn.LocalizedPart] = []
+        if turnOn { replyParts.append(.key(turnedOn ? offer.doneKey : "welcome.failed.login")) }
+        replyParts.append(.key(guide.offer?.questionKey ?? "welcome.bye"))
 
-        var line = Turn(role: "user", text: L(turnOn ? "welcome.turnOn" : "welcome.skip"))
-        line.isLocal = true
+        var line = Turn.local(role: "user", parts: [.key(turnOn ? "welcome.turnOn" : "welcome.skip")])
         line.sentAt = Date()
-        var reply = Turn(role: "assistant", text: bubbles.joined(separator: "\n\n"), streaming: true)
-        reply.isLocal = true
+        let reply = Turn.local(role: "assistant", parts: replyParts, streaming: true)
         appendWelcomeTurns([line, reply], threadID: threadID)
         settleUnifiedIntroTurn(reply.id)
         if turnedOn { reactToGuideLine(line.id, threadID: threadID, emoji: "👌") }
@@ -7569,8 +7824,8 @@ final class NotchModel: ObservableObject {
         if main == nil, history.contains(where: { $0.mainThread && $0.source == .ask }) { return }
         UserDefaults.standard.set(true, forKey: Self.auditIntroDoneKey)
 
-        var note = Turn(role: "assistant", text: L("auditIntro.invite", Self.auditIntroVersion))
-        note.isLocal = true
+        let note = Turn.local(role: "assistant",
+                              parts: [.key("auditIntro.invite", .string(Self.auditIntroVersion))])
         var item: HistoryItem
         if let main {
             item = history.remove(at: main)
@@ -7584,7 +7839,72 @@ final class NotchModel: ObservableObject {
         }
         history.insert(item, at: 0)
         saveHistory()
-        if threadHistoryID == item.id { turns.append(note) }
+        if mode == .result, threadHistoryID == item.id { turns.append(note) }
+    }
+
+    // MARK: - Paid cutoff notice
+
+    static let paidCutoffNoticeDoneKey = "paidCutoffNotice.v1.shown"
+    static let paidCutoffShareURL = "https://notch.website"
+    /// Do not show after Dec 30, 2026 (stops at Dec 31, 2026 00:00 local time).
+    private static let paidCutoffNoticeEnd: Date = {
+        Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 31)) ?? .distantPast
+    }()
+
+    /// Write the Jan 1 paid-cutoff notice once per install into the main thread,
+    /// with a shareable link card at the bottom. `NOTCH_DEMO_PAID_CUTOFF=1`
+    /// writes it on every launch without marking it shown.
+    func maybePostPaidCutoffNotice() {
+        let forced = ProcessInfo.processInfo.environment["NOTCH_DEMO_PAID_CUTOFF"] == "1"
+        if !forced {
+            guard Date() < Self.paidCutoffNoticeEnd,
+                  !UserDefaults.standard.bool(forKey: Self.paidCutoffNoticeDoneKey),
+                  OnboardingService.hasRunBefore,
+                  !OnboardingService.shared.showIntro,
+                  welcomeGuide == nil
+            else { return }
+        }
+        let main = history.firstIndex(where: { row in
+            row.mainThread && row.source == .ask && !row.pending
+                && !inFlightRounds.contains(where: { $0.threadID == row.id })
+        })
+        if main == nil, history.contains(where: { $0.mainThread && $0.source == .ask }) { return }
+        if !forced {
+            UserDefaults.standard.set(true, forKey: Self.paidCutoffNoticeDoneKey)
+        }
+
+        var note = Turn.local(role: "assistant", parts: [
+            .key("paidCutoff.b1"),
+            .key("paidCutoff.b2"),
+            .raw(Self.paidCutoffShareURL),
+        ])
+        note.sentAt = Date()
+        note.sharedLinks = [Self.paidCutoffShareURL]
+
+        var item: HistoryItem
+        if let main {
+            item = history.remove(at: main)
+            item.turns = item.conversation + [note]
+            item.a = note.text
+            item.t = Date()
+        } else {
+            item = HistoryItem(q: "", a: note.text, t: Date(), turns: [note])
+            item.title = "Notchi"
+            item.mainThread = unifiedThreadsEnabled
+        }
+        history.insert(item, at: 0)
+        saveHistory()
+        mainThreadPeekRevision += 1
+
+        if mode == .result, threadHistoryID == item.id {
+            turns.append(note)
+        } else if open, mode == .idle, turns.isEmpty, !promptHasDraft,
+                  !showSettings, !showWhatsNew, !showHistory,
+                  agentDetailTaskID == nil, !agentComposeActive {
+            turns = item.conversation
+            threadHistoryID = item.id
+            mode = .result
+        }
     }
 
     // MARK: - Announcement
@@ -7679,11 +7999,13 @@ final class NotchModel: ObservableObject {
     }
 
     @discardableResult
-    func postProactiveMessage(_ text: String, glance: String) -> Bool {
+    func postProactiveMessage(_ text: String, glance: String,
+                              localizedParts: [Turn.LocalizedPart]? = nil) -> Bool {
         guard canPostProactiveMessage else { return false }
         var line = Turn(role: "assistant", text: text)
         line.proactive = true
         line.sentAt = Date()
+        line.localizedParts = localizedParts
 
         let target = proactiveTargetIndex
         var item: HistoryItem
@@ -7739,7 +8061,8 @@ final class NotchModel: ObservableObject {
     func postLicenseThanks() {
         licenseThanksShowing = true
         let text = L("license.thread.thanks")
-        guard postProactiveMessage(text, glance: text) else {
+        guard postProactiveMessage(text, glance: text,
+                                   localizedParts: [.key("license.thread.thanks")]) else {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 self?.postLicenseThanks()
@@ -9641,6 +9964,7 @@ final class NotchModel: ObservableObject {
             // for an account that was not read yet.
             maybeStartUnifiedIntro()
             maybeStartAuditIntro()
+            maybePostPaidCutoffNotice()
             // Defer background account/nudge/announcement refreshes past the open
             // spring so they never contend with the first frames of panel unfurl.
             Task { @MainActor [weak self] in
@@ -9650,6 +9974,7 @@ final class NotchModel: ObservableObject {
                 await FeatureNudges.shared.refreshIfDue()
                 self.maybeStartUnifiedIntro()
                 self.maybeStartAuditIntro()
+                self.maybePostPaidCutoffNotice()
                 self.maybeStartFeatureNudge()
                 await Announcements.shared.refreshIfDue()
                 self.maybeShowAnnouncement()
@@ -9917,6 +10242,12 @@ final class NotchModel: ObservableObject {
             cancelLeaveWatch()
             return
         }
+        // Something typed, pasted or dropped into the input and not yet sent:
+        // a leave does not fold it. Esc and the close shortcuts still do.
+        if hasUnsentInput {
+            cancelLeaveWatch()
+            return
+        }
         // Jev is judging whether to pin the answer that just finished: its
         // judgement runs this again (`judgeCardPin`).
         if cardPinPendingID != nil {
@@ -9999,6 +10330,13 @@ final class NotchModel: ObservableObject {
         beginClose(sequenced: sequenced)
     }
 
+    /// The input holds text, images or files that have not been sent.
+    var hasUnsentInput: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !askComposeImages.isEmpty || !agentComposeImages.isEmpty
+            || !droppedFiles.isEmpty
+    }
+
     /// How long the menu bar chat stays up after the pointer leaves it.
     static let cardLeaveGrace: TimeInterval = 0.6
 
@@ -10009,7 +10347,7 @@ final class NotchModel: ObservableObject {
     private func recheckLeaveWatch() {
         guard let watch = leaveWatch else { return }
         guard open else { leaveWatch = nil; return }
-        if isAnswerPinned || isFloatingCardOpen || InfoPopoverGate.open
+        if isAnswerPinned || isFloatingCardOpen || InfoPopoverGate.open || hasUnsentInput
             || TelegramBridge.shared.holdsPanel || SignalBridge.shared.holdsPanel
             || MCPConnectorAuth.shared.holdsPanel {
             cancelLeaveWatch(); return
@@ -10087,8 +10425,7 @@ final class NotchModel: ObservableObject {
     func offerMenuBarCardTip() {
         guard !UserDefaults.standard.bool(forKey: Self.menuBarCardTipSeenKey) else { return }
         UserDefaults.standard.set(true, forKey: Self.menuBarCardTipSeenKey)
-        var tip = Turn(role: "assistant", text: L("menuBar.cardTip"))
-        tip.isLocal = true
+        let tip = Turn.local(role: "assistant", parts: [.key("menuBar.cardTip")])
 
         let main = unifiedThreadsEnabled
             ? history.firstIndex(where: { row in
@@ -11503,13 +11840,39 @@ final class NotchModel: ObservableObject {
         captureScreenshotForCurrentComposer(on: display, openIfClosed: true)
     }
 
-    /// The text in an image, read with the Vision framework on this Mac.
+    /// The text in an image, read with the configured cloud OCR service
+    /// (Notchi Moondream 3.1 or BYOK Google Cloud Vision) with macOS on-device
+    /// Vision as fallback.
     nonisolated static func recognizedText(at url: URL) -> String? {
-        recognizedText(with: VNImageRequestHandler(url: url))
+        switch APIKeyStore.resolvedOCRBackend() {
+        case .notchi:
+            if case .ok(let text) = OCRService.recognizeWithNotchi(at: url) {
+                return text
+            }
+        case .google:
+            if case .ok(let text) = OCRService.recognizeWithGoogle(at: url) {
+                return text
+            }
+        case nil:
+            break
+        }
+        return recognizedText(with: VNImageRequestHandler(url: url))
     }
 
     nonisolated static func recognizedText(in image: CGImage) -> String? {
-        recognizedText(with: VNImageRequestHandler(cgImage: image))
+        switch APIKeyStore.resolvedOCRBackend() {
+        case .notchi:
+            if case .ok(let text) = OCRService.recognizeWithNotchi(in: image) {
+                return text
+            }
+        case .google:
+            if case .ok(let text) = OCRService.recognizeWithGoogle(in: image) {
+                return text
+            }
+        case nil:
+            break
+        }
+        return recognizedText(with: VNImageRequestHandler(cgImage: image))
     }
 
     private nonisolated static func recognizedText(with handler: VNImageRequestHandler) -> String? {
@@ -14372,13 +14735,16 @@ final class NotchModel: ObservableObject {
         Task { [weak self] in
             let result = await NoNoAccount.shared.sendIssue(line)
             guard let self else { return }
-            var reply = Turn(role: "assistant", text: {
+            let reply: Turn = {
                 switch result {
-                case .success: return L("feedback.issueSent")
-                case .failure(let error): return error.message
+                case .success:
+                    return Turn.local(role: "assistant", parts: [.key("feedback.issueSent")])
+                case .failure(let error):
+                    var t = Turn(role: "assistant", text: error.message)
+                    t.isLocal = true
+                    return t
                 }
-            }())
-            reply.isLocal = true
+            }()
             withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
                 self.appendWelcomeTurns([reply], threadID: threadID)
             }
@@ -15675,11 +16041,8 @@ final class NotchModel: ObservableObject {
         }
     }
 
-    /// Settings → General → Jev pins answers. On unless turned off.
-    static let jevAutoPinKey = "jev.autoPin"
-    static var jevAutoPinEnabled: Bool {
-        UserDefaults.standard.object(forKey: jevAutoPinKey) as? Bool ?? true
-    }
+    /// Jev pinning answers on the card. Off; the setting was removed.
+    static let jevAutoPinEnabled = false
 
     /// Sets or removes an automatic pin. A pin the user set is never touched.
     private func setAutoPin(_ pinned: Bool) {
@@ -17416,6 +17779,14 @@ extension NotchModel {
                 if sendToChannels {
                     TelegramBridge.shared.mirror(threadID: mainID, question: "", answer: distilled)
                     SignalBridge.shared.mirror(threadID: mainID, question: "", answer: distilled)
+                    // The panel is closed: banner the screened line, never
+                    // the sub-thread's raw output.
+                    if !self.open,
+                       !RestingResult.shared.show(subTitle, failed: false, kind: .message) {
+                        NotificationService.shared.postAnswerReady(
+                            threadID: mainID, title: subTitle, question: subTitle,
+                            answer: distilled, proactive: true)
+                    }
                 }
             }
         }

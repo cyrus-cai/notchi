@@ -24,6 +24,10 @@ extension Notification.Name {
     /// Posted after the user changes the Display placement (Settings → Display),
     /// so `AppDelegate` can create/destroy per-screen panels immediately.
     static let displayPlacementChanged = Notification.Name("displayPlacementChanged")
+    static let notchlessStyleChanged = Notification.Name("notchlessStyleChanged")
+    /// Posted after the user toggles Notch mode (Settings → Appearance),
+    /// so `AppDelegate` can create or destroy the notch panels immediately.
+    static let notchModeChanged = Notification.Name("notchModeChanged")
     /// Posted after the user toggles the Dock icon (Settings → General), so
     /// `AppDelegate` can switch the app's activation policy live.
     static let dockIconVisibilityChanged = Notification.Name("dockIconVisibilityChanged")

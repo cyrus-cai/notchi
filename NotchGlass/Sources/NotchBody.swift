@@ -2871,19 +2871,22 @@ struct NotchBody: View {
             focusTrigger: requestsFocus && focused,
             focused: requestsFocus && focused,
             slotFloor: slotFloor,
+            editable: !license.locked,
             onSubmit: { submitAgentDetailFollowUp(task) },
             onPasteImage: { pasteAgentDetailFollowUpImage(task) },
             // ⌘⏎ is the accelerator for the chip below: stop the round in
             // flight and hand the agent this line right now.
             onCommandSubmit: {
-                guard task.isRunning, task.sessionID != nil,
+                guard !license.locked, task.isRunning, task.sessionID != nil,
                       hasAgentDetailFollowUpInput
                 else { return false }
                 submitAgentDetailFollowUp(task, interrupting: true)
                 return true
             },
             placeholder: {
-                if task.isRunning {
+                if license.locked {
+                    lockedPromptCue(fontSize: NotchBody.followUpFontSize)
+                } else if task.isRunning {
                     Text(L("agent.followUp.queue"))
                 } else if task.isLoopWaiting, let next = task.loop?.nextRoundAt {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -3242,10 +3245,10 @@ struct NotchBody: View {
             // its settings pane rather than popping a card here — the digest is a
             // grid of tiles, far more than this menu's width, and it sits next to
             // Shortcuts in the sidebar too.
-            manageMenuRow(icon: PhosphorIcons.chartNoAxesColumn, title: L("recent.menu.stats")) {
+            manageMenuRow(icon: PhosphorIcons.shieldCheck, title: L("nono.privacy.title")) {
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
                     manageExpanded = false
-                    model.settingsSection = "Stats"
+                    model.settingsSection = "Privacy"
                     model.toggleSettings()
                 }
             }
@@ -4001,7 +4004,7 @@ struct NotchBody: View {
                         .foregroundStyle(Tokens.text4)
                         .padding(.leading, 12)
                 }
-                UserQuestionBubble(text: turn.text, baseFont: Tokens.TypeSize.reading,
+                UserQuestionBubble(text: turn.displayText, baseFont: Tokens.TypeSize.reading,
                                    isAgent: turn.isAgent, reaction: turn.reaction,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly,
                                    sentAt: item.conversation.timestamp(for: turn.id))
@@ -4011,7 +4014,7 @@ struct NotchBody: View {
             let subReportTitle = subReportTarget.flatMap { model.subThreadTitle(for: $0) }
             VStack(alignment: .leading, spacing: 14) {
                 AssistantTurnView(
-                    text: turn.text,
+                    text: turn.displayText,
                     sources: turn.sources,
                     baseFont: Tokens.TypeSize.reading,
                     isAgent: turn.isAgent,
@@ -4090,11 +4093,19 @@ struct NotchBody: View {
                     text: $splitFollowUp,
                     focusTrigger: splitComposerForced,
                     slotFloor: Self.splitRailChip - 12,
+                    editable: !license.locked,
                     onSubmit: { submitSplitFollowUp(item) },
                     onPasteImage: { pasteSplitFollowUpImage(item) },
-                    placeholder: { Text(L(license.locked ? "license.locked.title" : "result.followUp")) },
+                    placeholder: {
+                        if license.locked {
+                            lockedPromptCue(fontSize: NotchBody.followUpFontSize)
+                        } else {
+                            Text(L("result.followUp"))
+                        }
+                    },
                     trailing: {
-                        if !splitFollowUp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if !license.locked,
+                           !splitFollowUp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || !splitFollowUpImages.isEmpty {
                             SendButton(compact: true) { submitSplitFollowUp(item) }
                                 .transition(.scale(scale: 0.6).combined(with: .opacity))
@@ -4286,10 +4297,12 @@ struct NotchBody: View {
     /// compact 220 so the recent list fills the panel and reads as one continuous
     /// surface flowing under the header. The manage bar floats over its bottom-left;
     /// rows run their whole height behind it. Older rows are a scroll (or ↓) away.
-    /// Static so Settings can size its own body against it (see
-    /// `InlineSettingsView.settingsPaneHeight`) — switching between the two
-    /// must not resize the island, and two hand-tuned numbers would drift.
     static let immersiveListHeight: CGFloat = 320
+
+    /// A long thread's body height: `clippedAnswerMaxHeight` (351) plus
+    /// `resultHeaderReach` (44). Settings sizes its body to this, so it is as
+    /// tall as a chat thread.
+    static let threadPageHeight: CGFloat = 351 + 44
 
     /// Height of the compact scroll region, and the two content measurements the
     /// compact overflow test weighs against it: one recent row (9pt padding on each
@@ -6284,7 +6297,7 @@ struct NotchBody: View {
                 // thread reads cleaner. It hugs its content (not full width) and
                 // left-aligns with the answer below. Regenerate lives on the
                 // answer's right-click menu.
-                UserQuestionBubble(text: turn.text, isAgent: turn.isAgent, reaction: turn.reaction,
+                UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent, reaction: turn.reaction,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly,
                                    sentAt: turnTime)
                     .contextMenu { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
@@ -6307,7 +6320,7 @@ struct NotchBody: View {
             let subReportTitle = subReportTarget.flatMap { model.subThreadTitle(for: $0) }
             VStack(alignment: .leading, spacing: 14) {
               LiveTurnText(live: turn.streaming ? model.liveAnswer : .inert,
-                           id: turn.id, fallback: turn.text) { text in
+                           id: turn.id, fallback: turn.displayText) { text in
                 AssistantTurnView(
                     text: text,
                     streaming: turn.streaming,
@@ -6818,27 +6831,9 @@ struct NotchBody: View {
                 if !followUp && license.locked {
                     // Trial ended: the field is read-only, so the placeholder
                     // says so and carries the way to a license.
-                    HStack(spacing: 8) {
-                        Text(L("license.locked.title"))
-                            .foregroundStyle(Tokens.placeholder)
-                            .allowsHitTesting(false)
-                        Button(action: openLicenseOffer) {
-                            HStack(spacing: 3) {
-                                Text(L("license.sidebar.buy"))
-                                    .underline()
-                                Image(icon: "arrow.up.right")
-                                    .font(.system(size: fontSize * 0.72, weight: .semibold))
-                            }
-                            .foregroundStyle(licenseCueHovered ? Tokens.text1 : Tokens.text2)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .onHover { licenseCueHovered = $0 }
-                    }
-                    .sfFont(fontSize)
-                    .lineLimit(1)
-                    .padding(.leading, PromptField.textInset)
-                    .transition(.opacity)
+                    lockedPromptCue(fontSize: fontSize)
+                        .padding(.leading, PromptField.textInset)
+                        .transition(.opacity)
                 } else if !followUp && model.text.isEmpty && caretWidth == 0 {
                     Text(placeholder)
                         .sfFont(fontSize)
@@ -6959,18 +6954,17 @@ struct NotchBody: View {
     }
 
     private var licenseCue: some View {
-        Button(action: openLicenseOffer) {
-            // In the trial: "Free Trial" and a ring of what is left of it
+        let flat = model.unifiedThreadsEnabled
+        let inTrial = license.trialFraction != nil
+        return Button(action: openLicenseOffer) {
+            // In the trial: "Free Trial" and a green ring of what is left of it
             // (days left of the trial's days); the last 12 hours also say
             // when it ends. Otherwise the way to a license.
             HStack(spacing: 6) {
                 if let fraction = license.trialFraction {
-                    Text(L("license.chip.trial"))
+                    Text(license.trialFinalDayLeft ?? L("license.chip.trial"))
                     TrialRing(fraction: fraction)
                         .help(license.trialLeft ?? "")
-                    if let ends = license.trialFinalDayLeft {
-                        Text(ends)
-                    }
                 } else {
                     Text(L("license.sidebar.buy"))
                 }
@@ -6980,19 +6974,61 @@ struct NotchBody: View {
                 .lineLimit(1)
                 .fixedSize()
                 .padding(.horizontal, 10)
-                .frame(height: model.unifiedThreadsEnabled ? Tokens.Control.inline : Tokens.Control.chip)
-                .licenseChipSurface(licenseCueShape, hovered: licenseCueHovered)
-                .contentShape(licenseCueShape)
+                .frame(height: flat ? Tokens.Control.inline : Tokens.Control.chip)
+                .modifier(LicenseCueBackground(
+                    inTrial: inTrial, flat: flat,
+                    hovered: licenseCueHovered, shape: licenseCueShape))
         }
         .buttonStyle(.plain)
         .onHover { licenseCueHovered = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: licenseCueHovered)
     }
 
+    private struct LicenseCueBackground: ViewModifier {
+        let inTrial: Bool
+        let flat: Bool
+        let hovered: Bool
+        let shape: RoundedRectangle
+
+        func body(content: Content) -> some View {
+            if inTrial {
+                content.modifier(ClusterChipSurface(
+                    flat: flat, hovering: hovered,
+                    shape: Capsule(style: .continuous)))
+            } else {
+                content
+                    .licenseChipSurface(shape, hovered: hovered)
+                    .contentShape(shape)
+            }
+        }
+    }
+
     /// The flat row's chips are 8pt-cornered rectangles; the glass row's are
     /// capsules.
     private var licenseCueShape: RoundedRectangle {
         RoundedRectangle(cornerRadius: model.unifiedThreadsEnabled ? 8 : 100, style: .continuous)
+    }
+
+    private func lockedPromptCue(fontSize: CGFloat) -> some View {
+        HStack(spacing: 8) {
+            Text(L("license.locked.title"))
+                .foregroundStyle(Tokens.placeholder)
+                .allowsHitTesting(false)
+            Button(action: openLicenseOffer) {
+                HStack(spacing: 3) {
+                    Text(L("license.sidebar.buy"))
+                        .underline()
+                    Image(icon: "arrow.up.right")
+                        .font(.system(size: fontSize * 0.72, weight: .semibold))
+                }
+                .foregroundStyle(licenseCueHovered ? Tokens.text1 : Tokens.text2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { licenseCueHovered = $0 }
+        }
+        .sfFont(fontSize)
+        .lineLimit(1)
     }
 
     private func openLicenseOffer() {
@@ -7234,6 +7270,7 @@ struct NotchBody: View {
             pulse: AnyHashable(model.effectiveSubmitPanel),
             pulseTint: model.submitInk,
             slotFloor: Self.splitRailChip - 12,
+            editable: !license.locked,
             // Route by intent, same as the idle prompt — a follow-up line like
             // "remind me to ping Alex tomorrow at 9am" files to Reminders
             // instead of being asked to the AI. A plain question still resolves
@@ -7258,14 +7295,22 @@ struct NotchBody: View {
                 if model.hasText { model.toggleSubmitPanel() }
                 return true
             },
-            placeholder: { followUpPlaceholderLabel },
+            placeholder: {
+                if license.locked {
+                    lockedPromptCue(fontSize: NotchBody.followUpFontSize)
+                } else {
+                    followUpPlaceholderLabel
+                }
+            },
             // Send appears the moment the user starts typing a follow-up. While
             // the round is still streaming, that slot is Stop, but only while
             // the pointer is over the box — the glyph stays out of the way the
             // rest of the time. Esc still lands on `stopStreaming`. Ending the
             // loop itself is the ⌘ card, not this slot.
             trailing: {
-                if model.isStreaming {
+                if license.locked {
+                    EmptyView()
+                } else if model.isStreaming {
                     if followUpHovered {
                         StopButton(compact: true) {
                             withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
@@ -10761,43 +10806,30 @@ private struct UnifiedIntroInvite: View {
 
 /// The first-run guide's invitation (`NotchModel.welcomeGuide`), drawn like
 /// `UnifiedIntroInvite`: a message from Notchi, Start, and × to dismiss it.
-/// What is left of the free trial as a pie: the days not used yet are a
-/// solid wedge from 12 o'clock round the left, the days used are the hollow
-/// rest inside the rim. In the chip's text colour.
+/// What is left of the free trial as a ring in the license passport's teal-green
+/// palette: remaining fraction runs clockwise from 12 o'clock.
 private struct TrialRing: View {
     let fraction: Double
-    private static let size: CGFloat = 10
-    private static let rim: CGFloat = 1.2
+    private static let size: CGFloat = 8
+    private static let lineWidth: CGFloat = 1.4
+
+    private var strokeGradient: LinearGradient {
+        LinearGradient(colors: LicenseTeal.hues,
+                       startPoint: .bottomLeading,
+                       endPoint: .topTrailing)
+    }
 
     var body: some View {
+        let clamped = max(0, min(1, fraction))
         ZStack {
             Circle()
-                .stroke(Tokens.text1, lineWidth: Self.rim)
-            TrialWedge(fraction: fraction)
-                .fill(Tokens.text1)
+                .stroke(LicenseTeal.teal.opacity(0.24), lineWidth: Self.lineWidth)
+            Circle()
+                .trim(from: 0, to: clamped)
+                .stroke(strokeGradient, style: StrokeStyle(lineWidth: Self.lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(-90))
         }
         .frame(width: Self.size, height: Self.size)
-    }
-}
-
-/// The wedge: from 12 o'clock, counterclockwise, `fraction` of the circle.
-private struct TrialWedge: Shape {
-    let fraction: Double
-
-    func path(in rect: CGRect) -> Path {
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let radius = min(rect.width, rect.height) / 2
-        var path = Path()
-        guard fraction > 0 else { return path }
-        path.move(to: center)
-        // Screen coordinates: y grows down, so "clockwise: true" turns
-        // counterclockwise on screen.
-        path.addArc(center: center, radius: radius,
-                    startAngle: .degrees(-90),
-                    endAngle: .degrees(-90 - 360 * fraction),
-                    clockwise: true)
-        path.closeSubpath()
-        return path
     }
 }
 

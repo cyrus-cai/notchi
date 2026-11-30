@@ -27,6 +27,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// arrive in bursts, and the on-screen window list settles a beat after them,
     /// so coalesce into one deferred `updateFullScreenHiding()`.
     private var fullScreenUpdateWork: DispatchWorkItem?
+    /// Bumped per scheduled check, so a newer one retires the older follow-ups.
+    private var fullScreenUpdateGeneration = 0
+    private var fullScreenPoll: Timer?
     /// Retains the explicit Dot Dock artwork. AppKit's default tile can re-read
     /// the bundle icon after an accessory app becomes regular, so Dot owns the
     /// tile content directly; Original removes the view and restores default
@@ -353,6 +356,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // when AppKit installs the bundle's primary icon into the new Dock tile.
         applyAppIconStyle()
 
+        // Keep `.underIcon` for existing installs whose key was unset; new
+        // installs default to `.right` (see `MenuBarCardPlacement.current`).
+        MenuBarCardPlacement.seedDefaultForExistingInstalls()
+
         // …and the menu bar item, the counterpart handle: with no Dock icon the
         // status menu is the only way in that doesn't require remembering the
         // summon shortcut or reaching the notch (full-screen Spaces cover it).
@@ -592,10 +599,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // redraws there. A screenshot re-composites every window, so the residue
         // never shows in one. Once the switch has settled, recomposite the
         // whole panel.
-        // Any model change can swap a page, a header or a menu, including the
-        // card's own pages while it is pinned open, so the trigger is every
-        // change, once the model has been quiet for a moment.
-        pageRepaintObserver = model.objectWillChange
+        // Any page swap can leave glass residue; trigger only when a surface
+        // or page actually changes rather than on every unrelated model write
+        // (typing, hover, or settings section switches).
+        pageRepaintObserver = Publishers.MergeMany(
+            model.$open.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$showSettings.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$showWhatsNew.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$showHistory.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$agentDetailTaskID.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$mode.map { _ in () }.eraseToAnyPublisher()
+        )
+            .dropFirst(6)
             .debounce(for: .milliseconds(450), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.recompositePanels() }
         inputFocusObserver = model.$inputFocusNonce
@@ -1082,6 +1097,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // The notch-less style changes the resting hover zone's height.
+        NotificationCenter.default.addObserver(
+            forName: .notchlessStyleChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.rebuildPanels()
+            }
+        }
+
+        // The Settings → Appearance Notch mode toggle creates/destroys notch panels live.
+        NotificationCenter.default.addObserver(
+            forName: .notchModeChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.rebuildPanels()
+            }
+        }
+
         // The Settings → General Dock-icon choice flips the activation policy live.
         NotificationCenter.default.addObserver(
             forName: .dockIconVisibilityChanged,
@@ -1139,6 +1176,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // activation; watch both. The on-screen window list settles a beat after the
         // event fires, so the actual evaluation is deferred a moment (see
         // `scheduleFullScreenHidingUpdate`).
+        // An app that goes full screen inside its own window (a browser's page
+        // full screen) fires neither event, so the resting island also checks
+        // every 1.5s. Skipped while the panel is open.
+        fullScreenPoll = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.model.open else { return }
+                self.updateFullScreenHiding()
+            }
+        }
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         workspaceCenter.addObserver(
             self,
@@ -1462,13 +1508,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let useMenuBar: Bool
-        switch ScreenshotDestination.current {
-        case .auto:
-            useMenuBar = (screen?.safeAreaInsets.top ?? 0) <= 0
-        case .notch:
-            useMenuBar = false
-        case .menuBar:
+        if !NotchMode.isEnabled {
             useMenuBar = true
+        } else {
+            switch ScreenshotDestination.current {
+            case .auto:
+                useMenuBar = (screen?.safeAreaInsets.top ?? 0) <= 0
+            case .notch:
+                useMenuBar = false
+            case .menuBar:
+                useMenuBar = true
+            }
         }
 
         if useMenuBar,
@@ -2077,6 +2127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The screens that should carry a notch island under the current setting.
     private func targetScreens() -> [NSScreen] {
+        guard NotchMode.isEnabled else { return [] }
         switch DisplayPlacement.current {
         case .all:     return NSScreen.screens
         case .builtIn: return preferredScreen().map { [$0] } ?? []
@@ -2111,10 +2162,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panels.removeValue(forKey: id)
         }
         // If the open island's screen just vanished (display unplugged, placement
-        // narrowed mid-use), migrate it to a surviving screen instead of dropping
-        // the user's conversation / half-edited settings on the floor.
+        // narrowed mid-use, or notch mode turned off), migrate it to a surviving
+        // surface instead of dropping the user's conversation / half-edited
+        // settings on the floor.
         if let active = model.activeDisplay, panels[active] == nil {
-            model.activeDisplay = preferredScreen()?.displayID
+            if model.showSettings, let presentSettingsWindow = model.presentSettingsWindow {
+                model.fullClose()
+                presentSettingsWindow()
+            } else if let preferred = preferredScreen()?.displayID, panels[preferred] != nil {
+                model.activeDisplay = preferred
+            } else {
+                let cardID = NotchModel.menuBarCardDisplay
+                if let cardPanel = panels[cardID],
+                   let screen = NSScreen.containing(NSEvent.mouseLocation) ?? preferredScreen() {
+                    position(cardPanel, on: screen, id: cardID)
+                    model.activeDisplay = cardID
+                } else {
+                    model.fullClose()
+                }
+            }
         }
         // A rebuild orders every (re)created panel to the front, so re-apply the
         // full-screen hiding on top of the fresh layout.
@@ -2250,9 +2316,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         scheduleFullScreenHidingUpdate()
     }
 
+    /// Checked again after the first look: entering full screen animates for
+    /// most of a second, and at 0.2s the window does not yet cover the screen,
+    /// so a single check left the island showing over the full-screen app.
     private func scheduleFullScreenHidingUpdate(delay: TimeInterval = 0.2) {
         fullScreenUpdateWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.updateFullScreenHiding() }
+        fullScreenUpdateGeneration += 1
+        let generation = fullScreenUpdateGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.updateFullScreenHiding()
+            for later in [0.6, 1.4] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + later) { [weak self] in
+                    guard let self, self.fullScreenUpdateGeneration == generation else { return }
+                    self.updateFullScreenHiding()
+                }
+            }
+        }
         fullScreenUpdateWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
@@ -2291,28 +2371,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// only steps aside when the full-screen content is actually in front here.
     private static func hasFullScreenWindow(on screen: NSScreen) -> Bool {
         let target = screen.cgFrame
+        // Desktop elements included: the Finder desktop window tells a normal
+        // Space from a full-screen one (below).
         guard let list = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+            [.optionOnScreenOnly], kCGNullWindowID
         ) as? [[String: Any]] else { return false }
         let selfPID = ProcessInfo.processInfo.processIdentifier
+        let desktopLevel = Int(CGWindowLevelForKey(.desktopIconWindow))
+        var showsDesktop = false
+        var coversBelowMenuBar = false
         for info in list {
-            // Ordinary app windows sit at layer 0; the menu bar, Dock and other
-            // chrome live above it. Skip our own overlay too.
-            guard (info[kCGWindowLayer as String] as? Int) == 0,
-                  (info[kCGWindowOwnerPID as String] as? pid_t) != selfPID,
-                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict)
             else { continue }
-            // Fills the display edge-to-edge (a couple points of slack for
-            // rounding) ⇒ full-screen on this screen.
-            if abs(bounds.minX - target.minX) < 3,
-               abs(bounds.minY - target.minY) < 3,
-               abs(bounds.width - target.width) < 3,
-               abs(bounds.height - target.height) < 3 {
-                return true
+            let layer = info[kCGWindowLayer as String] as? Int
+            let close = { (a: CGFloat, b: CGFloat) in abs(a - b) < 3 }
+            let spansScreen = close(bounds.minX, target.minX) && close(bounds.width, target.width)
+            // Finder's desktop window is on screen on an ordinary Space and
+            // absent on a full-screen one.
+            if layer == desktopLevel,
+               (info[kCGWindowOwnerName as String] as? String) == "Finder",
+               spansScreen, close(bounds.height, target.height) {
+                showsDesktop = true
+                continue
             }
+            // Ordinary app windows sit at layer 0; the menu bar, Dock and other
+            // chrome live above it. Skip our own overlay too.
+            guard layer == 0,
+                  (info[kCGWindowOwnerPID as String] as? pid_t) != selfPID,
+                  spansScreen, close(bounds.maxY, target.maxY)
+            else { continue }
+            // Fills the display edge-to-edge ⇒ full screen.
+            if close(bounds.minY, target.minY) { return true }
+            // Fills it below the menu bar: full screen with the menu bar kept
+            // (System Settings → menu bar "Never" hide), where macOS paints the
+            // menu bar strip black. A maximized window looks the same, so this
+            // counts only on a Space without the desktop.
+            if bounds.minY - target.minY <= 40 { coversBelowMenuBar = true }
         }
-        return false
+        return coversBelowMenuBar && !showsDesktop
     }
 
     /// The screen the update card unfolds on: the one under the pointer first,
@@ -2552,10 +2649,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // `NotchModel.pointerInsideIsland`). Same formula as the metrics
         // injection in `makePanel`.
         let hasNotch = screen.safeAreaInsets.top > 0 && !corner
+        // The capsule's hover zone is the menu bar's height, wider than the
+        // capsule itself.
+        let capsule = !hasNotch && !corner && NotchlessStyle.current == .capsule
+        let menuBarHidden = screen.visibleFrame.maxY >= screen.frame.maxY - 1
+        if menuBarHidden != model.menuBarHiddenDisplays.contains(id) {
+            if menuBarHidden { model.menuBarHiddenDisplays.insert(id) }
+            else { model.menuBarHiddenDisplays.remove(id) }
+        }
         model.registerPanelFrame(
             frame,
             restHeight: Self.restHeight(of: screen, hasNotch: hasNotch, floating: corner),
-            hardwareNotchWidth: hasNotch ? Self.hardwareNotchWidth(of: screen) : nil,
+            hardwareNotchWidth: capsule ? NotchMetrics.capsuleHoverWidth
+                : hasNotch ? Self.hardwareNotchWidth(of: screen) : nil,
             topOverreach: Self.canvasTopOverreach,
             for: id)
     }
@@ -2669,7 +2775,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Where a summoned-from-anywhere open (⌘,) should land: the screen the
-    /// mouse is on when it has a panel, else the preferred screen.
+    /// mouse is on when it has a panel, else the preferred screen, or the menu
+    /// bar card when notch mode is off.
     private func displayForSummon() -> CGDirectDisplayID? {
         // An open card stays the card.
         if model.open, model.activeDisplay == NotchModel.menuBarCardDisplay {
@@ -2679,7 +2786,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            panels[id] != nil {
             return id
         }
+        if let preferred = preferredScreen()?.displayID, panels[preferred] != nil {
+            return preferred
+        }
+        let cardID = NotchModel.menuBarCardDisplay
+        if let panel = panels[cardID],
+           let screen = NSScreen.containing(NSEvent.mouseLocation) ?? preferredScreen() {
+            position(panel, on: screen, id: cardID)
+            return cardID
+        }
         return preferredScreen()?.displayID
+    }
+}
+
+/// Whether the notch island is shown at the top of the screen — persisted in
+/// `UserDefaults`, toggled in Settings → Appearance, consumed by
+/// `AppDelegate.targetScreens()`. On by default.
+enum NotchMode {
+    private static let key = "notchModeEnabled"
+    static var isEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: key) as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: key)
+        }
     }
 }
 
@@ -2714,6 +2845,35 @@ enum DisplayPlacement: String, CaseIterable, Identifiable {
     }
 }
 
+/// How the island draws on a screen without a camera housing (an external
+/// display or a Mac with no notch): the black notch flush with the top edge,
+/// or a translucent glass capsule floating just below it. Persisted in
+/// `UserDefaults`, chosen in Settings → Appearance. Built-in notched screens
+/// always draw the notch.
+enum NotchlessStyle: String, CaseIterable, Identifiable {
+    case notch
+    case capsule
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .notch:   return L("notchlessStyle.notch")
+        case .capsule: return L("notchlessStyle.capsule")
+        }
+    }
+
+    static let key = "notchlessStyle"
+    /// Capsule option was removed from Settings; always render as `.notch` so
+    /// existing installs aren't stranded in capsule mode.
+    static var current: NotchlessStyle {
+        get { .notch }
+        set {
+            UserDefaults.standard.set(NotchlessStyle.notch.rawValue, forKey: key)
+        }
+    }
+}
+
 /// Whether the island auto-hides while a full-screen app covers the screen it
 /// sits on — persisted in `UserDefaults`, toggled in Settings → General,
 /// consumed by `AppDelegate`'s full-screen watcher. On by default: a virtual
@@ -2744,12 +2904,6 @@ enum HoverSensitivity: String, CaseIterable, Identifiable {
     /// a click is what unfurls it — the level for anyone whose pointer lives on
     /// the menu bar and who wants the island to stay folded until asked.
     case click
-    /// Anything arriving within 45° of horizontal is deferred to the entry watch
-    /// at almost any speed, not just at sweep speed — so drifting along the menu
-    /// bar only opens the panel if the pointer actually stops on the notch. A
-    /// steeper approach (coming up from the content below) still opens on
-    /// contact; that direction is never a menu bar reach.
-    case low
     /// The default before `.click`. Hover opens, except on a fast crossing within 25° of
     /// horizontal, which is handed to the entry watch and opens only if the
     /// pointer settles.
@@ -2762,7 +2916,6 @@ enum HoverSensitivity: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .click:    return L("hover.click")
-        case .low:      return L("hover.low")
         case .balanced: return L("hover.balanced")
         case .instant:  return L("hover.instant")
         }
@@ -2778,11 +2931,6 @@ enum HoverSensitivity: String, CaseIterable, Identifiable {
         // Never read: `opensOnClickOnly` answers first and this level never
         // opens on contact at all, so there is no approach left to judge.
         case .click:    return 0
-        // 45° is the natural ceiling: it's exactly "the approach travelled
-        // further sideways than downward". Past it the gate would start
-        // deferring approaches that are more vertical than horizontal, which no
-        // menu bar reach ever is.
-        case .low:      return 45
         case .balanced: return 25
         case .instant:  return 0
         }
@@ -2800,8 +2948,13 @@ enum HoverSensitivity: String, CaseIterable, Identifiable {
     /// down, so finishing the intro later cannot flip it.
     static var current: HoverSensitivity {
         get {
-            if let stored = UserDefaults.standard.string(forKey: key)
-                .flatMap(HoverSensitivity.init(rawValue:)) {
+            let raw = UserDefaults.standard.string(forKey: key)
+            // `low` was merged into `balanced`; a Mac that stored it moves there.
+            if raw == "low" {
+                UserDefaults.standard.set(HoverSensitivity.balanced.rawValue, forKey: key)
+                return .balanced
+            }
+            if let stored = raw.flatMap(HoverSensitivity.init(rawValue:)) {
                 return stored
             }
             let initial: HoverSensitivity = OnboardingService.hasRunBefore ? .balanced : .click
@@ -3061,9 +3214,28 @@ enum DockIconVisibility: String, CaseIterable, Identifiable {
 /// cached flag. Off by default: nothing registers until the user asks for it in
 /// Settings → General.
 enum LaunchAtLogin {
+    private static let cacheKey = "launchAtLogin.cached"
+
+    /// Fast cached value for synchronous SwiftUI `@State` init so opening
+    /// Settings never blocks the main thread on an `SMAppService` XPC call.
+    static var cachedEnabled: Bool {
+        UserDefaults.standard.bool(forKey: cacheKey)
+    }
+
     /// The live registration status of the main app as a login item.
     static var isEnabled: Bool {
-        SMAppService.mainApp.status == .enabled
+        let enabled = SMAppService.mainApp.status == .enabled
+        UserDefaults.standard.set(enabled, forKey: cacheKey)
+        return enabled
+    }
+
+    /// Reads `SMAppService.mainApp.status` off the main thread and updates the cache.
+    static func refreshEnabled() async -> Bool {
+        await Task.detached(priority: .utility) {
+            let enabled = SMAppService.mainApp.status == .enabled
+            UserDefaults.standard.set(enabled, forKey: cacheKey)
+            return enabled
+        }.value
     }
 
     /// Register or unregister the app as a login item. Throwing surfaces to the
@@ -3079,6 +3251,7 @@ enum LaunchAtLogin {
         } else {
             if service.status == .enabled { try service.unregister() }
         }
+        UserDefaults.standard.set(enabled, forKey: cacheKey)
     }
 }
 

@@ -777,7 +777,7 @@ Supported setting ids and values:
 - launch_at_login / copy_sense: true or false
 - emoji_reactions / link_check / run_commands: true or false. These have no row in Settings; chat is the only way to change them.
 - display_placement: all or built_in
-- hover_sensitivity: low, balanced, or instant
+- hover_sensitivity: click, balanced, or instant
 - note_destination: apple_notes or markdown_folder; notes_folder: absolute path
 - summon_shortcut: disabled, default, double_option, double_command, double_control, double_shift, double_left_command, double_right_command, or a chord such as command+shift+k
 - action_shortcut: a chord such as command+shift+c, or default to restore the shipped one. scope is required: pin, new_chat, filter, picker, or detach
@@ -787,7 +787,7 @@ Supported setting ids and values:
 - ai_provider: openrouter, vercel, openai, codex, claude_code, grok_code, pi_code, anthropic, gemini, deepseek, qwen, glm, kimi, minimax, mimo, custom
 - ai_model: model id or default; optional scope is a provider
 - api_key: key text or empty to remove; scope is the provider. Never read keys back.
-- search_backend: native, keenable, exa, anysearch, or deepseek (deepseek uses the DeepSeek provider key)
+- search_backend: native, notchi, keenable, exa, anysearch, or deepseek (notchi is Exa through the Notchi balance; deepseek uses the DeepSeek provider key)
 - search_api_key: key text or empty; scope must be keenable, exa, anysearch, or deepseek. Never read keys back.
 - custom_provider_name / custom_provider_url / custom_provider_model: text (empty clears it)
 """
@@ -1674,6 +1674,42 @@ struct SearchServiceError: LocalizedError, Sendable {
     }
 }
 
+/// One search result's snippet as the model reads it, for every search provider.
+/// Some services return page text as Markdown, where navigation menus come out as
+/// `* [Company](openai.com/news/company/) * [Research](…)`. The model gets nothing
+/// from the link targets or the markup, and they take up the length limit, so
+/// links keep only their text, images go, markup characters go, and whitespace
+/// collapses to single spaces. Then the text is cut to `maxChars`.
+enum SearchSnippet {
+    static let maxChars = 1000
+
+    private static let rules: [(NSRegularExpression, String)] = [
+        (#"!\[[^\]]*\]\([^)]*\)"#, ""),                    // ![alt](src)
+        (#"\[([^\]]*)\]\([^)]*\)"#, "$1"),                 // [text](url) → text
+        (#"\[([^\]]*)\]\[[^\]]*\]"#, "$1"),                // [text][ref] → text
+        (#"<[^>\n]{1,200}>"#, ""),                         // stray HTML tags
+        (#"(?:^|\s)#{1,6}\s+"#, " "),                     // # headings
+        (#"(?m)^\s*(?:[*+\->]\s+)+"#, ""),                 // bullets, quotes
+        (#"(?:^|\s)[*+•]\s+"#, " "),                       // inline " * " bullets
+        (#"\*\*|__|`+|\\(?=[\p{P}\p{S}])"#, ""),           // bold, code, \. escapes
+        (#"(?<![\p{L}\p{N}])_([^_\n]+)_(?![\p{L}\p{N}])"#, "$1"), // _italic_
+        (#"\|"#, " "),                                     // table pipes
+        (#"\s+"#, " "),
+    ].compactMap { pattern, template in
+        (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
+    }
+
+    static func clean(_ raw: String) -> String {
+        var text = raw
+        for (regex, template) in rules {
+            text = regex.stringByReplacingMatches(
+                in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.count > maxChars ? String(text.prefix(maxChars)) + "…" : text
+    }
+}
+
 /// The service answered, but with no hits. Distinct from `SearchServiceError`
 /// (the service itself failed). The harness reports this to the user instead of
 /// spending another model round on it, which can sit for tens of seconds and
@@ -1797,8 +1833,7 @@ struct GLMSearchProvider: SearchProvider {
             let title = (r["title"] as? String) ?? "(untitled)"
             let date = (r["publish_date"] as? String).map { " (\($0))" } ?? ""
             let link = (r["link"] as? String).flatMap { $0.isEmpty ? nil : "\n   \($0)" } ?? ""
-            var snippet = (r["content"] as? String) ?? ""
-            if snippet.count > 500 { snippet = String(snippet.prefix(500)) + "…" }
+            let snippet = SearchSnippet.clean((r["content"] as? String) ?? "")
             return "[\(i + 1)] \(title)\(date)\n   \(snippet)\(link)"
         }
         let text = "Web search results for \"\(query)\":\n\n" + blocks.joined(separator: "\n\n")
@@ -1868,8 +1903,7 @@ struct DeepSeekSearchProvider: SearchProvider {
             let site = nonEmpty(r["site_name"]).map { " · \($0)" } ?? ""
             let date = day(r["date"]).map { " (\($0))" } ?? ""
             let link = nonEmpty(r["url"]).map { "\n   \($0)" } ?? ""
-            var snippet = nonEmpty(r["summary"]) ?? nonEmpty(r["snippet"]) ?? ""
-            if snippet.count > 800 { snippet = String(snippet.prefix(800)) + "…" }
+            let snippet = SearchSnippet.clean(nonEmpty(r["summary"]) ?? nonEmpty(r["snippet"]) ?? "")
             return "[\(i + 1)] \(title)\(site)\(date)\n   \(snippet)\(link)"
         }
         let text = "Web search results for \"\(query)\":\n\n" + blocks.joined(separator: "\n\n")
@@ -1959,8 +1993,7 @@ struct ExaSearchProvider: SearchProvider {
             let title = (r["title"] as? String) ?? "(untitled)"
             let date = (r["publishedDate"] as? String).flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
             let link = (r["url"] as? String).flatMap { $0.isEmpty ? nil : "\n   \($0)" } ?? ""
-            var snippet = snippetText(from: r)
-            if snippet.count > 500 { snippet = String(snippet.prefix(500)) + "…" }
+            let snippet = SearchSnippet.clean(snippetText(from: r))
             return "[\(i + 1)] \(title)\(date)\n   \(snippet)\(link)"
         }
         let text = "Web search results for \"\(query)\":\n\n" + blocks.joined(separator: "\n\n")
@@ -2061,8 +2094,7 @@ struct KeenableSearchProvider: SearchProvider {
             let title = (r["title"] as? String) ?? "(untitled)"
             let date = (r["published_at"] as? String).flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
             let link = (r["url"] as? String).flatMap { $0.isEmpty ? nil : "\n   \($0)" } ?? ""
-            var snippet = snippetText(from: r, title: title)
-            if snippet.count > 280 { snippet = String(snippet.prefix(280)) + "…" }
+            let snippet = SearchSnippet.clean(snippetText(from: r, title: title))
             return "[\(i + 1)] \(title)\(date)\n   \(snippet)\(link)"
         }
         let text = "Web search results for \"\(query)\":\n\n" + blocks.joined(separator: "\n\n")
@@ -2108,24 +2140,27 @@ struct KeenableSearchProvider: SearchProvider {
 }
 
 /// Web search for Notchi Balance, run by the Notchi gateway (`POST /v1/search`)
-/// and billed to the user's Notchi balance per search. It is the `.nono`
-/// provider's own search, used when no unified search backend is picked, the
-/// same place GLM's and Kimi's searches sit.
+/// and billed to the user's Notchi balance per search. The gateway runs Exa
+/// through Cloudflare AI Gateway. Picked as `SearchBackend.notchi`.
 struct NotchiSearchProvider: SearchProvider {
-    private static let maxSnippetChars = 500
-
     func search(_ input: [String: Any]) async throws -> (text: String, sources: [WebSource]) {
         guard let query = (input["query"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty else {
             return ("Error: empty search query.", [])
         }
-        let results = try await NoNoAccount.shared.search(query)
+        // A failed Notchi search (no balance, gateway down) goes to the keyless
+        // AnySearch, so the turn still gets results.
+        let results: [NoNoAccount.SearchResult]
+        do {
+            results = try await NoNoAccount.shared.search(query)
+        } catch {
+            return try await AnySearchProvider().search(input)
+        }
         guard !results.isEmpty else { return (SearchMiss.modelText(query: query), []) }
 
         let blocks = results.enumerated().map { (i, r) -> String in
             let date = r.date.map { " (\($0.prefix(10)))" } ?? ""
-            var snippet = r.description.trimmingCharacters(in: .whitespacesAndNewlines)
-            if snippet.count > Self.maxSnippetChars { snippet = String(snippet.prefix(Self.maxSnippetChars)) + "…" }
+            let snippet = SearchSnippet.clean(r.description.trimmingCharacters(in: .whitespacesAndNewlines))
             return "[\(i + 1)] \(r.title)\(date)\n   \(snippet)\n   \(r.url)"
         }
         let text = "Web search results for \"\(query)\":\n\n" + blocks.joined(separator: "\n\n")
@@ -2146,6 +2181,10 @@ struct NotchiSearchProvider: SearchProvider {
 /// `ANYSEARCH_API_KEY` / stored key is sent as a Bearer token for higher limits.
 /// The unified endpoint routes an untagged query to the appropriate sources and
 /// returns both compact snippets and cleaned page content.
+///
+/// When AnySearch fails or finds nothing, the same query goes to Parallel
+/// (`ParallelSearchProvider`), which is also keyless. If Parallel fails too,
+/// AnySearch's own result or error stands.
 struct AnySearchProvider: SearchProvider {
 
     private static let endpoint = URL(string: "https://api.anysearch.com/v1/search")!
@@ -2157,7 +2196,20 @@ struct AnySearchProvider: SearchProvider {
             .trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty else {
             return ("Error: empty search query.", [])
         }
+        do {
+            let result = try await anySearch(query)
+            guard result.sources.isEmpty,
+                  let backup = try? await ParallelSearchProvider.search(query),
+                  !backup.sources.isEmpty else { return result }
+            return backup
+        } catch {
+            guard let backup = try? await ParallelSearchProvider.search(query),
+                  !backup.sources.isEmpty else { throw error }
+            return backup
+        }
+    }
 
+    private func anySearch(_ query: String) async throws -> (text: String, sources: [WebSource]) {
         var req = URLRequest(url: Self.endpoint)
         req.httpMethod = "POST"
         req.timeoutInterval = Self.timeout
@@ -2222,8 +2274,7 @@ struct AnySearchProvider: SearchProvider {
         let blocks = top.enumerated().map { (i, r) -> String in
             let title = (r["title"] as? String) ?? "(untitled)"
             let link = (r["url"] as? String).flatMap { $0.isEmpty ? nil : "\n   \($0)" } ?? ""
-            var snippet = snippetText(from: r)
-            if snippet.count > 500 { snippet = String(snippet.prefix(500)) + "…" }
+            let snippet = SearchSnippet.clean(snippetText(from: r))
             let date = (r["url"] as? String).flatMap { dates[$0] }.map { " (\($0))" } ?? ""
             return "[\(i + 1)] \(title)\(date)\n   \(snippet)\(link)"
         }
@@ -2252,12 +2303,106 @@ struct AnySearchProvider: SearchProvider {
     }
 }
 
+/// Keyless web search on Parallel's hosted MCP server
+/// (`https://mcp.parallel.ai/mcp`), used only as AnySearch's backup.
+/// The server answers a bare `tools/call` with no `initialize` and no session,
+/// so one POST is one search. The reply is an SSE `message` event (or plain
+/// JSON) whose `result.content[0].text` is a JSON string:
+/// `{ results: [{ url, title, publish_date, excerpts: [String] }] }`.
+/// Anonymous limits are not published.
+enum ParallelSearchProvider {
+    private static let endpoint = URL(string: "https://mcp.parallel.ai/mcp")!
+    private static let timeout: TimeInterval = 15
+    private static let maxResults = 6
+    private static let service = "Parallel"
+
+    static func search(_ query: String) async throws -> (text: String, sources: [WebSource]) {
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("2025-06-18", forHTTPHeaderField: "MCP-Protocol-Version")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": [
+                "name": "web_search",
+                "arguments": ["objective": query, "search_queries": [query]],
+            ],
+        ])
+        let data = try await SearchServiceError.fetch(req, service: service)
+        return try parse(data, query: query)
+    }
+
+    /// The JSON-RPC message in an SSE body (the `data:` line carrying `"id"`),
+    /// or the body itself when it is plain JSON.
+    private static func rpcMessage(_ data: Data) -> [String: Any]? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { return obj }
+        let body = String(decoding: data, as: UTF8.self)
+        for line in body.split(whereSeparator: \.isNewline) where line.hasPrefix("data:") {
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if let obj = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+               obj["id"] != nil {
+                return obj
+            }
+        }
+        return nil
+    }
+
+    static func parse(_ data: Data, query: String) throws -> (text: String, sources: [WebSource]) {
+        guard let message = rpcMessage(data) else {
+            throw SearchServiceError(service: service, detail: "unreadable response")
+        }
+        if let error = message["error"] as? [String: Any] {
+            throw SearchServiceError(service: service, detail: (error["message"] as? String) ?? "JSON-RPC error")
+        }
+        guard let result = message["result"] as? [String: Any],
+              let content = result["content"] as? [[String: Any]],
+              let text = content.first?["text"] as? String else {
+            throw SearchServiceError(service: service, detail: "unreadable response")
+        }
+        if (result["isError"] as? Bool) == true {
+            throw SearchServiceError(service: service, detail: String(text.prefix(200)))
+        }
+        guard let inner = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+            throw SearchServiceError(service: service, detail: "unreadable response")
+        }
+        let results = (inner["results"] as? [[String: Any]]) ?? []
+        let top = results.prefix(maxResults).filter {
+            guard let link = $0["url"] as? String,
+                  let scheme = URL(string: link)?.scheme?.lowercased() else { return false }
+            return scheme == "http" || scheme == "https"
+        }
+        guard !top.isEmpty else { return (SearchMiss.modelText(query: query), []) }
+
+        let blocks = top.enumerated().map { (i, r) -> String in
+            let title = (r["title"] as? String) ?? "(untitled)"
+            let link = (r["url"] as? String) ?? ""
+            let snippet = SearchSnippet.clean(((r["excerpts"] as? [String]) ?? []).joined(separator: "\n"))
+            let date = (r["publish_date"] as? String).map { " (\($0.prefix(10)))" } ?? ""
+            return "[\(i + 1)] \(title)\(date)\n   \(snippet)\n   \(link)"
+        }
+        let modelText = "Web search results for \"\(query)\":\n\n" + blocks.joined(separator: "\n\n")
+
+        var seen = Set<String>()
+        let sources: [WebSource] = top.compactMap { r in
+            guard let link = r["url"] as? String, seen.insert(link).inserted else { return nil }
+            return WebSource(title: (r["title"] as? String) ?? link, url: link,
+                             date: (r["publish_date"] as? String).map { String($0.prefix(10)) })
+        }
+        return (modelText, sources)
+    }
+}
+
 extension APIKeyStore.SearchBackend {
     /// The only backend-to-implementation wiring point. Capability definition,
     /// prompts, registries, harness logic, and MCP exposure stay unchanged when
     /// another provider is added.
     var searchProvider: any SearchProvider {
         switch self {
+        case .notchi:    return NotchiSearchProvider()
         case .exa:       return ExaSearchProvider()
         case .keenable:  return KeenableSearchProvider()
         case .anysearch: return AnySearchProvider()
@@ -2651,6 +2796,7 @@ enum ShellRisk {
         // read the InstaBox key this way and called the API around a missing
         // tool (2026-11-03).
         if lowered.contains("defaults"), lowered.contains("api_key") { return true }
+        if readsSavedPasswords(lowered) { return true }
         switch scriptAction(command) {
         case .emptyTrash: return true
         case .delete where lowered.contains("posix file") || lowered.contains("\"finder\""): return true
@@ -2690,6 +2836,19 @@ enum ShellRisk {
             }
         }
         return false
+    }
+
+    /// True when the command reads the passwords the user saved on this Mac:
+    /// the keychain through `security`, or a browser's saved-login store. On
+    /// 2026-11-28 a sign-up on the cloud machine ran `security
+    /// find-internet-password -s outlook.com` and copied Chrome's `Login Data`
+    /// to /tmp to look for a LowEndTalk account, without asking. These now
+    /// show the confirmation card.
+    static func readsSavedPasswords(_ lowered: String) -> Bool {
+        let keychain = #"\bsecurity\s+(find-(internet|generic)-password|dump-keychain|export)\b"#
+        if lowered.range(of: keychain, options: .regularExpression) != nil { return true }
+        let stores = ["login data", "logins.json", "key4.db", "keychains/", "passwords.csv"]
+        return stores.contains(where: lowered.contains)
     }
 
     /// The word a segment actually runs: past `VAR=value` assignments, and past

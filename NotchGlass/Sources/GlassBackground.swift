@@ -21,18 +21,22 @@ struct NotchShape: InsettableShape {
     /// stays fully inside the fill instead of being clipped in half.
     var inset: CGFloat = 0
 
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get { AnimatablePair(bottomRadius, topRadius) }
+    var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, CGFloat> {
+        get { AnimatablePair(AnimatablePair(bottomRadius, topRadius), topCornerRadius) }
         set {
-            bottomRadius = newValue.first
-            topRadius = newValue.second
+            bottomRadius = newValue.first.first
+            topRadius = newValue.first.second
+            topCornerRadius = newValue.second
         }
     }
 
     func path(in rect: CGRect) -> Path {
         let rect = rect.insetBy(dx: inset, dy: inset)
         let r = min(bottomRadius, min(rect.width, rect.height) / 2)
-        if topCornerRadius > 0 {
+        // Plain convex top corners: the floating card, and the resting capsule.
+        // While the capsule opens into the notch both radii are live, and the
+        // path below carries the corner from convex to concave without a jump.
+        if topCornerRadius > 0, topRadius <= 0.01 {
             let tc = min(topCornerRadius, min(rect.width, rect.height) / 2)
             return UnevenRoundedRectangle(topLeadingRadius: tc, bottomLeadingRadius: r,
                                           bottomTrailingRadius: r, topTrailingRadius: tc,
@@ -42,23 +46,28 @@ struct NotchShape: InsettableShape {
         // The flare can never eat the bottom corners or cross the middle.
         let tr = max(0, min(topRadius,
                             min(rect.width / 2 - r, rect.height - r)))
+        // A convex top corner, set in from the rect's own top corner. Both it
+        // and the flare are non-zero only mid-morph between capsule and notch.
+        let tc = max(0, min(topCornerRadius, min(rect.width / 2, rect.height) / 2))
+        // How far down the side the top corner's curve ends.
+        let drop = abs(tr - tc)
         // The shoulders curve in from the rect's own top — which IS the screen's
         // visible edge: the island's black bleeds above it via a negative top
         // padding, so the drawn form starts higher than this box does.
         let flareY = rect.minY
         var p = Path()
-        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-        // Top-right shoulder: straight down through the bleed, then the concave
-        // quarter-turn into the body's right edge.
-        p.addLine(to: CGPoint(x: rect.maxX, y: flareY))
-        if tr > 0 {
-            p.addQuadCurve(to: CGPoint(x: rect.maxX - tr, y: flareY + tr),
+        p.move(to: CGPoint(x: rect.minX + tc, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX - tc, y: rect.minY))
+        // Top-right shoulder: the quarter-turn into the body's right edge,
+        // concave for the flare, convex for a capsule's rounded top.
+        p.addLine(to: CGPoint(x: rect.maxX - tc, y: flareY))
+        if drop > 0 {
+            p.addQuadCurve(to: CGPoint(x: rect.maxX - tr, y: flareY + drop),
                            control: CGPoint(x: rect.maxX - tr, y: flareY))
         }
         // Bottom corners ease into the straight edges. Each may use the edge up
         // to the shoulder above it and up to the middle of the bottom edge.
-        let budget = max(r, min(rect.width / 2 - tr, rect.height - tr))
+        let budget = max(r, min(rect.width / 2 - tr, rect.height - drop))
         p.addSmoothCorner(at: CGPoint(x: rect.maxX - tr, y: rect.maxY),
                           from: CGVector(dx: 0, dy: 1), to: CGVector(dx: -1, dy: 0),
                           radius: r, budget: budget)
@@ -66,9 +75,9 @@ struct NotchShape: InsettableShape {
                           from: CGVector(dx: -1, dy: 0), to: CGVector(dx: 0, dy: -1),
                           radius: r, budget: budget)
         // Top-left shoulder, mirrored.
-        p.addLine(to: CGPoint(x: rect.minX + tr, y: flareY + tr))
-        if tr > 0 {
-            p.addQuadCurve(to: CGPoint(x: rect.minX, y: flareY),
+        p.addLine(to: CGPoint(x: rect.minX + tr, y: flareY + drop))
+        if drop > 0 {
+            p.addQuadCurve(to: CGPoint(x: rect.minX + tc, y: flareY),
                            control: CGPoint(x: rect.minX + tr, y: flareY))
         }
         p.closeSubpath()
@@ -161,6 +170,20 @@ struct GlassMaterial: View {
     var sweepsOnOpen: Bool = true
     /// The top-right card: its tint lightens toward the bottom.
     var floating: Bool = false
+    /// How much of the glass capsule on a notch-less screen
+    /// (`NotchlessStyle.capsule`) shows: 1 is the translucent resting capsule,
+    /// 0 the notch. The tint and the black cap fade on their own timing
+    /// (`capsuleFade`), not on the shape's spring.
+    var capsuleAmount: CGFloat = 0
+
+    /// Into the notch: done in the first 0.1s of the open, so the growing
+    /// panel is dark from the start. Back to the capsule: the island has
+    /// already closed into the resting notch (`NotchIsland.syncCapsule`).
+    static func capsuleFade(toCapsule: Bool) -> Animation {
+        toCapsule ? .easeInOut(duration: 0.3).delay(0.12) : .easeOut(duration: 0.1)
+    }
+    /// The resting capsule's darkness over the glass: solid black.
+    static let capsuleRestTint: Double = 1
     /// The floating card's tint at its bottom edge.
     static let floatingBottomTint: Double = 0.45
     /// The floating card's white tint in light mode, top and bottom: a slight
@@ -221,7 +244,10 @@ struct GlassMaterial: View {
             }
             // No camera zone on the floating card; with a zero zone the cap
             // would still paint its 46pt fade across the top.
-            if cameraZone > 0 { blackCap(shape) }
+            if cameraZone > 0, capsuleAmount < 1 {
+                blackCap(shape).opacity(1 - capsuleAmount)
+                    .animation(Self.capsuleFade(toCapsule: capsuleAmount > 0), value: capsuleAmount)
+            }
             if sweepsOnOpen && expanded {
                 expandShimmer(shape)
             }
@@ -255,7 +281,9 @@ struct GlassMaterial: View {
         // Resting only: under the open panel it would show through the clear
         // bottom band as a dark smudge, and floating/bubble cards never use it.
         .background {
-            if !expanded {
+            // Not under the capsule: on a bar that thin the blurred shadow
+            // spreads into a dark smudge below it.
+            if !expanded, capsuleAmount == 0 {
                 shape
                     .fill(.black.opacity(0.30))
                     .blur(radius: 9)
@@ -415,6 +443,13 @@ struct GlassMaterial: View {
             let glassBody = 0.82
 
             ZStack {
+                // The capsule's veil: one even tint, no camera zone to fuse with.
+                if capsuleAmount > 0 {
+                    Color.black.opacity(veilAlpha(GlassMaterial.capsuleRestTint))
+                        .opacity(capsuleAmount)
+                        .animation(Self.capsuleFade(toCapsule: capsuleAmount > 0), value: capsuleAmount)
+                }
+                Group {
                 if expanded, light {
                     // Light mode: white glass, denser at the top.
                     LinearGradient(
@@ -446,6 +481,9 @@ struct GlassMaterial: View {
                 } else {
                     Color.black.opacity(veilAlpha(0.92))
                 }
+                }
+                .opacity(1 - capsuleAmount)
+                .animation(Self.capsuleFade(toCapsule: capsuleAmount > 0), value: capsuleAmount)
 
                 // Subtle brighter sheen just under the black lip — depth.
                 LinearGradient(
@@ -478,8 +516,17 @@ struct GlassMaterial: View {
 /// Lives as its own view (not a layer inside `GlassMaterial`'s masked group) so it
 /// can be stamped over the island after the body is composited — the highlight
 /// traces the edge crisply instead of being masked away with the fill.
-struct IslandRim: View {
+struct IslandRim: View, Animatable {
     var shape: NotchShape
+    /// The glass capsule: it touches no bezel, so the rim runs all the way
+    /// round, lit at the top as well as the bottom.
+    /// 0 to 1; animatable so the top light fades in and out with the morph.
+    var fullRing: CGFloat = 0
+
+    var animatableData: CGFloat {
+        get { fullRing }
+        set { fullRing = newValue }
+    }
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -518,9 +565,9 @@ struct IslandRim: View {
                 .stroke(
                     LinearGradient(
                         stops: [
-                            .init(color: .white.opacity(0.0),  location: 0.0),
+                            .init(color: .white.opacity(0.035 * fullRing), location: 0.0),
                             .init(color: .white.opacity(0.025), location: 0.5),
-                            .init(color: .white.opacity(0.08), location: 1.0),
+                            .init(color: .white.opacity(0.08 - 0.045 * fullRing), location: 1.0),
                         ],
                         startPoint: .top, endPoint: .bottom
                     ),
@@ -535,9 +582,9 @@ struct IslandRim: View {
                 .strokeBorder(
                     LinearGradient(
                         stops: [
-                            .init(color: .white.opacity(0.0),  location: 0.0),
+                            .init(color: .white.opacity(0.18 * fullRing), location: 0.0),
                             .init(color: .white.opacity(0.05), location: 0.5),
-                            .init(color: .white.opacity(0.38), location: 1.0),
+                            .init(color: .white.opacity(0.38 - 0.22 * fullRing), location: 1.0),
                         ],
                         startPoint: .top, endPoint: .bottom
                     ),

@@ -836,6 +836,9 @@ enum ForceClickPressure: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// The three active sensitivity levels shown once Hover mode is toggled on.
+    static let activeCases: [ForceClickPressure] = [.low, .balanced, .instant]
+
     /// Whether the gesture should respond at all. `off` disarms the monitor so
     /// a held click on selected text does nothing.
     var isEnabled: Bool { self != .off }
@@ -872,14 +875,55 @@ enum ForceClickPressure: String, CaseIterable, Identifiable {
     }
 
     private static let key = "forceClickPressure"
+    private static let lastEnabledKey = "forceClickPressure.lastEnabled"
+
+    /// The last non-off sensitivity level, restored when Hover mode is toggled
+    /// back on. Defaults to `.balanced`.
+    static var lastEnabled: ForceClickPressure {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: lastEnabledKey) else { return .balanced }
+            let value = decoded(raw)
+            return value.isEnabled ? value : .balanced
+        }
+        set {
+            guard newValue.isEnabled else { return }
+            UserDefaults.standard.set(newValue.rawValue, forKey: lastEnabledKey)
+        }
+    }
+
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedCurrent: ForceClickPressure?
 
     /// Unset means **off** — a fresh install never arms the gesture.
+    /// Cached in memory because `ForceClickMonitor` reads this on every
+    /// trackpad touch frame (60–120Hz); hitting `UserDefaults` each frame
+    /// contended on `CFPrefsSource` locks on the main thread.
     static var current: ForceClickPressure {
         get {
-            guard let raw = UserDefaults.standard.string(forKey: key) else { return .off }
-            return decoded(raw)
+            cacheLock.lock()
+            if let cached = cachedCurrent {
+                cacheLock.unlock()
+                return cached
+            }
+            cacheLock.unlock()
+            let resolved: ForceClickPressure = {
+                guard let raw = UserDefaults.standard.string(forKey: key) else { return .off }
+                return decoded(raw)
+            }()
+            cacheLock.lock()
+            cachedCurrent = resolved
+            cacheLock.unlock()
+            return resolved
         }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
+        set {
+            cacheLock.lock()
+            cachedCurrent = newValue
+            cacheLock.unlock()
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+            if newValue.isEnabled {
+                lastEnabled = newValue
+            }
+        }
     }
 
     /// Map stored values from the old Force-click rungs onto hold sensitivity.

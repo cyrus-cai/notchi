@@ -419,7 +419,7 @@ struct WhatsNewView: View {
                 model.openSettings()
             case .audit:
                 SettingsNewMarks.auditSeen = true
-                model.settingsSection = InlineSettingsView.Section.stats.rawValue
+                model.settingsSection = InlineSettingsView.Section.privacy.rawValue
                 model.openSettings()
             case .signal:
                 model.settingsSection = InlineSettingsView.Section.channels.rawValue

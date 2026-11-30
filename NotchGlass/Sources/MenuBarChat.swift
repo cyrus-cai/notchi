@@ -1023,7 +1023,7 @@ private struct ChatRow: View, Equatable {
                         .foregroundStyle(Tokens.text4)
                         .padding(.leading, 12)
                 }
-                UserQuestionBubble(text: turn.text, baseFont: MenuBarChat.baseFont,
+                UserQuestionBubble(text: turn.displayText, baseFont: MenuBarChat.baseFont,
                                    isAgent: turn.isAgent,
                                    reaction: turn.reaction, fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly,
                                    sentAt: timestamp)
@@ -1055,7 +1055,7 @@ private struct ChatRow: View, Equatable {
         let subReportTarget = turn.threadReport ? turn.threadLink : nil
         let subReportTitle = subReportTarget.flatMap { model.subThreadTitle(for: $0) }
         return LiveText(live: turn.streaming ? model.liveAnswer : .inert,
-                        id: turn.id, fallback: turn.text) { text in
+                        id: turn.id, fallback: turn.displayText) { text in
             AssistantTurnView(
                 text: text,
                 streaming: turn.streaming,

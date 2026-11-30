@@ -69,6 +69,8 @@ enum PhosphorIcons {
     /// Settings picker cards.
     static let laptop = Mark(asset: "ph.laptop")
     static let monitor = Mark(asset: "ph.monitor")
+    /// The notch-less style picker's capsule card.
+    static let minus = Mark(asset: "ph.minus")
     static let cornersOut = Mark(asset: "ph.corners-out")
     static let browser = Mark(asset: "ph.browser")
     static let pictureInPicture = Mark(asset: "ph.picture-in-picture")

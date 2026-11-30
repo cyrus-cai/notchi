@@ -896,11 +896,11 @@ enum StatsSnapshot {
         // its own — it sits on the panel's gutter.
         let width = Tokens.openWidthSettings - SettingsMetrics.panel.sidebarWidth - 12 - 0.5 - 14
         // NOTCH_STATS_SNAPSHOT_FIT=1 clips to the settings pane's real viewport
-        // (`NotchBody.immersiveListHeight` less the back-pill chrome, plus the
+        // (`NotchBody.threadPageHeight` less the back-pill chrome, plus the
         // pane's top runway) — the way to see what is above the fold on open,
         // rather than the pane's full unrolled height.
         let fit = env["NOTCH_STATS_SNAPSHOT_FIT"] == "1"
-        let viewport: CGFloat = NotchBody.immersiveListHeight - (12 + 26 + 4 + 12)
+        let viewport: CGFloat = NotchBody.threadPageHeight - (12 + 26 + 4 + 12)
         // The pane as Stats actually composes it: the request chart over the
         // archive's footnote. `NOTCH_AUDIT_SIM=<days>` swaps the real request log
         // for a synthetic one of that age, so the long-history case can be looked

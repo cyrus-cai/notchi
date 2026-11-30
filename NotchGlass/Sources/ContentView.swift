@@ -716,7 +716,62 @@ struct NotchIsland: View {
 
     /// How far the black bleeds above the screen's top edge, guaranteeing no gap.
     /// None on the floating card, which does not touch the edge.
-    private var topBleed: CGFloat { metrics.floating ? 0 : 6 }
+    private var topBleed: CGFloat { metrics.floating || capsule ? 0 : 6 }
+
+    /// The notch-less style, read live so a Settings change redraws every panel.
+    @AppStorage(NotchlessStyle.key) private var notchlessStyleRaw = NotchlessStyle.notch.rawValue
+
+    /// The glass capsule (`NotchlessStyle.capsule`): on a screen with no
+    /// camera housing, the island floats `capsuleGap` below the top edge as a
+    /// translucent capsule instead of hanging from it as a black notch.
+    /// Idle rest only: open, unfolded into a prompt card, or showing ears
+    /// (work, copy sense), it is the notch again, which has room for them.
+    private var capsuleWanted: Bool {
+        !metrics.hasHardwareNotch && !metrics.floating
+            && NotchlessStyle.current == .capsule
+            && !isOpen && !showsPrompt && !busy && !sensing
+    }
+
+    /// Whether the capsule is drawn. Follows `capsuleWanted` on its own timing
+    /// so the open and close match the notch's: opening, the capsule turns
+    /// into the resting notch at once and the panel grows from it; closing, the
+    /// panel folds into the resting notch first and only then turns back into
+    /// the capsule (`syncCapsule`).
+    @State private var capsuleSettled = false
+
+    /// The capsule as drawn: never while `capsuleWanted` is false, so an open
+    /// panel can not keep the capsule's tint and round top from a stale
+    /// `capsuleSettled`.
+    private var capsule: Bool { capsuleSettled && capsuleWanted }
+
+    /// The resting zone's height: the capsule's own, or the black zone's.
+    private var zoneHeight: CGFloat {
+        capsule ? NotchMetrics.capsuleHeight : metrics.restHeight
+    }
+
+    /// The resting capsule on a screen whose menu bar is hidden, with the
+    /// pointer away from it.
+    private var capsuleHidden: Bool {
+        guard capsule, let id = metrics.displayID else { return false }
+        return model.menuBarHiddenDisplays.contains(id) && !peeking
+    }
+
+    /// The capsule's hover and click area: wider than the capsule, from the
+    /// screen's top edge (above the capsule's gap) down the menu bar's height.
+    private var capsuleHitArea: CapsuleHitArea {
+        CapsuleHitArea(width: NotchMetrics.capsuleHoverWidth,
+                       top: -NotchMetrics.capsuleGap,
+                       height: max(metrics.restHeight, NotchMetrics.capsuleGap + NotchMetrics.capsuleHeight))
+    }
+
+    /// The resting width: the capsule's own, or the notch's.
+    private var restWidth: CGFloat {
+        capsule ? NotchMetrics.capsuleWidth : metrics.restWidth
+    }
+
+    /// The peek dilates the capsule about its centre; the notch hinges off
+    /// the bezel.
+    private var peekAnchor: UnitPoint { capsule ? .center : .top }
 
     /// The copy-sense ears' measured content widths (via `SenseEarWidthsKey`),
     /// so each shoulder of the flex fits its own content — the phrase/dots/
@@ -855,7 +910,7 @@ struct NotchIsland: View {
     /// content keeps the same margin it has inside a hardware notch instead of
     /// running up against the curve.
     private var drawnEdgeInset: CGFloat {
-        metrics.hasHardwareNotch ? 0 : min(Tokens.notchShoulderFlare, metrics.restHeight / 2)
+        metrics.hasHardwareNotch ? 0 : min(Tokens.notchShoulderFlare, zoneHeight / 2)
     }
 
     private var earLeftContent: CGFloat {
@@ -930,7 +985,9 @@ struct NotchIsland: View {
 
     private var peekScaleY: CGFloat {
         guard peeking, !isOpen, !showsPrompt else { return 1 }
-        let h = max(metrics.restHeight, 1)
+        let h = max(zoneHeight, 1)
+        // The thin capsule dilates about its centre by 2pt top and bottom.
+        if capsule { return (h + 4) / h }
         return (h + NotchModel.hoverPeekOut) / h
     }
 
@@ -940,7 +997,8 @@ struct NotchIsland: View {
     /// camera dot and the ears counter-scale about THIS point, which is what keeps
     /// the drawn lens on the physical camera while the shell dilates around it.
     private var peekContentAnchor: UnitPoint {
-        UnitPoint(x: 0.5, y: topBleed / max(metrics.restHeight + topBleed, 1))
+        if capsule { return .center }
+        return UnitPoint(x: 0.5, y: topBleed / max(metrics.restHeight + topBleed, 1))
     }
 
     /// True when a click on the resting island is the open gesture. Only then is
@@ -971,7 +1029,7 @@ struct NotchIsland: View {
         // they always did and only the top edge reaches wider (see `topFlare`).
         if isOpen { return model.openWidth + topFlare * 2 }
         if showsPrompt { return UpdatePromptCard.width + topFlare * 2 }
-        return metrics.restWidth + earLeft + earRight
+        return restWidth + earLeft + earRight
     }
 
     /// The expanded panel keeps its own round corner; the notch keeps the
@@ -981,7 +1039,8 @@ struct NotchIsland: View {
     /// at `notchRestRadius` through the flex instead of fattening a point.
     private var bottomRadius: CGFloat {
         if isOpen || showsPrompt || metrics.floating { return Tokens.Radius.shell }
-        return Tokens.notchRestRadius / ((peekScaleX + peekScaleY) / 2)
+        let rest = capsule ? NotchMetrics.capsuleHeight / 2 : Tokens.notchRestRadius
+        return rest / ((peekScaleX + peekScaleY) / 2)
     }
 
     /// The concave shoulders the expanded panel melts into the menu bar with —
@@ -994,8 +1053,9 @@ struct NotchIsland: View {
     /// this Mac, a taller one on a 16", a 24pt menu bar on an external display).
     private var topFlare: CGFloat {
         let cap = metrics.restHeight / 2          // never eat the black zone
-        // The floating card meets no screen edge, so it has no shoulder to draw.
-        if metrics.floating { return 0 }
+        // The floating card and the capsule meet no screen edge, so they have
+        // no shoulder to draw.
+        if metrics.floating || capsule { return 0 }
         if isOpen || showsPrompt { return min(Tokens.notchShoulderFlare, cap) }
         // No cutout on this screen (external display, non-notched Mac): the drawn
         // island IS the notch, so it has to carry the transition itself — always,
@@ -1024,7 +1084,10 @@ struct NotchIsland: View {
 
     /// The floating card rounds its top corners as much as its bottom ones.
     private var topCornerRadius: CGFloat {
-        metrics.floating ? Tokens.Radius.shell : 0
+        // The capsule's top corners follow its bottom ones: round ends at rest,
+        // the shell's radius open.
+        if capsule { return bottomRadius }
+        return metrics.floating ? Tokens.Radius.shell : 0
     }
 
     /// The body's exit on close. It shrinks toward the notch, anchored at its top
@@ -1035,7 +1098,7 @@ struct NotchIsland: View {
     /// reaches rest. Reduce Motion keeps a plain fade.
     private var foldIntoNotch: AnyTransition {
         guard !reduceMotion else { return .opacity }
-        let scale = min(1, metrics.restWidth / max(panelWidth, 1))
+        let scale = min(1, restWidth / max(panelWidth, 1))
         return .modifier(active: FoldIntoNotch(progress: 1, endScale: scale),
                          identity: FoldIntoNotch(progress: 0, endScale: scale))
     }
@@ -1062,6 +1125,7 @@ struct NotchIsland: View {
             .environment(\.colorScheme, systemAppearance.colorScheme)
             .environment(\.menuCardLight, !systemAppearance.isDark)
             .linkGateHost(active: isOpen, floating: true)
+            .thirdPartyConsentHost(active: isOpen, floating: true, trailingInset: MenuBarChat.trailingSlack)
             .imageLightboxHost(floating: true)
             .background(GeometryReader { proxy in
                 Color.clear
@@ -1137,7 +1201,7 @@ struct NotchIsland: View {
                 if busy {
                     BackgroundWorkEars(
                         stage: workStage,
-                        notchWidth: metrics.restWidth,
+                        notchWidth: restWidth,
                         earLeft: max(0, earLeft - drawnEdgeInset),
                         earRight: max(0, earRight - drawnEdgeInset))
                         .padding(.leading, earLeft > 0 ? drawnEdgeInset : 0)
@@ -1154,7 +1218,7 @@ struct NotchIsland: View {
                 // never slide under the housing and render half-hidden.
                 if sensing {
                     ClipboardSenseEars(sense: model.clipboardSense,
-                                       notchWidth: metrics.restWidth,
+                                       notchWidth: restWidth,
                                        earLeft: max(0, earLeft - drawnEdgeInset),
                                        earRight: max(0, earRight - drawnEdgeInset))
                         .padding(.leading, earLeft > 0 ? drawnEdgeInset : 0)
@@ -1163,7 +1227,7 @@ struct NotchIsland: View {
                         .transition(.opacity)
                 }
             }
-            .frame(height: metrics.restHeight + topBleed)
+            .frame(height: zoneHeight + topBleed)
             // Undo the click level's dilation for the zone's *contents*: the shell
             // grows, the camera lens and the ears hold still. Exact inverse about
             // the same point in space, on the same transaction as the outer scale.
@@ -1228,13 +1292,20 @@ struct NotchIsland: View {
                                  to: metrics.floating ? NotchMetrics.floatingWidth
                                      : Tokens.openWidthResult))
         .padding(.top, -topBleed)   // pull the form up so it bleeds off the top
-        .background(GlassMaterial(bottomRadius: bottomRadius,
-                                  topRadius: topFlare,
-                                  topCornerRadius: topCornerRadius,
-                                  expanded: isOpen || showsPrompt,
-                                  cameraZone: metrics.restHeight,
-                                  sweepsOnOpen: !metrics.floating,
-                                  floating: metrics.floating))
+        // The hidden capsule drops its material outright: the system glass
+        // ignores SwiftUI opacity, so fading the island left it on screen.
+        .background {
+            if !capsuleHidden {
+                GlassMaterial(bottomRadius: bottomRadius,
+                                          topRadius: topFlare,
+                                          topCornerRadius: topCornerRadius,
+                                          expanded: isOpen || showsPrompt,
+                                          cameraZone: metrics.restHeight,
+                                          sweepsOnOpen: !metrics.floating,
+                                          floating: metrics.floating,
+                                          capsuleAmount: capsule ? 1 : 0)
+            }
+        }
         // The destructive "Clear recent history?" confirmation floats centered over
         // the whole island (scrim + card). Mounted here so it centers in the full
         // glass body; clipped to the island shape below.
@@ -1244,9 +1315,7 @@ struct NotchIsland: View {
         // without the gate the card also rendered inside the *resting* notch on the
         // other screens, where the shape clipped it down to one stray button peeking
         // out of the black zone.
-        .overlay {
-            ThirdPartyConsentHost(isOpen: isOpen, floating: metrics.floating)
-        }
+        .thirdPartyConsentHost(active: isOpen, floating: metrics.floating)
         .overlay {
             if model.confirmingClear, isOpen {
                 ClearHistoryConfirm(
@@ -1329,7 +1398,7 @@ struct NotchIsland: View {
         // An opened image (see `ImageLightbox`) covers the panel it came from:
         // hosted here, above the body but inside the island's own clip, so the
         // backdrop blur stops at the glass edge like every other overlay.
-        .imageLightboxHost(topInset: metrics.restHeight)
+        .imageLightboxHost(topInset: zoneHeight)
         .clipShape(islandShape)
         // The launch warm-up (`NotchModel.prewarmPanel`): the open content at
         // its real width, invisible and untouchable, for a moment. Outside the
@@ -1339,7 +1408,7 @@ struct NotchIsland: View {
             if !isOpen, let id = metrics.displayID, model.prewarmDisplay == id {
                 NotchBody(model: model)
                     .frame(width: panelWidth)
-                    .padding(.top, metrics.restHeight)
+                    .padding(.top, zoneHeight)
                     // Not 0: SwiftUI skips drawing fully transparent content,
                     // and the drawing is most of what needs warming.
                     .opacity(0.001)
@@ -1363,7 +1432,9 @@ struct NotchIsland: View {
         // spring the opacity overshot below zero and came back, so the rim
         // flashed in again as the shell settled; this fade is done in the first
         // part of the motion.
-        .overlay(IslandRim(shape: islandShape).animation(.easeOut(duration: 0.14)) {
+        .overlay(IslandRim(shape: islandShape, fullRing: capsule ? 1 : 0)
+            .animation(GlassMaterial.capsuleFade(toCapsule: capsule), value: capsule)
+            .animation(.easeOut(duration: 0.14)) {
             $0.opacity(isOpen || peeking || metrics.floating ? 1 : 0)
         })
         .overlay(alignment: .top) {
@@ -1388,7 +1459,7 @@ struct NotchIsland: View {
         // and the black stays fused to the housing. This one `.animation` carries
         // the counter-scale inside the resting zone too (same subtree, same
         // transaction), which is why the lens never wobbles against the shell.
-        .scaleEffect(x: peekScaleX, y: peekScaleY, anchor: .top)
+        .scaleEffect(x: peekScaleX, y: peekScaleY, anchor: peekAnchor)
         .animation(peekSettle, value: peeking)
         // The entry kick deforms the whole composited island — anchored at the
         // top edge so it hinges off the bezel. The system glass backdrop does
@@ -1404,7 +1475,11 @@ struct NotchIsland: View {
         // anchor/geometry recomputation on every frame of the kick — right on
         // top of the open spring's own per-frame layout work.
         .modifier(EntryKickEffect(tx: kick.tx, shear: kick.shear, squash: kick.squash).ignoredByLayout())
-        .contentShape(islandShape)
+        // Where the menu bar hides, the capsule hides with it and shows when
+        // the pointer reaches it. The hit area below stays, so hover still finds it.
+        .opacity(capsuleHidden ? 0 : 1)
+        .animation(.easeOut(duration: 0.2), value: capsuleHidden)
+        .contentShape(capsule ? AnyShape(capsuleHitArea) : AnyShape(islandShape))
         // The click level's target: at rest, on that level only, the island IS a
         // button. Masked rather than conditionally mounted so the shape stops
         // claiming clicks the moment the level changes back.
@@ -1430,6 +1505,9 @@ struct NotchIsland: View {
         // isOpen animation so an open/close morph carries the slide on the
         // same spring as the width.
         .offset(x: (earRight - earLeft) / 2)
+        // The capsule floats below the top edge. An offset inside the open
+        // spring's scope, so the drop back to the edge rides the same motion.
+        .offset(y: capsule ? NotchMetrics.capsuleGap : 0)
         // Spring expand (eased by how hard the cursor arrived — see `openSpring`);
         // the collapse settles on the overshoot-free `closeSpring`.
         // The floating card opens and closes at full size; its window moves it
@@ -1446,6 +1524,8 @@ struct NotchIsland: View {
         .animation(busySettle, value: earRight)
         // The kick fires on the open *edge*, reading the entry vector the hover
         // just recorded. Closing lets any residual kick decay on its own.
+        .onAppear { capsuleSettled = capsuleWanted }
+        .onChange(of: capsuleWanted) { _, wanted in syncCapsule(wanted) }
         .onChange(of: isOpen) { _, nowOpen in
             if nowOpen { applyEntryKick() }
         }
@@ -1559,6 +1639,25 @@ struct NotchIsland: View {
     /// (longer response, more damping — an unhurried bloom); a fast entry only
     /// tightens it a little, so momentum shows up as the energetic end of the
     /// range, never as haste.
+    /// Into the notch: at once, on the transaction that opened the panel or
+    /// raised the ears (`capsule` is false whenever `capsuleWanted` is).
+    /// Back to the capsule: 0.1s into the close, on a spring as long as the
+    /// close's, so the two blend into one motion instead of running in turn.
+    private func syncCapsule(_ wanted: Bool) {
+        if !wanted {
+            capsuleSettled = false
+            return
+        }
+        guard !capsuleSettled else { return }
+        let delay = reduceMotion ? 0 : 0.1
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard capsuleWanted, !capsuleSettled else { return }
+            withAnimation(reduceMotion ? nil : .spring(response: 0.44, dampingFraction: 0.95)) {
+                capsuleSettled = true
+            }
+        }
+    }
+
     private var openSpring: Animation {
         guard !reduceMotion else {
             return .spring(response: 0.50, dampingFraction: 0.85)
@@ -1781,21 +1880,15 @@ private struct LidShut: ViewModifier, Animatable {
     }
 }
 
-/// Self-observing wrapper so `NotchIsland` doesn't redraw on unrelated auth
-/// updates, while still showing the third-party consent dialog over the whole
-/// island for both Settings and in-chat connector cards.
-private struct ThirdPartyConsentHost: View {
-    let isOpen: Bool
-    let floating: Bool
-    @ObservedObject private var auth = MCPConnectorAuth.shared
+/// A rect centred on the resting capsule that may reach past its frame: the
+/// capsule's hit area (see `NotchIsland.capsuleHitArea`).
+private struct CapsuleHitArea: Shape {
+    var width: CGFloat
+    var top: CGFloat
+    var height: CGFloat
 
-    var body: some View {
-        Group {
-            if isOpen, let connector = auth.pendingThirdPartyConsent {
-                ThirdPartyConnectorConsentOverlay(connector: connector, auth: auth, floating: floating)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            }
-        }
-        .animation(.easeOut(duration: 0.16), value: auth.pendingThirdPartyConsent?.id)
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.midX - width / 2, y: rect.minY + top,
+                    width: width, height: height))
     }
 }

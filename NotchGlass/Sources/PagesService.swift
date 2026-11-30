@@ -645,28 +645,18 @@ struct NotchiPagesPane: View {
     @ObservedObject private var service = PagesService.shared
     @State private var busySlug: String?
     @State private var copiedSlug: String?
-    @State private var confirmPublicSlug: String?
     @State private var actionError: String?
+
+    private let columns = [
+        GridItem(.adaptive(minimum: 168), spacing: 12)
+    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Pages published at *.notch.website are private to this Mac until you share them.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Refresh") {
-                    Task { await service.refreshList() }
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 12))
-                .disabled(service.loading)
-            }
-
             if let error = actionError ?? service.lastError {
                 Text(error)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.red)
+                    .font(.sf(Tokens.TypeSize.label))
+                    .foregroundStyle(Tokens.danger)
             }
 
             if service.loading && service.pages.isEmpty {
@@ -674,92 +664,37 @@ struct NotchiPagesPane: View {
                     .controlSize(.small)
                     .padding(.vertical, 16)
             } else if service.pages.isEmpty {
-                Text("No pages yet. Ask Notchi to create a page or let a recurring loop publish its updates.")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 16)
+                NotchiPagesEmptyState(columns: columns)
             } else {
-                VStack(spacing: 0) {
+                LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(service.pages) { page in
-                        row(for: page)
-                        if page.id != service.pages.last?.id {
-                            Divider().opacity(0.4)
-                        }
+                        NotchiPageCard(
+                            page: page,
+                            dateLabel: formattedDate(page.updatedAt),
+                            isCopied: copiedSlug == page.slug,
+                            isBusy: busySlug == page.slug,
+                            onOpen: {
+                                if let url = page.pageURL { service.open(url) }
+                            },
+                            onCopyLink: {
+                                Task { await service.copyLink(page) }
+                                copiedSlug = page.slug
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                    if copiedSlug == page.slug { copiedSlug = nil }
+                                }
+                            },
+                            onToggleVisibility: { makePublic in
+                                toggleVisibility(slug: page.slug, makePublic: makePublic)
+                            },
+                            onDelete: {
+                                delete(slug: page.slug)
+                            }
+                        )
                     }
                 }
-                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
             }
         }
         .task { await service.refreshList() }
-        .alert("Share this page publicly?", isPresented: Binding(
-            get: { confirmPublicSlug != nil },
-            set: { if !$0 { confirmPublicSlug = nil } }
-        )) {
-            Button("Cancel", role: .cancel) { confirmPublicSlug = nil }
-            Button("Share Publicly") {
-                if let slug = confirmPublicSlug {
-                    confirmPublicSlug = nil
-                    toggleVisibility(slug: slug, makePublic: true)
-                }
-            }
-        } message: {
-            Text("Anyone with the link will be able to read this page. Make sure it does not contain private notes, mail, or calendar details you do not want to share.")
-        }
-    }
-
-    @ViewBuilder
-    private func row(for page: PagesService.PageSummary) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(page.title)
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
-                Text("\(page.slug).\(PagesService.domain) · \(relativeTime(page.updatedAt))\(page.isPublic ? " · Public" : "")")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            Button("Open") {
-                if let url = page.pageURL { service.open(url) }
-            }
-            .buttonStyle(.borderless)
-            .font(.system(size: 12))
-
-            Button(copiedSlug == page.slug ? "Copied" : "Copy") {
-                Task { await service.copyLink(page) }
-                copiedSlug = page.slug
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    if copiedSlug == page.slug { copiedSlug = nil }
-                }
-            }
-            .buttonStyle(.borderless)
-            .font(.system(size: 12))
-
-            Button(page.isPublic ? "Make Private" : "Share") {
-                if page.isPublic {
-                    toggleVisibility(slug: page.slug, makePublic: false)
-                } else {
-                    confirmPublicSlug = page.slug
-                }
-            }
-            .buttonStyle(.borderless)
-            .font(.system(size: 12))
-            .disabled(busySlug == page.slug)
-
-            Button(role: .destructive) {
-                delete(slug: page.slug)
-            } label: {
-                Image(icon: "trash")
-                    .font(.system(size: 11.5))
-            }
-            .buttonStyle(.borderless)
-            .disabled(busySlug == page.slug)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
     }
 
     private func toggleVisibility(slug: String, makePublic: Bool) {
@@ -788,9 +723,415 @@ struct NotchiPagesPane: View {
         }
     }
 
-    private func relativeTime(_ ms: Double) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: Date(timeIntervalSince1970: ms / 1000), relativeTo: Date())
+    private static let sameYearDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.setLocalizedDateFormatFromTemplate("MMM d")
+        return df
+    }()
+
+    private static let otherYearDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.setLocalizedDateFormatFromTemplate("MMM d, yyyy")
+        return df
+    }()
+
+    private func formattedDate(_ ms: Double) -> String {
+        let date = Date(timeIntervalSince1970: ms / 1000)
+        let sameYear = Calendar.current.isDate(date, equalTo: Date(), toGranularity: .year)
+        return (sameYear ? Self.sameYearDateFormatter : Self.otherYearDateFormatter).string(from: date)
+    }
+}
+
+private struct NotchiPageCard: View {
+    let page: PagesService.PageSummary
+    let dateLabel: String
+    let isCopied: Bool
+    let isBusy: Bool
+    let onOpen: () -> Void
+    let onCopyLink: () -> Void
+    let onToggleVisibility: (Bool) -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovered = false
+
+    private static let cardRadius: CGFloat = 22
+    private static let sheetRadius: CGFloat = 14
+
+    /// Deterministic soft tint palette per page slug, tuned for both dark glass
+    /// (notch panel) and light mode (standalone Settings window).
+    private var stageTint: Color {
+        let palette: [(dark: NSColor, light: NSColor)] = [
+            (NSColor(red: 0.96, green: 0.80, blue: 0.36, alpha: 0.16),
+             NSColor(red: 0.99, green: 0.91, blue: 0.67, alpha: 1.0)),  // warm amber
+            (NSColor(red: 0.50, green: 0.72, blue: 0.98, alpha: 0.16),
+             NSColor(red: 0.84, green: 0.91, blue: 0.99, alpha: 1.0)),  // soft sky
+            (NSColor(red: 0.78, green: 0.80, blue: 0.84, alpha: 0.13),
+             NSColor(red: 0.93, green: 0.93, blue: 0.94, alpha: 1.0)),  // cool stone
+            (NSColor(red: 0.46, green: 0.84, blue: 0.66, alpha: 0.15),
+             NSColor(red: 0.83, green: 0.95, blue: 0.89, alpha: 1.0)),  // soft sage
+            (NSColor(red: 0.76, green: 0.62, blue: 0.98, alpha: 0.16),
+             NSColor(red: 0.91, green: 0.87, blue: 0.99, alpha: 1.0)),  // gentle lavender
+            (NSColor(red: 0.98, green: 0.62, blue: 0.56, alpha: 0.15),
+             NSColor(red: 0.99, green: 0.88, blue: 0.86, alpha: 1.0)),  // warm coral
+        ]
+        var hash: UInt64 = 5381
+        for byte in page.slug.utf8 {
+            hash = ((hash << 5) &+ hash) &+ UInt64(byte)
+        }
+        let pick = palette[Int(hash % UInt64(palette.count))]
+        return Tokens.adaptive(dark: pick.dark, light: pick.light)
+    }
+
+    private var sheetFill: Color {
+        Tokens.adaptive(
+            dark: NSColor(white: 0.15, alpha: 0.96),
+            light: NSColor(white: 1.0, alpha: 1.0)
+        )
+    }
+
+    private var footerFill: Color {
+        Tokens.adaptive(
+            dark: NSColor(white: 0.11, alpha: 0.92),
+            light: NSColor(white: 0.985, alpha: 1.0)
+        )
+    }
+
+    private var actionBarFill: Color {
+        Tokens.adaptive(
+            dark: NSColor(white: 0.12, alpha: 0.86),
+            light: NSColor(white: 0.96, alpha: 0.94)
+        )
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Self.cardRadius, style: .continuous)
+
+        Button(action: onOpen) {
+            VStack(spacing: 0) {
+                // Top tinted preview stage with peeking inner page sheet
+                ZStack(alignment: .bottom) {
+                    stageTint
+
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: Self.sheetRadius,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: Self.sheetRadius,
+                        style: .continuous
+                    )
+                    .fill(sheetFill)
+                    .overlay(
+                        UnevenRoundedRectangle(
+                            topLeadingRadius: Self.sheetRadius,
+                            bottomLeadingRadius: 0,
+                            bottomTrailingRadius: 0,
+                            topTrailingRadius: Self.sheetRadius,
+                            style: .continuous
+                        )
+                        .strokeBorder(Tokens.ink.opacity(0.08), lineWidth: 0.5)
+                    )
+                    .overlay {
+                        Image(icon: "doc.text")
+                            .font(.system(size: 18, weight: .regular))
+                            .foregroundStyle(Tokens.text3.opacity(0.72))
+                    }
+                    .padding(.top, 16)
+                    .padding(.horizontal, 18)
+                }
+                .frame(height: 100)
+                .clipped()
+
+                Rectangle()
+                    .fill(Tokens.hairline)
+                    .frame(height: 0.5)
+
+                // Bottom metadata bar: title + date on the left, visibility picker overlaid on the right
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(page.title)
+                            .font(.sf(Tokens.TypeSize.label, weight: .medium))
+                            .foregroundStyle(Tokens.text1)
+                            .lineLimit(1)
+                        Text(dateLabel)
+                            .font(.sf(Tokens.TypeSize.meta))
+                            .foregroundStyle(Tokens.text3)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 68)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(footerFill)
+            }
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    isHovered ? Tokens.recessRimLit : Tokens.recessRim,
+                    lineWidth: 1
+                )
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(PageCardButtonStyle())
+        .overlay(alignment: .bottomTrailing) {
+            GlassMenu(
+                title: page.isPublic ? "Public" : "Private",
+                compact: true,
+                items: [
+                    GlassMenuItem(title: "Private", selected: !page.isPublic) {
+                        guard page.isPublic else { return }
+                        Haptics.levelChange()
+                        onToggleVisibility(false)
+                    },
+                    GlassMenuItem(title: "Public", selected: page.isPublic) {
+                        guard !page.isPublic else { return }
+                        Haptics.levelChange()
+                        onToggleVisibility(true)
+                    },
+                ]
+            )
+            .disabled(isBusy)
+            .padding(.trailing, 10)
+            .padding(.bottom, 12)
+        }
+        .overlay(alignment: .topTrailing) {
+            HStack(spacing: 2) {
+                PageCardActionButton(
+                    icon: isCopied ? "checkmark" : "link",
+                    usePhosphor: true,
+                    tint: isCopied ? Tokens.success : Tokens.text1,
+                    hoverTint: isCopied ? Tokens.success : Tokens.text1,
+                    helpText: isCopied ? "Copied" : "Copy link",
+                    disabled: false,
+                    action: onCopyLink
+                )
+
+                PageCardActionButton(
+                    icon: "trash",
+                    usePhosphor: true,
+                    tint: Tokens.text2,
+                    hoverTint: Tokens.danger,
+                    helpText: "Delete",
+                    disabled: isBusy,
+                    action: onDelete
+                )
+            }
+            .padding(3)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(actionBarFill)
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Tokens.ink.opacity(0.14), lineWidth: 0.5)
+                    )
+                    .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
+            )
+            .padding(8)
+            .opacity(isHovered || isCopied || isBusy ? 1 : 0)
+            .scaleEffect(isHovered || isCopied || isBusy ? 1 : 0.95, anchor: .topTrailing)
+            .animation(.easeOut(duration: Tokens.hoverFade), value: isHovered)
+            .animation(.easeOut(duration: Tokens.hoverFade), value: isCopied)
+            .allowsHitTesting(isHovered || isCopied || isBusy)
+        }
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+}
+
+private struct PageCardButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? Tokens.platePressScale : 1)
+            .animation(Tokens.platePressSpring, value: configuration.isPressed)
+    }
+}
+
+private struct PageCardActionButton: View {
+    let icon: String
+    let usePhosphor: Bool
+    let tint: Color
+    let hoverTint: Color
+    let helpText: String
+    let disabled: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if usePhosphor {
+                    Image(icon: icon)
+                } else {
+                    Image(systemName: icon)
+                }
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(isHovered ? hoverTint : tint)
+            .frame(width: 22, height: 22)
+            .background(
+                Circle()
+                    .fill(isHovered ? Tokens.ink.opacity(0.12) : .clear)
+            )
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
+        .help(helpText)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// Empty state mirroring the `NotchiPageCard` grid so an unpopulated pane
+/// previews what published pages look like instead of a bare line of text.
+private struct NotchiPagesEmptyState: View {
+    let columns: [GridItem]
+
+    private static let samples: [(dark: NSColor, light: NSColor, titleWidth: CGFloat, dateWidth: CGFloat)] = [
+        (NSColor(red: 0.96, green: 0.80, blue: 0.36, alpha: 0.14),
+         NSColor(red: 0.99, green: 0.91, blue: 0.67, alpha: 0.90), 82, 42),
+        (NSColor(red: 0.50, green: 0.72, blue: 0.98, alpha: 0.14),
+         NSColor(red: 0.84, green: 0.91, blue: 0.99, alpha: 0.90), 68, 48),
+        (NSColor(red: 0.46, green: 0.84, blue: 0.66, alpha: 0.13),
+         NSColor(red: 0.83, green: 0.95, blue: 0.89, alpha: 0.90), 76, 38),
+    ]
+
+    var body: some View {
+        VStack(spacing: 18) {
+            LazyVGrid(columns: columns, spacing: 12) {
+                ForEach(Array(Self.samples.enumerated()), id: \.offset) { _, sample in
+                    NotchiPagePlaceholderCard(
+                        stageTint: Tokens.adaptive(dark: sample.dark, light: sample.light),
+                        titleWidth: sample.titleWidth,
+                        dateWidth: sample.dateWidth
+                    )
+                }
+            }
+            .opacity(0.68)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+
+            VStack(spacing: 4) {
+                Text(L("pages.empty.title"))
+                    .font(.sf(Tokens.TypeSize.label, weight: .medium))
+                    .foregroundStyle(Tokens.text2)
+                Text(L("pages.empty.hint"))
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(Tokens.text3)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: 360)
+            .padding(.bottom, 6)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+private struct NotchiPagePlaceholderCard: View {
+    let stageTint: Color
+    let titleWidth: CGFloat
+    let dateWidth: CGFloat
+
+    private static let cardRadius: CGFloat = 22
+    private static let sheetRadius: CGFloat = 14
+
+    private var sheetFill: Color {
+        Tokens.adaptive(
+            dark: NSColor(white: 0.15, alpha: 0.92),
+            light: NSColor(white: 1.0, alpha: 0.96)
+        )
+    }
+
+    private var footerFill: Color {
+        Tokens.adaptive(
+            dark: NSColor(white: 0.11, alpha: 0.88),
+            light: NSColor(white: 0.985, alpha: 0.96)
+        )
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Self.cardRadius, style: .continuous)
+
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
+                stageTint
+
+                UnevenRoundedRectangle(
+                    topLeadingRadius: Self.sheetRadius,
+                    bottomLeadingRadius: 0,
+                    bottomTrailingRadius: 0,
+                    topTrailingRadius: Self.sheetRadius,
+                    style: .continuous
+                )
+                .fill(sheetFill)
+                .overlay(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: Self.sheetRadius,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: Self.sheetRadius,
+                        style: .continuous
+                    )
+                    .strokeBorder(Tokens.ink.opacity(0.06), lineWidth: 0.5)
+                )
+                .overlay {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Capsule()
+                            .fill(Tokens.ink.opacity(0.10))
+                            .frame(width: 44, height: 5)
+                        Capsule()
+                            .fill(Tokens.ink.opacity(0.06))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 4)
+                        Capsule()
+                            .fill(Tokens.ink.opacity(0.06))
+                            .frame(width: 64, height: 4)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 18)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+                .padding(.top, 16)
+                .padding(.horizontal, 18)
+            }
+            .frame(height: 100)
+            .clipped()
+
+            Rectangle()
+                .fill(Tokens.hairline)
+                .frame(height: 0.5)
+
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Capsule()
+                        .fill(Tokens.ink.opacity(0.14))
+                        .frame(width: titleWidth, height: 7)
+                    Capsule()
+                        .fill(Tokens.ink.opacity(0.08))
+                        .frame(width: dateWidth, height: 5)
+                }
+
+                Spacer(minLength: 8)
+
+                Capsule()
+                    .fill(Tokens.ink.opacity(0.08))
+                    .frame(width: 46, height: 20)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(footerFill)
+        }
+        .clipShape(shape)
+        .overlay(
+            shape.strokeBorder(
+                Tokens.recessRim,
+                style: StrokeStyle(lineWidth: 1, dash: [4, 4])
+            )
+        )
     }
 }

@@ -37,11 +37,14 @@ struct AuditPane: View {
     }
 
     var body: some View {
-        // Empty draws nothing: the chart rides under Stats, and a session with
-        // no requests leaves the pane as the archive's own sheet.
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             if !entries.isEmpty {
                 AuditFlow(entries: entries, onInAppCopy: onInAppCopy, laidOut: preset != nil)
+            } else {
+                Text(L("audit.range.empty"))
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(Tokens.text4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .onAppear { reload() }
@@ -219,6 +222,10 @@ private struct AuditFlow: View {
             }
             axis
             if let current {
+                Rectangle()
+                    .fill(Tokens.ink.opacity(0.07))
+                    .frame(height: 0.5)
+                    .padding(.vertical, 2)
                 AuditDetail(entry: current, defaultDetailed: windowPane != nil, onInAppCopy: onInAppCopy)
             }
         }
@@ -537,7 +544,7 @@ private struct AuditDetail: View {
             // size, the same face, one label column, one value column. The
             // request's own name is the first row's value, so it lines up with
             // the rest instead of sitting above them in a style of its own.
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 7) {
                 field(kindLabel, nameText, sizesColumn: true)
                 if let callText {
                     field(callLabel, callText, lines: 2)
@@ -576,20 +583,25 @@ private struct AuditDetail: View {
             .transition(.opacity)
 
             Button {
-                withAnimation(.easeOut(duration: 0.12)) { detailed.toggle() }
+                withAnimation(.easeOut(duration: 0.16)) { detailed.toggle() }
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Image(icon: "chevron.right")
-                        .font(.sf(Tokens.TypeSize.badge, weight: .semibold))
+                        .font(.sf(Tokens.TypeSize.badge, weight: .regular))
+                        .foregroundStyle(hoveringDetails ? Tokens.text1 : Tokens.text2)
                         .rotationEffect(.degrees(detailed ? 90 : 0))
                     Text(L("audit.details"))
-                        .font(AuditType.text(Tokens.TypeSize.meta))
+                        .font(.sf(Tokens.TypeSize.label, weight: .regular))
+                        .foregroundStyle(Tokens.text1)
                 }
-                .foregroundStyle(hoveringDetails ? Tokens.text2 : Tokens.text4)
-                .contentShape(Rectangle())
+                .padding(.horizontal, 11)
+                .frame(height: SettingsUI.heightSM)
+                .recessedSurface(in: Capsule(style: .continuous), lit: hoveringDetails)
+                .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(.plain).exemptsDoubleClickPin()
             .onHover { hoveringDetails = $0 }
+            .animation(.easeOut(duration: Tokens.hoverFade), value: hoveringDetails)
             .accessibilityLabel(L("audit.details"))
 
             if detailed, let payload, payload.id == entry.id {
@@ -671,7 +683,7 @@ private struct AuditDetail: View {
     ]
 
     private func field(_ label: String, _ value: String, tint: Color = Tokens.text1,
-                       weight: Font.Weight = .light, lines: Int = 1,
+                       weight: Font.Weight = .regular, lines: Int = 1,
                        sizesColumn: Bool = false) -> some View {
         GridRow(alignment: .firstTextBaseline) {
             // Every label the card can show sits hidden under the first row's,
@@ -687,7 +699,7 @@ private struct AuditDetail: View {
                 Text(label)
             }
             .font(AuditType.text(Tokens.TypeSize.meta))
-            .foregroundStyle(Tokens.text4)
+            .foregroundStyle(Tokens.text3)
             .lineLimit(1)
             Text(value)
                 .font(AuditType.text(Tokens.TypeSize.meta + 0.5, weight: weight))

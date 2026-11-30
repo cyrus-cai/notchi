@@ -172,7 +172,7 @@ final class NotchiOutro {
 /// One of the four shapes every form is made of, in units of the eye height,
 /// centred on the mark (x right, y down). The icon's eye is one setting of it;
 /// a dot, a bar and a fused body are others.
-struct NotchiBlob {
+struct NotchiBlob: Equatable {
     var x: Double = 0
     var y: Double = 0
     var w: Double = 0

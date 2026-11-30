@@ -24,10 +24,35 @@ enum DecisionModel: String, CaseIterable, Identifiable {
         }
     }
 
+    /// The label in the "Use Your Key" provider menu, where the key is implied.
+    var ownLabel: String {
+        switch self {
+        case .jev, .jevKey: return "Jev"
+        case .custom:       return L("decision.custom")
+        }
+    }
+
     private static let key = "decisionModel"
+    private static let lastOwnKey = "decisionModel.lastOwn"
     static var current: DecisionModel {
         get { UserDefaults.standard.string(forKey: key).flatMap(DecisionModel.init) ?? .jev }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
+        set {
+            // A pick saved before the own-key memory existed is remembered on
+            // the way to Notchi, so "Use Your Key" brings it back.
+            if newValue == .jev, UserDefaults.standard.string(forKey: lastOwnKey) == nil,
+               current != .jev {
+                UserDefaults.standard.set(current.rawValue, forKey: lastOwnKey)
+            }
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+            if newValue != .jev { UserDefaults.standard.set(newValue.rawValue, forKey: lastOwnKey) }
+        }
+    }
+
+    /// The last "Use Your Key" pick, restored when the source goes from Notchi
+    /// back to the user's own key.
+    static var lastOwn: DecisionModel {
+        UserDefaults.standard.string(forKey: lastOwnKey).flatMap(DecisionModel.init)
+            .flatMap { $0 == .jev ? nil : $0 } ?? .jevKey
     }
 
     /// Whether the calls skip the gateway: Jev with the user's key, or the

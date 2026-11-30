@@ -530,8 +530,10 @@ struct CloudMachineTool: NotchTool {
     sees it. Every one of them returns the page as it is afterwards; an \
     element keeps its number until the page changes. On a long page, pass \
     `find` (action=page_state find=Password) to get just the matching elements \
-    instead of reading the saved output in parts. The browser keeps its \
-    cookies between calls. The first call can take a minute while the machine starts.
+    instead of reading the saved output in parts; with no match the whole page \
+    comes back, so do not open it again to see it. The browser keeps its \
+    cookies between calls. It closes after 20 minutes without a browser call: \
+    sign-ins stay, a half-filled form does not. The first call can take a minute while the machine starts.
     """
     let schema: [String: Any] = [
         "type": "object",
@@ -806,6 +808,16 @@ struct CloudMachineTool: NotchTool {
         let work = ["docker", "apt ", "apt-get", "pip install", "npm ", "npx ", "yarn ", "git clone",
                     "make ", "cargo ", "go build", "go run", "tar ", "unzip", "chmod +x"]
         if work.contains(where: lowered.contains) { return nil }
+        // An install script piped to a shell (`curl … | sh`) is an install, not a
+        // page read. On 2026-11-27 `curl -LsSf https://astral.sh/uv/install.sh | sh`
+        // was refused as a page read.
+        if lowered.range(of: #"\|\s*(sudo\s+)?(ba|z)?sh\b"#, options: .regularExpression) != nil { return nil }
+        // A service on the machine itself (localhost) is not a public page that
+        // read_page could fetch. On 2026-11-27 a curl to 127.0.0.1 was refused here
+        // with advice to use read_page.
+        let urls = lowered.matches(of: #/https?://[^\s'"|)]+/#).map { String($0.output) }
+        if !urls.isEmpty, urls.allSatisfy({ $0.range(of: #"^https?://(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])\b"#,
+                                                              options: .regularExpression) != nil }) { return nil }
         // curl that sends data (a form, an upload, POST) is not a page read.
         let sends = #"\bcurl\b[^|\n]*\s(-d|--data\S*|-F|--form|-T|--upload-file|-X\s*(POST|PUT|PATCH|DELETE))\b"#
         if command.range(of: sends, options: .regularExpression) != nil { return nil }
@@ -921,8 +933,8 @@ struct CloudMachineTool: NotchTool {
     private func shell(_ input: [String: Any]) async throws -> String {
         guard let command = Self.text(input, "command") else { return "Error: command is required." }
         let cwd = Self.text(input, "cwd")
-        if let refusal = Self.pageScraping(command) ?? Self.desktopScripting(command)
-            ?? Self.browserScripting(command) { return refusal }
+        if let refusal = Self.browserScripting(command) ?? Self.desktopScripting(command)
+            ?? Self.pageScraping(command) { return refusal }
         if (input["background"] as? Bool) == true || (input["background"] as? String) == "true" {
             // The command rides an env var, so it needs no quoting. A job's output
             // must go to a file: its later writes to exec's output fail once exec returns.
@@ -943,7 +955,14 @@ struct CloudMachineTool: NotchTool {
         let files = Self.dataFiles(in: command, cwd: cwd)
         let result = try await InstaBoxMachine.shared.exec(Self.withAgeCheck(command, files: files),
                                                            cwd: cwd, timeout: timeout)
-        let head = result.timedOut ? "[stopped after \(Int(timeout)) seconds]" : "[exit code: \(result.exitCode)]"
+        // On 2026-11-27 `timeout 60 poly apikey … | tail -40` ran into the 90 s
+        // limit: the CLI waited for a sign-in in a browser, and `timeout` stops
+        // only its own child while another process still holds the pipe.
+        let head = result.timedOut
+            ? "[stopped after \(Int(timeout)) seconds. The command may be waiting for input or a sign-in in a browser, "
+              + "which nobody answers here. Run a long or waiting command once with background=true and read its log; "
+              + "do not run it again in the foreground with a different timeout.]"
+            : "[exit code: \(result.exitCode)]"
         let (output, note) = Self.ageNotes(result.output)
         var reply = output.isEmpty ? head : head + "\n" + output
         if let note { reply += "\n" + note }
@@ -2049,7 +2068,8 @@ enum CloudDesktopBridge {
             const hits = state.split('\n').filter((l) => l.toLowerCase().includes(want));
             state = hits.length
               ? `Elements matching "${job.find}" (${hits.length}):\n` + hits.map((l) => l.trim()).join('\n')
-              : `No element matches "${job.find}".`;
+              : `No element matches "${job.find}"; the whole state follows.\n`
+                + (isChromium(app) ? nearViewport(state) : state);
           } else if (isChromium(app)) {
             state = nearViewport(state);
           }
@@ -2086,7 +2106,7 @@ enum CloudBrowserCDP {
     static let path = "/data/home/.notchi/cdp-bridge.mjs"
     /// Words in a result that mean the step needs the user (the bot-check stop
     /// note in the script); the harness ends the turn's tool work on it.
-    static let handOffMarker = "and that check is the likely reason: stop now"
+    static let handOffMarker = "stop now. Do not retry, reload or script around it"
     private static let timeout: TimeInterval = 90
 
     private actor Written {
@@ -2412,6 +2432,36 @@ const LOCATE = String.raw`((n, scroll) => {
 
 // MARK: Operations
 
+// Records what the page writes to the clipboard in window.__notchiCopied:
+// navigator.clipboard.writeText / write, and setData in a copy event (the
+// execCommand('copy') path), with the selection as the last resort.
+const COPY_HOOK = `(() => {
+  window.__notchiCopied = null;
+  if (window.__notchiCopyHooked) return;
+  window.__notchiCopyHooked = true;
+  const keep = (t) => { if (t) window.__notchiCopied = String(t); };
+  const c = navigator.clipboard;
+  if (c && c.writeText) {
+    const w = c.writeText.bind(c);
+    c.writeText = (t) => { keep(t); return w(t).catch(() => {}); };
+  }
+  if (c && c.write) {
+    const w = c.write.bind(c);
+    c.write = async (items) => {
+      try { for (const it of items) if (it.types.includes('text/plain')) keep(await (await it.getType('text/plain')).text()); } catch {}
+      return w(items).catch(() => {});
+    };
+  }
+  const set = DataTransfer.prototype.setData;
+  DataTransfer.prototype.setData = function (type, value) {
+    if (/^text(\\/plain)?$/i.test(type)) keep(value);
+    return set.call(this, type, value);
+  };
+  document.addEventListener('copy', () => setTimeout(() => {
+    if (!window.__notchiCopied) keep(String(getSelection() || ''));
+  }, 0), true);
+})()`;
+
 const ACCEPT_ALL = /^(accept|allow) (all|cookies)\b|^(接受|同意)(全部|所有)|^全部(接受|同意)/i;
 
 class Browser {
@@ -2499,7 +2549,24 @@ class Browser {
       throw new Error(`${index} accepts all optional cookies. Click the button that rejects them; accept all only when the user asked for it.`);
     }
     if (box.type === 'radio' && box.checked) return `${index} is already selected; nothing was clicked.`;
+    // A copy button puts its text on the clipboard, where the model cannot see
+    // it. On 2026-11-27 a model clicked "Copy full key", then installed xclip
+    // with sudo to read the machine's clipboard. The page's clipboard writes are
+    // recorded before the click and the text goes into the result.
+    const copies = /\bcopy\b|复制|拷贝/i.test(box.name || '');
+    if (copies) await this.eval(COPY_HOOK).catch(() => {});
     await this.mouse(box.x, box.y);
+    if (copies) {
+      await sleep(400);
+      let copied = null;
+      try { copied = await this.eval('window.__notchiCopied', 3000); } catch {}
+      const said = `Clicked ${index}${box.name ? ` (${box.name})` : ''}.`;
+      if (typeof copied === 'string' && copied) {
+        return `${said} It copied this text: ${JSON.stringify(copied.slice(0, 4000))}`;
+      }
+      return `${said} The copied text could not be read from this click. Do not install clipboard tools on the `
+        + 'machine: the same text is usually shown on the page or in a field next to the button; look for it below.';
+    }
     if (!toggle) return `Clicked ${index}${box.name ? ` (${box.name})` : ''}.`;
     await sleep(120);
     let now = (await this.locate(index, false)).checked;
@@ -2579,10 +2646,34 @@ async function captchaOn(b) {
   } catch {}
   const all = [...frames, ...scripts].join(' ');
   if (/challenges\.cloudflare\.com/.test(all)) return 'Cloudflare Turnstile';
-  if (/hcaptcha\.com/.test(all)) return 'hCaptcha';
-  if (/google\.com\/recaptcha|recaptcha\.net/.test(all)) return 'reCAPTCHA';
+  // A visible check box (reCAPTCHA "I'm not a robot", hCaptcha checkbox) is
+  // ticked by a person; a form behind it never submits from here. On
+  // 2026-11-29 an AMD sign-up was filled in the cloud browser anyway, and the
+  // answer told the user to tick the box as if the filled form were theirs.
+  const box = [...frames, ...scripts].some((u) =>
+    (/recaptcha\/(api2|enterprise)\/anchor/.test(u) && !/size=invisible/.test(u))
+    || (/hcaptcha\.com/.test(u) && /frame=checkbox/.test(u)));
+  if (/hcaptcha\.com/.test(all)) return box ? 'hCaptcha check box' : 'hCaptcha';
+  if (/google\.com\/recaptcha|recaptcha\.net/.test(all)) return box ? 'reCAPTCHA check box' : 'reCAPTCHA';
   if (/geetest|arkoselabs|funcaptcha/i.test(all)) return 'captcha';
   return '';
+}
+
+// Chromium keeps loading the open page's scripts and connections after the
+// last call, so the machine never counts as idle and does not pause. On
+// 2026-11-28 it stayed on from 12:18 to 14:05 that way, and the free plan
+// cooled it down. A watcher closes Chromium once no call has come for IDLE_MIN
+// minutes; the profile keeps the sign-ins for the next start.
+const LAST_FILE = '/tmp/notchi-cdp-last';
+const WATCH_PID = '/tmp/notchi-cdp-watch.pid';
+const IDLE_MIN = 20;
+function watchIdle() {
+  try { fs.writeFileSync(LAST_FILE, String(Date.now())); } catch {}
+  try { process.kill(+fs.readFileSync(WATCH_PID, 'utf8').trim(), 0); return; } catch {}
+  const loop = `echo $$ > ${WATCH_PID}; while sleep 60; do `
+    + `[ -n "$(find ${LAST_FILE} -mmin -${IDLE_MIN} 2>/dev/null)" ] && continue; `
+    + `pkill -f 'user-data-dir=${PROFILE}'; rm -f ${WATCH_PID}; exit 0; done`;
+  spawn('sh', ['-c', loop], { detached: true, stdio: 'ignore' }).unref();
 }
 
 async function run() {
@@ -2593,6 +2684,7 @@ async function run() {
   const mark = (name) => { timing[name] = Date.now() - t; t = Date.now(); };
   const lines = [];
 
+  watchIdle();
   const launched = await ensureBrowser();
   if (launched) timing.launched = true;
   let { target, all } = await pickTarget();
@@ -2712,19 +2804,30 @@ async function run() {
     const tried = ['click', 'form', 'key'].includes(job.op) && urlAfter === urlBefore;
     let opened = '';
     try { opened = fs.readFileSync(OPENED_FILE, 'utf8').trim(); } catch {}
+    const where = `Give the user ${opened || 'the site\'s address'} to open in their own browser and list the `
+      + 'values to enter there; what was typed here stays in the cloud browser. Not this page\'s URL, whose '
+      + 'session state fails in another browser.';
     lines.push(`This page has a ${check} check, which the cloud browser cannot pass. `
       + (tried
         ? 'This step stayed on the same page, and that check is the likely reason: stop now. Do not retry, reload or '
-          + `script around it. Give the user ${opened || 'the site\'s address'} to open in their own browser and say `
-          + 'what to fill in; not this page\'s URL, whose session state fails in another browser.'
-        : 'Fill the form once and submit once; if it does not move on, stop and give the user the link.'));
+          + `script around it. ${where}`
+        : / check box$/.test(check)
+          ? 'A person has to tick it, so the form cannot be sent from here: stop now. Do not retry, reload or '
+            + `script around it, and do not fill the form. ${where}`
+          : 'Fill the form once and submit once; if it does not move on, stop and give the user the link.'));
   }
   if (job.find) {
     const want = String(job.find).toLowerCase();
     const body = state.split('\n');
     const head = body.slice(0, 2);
     const hits = body.slice(2).filter((l) => l.toLowerCase().includes(want));
-    state = head.join('\n') + '\n' + (hits.length ? `Matching "${job.find}" (${hits.length}):\n${hits.join('\n')}` : `Nothing matches "${job.find}".`);
+    // No match keeps the whole page. On 2026-11-29 a find with no match
+    // returned only the title, and the model clicked a number from an older
+    // page ("No element 33") or opened the same URL again to see it.
+    state = hits.length
+      ? head.join('\n') + '\n' + `Matching "${job.find}" (${hits.length}):\n${hits.join('\n')}`
+      : `Nothing matches "${job.find}"; the whole page follows. Its words may differ from yours (another `
+        + `language, a number without a label).\n${state}`;
   }
   lines.push(state);
   page.close();

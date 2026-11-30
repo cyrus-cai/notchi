@@ -2912,6 +2912,7 @@ struct DetachedSessionRootView: View {
         // Link clicks on this surface go through the pre-check, and its
         // confirmation card is drawn here, inside the clip (see `LinkGate`).
         .linkGateHost()
+        .thirdPartyConsentHost()
         // The glass carves the window's rounded form itself; the rim rides on
         // top of the clipped result so the edge highlight stays crisp.
         .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
@@ -5089,7 +5090,7 @@ struct DetachedThreadView: View {
                         .foregroundStyle(Tokens.text4)
                         .padding(.leading, 12)
                 }
-                UserQuestionBubble(text: turn.text, isAgent: turn.isAgent, reaction: turn.reaction,
+                UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent, reaction: turn.reaction,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly, flat: compactShortcut,
                                    sentAt: store.turns.timestamp(for: turn.id))
                     .contextMenu {
@@ -5107,7 +5108,7 @@ struct DetachedThreadView: View {
     private func assistantTurn(_ turn: NotchModel.Turn) -> some View {
         let isLastTurn = store.turns.last?.id == turn.id
         return AssistantTurnView(
-            text: turn.text,
+            text: turn.displayText,
             streaming: turn.streaming,
             activity: turn.toolActivity,
             orbState: turn.thinkingOrbState ?? .composing,

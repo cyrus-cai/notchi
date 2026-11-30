@@ -462,7 +462,7 @@ extension Array where Element == NotchModel.Turn {
             guard turn.role == "assistant", !turn.isError else { continue }
             counted += 1
             let text = CitationMarkup.rendered(
-                turn.text, sources: turn.sources,
+                turn.displayText, sources: turn.sources,
                 stripUnresolved: CitationMarkup.shouldStripUnresolved(
                     answerModel: turn.answerModel, regenModel: turn.regenModel))
             let layout = LinkCardSplitter.layout(
@@ -485,7 +485,7 @@ extension Array where Element == NotchModel.Turn {
         let turn = self[i]
         guard turn.role == "assistant", !turn.isError else { return }
         let text = CitationMarkup.rendered(
-            ReasoningTags.visible(turn.text), sources: turn.sources,
+            ReasoningTags.visible(turn.displayText), sources: turn.sources,
             stripUnresolved: CitationMarkup.shouldStripUnresolved(
                 answerModel: turn.answerModel, regenModel: turn.regenModel))
         let layout = LinkCardSplitter.layout(
@@ -546,9 +546,18 @@ struct LinkCardView: View {
     var body: some View {
         if let slug = PagesService.slug(from: url) {
             NotchiPageCard(url: url, slug: slug, fallbackTitle: title, timestamp: timestamp)
+        } else if Self.isNotchiHome(url) {
+            NotchiShareCard(url: url, timestamp: timestamp)
         } else {
             standardCard
         }
+    }
+
+    private static func isNotchiHome(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(),
+              host == "notch.website" || host == "www.notch.website" else { return false }
+        let path = url.path
+        return path.isEmpty || path == "/"
     }
 
     private var standardCard: some View {
@@ -688,6 +697,119 @@ private struct NotchiPageCard: View {
             if summary == nil && PagesService.cachedTitle(forSlug: slug) == nil {
                 _ = try? await PagesService.shared.get(slug: slug, entries: 0)
             }
+        }
+    }
+}
+
+/// Share card for `https://notch.website`: warm-ivory card matching
+/// `NotchiPageCard` with Notchi's app icon, the download URL, and a one-click
+/// Copy link pill so users can forward it directly to friends.
+private struct NotchiShareCard: View {
+    let url: URL
+    let timestamp: Date?
+
+    @Environment(\.cardWidthFraction) private var cardWidthFraction
+    @State private var hovering = false
+    @State private var copied = false
+
+    private func copyLink() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.absoluteString, forType: .string)
+        Haptics.alignment()
+        withAnimation(.easeOut(duration: 0.16)) { copied = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            withAnimation(.easeOut(duration: 0.2)) { copied = false }
+        }
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let ink = Color(red: 0x1D / 255, green: 0x1D / 255, blue: 0x1F / 255)
+        let muted = Color(red: 0x7A / 255, green: 0x7A / 255, blue: 0x80 / 255)
+        let paperTop = Color(red: 0xFC / 255, green: 0xFB / 255, blue: 0xF8 / 255)
+        let paperBottom = Color(red: 0xF3 / 255, green: 0xF2 / 255, blue: 0xEE / 255)
+
+        FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
+            Button {
+                copyLink()
+            } label: {
+                HStack(spacing: 11) {
+                    if let icon = NSApp.applicationIconImage {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 34, height: 34)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Notchi")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(ink)
+                            .lineLimit(1)
+
+                        Text("notch.website · Free before Jan 1")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(muted)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "link")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(copied ? "Copied" : "Copy link")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(copied ? Color(red: 0x24 / 255, green: 0x8A / 255, blue: 0x3D / 255) : ink)
+                    )
+                    .fixedSize()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
+                .background(
+                    shape.fill(
+                        LinearGradient(
+                            colors: [paperTop, paperBottom],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        Color.black.opacity(hovering ? 0.14 : 0.08),
+                        lineWidth: 0.75
+                    )
+                )
+                .shadow(color: Color.black.opacity(hovering ? 0.16 : 0.10),
+                        radius: hovering ? 10 : 7, x: 0, y: hovering ? 4 : 2)
+                .contentShape(shape)
+            }
+            .buttonStyle(PlatePressStyle())
+            .onHover { over in
+                withAnimation(.easeOut(duration: 0.16)) { hovering = over }
+            }
+            .contextMenu {
+                Button {
+                    copyLink()
+                } label: {
+                    Label("Copy Link", systemImage: "doc.on.doc")
+                }
+                Button {
+                    LinkGate.shared.open(url)
+                } label: {
+                    Label("Open in Browser", systemImage: "safari")
+                }
+            }
+            .modifier(BubbleHoverTimestamp(date: timestamp))
         }
     }
 }

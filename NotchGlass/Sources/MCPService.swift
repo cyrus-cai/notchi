@@ -1065,6 +1065,36 @@ final class MCPHub: ObservableObject {
         }
     }
 
+    /// All currently ready MCP servers with their live connections and discovered tools.
+    func liveConnections() -> [(name: String, title: String, connection: MCPConnection, tools: [MCPToolInfo])] {
+        servers.compactMap { server in
+            guard case .ready = server.status,
+                  let connection = connections[server.name] else { return nil }
+            let title = MCPConnector.find(server.name)?.title ?? server.name
+            return (server.name, title, connection, tools[server.name] ?? [])
+        }
+    }
+
+    /// Strictly read-only MCP tools for unattended background wakes. Excludes
+    /// meta-executors that can dispatch arbitrary write actions, and refuses
+    /// any confirmation prompt.
+    func readOnlyAgentTools() -> [NotchTool] {
+        var out: [NotchTool] = []
+        var taken = Set<String>()
+        for name in connections.keys.sorted() {
+            guard let connection = connections[name] else { continue }
+            for info in tools[name] ?? [] where info.readOnly {
+                let upper = info.name.uppercased()
+                if upper.contains("MULTI_EXECUTE") || upper.contains("WORKBENCH") { continue }
+                let wire = MCPTool.wireName(server: name, tool: info.name)
+                guard taken.insert(wire).inserted else { continue }
+                out.append(MCPTool(name: wire, server: name, info: info,
+                                   connection: connection, confirm: { _, _, _ in false }))
+            }
+        }
+        return out
+    }
+
     /// The connected servers' tools for one question. `confirm` shows the
     /// in-answer card for a call that changes something.
     func agentTools(confirm: @escaping MCPTool.Confirm) -> [NotchTool] {
@@ -1876,7 +1906,16 @@ final class MCPConnectorAuth: ObservableObject {
     @Published private(set) var connected: Set<String>
     /// Set when the user clicks Connect on a third-party (Composio) connector
     /// from Settings or an in-chat card; cleared on confirm or cancel.
-    @Published var pendingThirdPartyConsent: MCPConnector? = nil
+    @Published var pendingThirdPartyConsent: MCPConnector? = nil {
+        didSet {
+            if pendingThirdPartyConsent == nil {
+                pendingThirdPartyConsentWindow = nil
+            }
+        }
+    }
+    /// The window where the user clicked Connect, so only that surface shows
+    /// the privacy confirmation overlay when multiple surfaces are open.
+    private(set) var pendingThirdPartyConsentWindow: ObjectIdentifier? = nil
 
     private struct Pending {
         let connector: MCPConnector
@@ -1939,6 +1978,7 @@ final class MCPConnectorAuth: ObservableObject {
             initiatedFromChat.remove(connector.id)
         }
         if connector.composio {
+            pendingThirdPartyConsentWindow = (NSApp.currentEvent?.window ?? NSApp.keyWindow).map(ObjectIdentifier.init)
             pendingThirdPartyConsent = connector
         } else {
             connect(connector)

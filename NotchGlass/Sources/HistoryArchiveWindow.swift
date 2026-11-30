@@ -215,6 +215,7 @@ private struct HistoryArchiveView: View {
         // Link clicks on this surface go through the pre-check, and its
         // confirmation card is drawn here, inside the clip (see `LinkGate`).
         .linkGateHost()
+        .thirdPartyConsentHost()
     }
 
     // MARK: - Master (list)
@@ -615,7 +616,7 @@ private struct TranscriptBubble: View {
             if !turn.imageFiles.isEmpty {
                 SavedTurnImages(files: turn.imageFiles)
             }
-            Text(turn.text)
+            Text(turn.displayText)
                 .font(.sf(Tokens.TypeSize.form))
                 .foregroundStyle(Tokens.text1)
                 .textSelection(.enabled)
@@ -674,7 +675,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             return
         }
         let window = HistoryArchiveNSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: SettingsMetrics.windowWidth, height: 760),
+            contentRect: NSRect(x: 0, y: 0, width: SettingsMetrics.windowWidth, height: 700),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -701,14 +702,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             .notchTooltipClipBox())
         window.delegate = self
         window.center()
-        window.setFrameAutosaveName("NotchSettingsWindow.v3")
+        window.setFrameAutosaveName("NotchSettingsWindow.v4")
         self.window = window
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
 
     func windowWillClose(_ notification: Notification) {
-        window = nil
+        // Keep the window alive (`isReleasedWhenClosed = false`) so reopening
+        // Settings skips recreating NSHostingView(InlineSettingsView) and
+        // cold-starting ThemeWidgetControlViewService (~1–2s XPC stall).
     }
 }
 

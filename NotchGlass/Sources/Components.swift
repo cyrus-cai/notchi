@@ -1419,6 +1419,7 @@ struct ComposerBox<Placeholder: View, Trailing: View>: View {
     /// line, before it grows. Plus 12 of padding it comes out at the rail's 34pt,
     /// the same height as the round chips it sits between.
     var slotFloor: CGFloat = Tokens.Control.composerSlot
+    var editable: Bool = true
     var onSubmit: () -> Void
     /// Let the owning compose attach a clipboard image before the editor falls
     /// back to its ordinary text paste. Follow-up surfaces opt in only when the
@@ -1466,6 +1467,7 @@ struct ComposerBox<Placeholder: View, Trailing: View>: View {
                     focusTrigger: focusTrigger,
                     maxVisibleLines: maxVisibleLines,
                     onSubmit: onSubmit,
+                    editable: editable,
                     onBack: onBack,
                     onTab: onTab,
                     onPasteImage: onPasteImage,
@@ -1475,11 +1477,22 @@ struct ComposerBox<Placeholder: View, Trailing: View>: View {
                     currentHeight: fieldHeight
                 )
                 .frame(height: fieldHeight)
+                .opacity(editable ? 1 : 0)
+                .allowsHitTesting(editable)
                 // Shown only while the editor is truly empty — committed text, a
                 // bare line break, and in-progress pinyin all hide it. (Raw
                 // `isEmpty`, not the trimmed one: a ⇧⏎-only field still shows
-                // glyphs, so the ghost must be gone.)
-                if text.isEmpty && caretWidth == 0 {
+                // glyphs, so the ghost must be gone.) When read-only (e.g. trial
+                // ended), always show the placeholder and keep hit-testing so an
+                // inline action button inside it can be clicked.
+                if !editable {
+                    placeholder()
+                        .sfFont(fontSize)
+                        .foregroundStyle(Tokens.placeholder)
+                        .lineLimit(1)
+                        .padding(.leading, PromptField.textInset)
+                        .transition(.opacity)
+                } else if text.isEmpty && caretWidth == 0 {
                     placeholder()
                         .sfFont(fontSize)
                         .foregroundStyle(Tokens.placeholder)
@@ -4143,7 +4156,9 @@ struct AssistantTurnView: View {
                 // though its source is empty, leaving a conspicuous blank band
                 // between the user bubble and the card.
                 .frame(height: answerCollapsed ? 0 : nil, alignment: .topLeading)
-                .clipped()
+                // Vertical clip only: a code block reaches past this column by
+                // the card's horizontal outset (`CodeBlockView`).
+                .clipShape(VerticalClip())
                 // A zero-height row still takes the stack's 6pt spacing, which
                 // left a choice-card-only turn with a 6pt band above the card.
                 .padding(.top, answerCollapsed ? -6 : 0)
@@ -4885,6 +4900,14 @@ extension EnvironmentValues {
 
 private struct ChatBubbleGlassKey: EnvironmentKey {
     static let defaultValue = false
+}
+
+/// Clips above and below a view but not at its sides, so a nested well
+/// outset past the text column (`CodeBlockView`) keeps its left and right edges.
+struct VerticalClip: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path(rect.insetBy(dx: -1_000, dy: 0))
+    }
 }
 
 struct AnswerCardInnerMetrics: Equatable {
@@ -8386,7 +8409,7 @@ private struct AgentTrailProse: View {
         VStack(alignment: .leading, spacing: 4) {
             MarkdownBlocks(source: text, baseFont: baseFont, color: Tokens.text2)
                 .frame(maxHeight: folded ? Self.foldedHeight : nil, alignment: .top)
-                .clipped()
+                .clipShape(VerticalClip())
                 // The cut edge tapers instead of guillotining a line in half, so
                 // the fold reads as "there's more" rather than as damage.
                 .mask(alignment: .top) {

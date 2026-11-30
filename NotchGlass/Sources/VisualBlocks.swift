@@ -45,9 +45,16 @@ struct VisualEntity: Equatable {
     var actionURL: URL?
 }
 
+enum VisualOrder: String, Equatable {
+    case desc
+    case asc
+    case keep
+}
+
 enum VisualSpec: Equatable {
-    /// Ranked bars: "what is taking the space", largest first.
-    case ranked(title: String, total: String?, items: [VisualItem], footer: String?)
+    /// Ranked bars: "what is taking the space" (largest first by default, or
+    /// lowest first when `order == .asc`, e.g. prices/latency).
+    case ranked(title: String, total: String?, items: [VisualItem], footer: String?, order: VisualOrder = .desc)
     /// A line over ordered labels (days, months, years).
     case trend(title: String, note: String?, points: [VisualPoint])
     /// Share of a whole, at most six slices.
@@ -61,7 +68,7 @@ enum VisualSpec: Equatable {
 
     var isEmpty: Bool {
         switch self {
-        case .ranked(_, _, let items, _): return items.isEmpty
+        case .ranked(_, _, let items, _, _): return items.isEmpty
         case .trend(_, _, let points): return points.isEmpty
         case .donut(_, let items): return items.isEmpty
         case .stat(_, let value, _, _): return value.isEmpty
@@ -91,6 +98,7 @@ private struct Payload: Decodable {
     var total: String?
     var footer: String?
     var note: String?
+    var order: String?
     var label: String?
     var value: String?
     var delta: String?
@@ -152,9 +160,16 @@ enum VisualSpecParser {
                   MCPConnector.find(rawID) != nil else { return nil }
             return .connector(id: rawID, reason: clean(payload.reason) ?? clean(payload.subtitle))
         case "barh", "bar", "rank", "ranking":
-            guard let items = normalized(payload.items) else { return nil }
+            let order: VisualOrder = {
+                switch clean(payload.order)?.lowercased() {
+                case "asc", "ascending", "low": return .asc
+                case "keep", "none", "natural": return .keep
+                default: return .desc
+                }
+            }()
+            guard let items = normalized(payload.items, order: order) else { return nil }
             return .ranked(title: clean(payload.title) ?? "", total: clean(payload.total),
-                           items: items, footer: clean(payload.footer))
+                           items: items, footer: clean(payload.footer), order: order)
         case "line", "trend", "area":
             let points = (payload.points ?? payload.items ?? []).compactMap { item -> VisualPoint? in
                 guard let label = clean(item.label), let value = item.value else { return nil }
@@ -164,7 +179,7 @@ enum VisualSpecParser {
             return .trend(title: clean(payload.title) ?? "", note: clean(payload.note),
                           points: Array(points.prefix(24)))
         case "donut", "pie", "share":
-            guard let items = normalized(payload.items) else { return nil }
+            guard let items = normalized(payload.items, order: .desc) else { return nil }
             return .donut(title: clean(payload.title) ?? "", items: items)
         case "stat", "number", "figure":
             guard let value = clean(payload.value) else { return nil }
@@ -195,16 +210,20 @@ enum VisualSpecParser {
     }
 
     /// Ordering is the reader's, not the model's: a ranked bar chart is sorted
-    /// by value, with an "other" bucket kept at the end where it belongs.
-    private static func normalized(_ raw: [Payload.Item]?) -> [VisualItem]? {
+    /// by value (descending by default, or ascending for lower-is-better data
+    /// such as prices), with an "other" bucket kept at the end where it belongs.
+    private static func normalized(_ raw: [Payload.Item]?, order: VisualOrder) -> [VisualItem]? {
         let items = (raw ?? []).compactMap { item -> VisualItem? in
             guard let label = clean(item.label), let value = item.value, value >= 0 else { return nil }
             return VisualItem(label: label, value: value, note: clean(item.note))
         }
         guard !items.isEmpty else { return nil }
         let capped = Array(items.prefix(8))
+        if order == .keep { return capped }
         let other = capped.filter { isOther($0.label) }
-        let ranked = capped.filter { !isOther($0.label) }.sorted { $0.value > $1.value }
+        let ranked = capped.filter { !isOther($0.label) }.sorted {
+            order == .asc ? $0.value < $1.value : $0.value > $1.value
+        }
         return ranked + other
     }
 
@@ -228,6 +247,7 @@ enum VisualSpecParser {
 struct VisualBlockView: View {
     let spec: VisualSpec
     var baseFont: CGFloat = Tokens.TypeSize.reading
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         switch spec {
@@ -244,61 +264,184 @@ struct VisualBlockView: View {
     }
 
     private var boxed: some View {
-        Group {
+        let shape = RoundedRectangle(cornerRadius: Tokens.Radius.window, style: .continuous)
+        return Group {
             switch spec {
-            case .ranked(let title, let total, let items, let footer):
-                RankedBarsView(title: title, total: total, items: items, footer: footer)
+            case .ranked(let title, let total, let items, let footer, let order):
+                RankedBarsView(title: title, total: total, items: items, footer: footer, order: order)
             case .trend(let title, let note, let points):
                 TrendView(title: title, note: note, points: points)
             case .donut(let title, let items):
                 DonutView(title: title, items: items)
             case .stat(let label, let value, let delta, let note):
                 StatView(label: label, value: value, delta: delta, note: note)
-                    .padding(.vertical, Viz.bodyPadding)
+                    .padding(.vertical, 12)
             case .entity, .connector:
                 EmptyView()
             }
         }
-        .padding(.horizontal, 12)
-        .frame(minWidth: 240, idealWidth: 280, maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle.control.fill(Color.white.opacity(0.04)))
-        .overlay(RoundedRectangle.control.strokeBorder(Tokens.hairline, lineWidth: 0.5))
+        .padding(.horizontal, 14)
+        .frame(minWidth: 240, idealWidth: 300, maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(Viz.cardFill(colorScheme)))
+        .overlay(shape.strokeBorder(Viz.cardBorder(colorScheme), lineWidth: 0.5))
     }
 }
 
-/// The shapes the model writes, drawn in the panel's one type + colour scale.
-/// Text sits at the table cell's size (answer size one point down).
+/// The typography and adaptive color palette shared by all visual cards.
+/// Every surface, track, and series color adapts cleanly to both light and
+/// dark appearances so charts stay crisp on white glass and dark notch panels.
 private enum Viz {
-    static let title = Font.sf(12, weight: .semibold)
+    static let title = Font.sf(12.5, weight: .semibold)
     static let axis = Font.sf(Tokens.TypeSize.caption)
-    static let value = Font.sf(12).monospacedDigit()
-    static let row = Font.sf(12)
-    static let bodyPadding: CGFloat = 10
+    static let value = Font.sf(12.5, weight: .medium).monospacedDigit()
+    static let valueStrong = Font.sf(12.5, weight: .semibold).monospacedDigit()
+    static let row = Font.sf(12.5)
+    static let rowStrong = Font.sf(12.5, weight: .medium)
+    static let bodyPadding: CGFloat = 12
+
+    static func cardFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.024)
+    }
+
+    static func cardBorder(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
+    }
+
+    static func divider(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+    }
+
+    static func trackFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.065)
+    }
+
+    static func rowHoverFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)
+    }
+
+    static func gridline(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+    }
+
+    static func accent(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.36, green: 0.62, blue: 1.00)
+            : Color(red: 0.14, green: 0.46, blue: 0.96)
+    }
+
+    static func accentGradient(_ scheme: ColorScheme) -> LinearGradient {
+        let start = scheme == .dark
+            ? Color(red: 0.30, green: 0.56, blue: 0.98)
+            : Color(red: 0.22, green: 0.52, blue: 0.99)
+        let end = scheme == .dark
+            ? Color(red: 0.44, green: 0.69, blue: 1.00)
+            : Color(red: 0.10, green: 0.42, blue: 0.94)
+        return LinearGradient(colors: [start, end], startPoint: .leading, endPoint: .trailing)
+    }
+
+    static func secondaryBar(_ scheme: ColorScheme, hovered: Bool) -> Color {
+        if hovered {
+            return accent(scheme).opacity(scheme == .dark ? 0.85 : 0.78)
+        }
+        return scheme == .dark
+            ? Color(red: 0.36, green: 0.62, blue: 1.00).opacity(0.42)
+            : Color(red: 0.14, green: 0.46, blue: 0.96).opacity(0.36)
+    }
+
+    static func otherBar(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.18)
+    }
+
+    static func categoricalPalette(_ scheme: ColorScheme) -> [Color] {
+        if scheme == .dark {
+            return [
+                Color(red: 0.38, green: 0.64, blue: 1.00), // blue
+                Color(red: 0.30, green: 0.79, blue: 0.76), // teal
+                Color(red: 0.62, green: 0.55, blue: 1.00), // indigo
+                Color(red: 0.98, green: 0.69, blue: 0.32), // amber
+                Color(red: 0.96, green: 0.49, blue: 0.56), // coral
+                Color.white.opacity(0.28),               // slate
+            ]
+        } else {
+            return [
+                Color(red: 0.14, green: 0.46, blue: 0.96), // blue
+                Color(red: 0.10, green: 0.64, blue: 0.62), // teal
+                Color(red: 0.46, green: 0.38, blue: 0.90), // indigo
+                Color(red: 0.90, green: 0.54, blue: 0.12), // amber
+                Color(red: 0.88, green: 0.34, blue: 0.44), // coral
+                Color.black.opacity(0.22),               // slate
+            ]
+        }
+    }
+
+    static func positive(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.36, green: 0.82, blue: 0.54)
+            : Color(red: 0.10, green: 0.62, blue: 0.34)
+    }
+
+    static func negative(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 1.00, green: 0.46, blue: 0.46)
+            : Color(red: 0.86, green: 0.24, blue: 0.26)
+    }
+
+    static func shortNumber(_ value: Double) -> String {
+        let absVal = abs(value)
+        if absVal >= 1_000_000 {
+            return String(format: "%.1fM", value / 1_000_000)
+        }
+        if absVal >= 1000 {
+            let k = value / 1000
+            return k.rounded() == k ? "\(Int(k))k" : String(format: "%.1fk", k)
+        }
+        return value.rounded() == value ? "\(Int(value))" : String(format: "%.1f", value)
+    }
 }
 
-/// The table's header row: title left, a figure right, a hairline under it.
+/// The card's header row: title left, an optional summary or live hover readout
+/// right, and a subtle hairline underneath.
 private struct VizHeader: View {
     let title: String
     var trailing: String? = nil
-    var trailingTint: Color = Tokens.text3
+    var trailingTint: Color? = nil
+    var trailingPill: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Text(title)
                     .font(Viz.title)
-                    .foregroundStyle(Tokens.text1.opacity(0.85))
+                    .foregroundStyle(Tokens.text1)
                     .lineLimit(1)
-                Spacer(minLength: 0)
-                if let trailing {
-                    Text(trailing)
-                        .font(Viz.value)
-                        .foregroundStyle(trailingTint)
-                        .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if let trailing, !trailing.isEmpty {
+                    if trailingPill {
+                        Text(trailing)
+                            .font(.sf(Tokens.TypeSize.meta, weight: .medium).monospacedDigit())
+                            .foregroundStyle(trailingTint ?? Viz.accent(colorScheme))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill((trailingTint ?? Viz.accent(colorScheme)).opacity(colorScheme == .dark ? 0.16 : 0.10))
+                            )
+                            .lineLimit(1)
+                    } else {
+                        Text(trailing)
+                            .font(.sf(Tokens.TypeSize.meta, weight: .medium).monospacedDigit())
+                            .foregroundStyle(trailingTint ?? Tokens.text3)
+                            .lineLimit(1)
+                    }
                 }
             }
-            .padding(.vertical, 7)
-            Divider().overlay(Tokens.hairline)
+            .padding(.top, 11)
+            .padding(.bottom, 9)
+            Rectangle()
+                .fill(Viz.divider(colorScheme))
+                .frame(height: 0.5)
         }
     }
 }
@@ -308,50 +451,96 @@ private struct RankedBarsView: View {
     let total: String?
     let items: [VisualItem]
     let footer: String?
+    var order: VisualOrder = .desc
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hoveredIndex: Int? = nil
 
     private var maxValue: Double { max(items.map(\.value).max() ?? 1, 0.0001) }
+
+    /// The primary row to emphasize: index 0 when sorted (largest in `.desc`,
+    /// lowest/best in `.asc`), or the largest non-"other" row in `.keep`.
+    private var leaderIndex: Int? {
+        if order == .keep {
+            return items.enumerated()
+                .filter { !Self.isOther($0.element.label) }
+                .max(by: { $0.element.value < $1.element.value })?.offset
+        }
+        return items.indices.first(where: { !Self.isOther(items[$0].label) })
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !title.isEmpty || total != nil {
                 VizHeader(title: title, trailing: total)
             }
-            // A Grid so the label column takes the widest label (up to a cap)
-            // and every bar starts and ends on the same x.
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 9) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     let other = Self.isOther(item.label)
-                    GridRow {
-                        Text(item.label)
-                            .font(Viz.row)
-                            .foregroundStyle(other ? Tokens.text3 : Tokens.text1)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: 120, alignment: .leading)
+                    let isLeader = index == leaderIndex
+                    let isHovered = hoveredIndex == index
+                    let ratio = min(1, max(0.03, item.value / maxValue))
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Text(item.label)
+                                .font(isLeader ? Viz.rowStrong : Viz.row)
+                                .foregroundStyle(other ? Tokens.text3 : Tokens.text1)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 6)
+                            Text(item.note ?? format(item.value))
+                                .font(isLeader ? Viz.valueStrong : Viz.value)
+                                .foregroundStyle(isLeader || isHovered ? Tokens.text1 : Tokens.text2)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+
                         GeometryReader { geo in
+                            let barWidth = max(6, geo.size.width * ratio)
                             ZStack(alignment: .leading) {
-                                Capsule(style: .continuous).fill(Color.white.opacity(0.06))
                                 Capsule(style: .continuous)
-                                    .fill(other ? Color.white.opacity(0.24) : Tokens.accent)
-                                    .frame(width: max(4, geo.size.width * item.value / maxValue))
+                                    .fill(Viz.trackFill(colorScheme))
+                                if other {
+                                    Capsule(style: .continuous)
+                                        .fill(Viz.otherBar(colorScheme))
+                                        .frame(width: barWidth)
+                                } else if isLeader {
+                                    Capsule(style: .continuous)
+                                        .fill(Viz.accentGradient(colorScheme))
+                                        .frame(width: barWidth)
+                                } else {
+                                    Capsule(style: .continuous)
+                                        .fill(Viz.secondaryBar(colorScheme, hovered: isHovered))
+                                        .frame(width: barWidth)
+                                }
                             }
                         }
-                        .frame(height: 5)
-                        .frame(maxWidth: .infinity)
-                        Text(item.note ?? format(item.value))
-                            .font(Viz.value)
-                            .foregroundStyle(Tokens.text2)
-                            .lineLimit(1)
-                            .gridColumnAlignment(.trailing)
+                        .frame(height: 7)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isHovered ? Viz.rowHoverFill(colorScheme) : .clear)
+                    )
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        withAnimation(.easeOut(duration: Tokens.rowFade)) {
+                            hoveredIndex = inside ? index : (hoveredIndex == index ? nil : hoveredIndex)
+                        }
                     }
                 }
             }
-            .padding(.vertical, Viz.bodyPadding)
+            .padding(.horizontal, -6)
+            .padding(.vertical, 8)
+
             if let footer {
                 Text(footer)
                     .font(Viz.axis)
-                    .foregroundStyle(Tokens.text4)
+                    .foregroundStyle(Tokens.text3)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
                     .padding(.bottom, Viz.bodyPadding)
             }
         }
@@ -378,133 +567,177 @@ private struct TrendView: View {
     let note: String?
     let points: [VisualPoint]
 
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hoveredIndex: Int? = nil
+
+    private var yDomain: ClosedRange<Double> {
+        let values = points.map(\.value)
+        let lo = values.min() ?? 0
+        let hi = values.max() ?? 1
+        if hi == lo {
+            let pad = max(abs(hi) * 0.15, 1)
+            return max(0, lo - pad)...(hi + pad)
+        }
+        let span = hi - lo
+        // If values sit well above zero with tight variation (e.g. prices or
+        // stock-like series), zoom into the band instead of flattening the curve.
+        if lo > 0 && (span / hi) < 0.45 {
+            let pad = span * 0.18
+            return max(0, lo - pad)...(hi + pad)
+        }
+        let lower = lo < 0 ? lo - span * 0.12 : 0
+        return lower...(hi + span * 0.12)
+    }
+
+    private var activeTrailing: String? {
+        if let idx = hoveredIndex, points.indices.contains(idx) {
+            let pt = points[idx]
+            return "\(pt.label) · \(Viz.shortNumber(pt.value))"
+        }
+        return note
+    }
+
+    private var xTicks: [Int] {
+        guard points.count >= 2 else { return Array(points.indices) }
+        if points.count >= 5 {
+            return [0, points.count / 2, points.count - 1]
+        }
+        return [0, points.count - 1]
+    }
+
     var body: some View {
+        let accent = Viz.accent(colorScheme)
+        let activeIdx = hoveredIndex ?? (points.count - 1)
+
         VStack(alignment: .leading, spacing: 0) {
-            if !title.isEmpty || note != nil {
-                VizHeader(title: title, trailing: note, trailingTint: Tokens.accent)
+            if !title.isEmpty || activeTrailing != nil {
+                VizHeader(
+                    title: title,
+                    trailing: activeTrailing,
+                    trailingTint: accent,
+                    trailingPill: hoveredIndex != nil || note != nil
+                )
             }
-            TrendPlot(points: points)
-                .frame(height: 92)
-                .padding(.top, Viz.bodyPadding)
-                .padding(.bottom, 6)
-            // Only the ends are labelled. A seven-day axis at panel width
-            // squeezes into ticks Charts then drops, and the one the reader is
-            // looking for is the last.
-            HStack(spacing: 0) {
-                Text(points.first?.label ?? "")
-                Spacer(minLength: 8)
-                Text(points.last?.label ?? "")
+
+            Chart {
+                ForEach(Array(points.enumerated()), id: \.offset) { index, point in
+                    AreaMark(
+                        x: .value("Index", index),
+                        yStart: .value("Base", yDomain.lowerBound),
+                        yEnd: .value("Value", point.value)
+                    )
+                    .interpolationMethod(.catmullRom)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [
+                                accent.opacity(colorScheme == .dark ? 0.28 : 0.20),
+                                accent.opacity(0.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    LineMark(
+                        x: .value("Index", index),
+                        y: .value("Value", point.value)
+                    )
+                    .interpolationMethod(.catmullRom)
+                    .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                    .foregroundStyle(accent)
+                }
+
+                if let idx = hoveredIndex, points.indices.contains(idx) {
+                    RuleMark(x: .value("Hovered", idx))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                        .foregroundStyle(Viz.divider(colorScheme).opacity(2.2))
+                }
+
+                if points.indices.contains(activeIdx) {
+                    let active = points[activeIdx]
+                    PointMark(
+                        x: .value("Active", activeIdx),
+                        y: .value("Value", active.value)
+                    )
+                    .symbolSize(hoveredIndex != nil ? 46 : 30)
+                    .foregroundStyle(accent)
+                    .annotation(position: .overlay) {
+                        Circle()
+                            .strokeBorder(colorScheme == .dark ? Color.black.opacity(0.6) : Color.white, lineWidth: 1.5)
+                            .frame(width: hoveredIndex != nil ? 9 : 7, height: hoveredIndex != nil ? 9 : 7)
+                    }
+                }
             }
-            .font(Viz.axis)
-            .foregroundStyle(Tokens.text4)
-            .padding(.leading, 20)
-            .padding(.trailing, 3)
-            .padding(.bottom, Viz.bodyPadding)
+            .chartYScale(domain: yDomain)
+            .chartXScale(domain: 0...max(points.count - 1, 1))
+            .chartLegend(.hidden)
+            .chartXAxis {
+                AxisMarks(values: xTicks) { value in
+                    AxisValueLabel {
+                        if let idx = value.as(Int.self), points.indices.contains(idx) {
+                            Text(points[idx].label)
+                                .font(Viz.axis)
+                                .foregroundStyle(Tokens.text3)
+                        }
+                    }
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
+                        .foregroundStyle(Viz.gridline(colorScheme))
+                    AxisValueLabel {
+                        if let v = value.as(Double.self) {
+                            Text(Viz.shortNumber(v))
+                                .font(Viz.axis.monospacedDigit())
+                                .foregroundStyle(Tokens.text3)
+                        }
+                    }
+                }
+            }
+            .chartOverlay { proxy in
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(.clear)
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active(let location):
+                                guard let plotFrame = proxy.plotFrame else { return }
+                                let origin = geo[plotFrame].origin
+                                let x = location.x - origin.x
+                                if let raw: Double = proxy.value(atX: x) {
+                                    let clamped = min(max(Int(raw.rounded()), 0), points.count - 1)
+                                    if hoveredIndex != clamped {
+                                        hoveredIndex = clamped
+                                    }
+                                }
+                            case .ended:
+                                hoveredIndex = nil
+                            }
+                        }
+                }
+            }
+            .frame(height: 118)
+            .padding(.top, Viz.bodyPadding)
+            .padding(.bottom, 10)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilitySummary)
     }
 
-    private func short(_ value: Double) -> String {
-        if abs(value) >= 1000 {
-            return String(format: "%.1fk", value / 1000)
-        }
-        return value.rounded() == value ? "\(Int(value))" : String(format: "%.1f", value)
-    }
-
     private var accessibilitySummary: String {
-        let rows = points.map { "\($0.label) \(short($0.value))" }
+        let rows = points.map { "\($0.label) \(Viz.shortNumber($0.value))" }
         return ([title] + rows).filter { !$0.isEmpty }.joined(separator: ", ")
-    }
-}
-
-/// The line itself, drawn rather than handed to Charts: the panel only needs a
-/// filled line with both ends visible, and owning the geometry keeps the first
-/// and last points off the frame's edge.
-private struct TrendPlot: View {
-    let points: [VisualPoint]
-
-    /// Room for the two scale labels. Without a scale a line on a dark panel
-    /// reads as decoration: the reader can see the shape but not the size.
-    private let gutter: CGFloat = 20
-
-    var body: some View {
-        GeometryReader { geo in
-            let width = max(geo.size.width, 1)
-            let height = max(geo.size.height, 1)
-            let values = points.map(\.value)
-            let top = max(values.max() ?? 1, 0.0001)
-            let bottom = min(values.min() ?? 0, 0)
-            let span = max(top - bottom, 0.0001)
-            let inset: CGFloat = 3
-            let usable = max(width - gutter - inset, 1)
-            let step = points.count > 1 ? usable / CGFloat(points.count - 1) : usable
-            let coords = points.enumerated().map { index, point in
-                CGPoint(x: gutter + step * CGFloat(index),
-                        y: height - 3 - (height - 6) * CGFloat((point.value - bottom) / span))
-            }
-
-            ZStack(alignment: .topLeading) {
-                Path { path in
-                    guard let first = coords.first, let last = coords.last else { return }
-                    path.move(to: CGPoint(x: first.x, y: height))
-                    path.addLine(to: first)
-                    coords.dropFirst().forEach { path.addLine(to: $0) }
-                    path.addLine(to: CGPoint(x: last.x, y: height))
-                    path.closeSubpath()
-                }
-                .fill(
-                    LinearGradient(colors: [Tokens.accent.opacity(0.26),
-                                            Tokens.accent.opacity(0)],
-                                   startPoint: .top, endPoint: .bottom)
-                )
-
-                Path { path in
-                    guard let first = coords.first else { return }
-                    path.move(to: first)
-                    coords.dropFirst().forEach { path.addLine(to: $0) }
-                }
-                .stroke(Tokens.accent,
-                        style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-
-                if let last = coords.last {
-                    Circle()
-                        .fill(Tokens.accent)
-                        .frame(width: 6, height: 6)
-                        .position(last)
-                }
-
-                Path { path in
-                    path.move(to: CGPoint(x: gutter, y: height - 0.5))
-                    path.addLine(to: CGPoint(x: width, y: height - 0.5))
-                }
-                .stroke(Color.white.opacity(0.07), lineWidth: 1)
-
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(short(top))
-                    Spacer(minLength: 0)
-                    Text(short(bottom))
-                }
-                .font(Viz.axis)
-                .foregroundStyle(Tokens.text4)
-                .monospacedDigit()
-                .frame(width: gutter - 6, height: height, alignment: .leading)
-                .offset(y: -1)
-            }
-        }
-    }
-
-    private func short(_ value: Double) -> String {
-        if abs(value) >= 1000 {
-            return String(format: "%.1fk", value / 1000)
-        }
-        return value.rounded() == value ? "\(Int(value))" : String(format: "%.1f", value)
     }
 }
 
 private struct DonutView: View {
     let title: String
     let items: [VisualItem]
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hoveredIndex: Int? = nil
 
     /// Six slices and a legend is the most the panel draws without shrinking
     /// either; the rest folds into one bucket.
@@ -517,14 +750,17 @@ private struct DonutView: View {
 
     private var total: Double { slices.reduce(0) { $0 + $1.value } }
 
-    private var colors: [Color] {
-        let ramp: [Color] = [Tokens.accent,
-                             Color.white.opacity(0.55),
-                             Color.white.opacity(0.34),
-                             Color.white.opacity(0.24),
-                             Color.white.opacity(0.17),
-                             Color.white.opacity(0.12)]
-        return slices.indices.map { ramp[$0 % ramp.count] }
+    private var activeIndex: Int {
+        if let hoveredIndex, slices.indices.contains(hoveredIndex) { return hoveredIndex }
+        return 0
+    }
+
+    private func sliceColor(at index: Int, label: String) -> Color {
+        let palette = Viz.categoricalPalette(colorScheme)
+        if ["其他", "其它", "其余", "other", "others", "rest"].contains(label.lowercased()) {
+            return palette.last ?? Viz.otherBar(colorScheme)
+        }
+        return palette[index % max(palette.count - 1, 1)]
     }
 
     var body: some View {
@@ -532,34 +768,77 @@ private struct DonutView: View {
             if !title.isEmpty {
                 VizHeader(title: title)
             }
-            HStack(spacing: 14) {
-                Chart(Array(slices.enumerated()), id: \.offset) { index, slice in
-                    SectorMark(angle: .value("Value", slice.value),
-                               innerRadius: .ratio(0.66),
-                               angularInset: 1.5)
-                        .cornerRadius(2.5)
-                        .foregroundStyle(colors[index])
-                }
-                .chartLegend(.hidden)
-                .frame(width: 76, height: 76)
+            HStack(alignment: .center, spacing: 16) {
+                ZStack {
+                    Chart(Array(slices.enumerated()), id: \.offset) { index, slice in
+                        let dimmed = hoveredIndex != nil && hoveredIndex != index
+                        SectorMark(
+                            angle: .value("Value", slice.value),
+                            innerRadius: .ratio(0.64),
+                            angularInset: 2
+                        )
+                        .cornerRadius(3.5)
+                        .foregroundStyle(sliceColor(at: index, label: slice.label).opacity(dimmed ? 0.30 : 1.0))
+                    }
+                    .chartLegend(.hidden)
+                    .frame(width: 92, height: 92)
 
-                VStack(alignment: .leading, spacing: 5) {
+                    if slices.indices.contains(activeIndex) {
+                        let active = slices[activeIndex]
+                        VStack(spacing: 1) {
+                            Text(percent(active.value))
+                                .font(.sf(14, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(Tokens.text1)
+                            Text(active.label)
+                                .font(.sf(9.5, weight: .medium))
+                                .foregroundStyle(Tokens.text3)
+                                .lineLimit(1)
+                                .frame(maxWidth: 52)
+                        }
+                        .allowsHitTesting(false)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
                     ForEach(Array(slices.enumerated()), id: \.offset) { index, slice in
-                        HStack(spacing: 6) {
-                            RoundedRectangle(cornerRadius: 1.5)
-                                .fill(colors[index])
-                                .frame(width: 6, height: 6)
+                        let isHovered = hoveredIndex == index
+                        HStack(spacing: 7) {
+                            Circle()
+                                .fill(sliceColor(at: index, label: slice.label))
+                                .frame(width: 7, height: 7)
                             Text(slice.label)
-                                .font(Viz.row)
+                                .font(isHovered ? Viz.rowStrong : Viz.row)
                                 .foregroundStyle(Tokens.text1)
                                 .lineLimit(1)
-                            Spacer(minLength: 4)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 6)
+                            if let note = slice.note, !note.isEmpty {
+                                Text(note)
+                                    .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                                    .foregroundStyle(Tokens.text3)
+                                    .lineLimit(1)
+                            }
                             Text(percent(slice.value))
-                                .font(Viz.value)
-                                .foregroundStyle(Tokens.text2)
+                                .font(isHovered ? Viz.valueStrong : Viz.value)
+                                .foregroundStyle(isHovered ? Tokens.text1 : Tokens.text2)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isHovered ? Viz.rowHoverFill(colorScheme) : .clear)
+                        )
+                        .contentShape(Rectangle())
+                        .onHover { inside in
+                            withAnimation(.easeOut(duration: Tokens.rowFade)) {
+                                hoveredIndex = inside ? index : (hoveredIndex == index ? nil : hoveredIndex)
+                            }
                         }
                     }
                 }
+                .padding(.trailing, -6)
             }
             .padding(.vertical, Viz.bodyPadding)
         }
@@ -583,32 +862,55 @@ private struct StatView: View {
     let value: String
     let delta: String?
     let note: String?
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var deltaTint: Color {
+        guard let delta else { return Viz.accent(colorScheme) }
+        let trimmed = delta.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("+") || trimmed.hasPrefix("↑") {
+            return Viz.positive(colorScheme)
+        }
+        if trimmed.hasPrefix("-") || trimmed.hasPrefix("−") || trimmed.hasPrefix("↓") {
+            return Viz.negative(colorScheme)
+        }
+        return Viz.accent(colorScheme)
+    }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            VStack(alignment: .leading, spacing: 1) {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                if !label.isEmpty {
+                    Text(label)
+                        .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                        .foregroundStyle(Tokens.text3)
+                        .lineLimit(1)
+                }
                 Text(value)
                     .font(.sf(Tokens.TypeSize.figure, weight: .semibold))
                     .foregroundStyle(Tokens.text1)
                     .monospacedDigit()
-                if !label.isEmpty {
-                    Text(label)
-                        .font(Viz.value)
-                        .foregroundStyle(Tokens.text4)
-                }
+                    .lineLimit(1)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
             if delta != nil || note != nil {
-                VStack(alignment: .trailing, spacing: 3) {
+                VStack(alignment: .trailing, spacing: 4) {
                     if let delta {
                         Text(delta)
-                            .font(Viz.value)
-                            .foregroundStyle(Tokens.accent)
+                            .font(.sf(Tokens.TypeSize.meta, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(deltaTint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(deltaTint.opacity(colorScheme == .dark ? 0.16 : 0.11))
+                            )
+                            .lineLimit(1)
                     }
                     if let note {
                         Text(note)
-                            .font(.sf(10))
-                            .foregroundStyle(Tokens.text4)
+                            .font(Viz.axis)
+                            .foregroundStyle(Tokens.text3)
+                            .lineLimit(1)
                     }
                 }
             }
@@ -698,24 +1000,41 @@ private struct EntityCardView: View {
 /// about to arrive, so the thread does not jump from a line of text to a chart.
 struct VisualSkeletonView: View {
     @Environment(\.chatBubbleGlass) private var onDesktop
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Tokens.Radius.window, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
             RoundedRectangle(cornerRadius: 3)
-                .fill(Color.white.opacity(0.09))
-                .frame(width: 88, height: 8)
-                .padding(.vertical, 11)
-            Divider().overlay(Tokens.hairline)
-            RoundedRectangle(cornerRadius: 3)
-                .fill(Color.white.opacity(0.04))
-                .frame(height: 64)
-                .padding(.vertical, 10)
+                .fill(Viz.trackFill(colorScheme))
+                .frame(width: 96, height: 9)
+                .padding(.top, 13)
+                .padding(.bottom, 11)
+            Rectangle()
+                .fill(Viz.divider(colorScheme))
+                .frame(height: 0.5)
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach([0.85, 0.62, 0.44], id: \.self) { ratio in
+                    VStack(alignment: .leading, spacing: 5) {
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(Viz.trackFill(colorScheme))
+                            .frame(width: 72, height: 8)
+                        GeometryReader { geo in
+                            Capsule(style: .continuous)
+                                .fill(Viz.trackFill(colorScheme))
+                                .frame(width: geo.size.width * ratio)
+                        }
+                        .frame(height: 7)
+                    }
+                }
+            }
+            .padding(.vertical, 12)
         }
-        .padding(.horizontal, 12)
-        .frame(minWidth: 240, idealWidth: 280, maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle.control.fill(Color.white.opacity(0.04)))
-        .overlay(RoundedRectangle.control.strokeBorder(Tokens.hairline, lineWidth: 0.5))
-        .modifier(OptionalSmokedGlass(radius: Tokens.Radius.control, on: onDesktop))
+        .padding(.horizontal, 14)
+        .frame(minWidth: 240, idealWidth: 300, maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(Viz.cardFill(colorScheme)))
+        .overlay(shape.strokeBorder(Viz.cardBorder(colorScheme), lineWidth: 0.5))
+        .modifier(OptionalSmokedGlass(radius: Tokens.Radius.window, on: onDesktop))
         .accessibilityHidden(true)
     }
 }

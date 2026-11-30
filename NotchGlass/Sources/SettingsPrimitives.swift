@@ -80,6 +80,7 @@ struct SettingsButton: View {
     var body: some View {
         Button(action: action) {
             content
+                .fixedSize(horizontal: !fullWidth, vertical: false)
                 .padding(.horizontal, variant == .link ? 0 : size.horizontalPadding)
                 .frame(width: size == .icon ? size.height : nil,
                        height: variant == .link ? nil : size.height)
@@ -539,93 +540,86 @@ struct SettingsTabs<Item: Hashable>: View {
     let selection: Item
     let title: (Item) -> String
     let onSelect: (Item) -> Void
+    /// Off for a short fixed set beside a heading: the tabs take their own
+    /// width instead of a horizontal scroll view's.
+    var scrolls: Bool = true
 
     @Namespace private var activeTab
     @State private var hovered: Item?
 
     private var capsule: Capsule { Capsule(style: .continuous) }
+    private static var bleed: CGFloat { 8 }
 
     var body: some View {
-        if #available(macOS 26.0, *) {
+        if scrolls {
+            // The scroll view clips at its bounds, which cut the track's
+            // rounded ends and glass edge. It reaches `bleed` past the column
+            // on each side and the track is inset by the same amount, so the
+            // track stays aligned with the rows and draws whole.
             ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainer(spacing: 2) {
-                    HStack(spacing: 2) {
-                        ForEach(items, id: \.self) { item in
-                            let active = item == selection
-                            let isHover = hovered == item
-                            Button {
-                                NotchPanel.exemptNextDoubleClick()
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    onSelect(item)
-                                }
-                            } label: {
-                                Text(title(item))
-                                    .font(.sf(Tokens.TypeSize.meta, weight: active ? .medium : .regular))
-                                    .foregroundStyle(active ? Tokens.text1 : (isHover ? Tokens.text1 : Tokens.text3))
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 11)
-                                    .frame(height: 24)
-                                    .background {
-                                        if active {
-                                            capsule
-                                                .fill(.clear)
-                                                .glassEffect(.regular.interactive(), in: capsule)
-                                                .glassEffectID("settingsActiveTab", in: activeTab)
-                                        }
-                                    }
-                                    .contentShape(capsule)
-                            }
-                            .buttonStyle(.plain).exemptsDoubleClickPin()
-                            .onHover { inside in
-                                if inside { hovered = item }
-                                else if hovered == item { hovered = nil }
-                            }
-                        }
-                    }
-                    .padding(3)
-                    .glassEffect(.regular, in: capsule)
-                }
+                track
+                    .padding(.horizontal, Self.bleed)
+                    .padding(.vertical, Self.bleed)
             }
+            .padding(.horizontal, -Self.bleed)
+            .padding(.vertical, -Self.bleed)
         } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 2) {
-                    ForEach(items, id: \.self) { item in
-                        let active = item == selection
-                        let isHover = hovered == item
-                        Button {
-                            NotchPanel.exemptNextDoubleClick()
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                onSelect(item)
-                            }
-                        } label: {
-                            Text(title(item))
-                                .font(.sf(Tokens.TypeSize.meta, weight: .regular))
-                                .foregroundStyle(active ? Tokens.text1 : (isHover ? Tokens.text1 : Tokens.text3))
-                                .lineLimit(1)
-                                .padding(.horizontal, 11)
-                                .frame(height: 24)
-                                .background {
-                                    if active {
-                                        capsule
-                                            .fill(Tokens.ink.opacity(0.12))
-                                            .overlay(capsule.strokeBorder(Tokens.ink.opacity(0.14), lineWidth: 0.5))
-                                            .matchedGeometryEffect(id: "settingsActiveTab", in: activeTab)
-                                    }
-                                }
-                                .contentShape(capsule)
-                        }
-                        .buttonStyle(.plain).exemptsDoubleClickPin()
-                        .onHover { inside in
-                            if inside { hovered = item }
-                            else if hovered == item { hovered = nil }
-                        }
-                    }
+            // Its own width, always: beside a label that takes the row's
+            // spare room, a squeezed track drops its titles.
+            track
+                .fixedSize()
+        }
+    }
+
+    /// The selected pill's slide, whatever changed the selection.
+    private static var slide: Animation { .spring(response: 0.32, dampingFraction: 0.82) }
+
+    @ViewBuilder
+    private var track: some View {
+        // Painted translucent capsule track + sliding pill rather than nested
+        // `.glassEffect` layers: `SettingsTabs` lives inside scrolling Settings
+        // cards over the panel's own Liquid Glass, and nesting live backdrop
+        // glass inside a masked ScrollView stalls WindowServer on scroll/swap.
+        HStack(spacing: 2) {
+            ForEach(items, id: \.self) { item in
+                let active = item == selection
+                let isHover = hovered == item
+                Button {
+                    NotchPanel.exemptNextDoubleClick()
+                    onSelect(item)
+                } label: {
+                    Text(title(item))
+                        .font(.sf(Tokens.TypeSize.meta, weight: active ? .medium : .regular))
+                        .foregroundStyle(active ? Tokens.text1 : (isHover ? Tokens.text1 : Tokens.text3))
+                        .lineLimit(1)
+                        .padding(.horizontal, 11)
+                        .frame(height: 24)
+                        .matchedGeometryEffect(id: item, in: activeTab, isSource: true)
+                        .contentShape(capsule)
                 }
-                .padding(3)
-                .background(capsule.fill(Tokens.ink.opacity(0.045)))
-                .overlay(capsule.strokeBorder(Tokens.ink.opacity(0.08), lineWidth: 0.5))
+                .buttonStyle(.plain).exemptsDoubleClickPin()
+                .onHover { inside in
+                    if inside { hovered = item }
+                    else if hovered == item { hovered = nil }
+                }
             }
         }
+        .background {
+            capsule
+                .fill(Tokens.ink.opacity(0.14))
+                .overlay(capsule.strokeBorder(Tokens.ink.opacity(0.16), lineWidth: 0.5))
+                .matchedGeometryEffect(id: selection, in: activeTab, isSource: false)
+        }
+        .animation(Self.slide, value: selection)
+        .padding(3)
+        .background(capsule.fill(Tokens.ink.opacity(0.05)))
+        .overlay(capsule.strokeBorder(Tokens.ink.opacity(0.09), lineWidth: 0.5))
+        // Page switches run inside a spring transaction. Strip incoming parent
+        // animations so `matchedGeometryEffect` lands in place silently on
+        // mount instead of wobbling from the track's bounds, while the inner
+        // `.animation(Self.slide, value: selection)` still animates genuine tab
+        // changes.
+        .transaction { $0.animation = nil }
     }
 }
 

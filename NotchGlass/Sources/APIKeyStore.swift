@@ -306,6 +306,9 @@ enum APIKeyStore {
     /// one and that's the one that runs (no cross-backend fallback or automatic
     /// tiebreaker). `nil` means "use the provider's own native search".
     enum SearchBackend: String, CaseIterable, Identifiable {
+        /// Exa through the Notchi gateway (`POST /v1/search`), billed per
+        /// search to the Notchi balance. Needs a Notchi account, no key.
+        case notchi
         case keenable
         case exa
         case anysearch
@@ -316,6 +319,14 @@ enum APIKeyStore {
     }
 
     private static let searchBackendKey = "searchBackend"
+    private static let lastOwnSearchBackendKey = "searchBackend.lastOwn"
+
+    /// The last "Use Your Key" search backend, restored when the source goes
+    /// from Notchi back to the user's own key.
+    static var lastOwnSearchBackend: SearchBackend {
+        UserDefaults.standard.string(forKey: lastOwnSearchBackendKey).flatMap(SearchBackend.init)
+            .flatMap { $0 == .notchi ? nil : $0 } ?? .keenable
+    }
 
     /// The user's chosen search backend, or `nil` for the provider's native search
     /// (the default — nothing stored, or a stale value that no longer parses).
@@ -326,7 +337,17 @@ enum APIKeyStore {
         }
         set {
             if let newValue {
+                // A pick saved before the own-key memory existed is remembered
+                // on the way to Notchi, so "Use Your Key" brings it back.
+                if newValue == .notchi,
+                   UserDefaults.standard.string(forKey: lastOwnSearchBackendKey) == nil,
+                   let old = preferredSearchBackend, old != .notchi {
+                    UserDefaults.standard.set(old.rawValue, forKey: lastOwnSearchBackendKey)
+                }
                 UserDefaults.standard.set(newValue.rawValue, forKey: searchBackendKey)
+                if newValue != .notchi {
+                    UserDefaults.standard.set(newValue.rawValue, forKey: lastOwnSearchBackendKey)
+                }
             } else {
                 UserDefaults.standard.removeObject(forKey: searchBackendKey)
             }
@@ -338,6 +359,7 @@ enum APIKeyStore {
     /// keyless keyed-backend pick hands back to the provider's native search.
     static func resolvedSearchBackend() -> SearchBackend? {
         switch preferredSearchBackend {
+        case .notchi:   return stored(for: .nono).isEmpty ? nil : .notchi
         case .exa:      return exaActive ? .exa : nil
         case .keenable: return keenableActive ? .keenable : nil
         // AnySearch explicitly supports anonymous REST requests, so selecting it
@@ -352,6 +374,91 @@ enum APIKeyStore {
     /// every provider's native search. Gates the server-search suppression in
     /// `streamTurn`: when false, the provider's own native search stays in play.
     static var unifiedSearchActive: Bool { resolvedSearchBackend() != nil }
+
+    // MARK: - OCR service (BYOK)
+
+    // Google Cloud Vision OCR — auxiliary BYOK OCR backend. When a key is set,
+    // OCR requests go to Google Cloud Vision (`DOCUMENT_TEXT_DETECTION`) and
+    // fall back to macOS on-device Vision on failure.
+    private static let googleOCRDefaultsKey = "aux_key.google_ocr"
+    private static let googleOCREnvVar = "GOOGLE_CLOUD_VISION_API_KEY"
+
+    static func currentGoogleOCRKey() -> String? {
+        if let env = ProcessInfo.processInfo.environment[googleOCREnvVar],
+           !env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return env
+        }
+        let stored = storedGoogleOCRKey()
+        return stored.isEmpty ? nil : stored
+    }
+
+    static func storedGoogleOCRKey() -> String {
+        UserDefaults.standard.string(forKey: googleOCRDefaultsKey) ?? ""
+    }
+
+    static func hasGoogleOCREnvOverride() -> Bool {
+        let env = ProcessInfo.processInfo.environment[googleOCREnvVar]
+        return env?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    static var googleOCRActive: Bool { currentGoogleOCRKey() != nil }
+
+    static func saveGoogleOCRKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: googleOCRDefaultsKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: googleOCRDefaultsKey)
+        }
+    }
+
+    /// Which cloud OCR backend the user picks. `.notchi` runs Moondream 3.1
+    /// through the Notchi gateway (`POST /v1/ocr`); `.google` uses the user's
+    /// own Google Cloud Vision API key.
+    enum OCRBackend: String, CaseIterable, Identifiable {
+        case notchi
+        case google
+        var id: String { rawValue }
+    }
+
+    private static let ocrBackendKey = "ocrBackend"
+    private static let lastOwnOCRBackendKey = "ocrBackend.lastOwn"
+
+    /// The last "Use Your Key" OCR backend, restored when switching back from
+    /// Notchi to BYOK.
+    static var lastOwnOCRBackend: OCRBackend {
+        UserDefaults.standard.string(forKey: lastOwnOCRBackendKey).flatMap(OCRBackend.init)
+            .flatMap { $0 == .notchi ? nil : $0 } ?? .google
+    }
+
+    static var preferredOCRBackend: OCRBackend {
+        get {
+            UserDefaults.standard.string(forKey: ocrBackendKey)
+                .flatMap(OCRBackend.init) ?? .notchi
+        }
+        set {
+            if newValue == .notchi,
+               UserDefaults.standard.string(forKey: lastOwnOCRBackendKey) == nil,
+               let old = UserDefaults.standard.string(forKey: ocrBackendKey).flatMap(OCRBackend.init),
+               old != .notchi {
+                UserDefaults.standard.set(old.rawValue, forKey: lastOwnOCRBackendKey)
+            }
+            UserDefaults.standard.set(newValue.rawValue, forKey: ocrBackendKey)
+            if newValue != .notchi {
+                UserDefaults.standard.set(newValue.rawValue, forKey: lastOwnOCRBackendKey)
+            }
+        }
+    }
+
+    /// The cloud OCR backend that actually runs when configured, or `nil` when
+    /// neither a Notchi account nor a BYOK key is available (callers fall back
+    /// to macOS on-device Vision OCR).
+    static func resolvedOCRBackend() -> OCRBackend? {
+        switch preferredOCRBackend {
+        case .notchi: return stored(for: .nono).isEmpty ? nil : .notchi
+        case .google: return googleOCRActive ? .google : nil
+        }
+    }
 
     // MARK: - Optional per-provider model override
 

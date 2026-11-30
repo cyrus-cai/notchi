@@ -237,7 +237,7 @@ enum Tokens {
     static let openWidthIdle: CGFloat = 540
     static let openWidthLoad: CGFloat = 560
     static let openWidthResult: CGFloat = 600
-    static let openWidthSettings: CGFloat = 604   // inline settings form (sidebar 128 + pane)
+    static let openWidthSettings: CGFloat = openWidthResult   // inline settings form, as wide as a chat thread
     static let openWidthWhatsNew: CGFloat = 600   // release-notes reading column
 }
 
@@ -616,6 +616,14 @@ struct NotchMetrics {
     /// camera zone (`restHeight` is 0), and the card is pinned to the canvas's
     /// trailing edge so its right margin holds at every open width.
     var floating: Bool = false
+    /// The capsule style on a notch-less screen (`NotchlessStyle.capsule`):
+    /// the resting capsule's height and its gap below the screen's top edge.
+    static let capsuleWidth: CGFloat = 52
+    static let capsuleHeight: CGFloat = 12
+    static let capsuleGap: CGFloat = 6
+    /// The capsule's hover zone is wider than the capsule, so it stays easy
+    /// to reach.
+    static let capsuleHoverWidth: CGFloat = 120
     /// The floating card's distance from the screen's right edge. Its canvas
     /// reaches that edge, so the card can fly in from it.
     static let floatingInset: CGFloat = 16
@@ -964,6 +972,7 @@ struct ScrollOffsetObserver: NSViewRepresentable {
         let axis: ScrollEdgeFade.Axis
         var onChange: (CGFloat) -> Void
         weak var clipView: NSClipView?
+        private var pendingOffset: CGFloat?
 
         init(axis: ScrollEdgeFade.Axis, onChange: @escaping (CGFloat) -> Void) {
             self.axis = axis
@@ -989,6 +998,7 @@ struct ScrollOffsetObserver: NSViewRepresentable {
         func detach() {
             NotificationCenter.default.removeObserver(self)
             clipView = nil
+            pendingOffset = nil
         }
 
         @objc private func boundsChanged(_ note: Notification) {
@@ -997,7 +1007,17 @@ struct ScrollOffsetObserver: NSViewRepresentable {
         }
 
         private func report(_ clip: NSClipView) {
-            onChange(axis == .vertical ? clip.bounds.origin.y : clip.bounds.origin.x)
+            let offset = axis == .vertical ? clip.bounds.origin.y : clip.bounds.origin.x
+            let shouldSchedule = pendingOffset == nil
+            pendingOffset = offset
+            guard shouldSchedule else { return }
+            // Defer out of AppKit's synchronous bounds-change pass so SwiftUI
+            // state writes don't re-enter layout mid-scroll.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let latest = self.pendingOffset else { return }
+                self.pendingOffset = nil
+                self.onChange(latest)
+            }
         }
     }
 }
@@ -1272,13 +1292,57 @@ enum PermissionPromptGate {
         return try await body()
     }
 
+    /// Last observed TCC Automation status for an app bundle ID, cached so the
+    /// permissions list can show a known state without launching a dormant app.
+    enum AutomationCachedStatus: String {
+        case granted
+        case denied
+        case notDetermined
+    }
+
+    private static let automationCachePrefix = "notchi.automationPermission."
+
+    static func cachedAutomationStatus(for bundleID: String) -> AutomationCachedStatus? {
+        guard let raw = UserDefaults.standard.string(forKey: automationCachePrefix + bundleID) else {
+            return nil
+        }
+        return AutomationCachedStatus(rawValue: raw)
+    }
+
+    static func recordAutomationStatus(_ status: OSStatus, for bundleID: String) {
+        let cached: AutomationCachedStatus
+        switch status {
+        case noErr:
+            cached = .granted
+        case OSStatus(errAEEventNotPermitted):
+            cached = .denied
+        case OSStatus(errAEEventWouldRequireUserConsent):
+            cached = .notDetermined
+        default:
+            return
+        }
+        UserDefaults.standard.set(cached.rawValue, forKey: automationCachePrefix + bundleID)
+    }
+
     /// Runs `body`, which sends Apple Events to `bundleID`, with the panel held
     /// when that may raise the Automation prompt. Blocks the calling thread, like
     /// the Apple Events it wraps; never call it on the main thread.
     static func automating<T>(_ bundleID: String, _ body: () -> T) -> T {
         let mayAsk = automationMayAsk(bundleID)
         if mayAsk { enter() }
-        defer { if mayAsk { exit() } }
+        defer {
+            if mayAsk {
+                // Re-probe if the target is now running so the user's answer is
+                // reflected in the cached status even after the app quits.
+                if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+                    let target = NSAppleEventDescriptor(processIdentifier: app.processIdentifier)
+                    let status = AEDeterminePermissionToAutomateTarget(
+                        target.aeDesc, AEEventClass(typeWildCard), AEEventID(typeWildCard), false)
+                    recordAutomationStatus(status, for: bundleID)
+                }
+                exit()
+            }
+        }
         return body()
     }
 
@@ -1288,13 +1352,16 @@ enum PermissionPromptGate {
     static func automationMayAsk(_ bundleID: String) -> Bool {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
         else { return true }
-        return automationMayAsk(pid: app.processIdentifier)
+        return automationMayAsk(pid: app.processIdentifier, bundleID: bundleID)
     }
 
-    static func automationMayAsk(pid: pid_t) -> Bool {
+    static func automationMayAsk(pid: pid_t, bundleID: String? = nil) -> Bool {
         let target = NSAppleEventDescriptor(processIdentifier: pid)
         let status = AEDeterminePermissionToAutomateTarget(
             target.aeDesc, AEEventClass(typeWildCard), AEEventID(typeWildCard), false)
+        if let bundleID {
+            recordAutomationStatus(status, for: bundleID)
+        }
         return status == OSStatus(errAEEventWouldRequireUserConsent)
     }
 }

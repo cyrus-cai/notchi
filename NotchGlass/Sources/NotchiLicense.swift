@@ -590,7 +590,7 @@ final class NotchiLicense: ObservableObject {
             }()
             let chip: String? = showsNotchChip
                 ? (trialFraction != nil
-                    ? ([L("license.chip.trial"), trialFinalDayLeft].compactMap { $0 }.joined(separator: " "))
+                    ? (trialFinalDayLeft ?? L("license.chip.trial"))
                     : L("license.sidebar.buy"))
                 : nil
             results.append([
@@ -1246,9 +1246,9 @@ struct LicenseOfferCard: View {
                 Text(L("license.page.gifts"))
                     .font(.sf(Tokens.TypeSize.meta + 0.5))
                     .foregroundStyle(Tokens.text3)
-                feature("checkmark", L("license.line.credit"))
                 feature("checkmark", L("license.line.models"))
                 feature("checkmark", L("license.line.jev"))
+                feature("checkmark", L("license.line.search"))
                 Text(L("license.line.fairUse"))
                     .font(.sf(Tokens.TypeSize.meta))
                     .foregroundStyle(Tokens.text4)

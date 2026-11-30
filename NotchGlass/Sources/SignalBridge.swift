@@ -1306,7 +1306,7 @@ final class SignalBridge: ObservableObject {
         }
 
         let head = turn.map(Self.captureHeader(of:)) ?? ""
-        var tail = Self.sourcesText(turn?.sources ?? [])
+        var tail = ""
         var hints: [String] = []
         if let turn {
             if turn.isError {
@@ -1816,15 +1816,6 @@ final class SignalBridge: ObservableObject {
         var seen = Set<String>()
         let labels = turn.captures.map(TelegramBridge.captureLabel).filter { seen.insert($0).inserted }
         return labels.joined(separator: "\n")
-    }
-
-    private static func sourcesText(_ sources: [WebSource]) -> String {
-        guard !sources.isEmpty else { return "" }
-        let lines = sources.prefix(5).map { item -> String in
-            let title = item.title.isEmpty ? item.url : item.title
-            return "• \(title) — \(item.url)"
-        }
-        return L("telegram.sources") + "\n" + lines.joined(separator: "\n")
     }
 
     // MARK: - Attachments

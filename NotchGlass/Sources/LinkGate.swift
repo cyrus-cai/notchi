@@ -196,7 +196,7 @@ private struct LinkGateHost: ViewModifier {
 }
 
 /// Reports the window this view sits in, and nil when it leaves.
-private struct WindowReader: NSViewRepresentable {
+struct WindowReader: NSViewRepresentable {
     var onChange: (ObjectIdentifier?) -> Void
 
     func makeNSView(context: Context) -> Probe {

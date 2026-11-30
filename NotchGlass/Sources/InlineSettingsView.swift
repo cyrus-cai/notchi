@@ -174,7 +174,7 @@ private struct ConnectorTableRow: View {
                         }
                     } else {
                         Image(icon: "checkmark")
-                            .font(.system(size: 13, weight: .regular))
+                            .font(.sf(Tokens.TypeSize.form, weight: .regular))
                             .foregroundStyle(Tokens.text2)
                             .padding(.trailing, 10)
                     }
@@ -273,6 +273,10 @@ struct InlineSettingsView: View {
     /// lights the balance card's rim, and it is why a vendor with no key here is
     /// not a broken setup (something else is answering).
     @State private var notchiActive: Bool = APIKeyStore.selectedProvider.isFirstParty
+    /// The Chat model heading's tab: the user's own backend rather than Notchi.
+    /// Follows `notchiActive`, except that picking "Use Your Key" for a provider
+    /// with no key yet shows its rows while Notchi keeps answering.
+    @State private var chatOwn: Bool = !APIKeyStore.selectedProvider.isFirstParty
 
     @State private var loadingModels = false
 
@@ -314,6 +318,7 @@ struct InlineSettingsView: View {
     @State private var copyKeyHovering = false
     @FocusState private var licenseKeyFocused: Bool
     @FocusState private var searchKeyFocused: Bool
+    @FocusState private var ocrKeyFocused: Bool
     /// Whether the custom-instructions field is unfolded. Collapsed at rest like
     /// the key section above it — it opens by itself only when there is already an
     /// instruction stored, so an existing preference is never hidden.
@@ -468,6 +473,27 @@ struct InlineSettingsView: View {
         return "\(key.prefix(4))••••••••\(key.suffix(4))"
     }
 
+    /// OCR backend & Google Cloud Vision key state. Under Notchi it runs
+    /// Moondream 3.1 on the gateway; under "Use Your Key" it uses Google Cloud Vision.
+    @State private var ocrBackend: APIKeyStore.OCRBackend = APIKeyStore.preferredOCRBackend
+    @State private var googleOCRKey: String = APIKeyStore.storedGoogleOCRKey()
+    @State private var editingGoogleOCRKey: Bool =
+        APIKeyStore.storedGoogleOCRKey().isEmpty && !APIKeyStore.hasGoogleOCREnvOverride()
+    @State private var googleOCRSaved = false
+    private var googleOCREnvOverride: Bool { APIKeyStore.hasGoogleOCREnvOverride() }
+
+    private var canSaveGoogleOCR: Bool {
+        guard !googleOCREnvOverride else { return false }
+        return editingGoogleOCRKey
+            && googleOCRKey != APIKeyStore.storedGoogleOCRKey()
+    }
+
+    private var maskedGoogleOCRKey: String {
+        let key = APIKeyStore.currentGoogleOCRKey() ?? APIKeyStore.storedGoogleOCRKey()
+        guard key.count > 12 else { return String(repeating: "•", count: max(key.count, 8)) }
+        return "\(key.prefix(4))••••••••\(key.suffix(4))"
+    }
+
     /// OpenRouter normally connects via the one-click OAuth row; this flips to the
     /// standard paste field for users who'd rather supply a key by hand.
     @State private var manualKeyEntry = false
@@ -541,7 +567,7 @@ struct InlineSettingsView: View {
         /// Panes whose content is a table or a browser: in the window they take
         /// the pane's full width instead of `SettingsMetrics.contentMaxWidth`.
         var fillsWindowWidth: Bool {
-            self == .stats || self == .usage || self == .pricing || self == .balances
+            self == .usage || self == .pricing || self == .balances
                 || self == .pages
         }
 
@@ -549,7 +575,7 @@ struct InlineSettingsView: View {
         /// across the whole panel, and left through the header's back pill or Esc.
         var isDetail: Bool {
             self == .licenses || self == .survey || self == .usage || self == .pricing || self == .balances
-                || self == .privacy || self == .pages || self == .whatsNew
+                || self == .pages || self == .whatsNew
         }
 
         /// The section a sub-page sits under — where back (and ⎋) returns to.
@@ -557,7 +583,7 @@ struct InlineSettingsView: View {
         var parent: Section? {
             switch self {
             case .licenses, .survey, .whatsNew: return .about
-            case .usage, .pricing, .balances, .privacy: return .model
+            case .usage, .pricing, .balances: return .model
             case .pages:  return .chat
             default:               return nil
             }
@@ -578,7 +604,7 @@ struct InlineSettingsView: View {
             ("settings.group.agent", [.model, .chat, .memories]),
             ("settings.group.personal", [.general, .appearance, .shortcuts]),
             ("settings.group.features", [.connect, .channels]),
-            (nil, [.stats, .about]),
+            (nil, [.privacy, .about]),
         ]
 
         /// The sidebar row's glyph.
@@ -592,7 +618,7 @@ struct InlineSettingsView: View {
             case .shortcuts:  return PhosphorIcons.command
             case .connect:    return PhosphorIcons.plugs
             case .channels:   return PhosphorIcons.paperPlane
-            case .stats:      return PhosphorIcons.chartNoAxesColumn
+            case .privacy, .stats: return PhosphorIcons.shieldCheck
             case .about:      return PhosphorIcons.userSound
             case .license:    return PhosphorIcons.key
             default:          return PhosphorIcons.settings
@@ -604,23 +630,23 @@ struct InlineSettingsView: View {
         var searchKeys: [String] {
             switch self {
             case .model:
-                return ["nono.credit", "model.byok", "model.provider", "model.label", "model.keys.section",
-                        "decision.title", "sidebar.search", "search.backend"]
+                return ["nono.credit", "model.chat", "model.provider", "model.label", "model.keys.section",
+                        "decision.title", "search.backend"]
             case .chat:
                 return ["general.customInstructions", "chat.suggestFollowUp", "proactive.title",
                         "pages.title", "capture.sources", "general.copySense"]
             case .memories:
-                return ["memory.toggle", "memory.manage", "clipboardHistory.toggle",
-                        "clipboardHistory.retention", "clipboardHistory.title"]
+                return ["memory.toggle", "clipboardHistory.toggle",
+                        "clipboardHistory.retention"]
             case .general:
-                return ["general.appLanguage", "general.launchAtLogin", "general.appPresence",
-                        "appearance.appIcon", "general.dockIcon.toggle", "general.noteDestination",
-                        "permissions.title", "general.advanced", "network.proxy"]
+                return ["general.appLanguage", "general.launchAtLogin", "general.noteDestination",
+                        "telegram.lid", "permissions.title", "general.advanced", "network.proxy"]
             case .appearance:
-                return ["general.hoverSensitivity", "general.forceClickPressure",
-                        "appearance.showOn",
-                        "general.menuBarIcon",
-                        "menuBarCard.position", "general.jevAutoPin",
+                return ["appearance.notchMode", "appearance.showOn",
+                        "general.hoverSensitivity",
+                        "general.menuBarIcon", "menuBarCard.position",
+                        "appearance.hoverMode", "general.forceClickPressure",
+                        "general.appPresence", "appearance.appIcon", "general.dockIcon.toggle",
                         "messageSounds"]
             case .shortcuts:
                 return ["shortcuts.summon", "shortcuts.card", "shortcuts.screenshotGlobal",
@@ -628,7 +654,11 @@ struct InlineSettingsView: View {
                         "screenshot.destination", "shortcuts.slash", "shortcuts.copyAnswer", "shortcuts.pin",
                         "shortcuts.newChat", "shortcuts.picker"]
             case .channels:
-                return ["telegram.title", "signal.title", "telegram.lid"]
+                return ["telegram.title", "signal.title"]
+            case .privacy:
+                return ["sidebar.audit", "privacy.section.data", "memory.manage",
+                        "clipboardHistory.title", "privacy.section.policies",
+                        "audit.privacyPolicy", "privacy.terms"]
             case .about:
                 return ["whatsnew.title", "about.licenses"]
             default:
@@ -642,11 +672,11 @@ struct InlineSettingsView: View {
             case .model:
                 return ["ai", "llm", "gpt", "claude", "gemini", "deepseek", "openrouter", "openai", "anthropic",
                         "byok", "token", "billing", "credit", "balance", "top up", "pay", "wallet", "pricing", "usage",
-                        "web search",
-                        "模型", "供应商", "密钥", "余额", "充值", "账单", "费用", "价格", "用量", "联网",
-                        "供應商", "金鑰", "餘額", "帳單", "聯網",
-                        "モデル", "プロバイダ", "残高", "課金", "料金",
-                        "모델", "잔액", "결제", "요금",
+                        "web search", "ocr", "vision", "google ocr", "text recognition",
+                        "模型", "供应商", "密钥", "余额", "充值", "账单", "费用", "价格", "用量", "联网", "识图", "文字识别",
+                        "供應商", "金鑰", "餘額", "帳單", "聯網", "文字辨識",
+                        "モデル", "プロバイダ", "残高", "課金", "料金", "文字認識",
+                        "모델", "잔액", "결제", "요금", "문자 인식",
                         "modèle", "crédit", "solde", "facturation",
                         "modelo", "crédito", "saldo", "facturación"]
             case .chat:
@@ -714,15 +744,15 @@ struct InlineSettingsView: View {
                         "채널", "봇", "잠자기",
                         "canal", "canaux", "veille",
                         "canal", "canales", "reposo"]
-            case .stats:
-                return ["stats", "statistics", "audit", "log", "history", "token", "cost", "spend",
-                        "chart", "heatmap", "activity", "request", "usage",
-                        "统计", "审计", "日志", "花费", "开销", "记录", "请求", "用量",
-                        "統計", "稽核", "日誌", "花費", "記錄",
-                        "統計", "監査", "ログ", "履歴", "使用量",
-                        "통계", "감사", "로그", "기록", "사용량",
-                        "statistiques", "journal", "historique",
-                        "estadísticas", "registro", "historial"]
+            case .privacy, .stats:
+                return ["privacy", "data", "terms", "policy", "legal", "stats", "statistics",
+                        "audit", "log", "history", "token", "cost", "spend", "chart", "request", "usage",
+                        "隐私", "数据", "审计", "条款", "政策", "统计", "日志", "记录", "请求", "用量",
+                        "隱私", "資料", "稽核", "條款", "政策", "統計", "日誌", "記錄",
+                        "プライバシー", "データ", "統計", "監査", "規約", "ポリシー", "ログ", "履歴",
+                        "개인정보", "데이터", "통계", "감사", "약관", "정책", "로그", "기록",
+                        "confidentialité", "données", "conditions", "statistiques", "journal", "historique",
+                        "privacidad", "datos", "términos", "estadísticas", "registro", "historial"]
             case .about:
                 return ["about", "version", "update", "upgrade", "changelog", "release notes",
                         "whats new", "license", "open source", "feedback", "survey",
@@ -779,6 +809,9 @@ struct InlineSettingsView: View {
             case "sidebar.search", "search.backend":
                 return ["web", "internet", "online", "exa", "keenable", "anysearch", "google", "search engine",
                         "联网", "网页搜索", "搜索引擎"]
+            case "ocr.service":
+                return ["ocr", "google", "cloud vision", "vision", "scan", "pdf", "image text",
+                        "文字识别", "图片识别", "识图", "扫描"]
             case "general.customInstructions":
                 return ["system prompt", "prompt", "persona", "tone", "style", "instructions", "custom",
                         "提示词", "自定义指令", "回答偏好", "风格"]
@@ -822,18 +855,22 @@ struct InlineSettingsView: View {
                 return ["network", "proxy", "debug", "高级"]
             case "network.proxy":
                 return ["http", "https", "socks", "socks5", "vpn", "clash", "surge", "代理", "翻墙", "网络"]
+            case "appearance.notchMode":
+                return ["notch", "island", "top", "刘海", "刘海模式", "瀏海"]
+            case "appearance.hoverMode":
+                return ["hover", "floating", "hold", "selection", "force touch", "悬浮", "悬浮模式", "悬停", "长按"]
             case "general.hoverSensitivity":
                 return ["hover", "mouse", "cursor", "notch", "trigger", "delay", "悬停", "灵敏度", "鼠标"]
             case "general.forceClickPressure":
                 return ["force touch", "trackpad", "pressure", "press", "hold", "haptic", "按压", "触控板", "力度"]
             case "appearance.showOn":
                 return ["monitor", "display", "screen", "external", "multi monitor", "显示器", "屏幕", "多屏"]
+            case "appearance.notchlessStyle":
+                return ["capsule", "pill", "glass", "external", "monitor", "胶囊", "液态玻璃", "外接显示器"]
             case "general.menuBarIcon":
                 return ["menubar", "status bar", "top bar", "notch", "菜单栏", "状态栏"]
             case "menuBarCard.position":
                 return ["card", "corner", "top right", "placement", "location", "卡片位置", "弹窗位置"]
-            case "general.jevAutoPin":
-                return ["pin", "sticky", "stay open", "keep open", "自动置顶", "固定"]
             case "messageSounds":
                 return ["sound", "audio", "sfx", "chime", "mute", "volume", "notification", "声音", "音效", "提示音", "静音"]
             case "shortcuts.summon":
@@ -866,6 +903,12 @@ struct InlineSettingsView: View {
                 return ["signal", "chat", "messenger"]
             case "telegram.lid":
                 return ["awake", "caffeinate", "sleep", "clamshell", "closed", "防休眠", "合盖", "保持唤醒"]
+            case "sidebar.audit":
+                return ["audit", "request", "log", "history", "original data", "审计", "请求", "日志", "原始数据"]
+            case "privacy.section.data":
+                return ["data", "storage", "sent", "route", "gateway", "third party", "数据", "存储", "传输"]
+            case "privacy.section.policies", "audit.privacyPolicy", "privacy.terms":
+                return ["privacy", "policy", "terms", "legal", "permissions", "隐私", "政策", "条款", "协议"]
             case "whatsnew.title":
                 return ["changelog", "release notes", "updates", "version", "更新日志", "新功能"]
             case "about.licenses":
@@ -911,6 +954,7 @@ struct InlineSettingsView: View {
     private var section: Section {
         get {
             if model.settingsSection == "Gifts" { return .balances }
+            if model.settingsSection == Section.stats.rawValue { return .privacy }
             // License has no pane; its sidebar entry opens the passport popup.
             if model.settingsSection == Section.license.rawValue { return .model }
             return Section(rawValue: model.settingsSection) ?? .model
@@ -923,9 +967,14 @@ struct InlineSettingsView: View {
     /// app re-renders in the new language at once.
     @State private var appLanguage: AppLanguage = .current
 
+    /// Whether the notch island is shown — mirrors the persisted value; writes go
+    /// through `selectNotchMode` so `AppDelegate` creates/destroys notch panels immediately.
+    @State private var notchModeEnabled: Bool = NotchMode.isEnabled
+
     /// Which screens carry an island — mirrors the persisted value; writes go
     /// through `selectPlacement` so `AppDelegate` rebuilds panels immediately.
     @State private var placement: DisplayPlacement = .current
+    @State private var notchlessStyle: NotchlessStyle = .current
 
     /// Whether the app shows a Dock icon — mirrors the persisted value; writes go
     /// through `selectDockIconVisibility` so `AppDelegate` flips the activation
@@ -947,11 +996,10 @@ struct InlineSettingsView: View {
     @State private var menuBarCardPlacement: MenuBarCardPlacement = .current
     @State private var screenshotDestination: ScreenshotDestination = .current
 
-    /// Whether the app launches itself at login — seeded from the live system
-    /// login-item status (`SMAppService`), not `UserDefaults`. Writes go through
-    /// `selectLaunchAtLogin`, which registers/unregisters the item and reverts
-    /// this optimistic flag if the OS refuses.
-    @State private var launchAtLogin: Bool = LaunchAtLogin.isEnabled
+    /// Whether the app launches itself at login — seeded from the cached value
+    /// and refreshed asynchronously via `SMAppService` in `.task` so opening
+    /// Settings never blocks the main thread on an XPC roundtrip.
+    @State private var launchAtLogin: Bool = LaunchAtLogin.cachedEnabled
 
     /// How eagerly the resting notch opens under the pointer — mirrors the
     /// persisted value; writes go through `selectHoverSensitivity`. Read live by
@@ -1048,6 +1096,10 @@ struct InlineSettingsView: View {
     /// The sidebar's search text.
     @State private var settingsQuery = ""
     @State private var settingsSearchFocus = false
+    /// Panel-only: whether the header's search icon is expanded into an input pill.
+    @State private var settingsSearchOpen = false
+    @State private var settingsSearchHovering = false
+    @State private var settingsSearchPressed = false
     /// Key of the setting row currently highlighted after picking a search hit.
     @State private var highlightedSearchKey: String? = nil
     /// Key waiting for `ScrollViewReader` to scroll into view.
@@ -1071,7 +1123,6 @@ struct InlineSettingsView: View {
     @State private var proxyStatus: String = ""
     /// `WeatherCity`'s storage; the row edits it in place.
     @AppStorage("weather.city") private var weatherCity: String = ""
-    @AppStorage(NotchModel.jevAutoPinKey) private var jevAutoPinEnabled = true
 
     /// Live macOS authorization state for each protected capability the app
     /// uses. Missing entries read as `.checking`. Re-read while the permissions
@@ -1089,13 +1140,12 @@ struct InlineSettingsView: View {
     /// The token odometer's reading, refreshed alongside the digest.
     @State private var statsTokens = TokenMeter.Reading(total: 0)
 
-    /// Whether the sidebar's Audit row has been clicked; its New tag goes then.
-    @State private var auditSeen = SettingsNewMarks.auditSeen
     @State private var surveyGrantSeen = SettingsNewMarks.surveyGrantSeen
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+                .zIndex(2)
 
             if section.isDetail && !inWindow {
                 // A pushed sub-page (the Shortcuts reference under About): the
@@ -1200,29 +1250,7 @@ struct InlineSettingsView: View {
         // (a header item, a pushed page) can widen it and shift the gutters.
         .frame(width: inWindow ? nil : SettingsMetrics.panelBodyWidth, alignment: .topLeading)
         .environment(\.menuCardLight, inWindow && colorScheme == .light)
-        .blur(radius: license.locked ? 14 : (promptTemplatePickerOpen ? 2.5 : 0))
-        .allowsHitTesting(!license.locked)
-        // Trial ended: Settings is one page over the blurred panes, with Buy
-        // License and Export your memories. It has no way to close; the back
-        // pill stays, over the blur where the header draws it.
-        .overlay {
-            if license.locked { lockedPage }
-        }
-        // Its own overlay, on the header's frame and insets (`header`), so it
-        // covers the blurred pill exactly.
-        .overlay(alignment: .topLeading) {
-            if license.locked, !inWindow {
-                PanelBackPill(title: L("settings.title"), help: L("settings.back")) {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                        model.closeSettings()
-                    }
-                }
-                .frame(height: Tokens.Control.header)
-                .padding(.top, 12)
-                .transition(.opacity)
-            }
-        }
-        .animation(.easeOut(duration: 0.2), value: license.locked)
+        .modifier(ConditionalBlur(radius: promptTemplatePickerOpen ? 2.5 : 0))
         .overlay {
             if promptTemplatePickerOpen {
                 ConfirmationDialogOverlay(
@@ -1378,16 +1406,10 @@ struct InlineSettingsView: View {
                 .padding(.top, -NotchBody.panelPadding)
                 .padding(.bottom, -NotchBody.panelPadding)
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else if inWindow, let connector = connectorAuth.pendingThirdPartyConsent {
-                ThirdPartyConnectorConsentOverlay(connector: connector, auth: connectorAuth)
-                    .padding(.horizontal, -NotchBody.panelPadding)
-                    .padding(.top, -NotchBody.panelPadding)
-                    .padding(.bottom, -NotchBody.panelPadding)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
+        .thirdPartyConsentHost(active: inWindow, bleed: NotchBody.panelPadding)
         .animation(.easeOut(duration: 0.16), value: model.confirmingDisconnect)
-        .animation(.easeOut(duration: 0.16), value: connectorAuth.pendingThirdPartyConsent?.id)
         .animation(.easeOut(duration: 0.16), value: memoryForgetTarget)
         .animation(.easeOut(duration: 0.16), value: clipboardConfirm)
         .animation(.easeOut(duration: 0.16), value: telegramConfirmForget)
@@ -1423,6 +1445,7 @@ struct InlineSettingsView: View {
             // built — the balance card's rim reads the live answer, not the one
             // that was true when the state was initialised.
             notchiActive = APIKeyStore.selectedProvider.isFirstParty
+            chatOwn = !notchiActive
             // Un-throttled freshness check while the user is actually looking at
             // the Version row (one tiny request; failures stay silent).
             updater.check()
@@ -1430,7 +1453,9 @@ struct InlineSettingsView: View {
             // concrete model ("opus" → "Opus 5") without waiting for the picker to
             // be opened. Self-gating and cache-backed; usually a no-op.
             catalog.resolveClaudeAliases()
+            async let loginStatus = LaunchAtLogin.refreshEnabled()
             await refreshModels()
+            launchAtLogin = await loginStatus
         }
         .onReceive(NotificationCenter.default.publisher(for: .appIconAppearanceChanged)) { _ in
             appIconAppearanceRevision &+= 1
@@ -1442,6 +1467,7 @@ struct InlineSettingsView: View {
         // (a pending "Add key", or one the user opened by hand, keeps its target).
         .onReceive(NotificationCenter.default.publisher(for: .aiBackendChanged)) { _ in
             notchiActive = APIKeyStore.selectedProvider.isFirstParty
+            chatOwn = !notchiActive
             let brought = APIKeyStore.broughtProvider
             if brought != provider {
                 provider = brought
@@ -1477,16 +1503,15 @@ struct InlineSettingsView: View {
     }
 
     /// The settings body's height — FIXED, one number for every pane. It's sized
-    /// so the island is exactly as tall in Settings as it is on Recent: the
-    /// immersive recent layout's prompt FLOATS over its scroll surface, so that
-    /// whole view is its 320pt list, while Settings stacks a back-pill header
+    /// so the island is as tall in Settings as on a long chat thread
+    /// (`NotchBody.threadPageHeight`). Settings stacks a back-pill header
     /// (12 + 26 + 4) and a 12pt gap above its pane, and that chrome comes out of
     /// the same budget. Short panes leave air at the bottom; long ones scroll. Fixed
     /// rather than measured per pane, so the island doesn't resize on every
     /// category switch (or re-measure on every layout pass).
     private static let headerChrome: CGFloat = 12 + Tokens.Control.header + 4 + 12
     private var settingsPaneHeight: CGFloat {
-        windowPaneHeight ?? (NotchBody.immersiveListHeight - Self.headerChrome)
+        windowPaneHeight ?? (NotchBody.threadPageHeight - Self.headerChrome)
     }
 
     /// The window's titlebar is a unified toolbar row; the header sits in it,
@@ -1621,9 +1646,6 @@ struct InlineSettingsView: View {
             }()
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: metrics.rowSpacing) {
-                    if inWindow {
-                        StandaloneWindowTitle(text: section.title)
-                    }
                     connectorCategoryTabs
                 }
                 .frame(width: columnWidth, alignment: .topLeading)
@@ -1709,221 +1731,273 @@ struct InlineSettingsView: View {
                 VStack(alignment: .leading, spacing: metrics.rowSpacing) {
                     // The window names the open category at the top of its
                     // pane; the panel's back pill already says where you are.
-                    if inWindow && !section.isDetail {
-                        StandaloneWindowTitle(text: section.title)
-                    }
                     switch section {
             case .model:
-                // The prepaid balance, outside the card as an ordinary row:
-                // it pays for the billed models, which the purchase does not
-                // cover. It is there whichever backend is selected.
-                nonoAccountRow
-                    .searchTarget("nono.credit", active: highlightedSearchKey)
-                // Everything you bring yourself, outside the card and unadorned,
-                // in the order you set it up: which backend answers, which of
-                // its models (only once it can answer), and the key that lets
-                // it. The API key stays folded in `keySection` unless the choice
-                // needs one or the user opens it. The caption names this
-                // group as the alternative to the wallet above.
-                Text(L("model.byok"))
-                    .settingsHeading()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .searchTarget("model.byok", active: highlightedSearchKey)
-                    .padding(.top, metrics.groupHeadingGap)
-                providerRow
-                    .searchTarget("model.provider", active: highlightedSearchKey)
-                // A model list for a provider that cannot answer yet is a choice
-                // with nothing behind it; it appears once the key or sign-in lands.
-                if providerReady(provider) {
-                    modelRow
-                        .searchTarget("model.label", active: highlightedSearchKey)
+                // Three cards, one per "which model, whose key" choice. Each
+                // opens with its Notchi / Use Your Key tabs; what that choice
+                // needs sits under it, one step in.
+                //
+                // Chat: Notchi's models, picked in the panel's own model menu,
+                // billed to the balance shown under it; or which backend, which
+                // of its models (only once it can answer), and the key that
+                // lets it. The API key stays folded in `keySection` unless the
+                // choice needs one or the user opens it.
+                settingsCard {
+                    sourceHeading(L("model.chat"), info: L("model.chat.hint"), own: chatOwn,
+                                  notchi: { selectChatSource(own: false) },
+                                  byok: { selectChatSource(own: true) })
+                        .searchTarget("model.chat", active: highlightedSearchKey)
+                    cardDivider
+                    if !chatOwn {
+                        childRows {
+                            nonoAccountRow
+                                .searchTarget("nono.credit", active: highlightedSearchKey)
+                        }
+                        .transition(.opacity)
+                    } else {
+                        childRows {
+                            providerRow
+                                .searchTarget("model.provider", active: highlightedSearchKey)
+                            // A model list for a provider that cannot answer yet is a choice
+                            // with nothing behind it; it appears once the key or sign-in lands.
+                            if providerReady(provider) {
+                                cardDivider
+                                modelRow
+                                    .searchTarget("model.label", active: highlightedSearchKey)
+                            }
+                            cardDivider
+                            keySection
+                                .searchTarget("model.keys.section", active: highlightedSearchKey)
+                        }
+                        .transition(.opacity)
+                    }
                 }
-                keySection
-                    .searchTarget("model.keys.section", active: highlightedSearchKey)
-                // The model behind the small yes/no calls, beside the other
-                // "which model, whose key" choices.
-                Text(L("decision.title"))
-                    .settingsHeading()
-                    .padding(.top, metrics.groupHeadingGap)
-                decisionModelRow
-                    .searchTarget("decision.title", active: highlightedSearchKey)
-                switch decisionModel {
-                case .jev:    EmptyView()
-                case .jevKey: decisionField(label: L("decision.key"), placeholder: L("model.pasteKey"),
-                                            text: $typeSafeKey, secure: true) { TypeSafeKey.value = $0 }
-                              decisionTestRow
-                case .custom: decisionEndpointRows
-                              decisionTestRow
+                // The model behind the small yes/no calls. Under Notchi there
+                // is nothing to pick, so the card is its heading alone.
+                settingsCard {
+                    sourceHeading(L("decision.title"), info: L("decision.model.hint"),
+                                  own: decisionModel != .jev,
+                                  notchi: { selectDecisionModel(.jev) },
+                                  byok: { selectDecisionModel(DecisionModel.lastOwn) })
+                        .searchTarget("decision.title", active: highlightedSearchKey)
+                    if decisionModel != .jev {
+                        cardDivider
+                        childRows {
+                            decisionModelRow
+                            cardDivider
+                            switch decisionModel {
+                            case .jev:    EmptyView()
+                            case .jevKey: decisionField(label: L("decision.key"), placeholder: L("model.pasteKey"),
+                                                        text: $typeSafeKey, secure: true) { TypeSafeKey.value = $0 }
+                                          decisionTestRow
+                            case .custom: decisionEndpointRows
+                                          decisionTestRow
+                            }
+                        }
+                        .transition(.opacity)
+                    }
                 }
                 // Web search is the same question this pane already answers
-                // (which backend, and its key), so it rides here as a labelled
-                // group rather than its own category.
-                Text(L("sidebar.search"))
-                    .settingsHeading()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .searchTarget("sidebar.search", active: highlightedSearchKey)
-                    .padding(.top, metrics.groupHeadingGap)
-                searchBackendRow
-                    .searchTarget("search.backend", active: highlightedSearchKey)
-                    // No stored pick yet → commit the shown default so the
-                    // UI and what actually runs never disagree.
-                    .onAppear {
-                        if searchBackend == nil { selectSearchBackend(selectedBackend) }
+                // (which backend, and its key). Only the picked backend's key
+                // row shows: one pick, one field to fill.
+                settingsCard {
+                    sourceHeading(L("search.backend"), info: L("search.hint"), own: selectedBackend != .notchi,
+                                  notchi: { selectSearchBackend(.notchi) },
+                                  byok: { selectSearchBackend(APIKeyStore.lastOwnSearchBackend) })
+                        .searchTarget("search.backend", active: highlightedSearchKey)
+                        // No stored pick yet → commit the shown default so the
+                        // UI and what actually runs never disagree.
+                        .onAppear {
+                            if searchBackend == nil { selectSearchBackend(selectedBackend) }
+                        }
+                    if selectedBackend != .notchi {
+                        cardDivider
+                        childRows {
+                            searchBackendRow
+                            if selectedBackend != .notchi { cardDivider }
+                            switch selectedBackend {
+                            case .notchi:   EmptyView()
+                            case .keenable: keenableKeyRow
+                            case .exa:      exaKeyRow
+                            case .anysearch: anySearchKeyRow
+                            case .deepseek:  deepSeekSearchKeyRow
+                            }
+                        }
+                        .transition(.opacity)
                     }
-                // Only the picked backend's key row shows — like the model
-                // choice above, one pick, one field to fill.
-                switch selectedBackend {
-                case .keenable: keenableKeyRow
-                case .exa:      exaKeyRow
-                case .anysearch: anySearchKeyRow
-                case .deepseek:  deepSeekSearchKeyRow
                 }
+                // OCR service is hidden from Settings for now.
+                // settingsCard {
+                //     sourceHeading(L("ocr.service"), info: L("ocr.hint"), own: ocrBackend != .notchi,
+                //                   notchi: { selectOCRBackend(.notchi) },
+                //                   byok: { selectOCRBackend(APIKeyStore.lastOwnOCRBackend) })
+                //         .searchTarget("ocr.service", active: highlightedSearchKey)
+                //     if ocrBackend != .notchi {
+                //         cardDivider
+                //         childRows {
+                //             ocrBackendRow
+                //             cardDivider
+                //             googleOCRKeyRow
+                //         }
+                //         .transition(.opacity)
+                //     }
+                // }
             case .license:
                 licensePane
             case .chat:
-                // Three clear groups: how Notchi answers and follows up,
-                // tools it can publish or run with, and what triggers a chat
-                // from copied text.
-                Text(L("chat.group.answers"))
-                    .settingsHeading()
-                customInstructionsRow
-                    .searchTarget("general.customInstructions", active: highlightedSearchKey)
-                suggestFollowUpRow
-                    .searchTarget("chat.suggestFollowUp", active: highlightedSearchKey)
-                proactiveSection
-                    .searchTarget("proactive.title", active: highlightedSearchKey)
-                Text(L("chat.group.tools"))
-                    .settingsHeading()
-                    .padding(.top, metrics.groupHeadingGap)
-                pagesRow
-                    .searchTarget("pages.title", active: highlightedSearchKey)
-                if DebugFeatureFlags.cloudMachine {
-                    cloudMachineSection
+                // Three cards: how Notchi answers and follows up, tools it can
+                // publish or run with, and what triggers a chat from copied
+                // text.
+                settingsSection(L("chat.group.answers")) {
+                    customInstructionsRow
+                        .searchTarget("general.customInstructions", active: highlightedSearchKey)
+                    cardDivider
+                    suggestFollowUpRow
+                        .searchTarget("chat.suggestFollowUp", active: highlightedSearchKey)
+                    cardDivider
+                    proactiveSection
+                        .searchTarget("proactive.title", active: highlightedSearchKey)
+                }
+                settingsSection(L("chat.group.tools")) {
+                    pagesRow
+                        .searchTarget("pages.title", active: highlightedSearchKey)
+                    if DebugFeatureFlags.cloudMachine {
+                        cardDivider
+                        cloudMachineSection
+                    }
                 }
                 // MCP is switched off for now.
                 // Text(L("mcp.title"))
                 //     .settingsCaption()
                 //     .padding(.top, 2)
                 // mcpSection
-                Text(L("capture.sources"))
-                    .settingsHeading()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .searchTarget("capture.sources", active: highlightedSearchKey)
-                    .padding(.top, metrics.groupHeadingGap)
-                copySenseRow
-                    .searchTarget("general.copySense", active: highlightedSearchKey)
-            case .memories:
-                // One group: what Notchi writes about you, then the text you
-                // copied, as it was.
-                Text(L("memory.title"))
-                    .settingsHeading()
-                memoryEnableRow
-                    .searchTarget("memory.toggle", active: highlightedSearchKey)
-                if memory.enabled {
-                    UnderlineLink(title: L("memory.manage"), external: true) {
-                        try? FileManager.default.createDirectory(at: UserMemory.folder,
-                                                                 withIntermediateDirectories: true)
-                        NSWorkspace.shared.open(UserMemory.folder)
-                    }
-                    .searchTarget("memory.manage", active: highlightedSearchKey)
+                settingsSection(L("capture.sources"), searchKey: "capture.sources") {
+                    copySenseRow
+                        .searchTarget("general.copySense", active: highlightedSearchKey)
                 }
-                if ClipboardHistory.available {
-                    clipboardHistoryRow
-                        .searchTarget("clipboardHistory.toggle", active: highlightedSearchKey)
-                    if clipboardHistory.enabled {
-                        clipboardRetentionRow
-                            .searchTarget("clipboardHistory.retention", active: highlightedSearchKey)
-                        UnderlineLink(title: L("clipboardHistory.title"), external: true) {
-                            let url = ClipboardHistory.fileURL
-                            if FileManager.default.fileExists(atPath: url.path) {
-                                NSWorkspace.shared.activateFileViewerSelecting([url])
-                            } else {
-                                NSWorkspace.shared.open(url.deletingLastPathComponent())
+            case .memories:
+                // One card: what Notchi writes about you, then the text you
+                // copied, as it was.
+                settingsSection(L("memory.title")) {
+                    memoryEnableRow
+                        .searchTarget("memory.toggle", active: highlightedSearchKey)
+                    if ClipboardHistory.available {
+                        cardDivider
+                        clipboardHistoryRow
+                            .searchTarget("clipboardHistory.toggle", active: highlightedSearchKey)
+                        if clipboardHistory.enabled {
+                            childRows {
+                                cardDivider
+                                clipboardRetentionRow
+                                    .searchTarget("clipboardHistory.retention", active: highlightedSearchKey)
                             }
                         }
-                        .searchTarget("clipboardHistory.title", active: highlightedSearchKey)
                     }
                 }
             case .general:
-                // App-level settings: how it talks to you, launch, the app's
-                // icons (app icon, Dock, menu bar icon), where notes are saved,
-                // what the system lets it touch, and the escape hatch.
-                appLanguageRow
-                    .searchTarget("general.appLanguage", active: highlightedSearchKey)
-                launchAtLoginRow
-                    .searchTarget("general.launchAtLogin", active: highlightedSearchKey)
-                Text(L("general.appPresence"))
-                    .settingsHeading()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .searchTarget("general.appPresence", active: highlightedSearchKey)
-                    .padding(.top, metrics.groupHeadingGap)
-                if AppIconStyleFeature.isEnabled {
-                    appIconStyleRow
-                        .searchTarget("appearance.appIcon", active: highlightedSearchKey)
+                // App-level settings on one card: language, launch, where notes
+                // are saved, and whether the Mac stays awake. Then what the
+                // system lets it touch, and the escape hatch. The icons are on
+                // Customize.
+                settingsCard {
+                    appLanguageRow
+                        .searchTarget("general.appLanguage", active: highlightedSearchKey)
+                    cardDivider
+                    launchAtLoginRow
+                        .searchTarget("general.launchAtLogin", active: highlightedSearchKey)
+                    cardDivider
+                    noteDestinationRow
+                        .searchTarget("general.noteDestination", active: highlightedSearchKey)
+                    cardDivider
+                    lidClosedRow
+                        .searchTarget("telegram.lid", active: highlightedSearchKey)
                 }
-                dockIconRow
-                    .searchTarget("general.dockIcon.toggle", active: highlightedSearchKey)
-                Text(L("capture.destination"))
-                    .settingsHeading()
-                    .padding(.top, metrics.groupHeadingGap)
-                noteDestinationRow
-                    .searchTarget("general.noteDestination", active: highlightedSearchKey)
-                permissionsSection
-                    .searchTarget("permissions.title", active: highlightedSearchKey)
-                advancedSection
-                    .searchTarget("general.advanced", active: highlightedSearchKey)
+                settingsCard {
+                    permissionsSection
+                        .searchTarget("permissions.title", active: highlightedSearchKey)
+                }
+                settingsCard {
+                    advancedSection
+                        .searchTarget("general.advanced", active: highlightedSearchKey)
+                }
             case .shortcuts:
                 shortcutsSection
             case .appearance:
-                // Two small, literal groups: how the notch reacts and which
-                // displays carry it, plus the menu bar icon and where its card opens.
-                Text(L("appearance.behavior"))
-                    .settingsHeading()
-                hoverSensitivityRow
-                    .searchTarget("general.hoverSensitivity", active: highlightedSearchKey)
-                if ForceClickFeature.isEnabled {
-                    forceClickPressureRow
-                        .searchTarget("general.forceClickPressure", active: highlightedSearchKey)
-                    if model.isForceTouchDisabled {
-                        forceClickPausedNotice
+                // Three independent modes — Notch, Menu bar, and Hover — each
+                // on its own card with its toggle and mode-specific controls,
+                // then the app's icons and the sound effects.
+                settingsCard {
+                    notchModeRow
+                        .searchTarget("appearance.notchMode", active: highlightedSearchKey)
+                    if notchModeEnabled {
+                        cardDivider
+                        childRows {
+                            placementRow
+                                .searchTarget("appearance.showOn", active: highlightedSearchKey)
+                            cardDivider
+                            hoverSensitivityRow
+                                .searchTarget("general.hoverSensitivity", active: highlightedSearchKey)
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
-                Text(L("appearance.displays"))
-                    .settingsHeading()
-                    .padding(.top, metrics.groupHeadingGap)
-                placementRow
-                    .searchTarget("appearance.showOn", active: highlightedSearchKey)
-                Text(L("appearance.menuBar"))
-                    .settingsHeading()
-                    .padding(.top, metrics.groupHeadingGap)
-                menuBarIconRow
-                    .searchTarget("general.menuBarIcon", active: highlightedSearchKey)
-                menuBarCardPlacementRow
-                    .searchTarget("menuBarCard.position", active: highlightedSearchKey)
-                jevAutoPinRow
-                    .searchTarget("general.jevAutoPin", active: highlightedSearchKey)
-                Text(L("chat.group.effects"))
-                    .settingsHeading()
-                    .padding(.top, metrics.groupHeadingGap)
-                messageSoundsRow
-                    .searchTarget("messageSounds", active: highlightedSearchKey)
+                settingsCard {
+                    menuBarIconRow
+                        .searchTarget("general.menuBarIcon", active: highlightedSearchKey)
+                    if menuBarIconVisibility == .shown {
+                        cardDivider
+                        childRows {
+                            menuBarCardPlacementRow
+                                .searchTarget("menuBarCard.position", active: highlightedSearchKey)
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+                if ForceClickFeature.isEnabled {
+                    settingsCard {
+                        hoverModeRow
+                            .searchTarget("appearance.hoverMode", active: highlightedSearchKey)
+                        if model.forceClickPressure.isEnabled {
+                            cardDivider
+                            childRows {
+                                forceClickPressureRow
+                                    .searchTarget("general.forceClickPressure", active: highlightedSearchKey)
+                            }
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                        if model.isForceTouchDisabled {
+                            forceClickPausedNotice
+                        }
+                    }
+                }
+                // How the app itself shows: its icon, and whether it sits
+                // in the Dock.
+                settingsSection(L("general.appPresence"), searchKey: "general.appPresence") {
+                    if AppIconStyleFeature.isEnabled {
+                        appIconStyleRow
+                            .searchTarget("appearance.appIcon", active: highlightedSearchKey)
+                        cardDivider
+                    }
+                    dockIconRow
+                        .searchTarget("general.dockIcon.toggle", active: highlightedSearchKey)
+                }
+                settingsSection(L("chat.group.effects")) {
+                    messageSoundsRow
+                        .searchTarget("messageSounds", active: highlightedSearchKey)
+                }
             case .channels:
-                VStack(alignment: .leading, spacing: 14) {
+                settingsCard {
                     telegramSection
                         .searchTarget("telegram.title", active: highlightedSearchKey)
+                    cardDivider
                     signalSection
                         .searchTarget("signal.title", active: highlightedSearchKey)
                 }
-                Text(L("channels.group.background"))
-                    .settingsHeading()
-                    .padding(.top, metrics.groupHeadingGap)
-                lidClosedRow
-                    .searchTarget("telegram.lid", active: highlightedSearchKey)
             case .connect:
                 // Drawn with sticky category tabs in `stickyConnectorsPane` (see `paneContent`).
                 EmptyView()
-            case .stats:
-                statsSection
+            case .stats, .privacy:
+                privacySection
             case .about:
                 aboutSection
             case .licenses:
@@ -1936,8 +2010,6 @@ struct InlineSettingsView: View {
                 pricingSection
             case .balances:
                 balancesSection
-            case .privacy:
-                NonoPrivacyNote()
             case .pages:
                 NotchiPagesPane()
             case .whatsNew:
@@ -2085,7 +2157,16 @@ struct InlineSettingsView: View {
 
     /// `measuring` is the hidden copy that only holds the column's size; it
     /// draws no selection capsule, so the sliding capsule has one source.
+    @ViewBuilder
     private func sidebar(measuring: Bool = false) -> some View {
+        if measuring && !inWindow {
+            // In the panel the sidebar always uses fixed dimensions, so avoid
+            // mounting a hidden duplicate ScrollView, ScrollOffsetObserver, and
+            // glass search capsule just to reserve layout space.
+            Color.clear
+                .frame(width: sidebarWidth, height: settingsPaneHeight)
+                .padding(.trailing, 12)
+        } else {
         // In the panel the pane is a fixed 266pt and the grouped list is taller,
         // so the list scrolls inside that height instead of running past the
         // panel's glass. The window is tall enough to show it whole. The
@@ -2120,6 +2201,7 @@ struct InlineSettingsView: View {
         .frame(height: inWindow ? nil : settingsPaneHeight)
         .frame(width: sidebarWidth, alignment: .topLeading)
         .padding(.trailing, 12)
+        }
     }
 
     private func sidebarList(measuring: Bool) -> some View {
@@ -2344,9 +2426,16 @@ struct InlineSettingsView: View {
         }
     }
 
-    private func openSearchHit(_ hit: SettingsSearchHit) {
+    private func closeSettingsSearch() {
         settingsQuery = ""
         settingsSearchFocus = false
+        withAnimation(Self.settingsSearchSpring) {
+            settingsSearchOpen = false
+        }
+    }
+
+    private func openSearchHit(_ hit: SettingsSearchHit) {
+        closeSettingsSearch()
         // Expand any collapsible block that houses the target row.
         switch hit.key {
         case "network.proxy":
@@ -2404,7 +2493,7 @@ struct InlineSettingsView: View {
                     settingsQuery = ""
                 } label: {
                     Image(icon: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.sf(Tokens.TypeSize.caption, weight: .semibold))
                         .foregroundStyle(Tokens.text3)
                         .frame(width: 16, height: 16)
                         .contentShape(Rectangle())
@@ -2425,6 +2514,101 @@ struct InlineSettingsView: View {
                     .transition(.opacity)
             }
         }
+    }
+
+    /// Spring shared by the header search capsule's open and close.
+    private static let settingsSearchSpring = Animation.spring(response: 0.42, dampingFraction: 0.74)
+    private static let settingsSearchOpenWidth: CGFloat = 172
+
+    /// Compact search control sitting beside the panel header's back pill:
+    /// a circular glass icon at rest that widens into a search capsule on tap.
+    /// The contents keep one fixed layout at the open width; only the capsule's
+    /// width animates and clips them, so the icon stays put and nothing reflows.
+    private var panelHeaderSearchControl: some View {
+        let open = settingsSearchOpen
+        let side = Tokens.Control.header
+        let openWidth = Self.settingsSearchOpenWidth
+        let showCard = open && !settingsQuery.trimmingCharacters(in: .whitespaces).isEmpty
+        return HStack(spacing: 0) {
+            PhosphorIcon(mark: PhosphorIcons.magnifyingGlass, size: 13)
+                .foregroundStyle(!open && settingsSearchHovering ? Tokens.text1 : Tokens.text3)
+                .frame(width: side, height: side)
+            HStack(spacing: 5) {
+                HistorySearchField(text: $settingsQuery,
+                                   placeholder: L("settings.search"),
+                                   fontSize: SettingsType.label + metrics.typeBump,
+                                   focusTrigger: settingsSearchFocus,
+                                   onSubmit: {
+                                       if let first = settingsSearchHits.first?.hits.first {
+                                           openSearchHit(first)
+                                       }
+                                   })
+                Button {
+                    if !settingsQuery.isEmpty {
+                        settingsQuery = ""
+                        settingsSearchFocus = true
+                    } else {
+                        closeSettingsSearch()
+                    }
+                } label: {
+                    Image(icon: "xmark")
+                        .font(.sf(Tokens.TypeSize.caption, weight: .semibold))
+                        .foregroundStyle(Tokens.text3)
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).exemptsDoubleClickPin()
+            }
+            .padding(.trailing, 6)
+            .frame(width: openWidth - side, height: side)
+            .opacity(open ? 1 : 0)
+            .offset(x: open ? 0 : -8)
+            .allowsHitTesting(open)
+        }
+        .frame(width: openWidth, height: side, alignment: .leading)
+        .frame(width: open ? openWidth : side, height: side, alignment: .leading)
+        .clipShape(Capsule(style: .continuous))
+        .glassCapsule(in: Capsule(style: .continuous), brighter: open || settingsSearchHovering)
+        .contentShape(Capsule(style: .continuous))
+        .scaleEffect(settingsSearchPressed ? Tokens.chipPressScale : 1, anchor: .leading)
+        .onTapGesture {
+            if open {
+                settingsSearchFocus = true
+            } else {
+                settingsSearchHovering = false
+                settingsSearchPressed = true
+                withAnimation(Tokens.chipPressSpring) { settingsSearchPressed = false }
+                withAnimation(Self.settingsSearchSpring) {
+                    settingsSearchOpen = true
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    settingsSearchFocus = true
+                }
+            }
+        }
+        .onHover { settingsSearchHovering = open ? false : $0 }
+        .animation(.easeOut(duration: Tokens.hoverFade), value: settingsSearchHovering)
+        .onExitCommand {
+            if !settingsQuery.isEmpty {
+                settingsQuery = ""
+            } else {
+                closeSettingsSearch()
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if showCard {
+                settingsSearchCard
+                    .offset(y: side + 6)
+                    .transition(.asymmetric(
+                        insertion: .opacity
+                            .combined(with: .scale(scale: 0.96, anchor: .topLeading))
+                            .combined(with: .offset(y: -4)),
+                        removal: .opacity))
+            }
+        }
+        .animation(Self.settingsSearchSpring, value: showCard)
+        .help(open ? "" : L("settings.search"))
+        .accessibilityLabel(L("settings.search"))
     }
 
     private var settingsSearchCard: some View {
@@ -2455,8 +2639,9 @@ struct InlineSettingsView: View {
                 }
             }
         }
-        let maxCardWidth: CGFloat = inWindow ? 220 : 188
-        let cardWidth = min(max(sidebarWidth, ceil(widest) + (rowPad + MenuCard.cardPad) * 2 + 4), maxCardWidth)
+        let minCardWidth: CGFloat = inWindow ? sidebarWidth : 172
+        let maxCardWidth: CGFloat = inWindow ? 220 : 200
+        let cardWidth = min(max(minCardWidth, ceil(widest) + (rowPad + MenuCard.cardPad) * 2 + 4), maxCardWidth)
 
         let totalRows = groups.reduce(0) { $0 + 1 + $1.hits.count }
         let listContent = VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
@@ -2521,16 +2706,12 @@ struct InlineSettingsView: View {
             // then the About entry carries it the rest of the way to the
             // update action — a quiet neutral dot, never a coloured one.
             badged: s == .about && isUpdateAvailable,
-            isNew: s == .stats && !auditSeen,
+            isNew: false,
             claim: s == .about && !isUpdateAvailable ? surveyClaim : nil,
             claimAction: {
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { section = .survey }
             }
         ) {
-            if s == .stats, !auditSeen {
-                auditSeen = true
-                SettingsNewMarks.auditSeen = true
-            }
             showSection(s)
         }
     }
@@ -2593,6 +2774,7 @@ struct InlineSettingsView: View {
     /// two panes overlap in a ZStack there. The selection capsule slides
     /// between rows.
     private func showSection(_ s: Section) {
+        if settingsSearchOpen { closeSettingsSearch() }
         guard s != section else { return }
         let direction = Self.direction(from: section, to: s)
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
@@ -2662,7 +2844,10 @@ struct InlineSettingsView: View {
         @Environment(\.settingsWindowPaneHeight) private var windowPane
 
         private var ink: Color {
-            selected ? Tokens.text1 : (hovering ? Tokens.text1.opacity(0.88) : Tokens.text3)
+            // The window's list reads at full ink, like a sidebar; the selection
+            // capsule marks the open one. The panel keeps its dimmer rows.
+            selected ? Tokens.text1
+                : (hovering || windowPane != nil ? Tokens.text1.opacity(0.88) : Tokens.text3)
         }
 
         private var itemShape: Capsule { Capsule(style: .continuous) }
@@ -2741,20 +2926,23 @@ struct InlineSettingsView: View {
     private var header: some View {
         HStack(spacing: 10) {
             if !inWindow {
-                PanelBackPill(
-                    title: section.isDetail ? section.title : L("settings.title"),
-                    help: section.parent.map { L("navigation.backTo", $0.title) }
-                        ?? L("settings.back")
-                ) {
-                    if let parent = section.parent {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                            section = parent
-                        }
-                    } else {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                            model.closeSettings()
+                HStack(spacing: 6) {
+                    PanelBackPill(
+                        title: section.isDetail ? section.title : L("settings.title"),
+                        help: section.parent.map { L("navigation.backTo", $0.title) }
+                            ?? L("settings.back")
+                    ) {
+                        if let parent = section.parent {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                                section = parent
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                                model.closeSettings()
+                            }
                         }
                     }
+
                 }
             }
 
@@ -2890,12 +3078,11 @@ struct InlineSettingsView: View {
     /// read them as unconfigured.
     private func providerReady(_ p: Provider) -> Bool { ModelCatalogStore.ready(p) }
 
-    /// The collapsed-by-default key management block. At rest it's one quiet
-    /// disclosure line; expanded it carries the key/account row for whichever
-    /// provider it's aimed at (normally the one the Provider row names) and the
-    /// where-to-get-a-key footer. A required setup (see `setupRequired`) forces it
-    /// open with a one-line reason on top — which is what picking an unconfigured
-    /// provider upstairs triggers.
+    /// The key management block: the key or account row for whichever provider
+    /// it's aimed at (normally the one the Provider row names) and the
+    /// where-to-get-a-key footer, shown as plain rows on the card. A required
+    /// setup (see `setupRequired`) puts a one-line reason on top — which is
+    /// what picking an unconfigured provider upstairs triggers.
     @ViewBuilder
     private var keySection: some View {
         // nono has no key to paste, so there is nothing here to fold away — and
@@ -2904,18 +3091,16 @@ struct InlineSettingsView: View {
         // leads the pane instead, and carries the anchor, so the scroll-into-view
         // on a required setup still lands.
         //
-        // The fold is for a key or sign-in that already works. A provider that
-        // cannot answer yet shows its key or sign-in row directly.
         Group {
             if keyScope == .nono {
                 EmptyView()
-            } else if !providerReady(keyScope) {
-                VStack(alignment: .leading, spacing: 12) {
+            } else {
+                VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) {
                     keySectionBody
                 }
+                // The scroller's anchor (see `paneContent`): a required setup
+                // growing this block past the pane's height cap snaps it into view.
                 .id(Self.keySectionAnchor)
-            } else {
-                foldedKeySection
             }
         }
         // The same provider became ready while its key field was in use (a key
@@ -2931,35 +3116,6 @@ struct InlineSettingsView: View {
     private struct KeyReadiness: Equatable {
         let scope: Provider
         let ready: Bool
-    }
-
-    @ViewBuilder
-    private var foldedKeySection: some View {
-        let expanded = keySectionOpen || setupRequired
-        let summary = providerReady(keyScope) ? keyScope.displayName : nil
-        SettingsCollapsible(
-            title: L("model.keys.section"),
-            summary: summary,
-            isOpen: Binding(
-                get: { expanded },
-                set: { wantOpen in
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        if !wantOpen {
-                            keySectionOpen = false
-                            pendingModel = nil     // folding away dismisses the pending ask
-                            setKeyScope(provider)  // …and the section re-tracks the backend
-                        } else {
-                            keySectionOpen = true
-                        }
-                    }
-                }
-            )
-        ) {
-            keySectionBody
-        }
-        // The scroller's anchor (see `paneContent`): a required setup unfolding
-        // this block past the pane's height cap snaps it into view.
-        .id(Self.keySectionAnchor)
     }
 
     /// The key section's contents: why it is asking (when it is), whose key, the
@@ -3096,8 +3252,8 @@ struct InlineSettingsView: View {
                              text: Binding<String>, suffix: String = "") -> some View {
         HStack(spacing: 12) {
             Text(label)
-                .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                .foregroundStyle(Tokens.text2)
+                .modifier(SettingsTypeFont(size: SettingsType.label))
+                .foregroundStyle(Tokens.text1)
                 .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
             // One structure for every state, so the text field keeps its
             // identity and focus while the suffix appears and disappears.
@@ -3274,8 +3430,8 @@ struct InlineSettingsView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
                 Text(L("model.apiKey"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                    .foregroundStyle(Tokens.text2)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
                     .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
 
                 ZStack(alignment: .leading) {
@@ -3362,15 +3518,128 @@ struct InlineSettingsView: View {
     /// The search-backend picker. Exactly like the model picker: you pick one and
     /// that's what runs — no "Default" row, no native fallback. The picker always
     /// resolves to a concrete backend, and only that backend's key row shows below.
+    /// The search provider. Under Notchi it is Exa through the gateway, billed
+    /// to the balance, with nothing to pick; under "Use Your Key" a menu of the
+    /// own-key backends. The heading's tabs choose between the two.
     private var searchBackendRow: some View {
-        settingRow(label: L("search.backend")) {
-            GlassMenu(title: searchBackendLabel(selectedBackend),
-                      items: APIKeyStore.SearchBackend.allCases.map { b in
-                GlassMenuItem(title: searchBackendLabel(b), selected: b == selectedBackend) {
-                    selectSearchBackend(b)
-                }
-            })
+        settingRow(label: L("model.provider")) {
+            if selectedBackend == .notchi {
+                sourceValue("Exa")
+            } else {
+                GlassMenu(title: searchBackendLabel(selectedBackend),
+                          items: APIKeyStore.SearchBackend.allCases.filter { $0 != .notchi }.map { b in
+                    GlassMenuItem(title: searchBackendLabel(b), selected: b == selectedBackend) {
+                        selectSearchBackend(b)
+                    }
+                })
+            }
         }
+    }
+
+    /// OCR provider row. Under "Use Your Key" it is currently Google Cloud Vision.
+    private var ocrBackendRow: some View {
+        settingRow(label: L("model.provider")) {
+            sourceValue(L("ocr.backend.google"))
+        }
+    }
+
+    private func selectOCRBackend(_ newValue: APIKeyStore.OCRBackend) {
+        guard newValue != ocrBackend else { return }
+        ocrBackend = newValue
+        APIKeyStore.preferredOCRBackend = newValue
+    }
+
+    /// Google Cloud Vision API key row for BYOK OCR. Same edit/mask/saved
+    /// lifecycle as the Exa and Keenable search-key rows.
+    private var googleOCRKeyRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                Text(L("model.googleOcrApiKey"))
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
+                    .lineLimit(1)
+                    .frame(width: SettingsMetrics.searchKeyLabelWidth, alignment: .leading)
+
+                ZStack(alignment: .leading) {
+                    if editingGoogleOCRKey {
+                        if googleOCRKey.isEmpty {
+                            Text(L("model.pasteKey"))
+                                .font(.sf(Tokens.TypeSize.form))
+                                .foregroundStyle(Tokens.placeholder)
+                                .lineLimit(1)
+                                .allowsHitTesting(false)
+                        }
+                        TextField("", text: $googleOCRKey)
+                            .textFieldStyle(.plain)
+                            .font(.sf(Tokens.TypeSize.form))
+                            .foregroundStyle(Tokens.text1)
+                            .disabled(googleOCREnvOverride)
+                            .focused($ocrKeyFocused)
+                            .onSubmit { saveGoogleOCRKey() }
+                            .onChange(of: googleOCRKey) { model.noteUserTyping() }
+                    } else {
+                        Text(maskedGoogleOCRKey)
+                            .font(.sf(Tokens.TypeSize.form))
+                            .foregroundStyle(Tokens.text2)
+                            .lineLimit(1)
+                    }
+                }
+                .settingsInputBox(focused: ocrKeyFocused)
+                .opacity(googleOCREnvOverride ? 0.5 : 1)
+
+                if editingGoogleOCRKey {
+                    if !APIKeyStore.storedGoogleOCRKey().isEmpty {
+                        SettingActionButton(title: L("model.cancel")) { stopEditingGoogleOCRKey() }
+                    }
+                } else if !googleOCREnvOverride {
+                    SettingActionButton(title: L("model.change")) { editingGoogleOCRKey = true }
+                }
+                if editingGoogleOCRKey || canSaveGoogleOCR || googleOCRSaved {
+                    SettingActionButton(title: googleOCRSaved ? L("model.saved") : L("model.save"),
+                                        tone: canSaveGoogleOCR || googleOCRSaved ? Tokens.text2 : Tokens.text4) { saveGoogleOCRKey() }
+                        .disabled(!canSaveGoogleOCR && !googleOCRSaved)
+                        .animation(.easeOut(duration: 0.2), value: googleOCRSaved)
+                }
+            }
+
+            if !googleOCREnvOverride {
+                SettingInfo(googleOCRHintText)
+            }
+
+            if googleOCREnvOverride {
+                Text(L("model.footer.env", "GOOGLE_CLOUD_VISION_API_KEY"))
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(Tokens.text4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, SettingsMetrics.searchKeyIndent)
+            }
+        }
+    }
+
+    private var googleOCRHintText: AttributedString {
+        let hl: String = switch Localization.shared.language.resolved {
+        case .en:     "en"
+        case .zhHans: "zh-cn"
+        case .zhHant: "zh-tw"
+        case .ja:     "ja"
+        case .ko:     "ko"
+        case .fr:     "fr"
+        case .es:     "es"
+        }
+        let tokens: [(placeholder: String, label: String, url: String)] = [
+            ("{host}", L("model.googleOcrHint.host"), "https://console.cloud.google.com/apis/library/vision.googleapis.com"),
+            ("{pricing}", L("model.googleOcrHint.pricing"), "https://cloud.google.com/vision/pricing?hl=\(hl)"),
+            ("{guide}", L("model.googleOcrHint.guide"), "https://bobtranslate.com/service/ocr/google.html"),
+        ]
+        var text = AttributedString(L("model.googleOcrHint"))
+        for token in tokens {
+            guard let range = text.range(of: token.placeholder) else { continue }
+            var link = AttributedString(token.label)
+            link.link = URL(string: token.url)
+            link.foregroundColor = Tokens.text2
+            text.replaceSubrange(range, with: link)
+        }
+        return text
     }
 
     /// The concrete backend the picker shows — the stored pick, or the first case
@@ -3381,6 +3650,7 @@ struct InlineSettingsView: View {
 
     private func searchBackendLabel(_ b: APIKeyStore.SearchBackend) -> String {
         switch b {
+        case .notchi:   return L("search.backend.notchi")
         case .keenable: return L("search.backend.keenable")
         case .exa:      return L("search.backend.exa")
         case .anysearch: return L("search.backend.anysearch")
@@ -3401,9 +3671,9 @@ struct InlineSettingsView: View {
     /// grid/edit/mask lifecycle as the Exa row; the hint says where to get a key.
     private var keenableKeyRow: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+            HStack(spacing: 12) {
                 Text(L("model.keenableApiKey"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
                     .foregroundStyle(Tokens.text1)
                     .lineLimit(1)
                     .frame(width: SettingsMetrics.searchKeyLabelWidth, alignment: .leading)
@@ -3412,13 +3682,13 @@ struct InlineSettingsView: View {
                     if editingKeenableKey {
                         if keenableKey.isEmpty {
                             Text(L("model.keenablePasteKey"))
-                                .font(.sf(Tokens.TypeSize.label))
+                                .font(.sf(Tokens.TypeSize.form))
                                 .foregroundStyle(Tokens.placeholder)
                                 .allowsHitTesting(false)
                         }
                         TextField("", text: $keenableKey)
                             .textFieldStyle(.plain)
-                            .font(.sf(Tokens.TypeSize.label))
+                            .font(.sf(Tokens.TypeSize.form))
                             .foregroundStyle(Tokens.text1)
                             .disabled(keenableEnvOverride)
                             .focused($searchKeyFocused)
@@ -3427,12 +3697,12 @@ struct InlineSettingsView: View {
                             .onChange(of: keenableKey) { model.noteUserTyping() }
                     } else {
                         Text(maskedKeenableKey)
-                            .font(.sf(Tokens.TypeSize.label))
+                            .font(.sf(Tokens.TypeSize.form))
                             .foregroundStyle(Tokens.text2)
                             .lineLimit(1)
                     }
                 }
-                .settingsInputBox(focused: searchKeyFocused, height: Tokens.Control.header)
+                .settingsInputBox(focused: searchKeyFocused)
                 .opacity(keenableEnvOverride ? 0.5 : 1)
 
                 if editingKeenableKey {
@@ -3483,9 +3753,9 @@ struct InlineSettingsView: View {
     /// key. Hidden field stays masked once saved, like the provider key.
     private var exaKeyRow: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+            HStack(spacing: 12) {
                 Text(L("model.exaApiKey"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
                     .foregroundStyle(Tokens.text1)
                     .lineLimit(1)
                     .frame(width: SettingsMetrics.searchKeyLabelWidth, alignment: .leading)
@@ -3494,13 +3764,13 @@ struct InlineSettingsView: View {
                     if editingExaKey {
                         if exaKey.isEmpty {
                             Text(L("model.exaPasteKey"))
-                                .font(.sf(Tokens.TypeSize.label))
+                                .font(.sf(Tokens.TypeSize.form))
                                 .foregroundStyle(Tokens.placeholder)
                                 .allowsHitTesting(false)
                         }
                         TextField("", text: $exaKey)
                             .textFieldStyle(.plain)
-                            .font(.sf(Tokens.TypeSize.label))
+                            .font(.sf(Tokens.TypeSize.form))
                             .foregroundStyle(Tokens.text1)
                             .disabled(exaEnvOverride)
                             .focused($searchKeyFocused)
@@ -3509,12 +3779,12 @@ struct InlineSettingsView: View {
                             .onChange(of: exaKey) { model.noteUserTyping() }
                     } else {
                         Text(maskedExaKey)
-                            .font(.sf(Tokens.TypeSize.label))
+                            .font(.sf(Tokens.TypeSize.form))
                             .foregroundStyle(Tokens.text2)
                             .lineLimit(1)
                     }
                 }
-                .settingsInputBox(focused: searchKeyFocused, height: Tokens.Control.header)
+                .settingsInputBox(focused: searchKeyFocused)
                 .opacity(exaEnvOverride ? 0.5 : 1)
 
                 if editingExaKey {
@@ -3566,9 +3836,9 @@ struct InlineSettingsView: View {
     /// lifecycle as the other standalone search backends.
     private var anySearchKeyRow: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+            HStack(spacing: 12) {
                 Text(L("model.anysearchApiKey"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
                     .foregroundStyle(Tokens.text1)
                     .lineLimit(1)
                     .frame(width: SettingsMetrics.searchKeyLabelWidth, alignment: .leading)
@@ -3577,13 +3847,13 @@ struct InlineSettingsView: View {
                     if editingAnySearchKey {
                         if anySearchKey.isEmpty {
                             Text(L("model.anysearchPasteKey"))
-                                .font(.sf(Tokens.TypeSize.label))
+                                .font(.sf(Tokens.TypeSize.form))
                                 .foregroundStyle(Tokens.placeholder)
                                 .allowsHitTesting(false)
                         }
                         TextField("", text: $anySearchKey)
                             .textFieldStyle(.plain)
-                            .font(.sf(Tokens.TypeSize.label))
+                            .font(.sf(Tokens.TypeSize.form))
                             .foregroundStyle(Tokens.text1)
                             .disabled(anySearchEnvOverride)
                             .focused($searchKeyFocused)
@@ -3591,12 +3861,12 @@ struct InlineSettingsView: View {
                             .onChange(of: anySearchKey) { model.noteUserTyping() }
                     } else {
                         Text(maskedAnySearchKey)
-                            .font(.sf(Tokens.TypeSize.label))
+                            .font(.sf(Tokens.TypeSize.form))
                             .foregroundStyle(Tokens.text2)
                             .lineLimit(1)
                     }
                 }
-                .settingsInputBox(focused: searchKeyFocused, height: Tokens.Control.header)
+                .settingsInputBox(focused: searchKeyFocused)
                 .opacity(anySearchEnvOverride ? 0.5 : 1)
 
                 if editingAnySearchKey {
@@ -3636,9 +3906,9 @@ struct InlineSettingsView: View {
     /// reads and writes the DeepSeek provider key.
     private var deepSeekSearchKeyRow: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+            HStack(spacing: 12) {
                 Text(L("model.deepseekSearchApiKey"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
                     .foregroundStyle(Tokens.text1)
                     .lineLimit(1)
                     .frame(width: SettingsMetrics.searchKeyLabelWidth, alignment: .leading)
@@ -3647,13 +3917,13 @@ struct InlineSettingsView: View {
                     if editingDeepSeekSearchKey {
                         if deepSeekSearchKey.isEmpty {
                             Text(L("model.deepseekSearchPasteKey"))
-                                .font(.sf(Tokens.TypeSize.label))
+                                .font(.sf(Tokens.TypeSize.form))
                                 .foregroundStyle(Tokens.placeholder)
                                 .allowsHitTesting(false)
                         }
                         TextField("", text: $deepSeekSearchKey)
                             .textFieldStyle(.plain)
-                            .font(.sf(Tokens.TypeSize.label))
+                            .font(.sf(Tokens.TypeSize.form))
                             .foregroundStyle(Tokens.text1)
                             .disabled(deepSeekSearchEnvOverride)
                             .focused($searchKeyFocused)
@@ -3661,12 +3931,12 @@ struct InlineSettingsView: View {
                             .onChange(of: deepSeekSearchKey) { model.noteUserTyping() }
                     } else {
                         Text(maskedDeepSeekSearchKey)
-                            .font(.sf(Tokens.TypeSize.label))
+                            .font(.sf(Tokens.TypeSize.form))
                             .foregroundStyle(Tokens.text2)
                             .lineLimit(1)
                     }
                 }
-                .settingsInputBox(focused: searchKeyFocused, height: Tokens.Control.header)
+                .settingsInputBox(focused: searchKeyFocused)
                 .opacity(deepSeekSearchEnvOverride ? 0.5 : 1)
 
                 if editingDeepSeekSearchKey {
@@ -3994,7 +4264,7 @@ struct InlineSettingsView: View {
             if licenseKeyDraft.isEmpty {
                 Text(L("license.keyPlaceholder"))
                     .font(.sf(Tokens.TypeSize.label))
-                    .foregroundStyle(Tokens.text4)
+                    .foregroundStyle(Tokens.placeholder)
                     .allowsHitTesting(false)
             }
             TextField("", text: $licenseKeyDraft)
@@ -4135,16 +4405,11 @@ struct InlineSettingsView: View {
                     nonoCreditRow(snapshot)
                 }
                 .frame(minHeight: 30)
-                // The first two open a sub-page. Privacy leaves the app, the
-                // same page About opens, so it carries the outbound arrow.
                 HStack(spacing: 14) {
                     Spacer(minLength: 0)
                     UnderlineLink(title: L("model.pricing")) { open(.pricing) }
                     UnderlineLink(title: L("model.usage")) { open(.usage) }
-                    UnderlineLink(title: L("nono.privacy.link"), external: true) {
-                        LinkGate.shared.open(URL(string: "https://www.notch.website/privacy")!)
-                    }
-                    // Also outbound, to Stripe's portal. It sits with the other
+                    // Outbound, to Stripe's portal. It sits with the other
                     // ways out rather than alone in the window's titlebar, where
                     // it was the only thing on the row.
                     if section == .balances,
@@ -4175,8 +4440,10 @@ struct InlineSettingsView: View {
                 addCreditButton(bought: snapshot.credit.grantedUSD)
                     .padding(.leading, 4)
             } else {
-                ChipLink(title: L("nono.add")) { showingAmount = true }
-                    .padding(.leading, 4)
+                SettingsButton(title: L("nono.add"), variant: .secondary, size: .sm) {
+                    showingAmount = true
+                }
+                .padding(.leading, 4)
             }
         }
         .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82),
@@ -4550,8 +4817,8 @@ struct InlineSettingsView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
                 Text(L("model.account"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                    .foregroundStyle(Tokens.text2)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
                     .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
 
                 if openRouterConnected {
@@ -4625,8 +4892,8 @@ struct InlineSettingsView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Text(L("model.account"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                    .foregroundStyle(Tokens.text2)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
                     .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
 
                 if !installed {
@@ -4668,8 +4935,8 @@ struct InlineSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Text(L("model.account"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                    .foregroundStyle(Tokens.text2)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
                     .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
 
                 if !installed {
@@ -4705,8 +4972,8 @@ struct InlineSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Text(L("model.account"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                    .foregroundStyle(Tokens.text2)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
                     .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
 
                 if !installed {
@@ -4746,8 +5013,8 @@ struct InlineSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Text(L("model.account"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                    .foregroundStyle(Tokens.text2)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
                     .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
 
                 if !installed && !signedIn {
@@ -4779,13 +5046,15 @@ struct InlineSettingsView: View {
             // An install that crashes on launch is neither missing nor working, so it
             // gets its own hint and the line the CLI died with.
             let startupError = installed ? nil : CommandCodeCLIService.startupError
-            Text(startupError != nil
-                 ? L("commandcode.status.hint.broken")
-                 : signedIn
-                 ? (installed ? L("commandcode.status.hint.ready") : L("commandcode.status.hint.noCLI"))
-                 : (installed ? L("commandcode.status.hint.login") : L("commandcode.status.hint.install")))
-                .settingsDescription()
-                .padding(.leading, SettingsMetrics.fieldIndent)
+            if startupError != nil || !(signedIn && installed) {
+                Text(startupError != nil
+                     ? L("commandcode.status.hint.broken")
+                     : signedIn
+                     ? L("commandcode.status.hint.noCLI")
+                     : (installed ? L("commandcode.status.hint.login") : L("commandcode.status.hint.install")))
+                    .settingsDescription()
+                    .padding(.leading, SettingsMetrics.fieldIndent)
+            }
             if let startupError {
                 Text(startupError)
                     .font(.system(size: Tokens.TypeSize.meta, design: .monospaced))
@@ -4795,14 +5064,15 @@ struct InlineSettingsView: View {
                     .padding(.leading, SettingsMetrics.fieldIndent)
             }
 
-            settingRow(label: L("commandcode.zdr"), info: L("commandcode.zdr.hint")) {
+            cardDivider
+                .padding(.vertical, SettingsMetrics.cardRowGap - 8)
+            settingRow(label: L("commandcode.zdr")) {
                 Toggle("", isOn: $commandCodeZeroDataRetention)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .tint(Tokens.switchTint)
             }
-            .padding(.top, 4)
         }
         // The probe lands on a background queue; `cliTick` is the redraw.
         .onReceive(NotificationCenter.default.publisher(for: .cliAvailabilityResolved)) { _ in
@@ -4833,8 +5103,8 @@ struct InlineSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Text(L("model.account"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                    .foregroundStyle(Tokens.text2)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
                     .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
 
                 if !installed {
@@ -4870,8 +5140,8 @@ struct InlineSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Text(L("model.account"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                    .foregroundStyle(Tokens.text2)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
                     .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
 
                 if !installed {
@@ -4928,8 +5198,8 @@ struct InlineSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Text(L("model.account"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                    .foregroundStyle(Tokens.text2)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
                     .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
 
                 if !installed {
@@ -5108,6 +5378,24 @@ struct InlineSettingsView: View {
     private func stopEditingExaKey() {
         exaKey = APIKeyStore.storedExaKey()
         withAnimation(.easeOut(duration: 0.16)) { editingExaKey = false }
+    }
+
+    private func saveGoogleOCRKey() {
+        APIKeyStore.saveGoogleOCRKey(googleOCRKey)
+        googleOCRKey = APIKeyStore.storedGoogleOCRKey()
+        withAnimation(.easeOut(duration: 0.16)) {
+            editingGoogleOCRKey = googleOCRKey.isEmpty && !googleOCREnvOverride
+        }
+        withAnimation(.easeOut(duration: 0.2)) { googleOCRSaved = true }
+        Task {
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            await MainActor.run { withAnimation(.easeOut(duration: 0.2)) { googleOCRSaved = false } }
+        }
+    }
+
+    private func stopEditingGoogleOCRKey() {
+        googleOCRKey = APIKeyStore.storedGoogleOCRKey()
+        withAnimation(.easeOut(duration: 0.16)) { editingGoogleOCRKey = false }
     }
 
     private func saveKeenableKey() {
@@ -5386,28 +5674,33 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// The shared closed state for every full model menu. Keeping the vendor mark,
-    /// name, chevrons, glass, and metrics in one label prevents a secondary picker
-    /// (such as Prompt Shortcuts) from drifting into a parallel style again.
+    /// The shared closed state for every full model menu, delegating to
+    /// `GlassChipFace` so the Model chip matches the Provider chip's height,
+    /// type scale, and hover lift in both the panel and the Settings window.
     private func modelPickerLabel(provider: Provider, modelID: String) -> some View {
-        HStack(spacing: 7) {
-            VendorLogo(vendor: ModelRatings.vendor(for: modelID, provider: provider),
-                       fallback: modelID)
-                .frame(width: 15, height: 15)
-            Text(ModelRatings.prettyName(for: modelID, provider: provider))
-                .font(.sf(Tokens.TypeSize.form))
-                .foregroundStyle(Tokens.text1)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Image(icon: "chevron.up.chevron.down")
-                .font(.sf(Tokens.TypeSize.caption, weight: .regular))
-                .foregroundStyle(Tokens.text3)
+        ModelPickerChipFace(
+            title: ModelRatings.prettyName(for: modelID, provider: provider),
+            logoVendor: ModelRatings.vendor(for: modelID, provider: provider),
+            logoFallback: modelID
+        )
+    }
+
+    private struct ModelPickerChipFace: View {
+        let title: String
+        let logoVendor: String
+        let logoFallback: String
+        @State private var hovering = false
+
+        var body: some View {
+            GlassChipFace(
+                title: title,
+                logoVendor: logoVendor,
+                logoFallback: logoFallback,
+                hovering: hovering
+            )
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 9)
-        .frame(height: 30)
-        .recessedSurface(in: Capsule(style: .continuous), lit: false)
-        .contentShape(Capsule(style: .continuous))
     }
 
     /// Whether the refresh arrow is on screen — hovered, or busy and therefore
@@ -5440,6 +5733,49 @@ struct InlineSettingsView: View {
     ///
     /// Drawn as a two-card picker rather than a dropdown: "which screens" is a
     /// spatial choice, so each card shows a miniature laptop + external monitor
+    /// Whether the notch island is shown at the top of the screen. Turning it
+    /// off removes the notch panels immediately; Menu bar mode and shortcuts
+    /// continue to work independently.
+    private var notchModeRow: some View {
+        modeHeadingRow(L("appearance.notchMode"), isOn: Binding(
+            get: { notchModeEnabled },
+            set: { v in Haptics.levelChange(); withAnimation(Self.modeToggleAnimation) { selectNotchMode(v) } }
+        ))
+    }
+
+    /// Shows or hides a mode's controls under its heading when the switch flips.
+    private static let modeToggleAnimation = Animation.easeInOut(duration: 0.25)
+
+    /// A mode's group heading with its on/off switch on the same line. The
+    /// Appearance pane's three modes (Notch, Menu bar, Hover) each open with one.
+    private func modeHeadingRow(_ title: String, info: String? = nil,
+                                isOn: Binding<Bool>) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: metrics.labelNoteSpacing) {
+                Text(title)
+                    .settingsHeading()
+                if let info {
+                    Text(info)
+                        .settingsDescription()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(Tokens.switchTint)
+        }
+    }
+
+    private func selectNotchMode(_ enabled: Bool) {
+        guard enabled != notchModeEnabled else { return }
+        notchModeEnabled = enabled
+        NotchMode.isEnabled = enabled
+        NotificationCenter.default.post(name: .notchModeChanged, object: nil)
+    }
+
     /// with a bright pill on every screen that gets an island. No inline label:
     /// the group caption above ("SHOW ON") names it, so the cards sit at the
     /// pane's left margin with no hand-tuned vertical offset to keep true.
@@ -5471,6 +5807,34 @@ struct InlineSettingsView: View {
         placement = newValue
         DisplayPlacement.current = newValue
         NotificationCenter.default.post(name: .displayPlacementChanged, object: nil)
+    }
+
+    /// How the island draws on screens without a notch: the black notch or a
+    /// glass capsule.
+    private var notchlessStyleRow: some View {
+        settingRow(label: L("appearance.notchlessStyle"), aligned: true, verticalAlignment: .top) {
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(NotchlessStyle.allCases) { style in
+                    notchlessStyleCard(style)
+                }
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func notchlessStyleCard(_ style: NotchlessStyle) -> some View {
+        PickerCard(selected: notchlessStyle == style, label: style.label) {
+            selectNotchlessStyle(style)
+        } content: {
+            PickerGlyph(mark: style == .notch ? PhosphorIcons.laptop : PhosphorIcons.minus)
+        }
+    }
+
+    private func selectNotchlessStyle(_ newValue: NotchlessStyle) {
+        guard newValue != notchlessStyle else { return }
+        notchlessStyle = newValue
+        NotchlessStyle.current = newValue
+        NotificationCenter.default.post(name: .notchlessStyleChanged, object: nil)
     }
 
     /// Pick between the shipping icon and the adaptive Dot counterpart. The artwork
@@ -5555,37 +5919,19 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// Whether Jev may pin an answer on the menu bar card
-    /// (`NotchModel.judgeCardPin`). On by default.
-    private var jevAutoPinRow: some View {
-        settingRow(label: L("general.jevAutoPin"), info: L("general.jevAutoPin.hint"), aligned: true) {
-            Toggle("", isOn: Binding(
-                get: { jevAutoPinEnabled },
-                set: { Haptics.levelChange(); jevAutoPinEnabled = $0 }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .tint(Tokens.switchTint)
-        }
-    }
-
     /// Whether the app puts its icon in the menu bar. Shown by default — it's the
     /// one handle that works when the notch is behind a full-screen app and the
     /// summon shortcut has been forgotten. The choice applies immediately
     /// (AppDelegate adds/removes the status item).
     /// The glyph follows the app icon: the eyes for Eyes, the mark otherwise.
     private var menuBarIconRow: some View {
-        settingRow(label: L("general.menuBarIcon"), aligned: true) {
-            Toggle("", isOn: Binding(
-                get: { menuBarIconVisibility == .shown },
-                set: { Haptics.levelChange(); selectMenuBarIconVisibility($0 ? .shown : .hidden) }
-            ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .tint(Tokens.switchTint)
-        }
+        modeHeadingRow(L("general.menuBarIcon"), isOn: Binding(
+            get: { menuBarIconVisibility == .shown },
+            set: { v in
+                Haptics.levelChange()
+                withAnimation(Self.modeToggleAnimation) { selectMenuBarIconVisibility(v ? .shown : .hidden) }
+            }
+        ))
     }
 
     private func menuBarIconCard<Glyph: View>(
@@ -5659,28 +6005,32 @@ struct InlineSettingsView: View {
     /// Markdown files in a folder the user owns — plain text they can grep, sync,
     /// and summarize, with no Automation prompt. The folder sub-row (current path
     /// + chooser) only appears while the Markdown destination is active.
+    @ViewBuilder
     private var noteDestinationRow: some View {
         settingRow(label: L("general.noteDestination")) {
-            // Path sub-row lives in the row's content column so it left-aligns
-            // with the menu above it — no guessed label-width offset.
-            VStack(alignment: .leading, spacing: 8) {
-                GlassMenu(title: noteDestination.label,
-                          items: NoteDestination.allCases.map { d in
-                    GlassMenuItem(title: d.label, selected: d == noteDestination) {
-                        selectNoteDestination(d)
-                    }
-                })
-                if noteDestination == .markdownFolder {
-                    HStack(spacing: 10) {
-                        Text(notesFolderDisplay)
-                            .font(.sf(Tokens.TypeSize.label))
-                            .foregroundStyle(Tokens.text3)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        SettingActionButton(title: L("general.noteFolder.choose")) { chooseNotesFolder() }
-                    }
+            // Two choices: the tabs every either-or in Settings uses.
+            SettingsTabs(items: NoteDestination.allCases, selection: noteDestination,
+                         title: { $0.label },
+                         onSelect: { d in
+                             withAnimation(Self.modeToggleAnimation) { selectNoteDestination(d) }
+                         },
+                         scrolls: false)
+        }
+        // The folder's own row, on the same card, only while it is the
+        // destination: where notes go, and the chooser.
+        if noteDestination == .markdownFolder {
+            cardDivider
+            settingRow(label: NoteDestination.markdownFolder.label) {
+                HStack(spacing: 10) {
+                    Text(notesFolderDisplay)
+                        .font(.sf(Tokens.TypeSize.label))
+                        .foregroundStyle(Tokens.text3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    SettingActionButton(title: L("general.noteFolder.choose")) { chooseNotesFolder() }
                 }
             }
+            .transition(.opacity)
         }
     }
 
@@ -5805,18 +6155,19 @@ struct InlineSettingsView: View {
                 }
             }
         }
-        // Probes only while the list is open. The first pass may launch Notes,
-        // Mail and Music in the background, since the Apple Events check needs
-        // a running target; later passes re-read every status every two
-        // seconds, so a switch flipped in System Settings shows here without
-        // Notchi having to become the active app (it rarely does).
+        // Probes only while the list is open, without launching dormant apps.
+        // Running Automation targets (Notes, Mail, Music) are queried live and
+        // cached; dormant targets show their last cached status or an on-demand
+        // Allow button, and only launch when the user explicitly clicks them.
+        // Re-reads every two seconds so a switch flipped in System Settings
+        // shows here without Notchi having to become the active app.
         .task(id: permissionsSectionOpen) {
             guard permissionsSectionOpen else { return }
-            refreshPermissions(launchingApps: true)
+            refreshPermissions()
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled else { return }
-                refreshPermissions(launchingApps: false)
+                refreshPermissions()
             }
         }
     }
@@ -5854,7 +6205,7 @@ struct InlineSettingsView: View {
     /// thread, let the pills fill in a beat later. They start on `.checking`, so
     /// there is nothing to flash. Location is the exception: its status lives
     /// on `LocationService`'s manager, which belongs to the main thread.
-    private func refreshPermissions(launchingApps: Bool) {
+    private func refreshPermissions() {
         setPermission(.location, Self.locationStatus(LocationService.shared.authorizationStatus))
         Task.detached(priority: .userInitiated) {
             for permission in SystemPermission.allCases {
@@ -5867,15 +6218,25 @@ struct InlineSettingsView: View {
         }
         for permission in SystemPermission.allCases {
             guard let bundleID = permission.automationTarget else { continue }
-            withRunningApp(bundleID, launching: launchingApps) { pid in
+            withRunningApp(bundleID, launching: false) { pid in
                 guard let pid else {
-                    // Not running and not launched this pass: keep what the
-                    // last probe found.
-                    if launchingApps { setPermission(permission, .unavailable) }
+                    // Target is not running: never launch it just to probe.
+                    // Fall back to the last cached status, or `.notDetermined`
+                    // so the user can still trigger an on-demand prompt.
+                    let fallback = Self.cachedAutomationPermissionStatus(for: bundleID)
+                    setPermission(permission, fallback)
                     return
                 }
-                determineAutomationPermission(permission, pid: pid, ask: false)
+                determineAutomationPermission(permission, bundleID: bundleID, pid: pid, ask: false)
             }
+        }
+    }
+
+    private static func cachedAutomationPermissionStatus(for bundleID: String) -> SettingsPermissionStatus {
+        switch PermissionPromptGate.cachedAutomationStatus(for: bundleID) {
+        case .granted:       return .granted
+        case .denied:        return .denied
+        case .notDetermined, nil: return .notDetermined
         }
     }
 
@@ -5967,7 +6328,7 @@ struct InlineSettingsView: View {
         PermissionPromptGate.enter()
         let reread: @Sendable () -> Void = {
             PermissionPromptGate.exit()
-            Task { @MainActor in refreshPermissions(launchingApps: false) }
+            Task { @MainActor in refreshPermissions() }
         }
         switch permission {
         case .accessibility, .screenRecording:
@@ -5978,7 +6339,7 @@ struct InlineSettingsView: View {
             Task { @MainActor in
                 await LocationService.shared.requestAccess()
                 PermissionPromptGate.exit()
-                refreshPermissions(launchingApps: false)
+                refreshPermissions()
             }
         case .calendar:
             EKEventStore().requestFullAccessToEvents { _, _ in reread() }
@@ -5999,7 +6360,7 @@ struct InlineSettingsView: View {
                     setPermission(permission, .unavailable)
                     return
                 }
-                determineAutomationPermission(permission, pid: pid, ask: true) {
+                determineAutomationPermission(permission, bundleID: bundleID, pid: pid, ask: true) {
                     PermissionPromptGate.exit()
                 }
             }
@@ -6053,7 +6414,10 @@ struct InlineSettingsView: View {
 
     /// This call can block behind the secure consent sheet, so it always runs off
     /// the main thread. The result is then translated back onto the view state.
-    private func determineAutomationPermission(_ permission: SystemPermission, pid: pid_t, ask: Bool,
+    private func determineAutomationPermission(_ permission: SystemPermission,
+                                               bundleID: String,
+                                               pid: pid_t,
+                                               ask: Bool,
                                                answered: @escaping @Sendable () -> Void = {}) {
         DispatchQueue.global(qos: .userInitiated).async {
             let target = NSAppleEventDescriptor(processIdentifier: pid)
@@ -6062,6 +6426,7 @@ struct InlineSettingsView: View {
                 AEEventClass(typeWildCard),
                 AEEventID(typeWildCard),
                 ask)
+            PermissionPromptGate.recordAutomationStatus(result, for: bundleID)
             let status: SettingsPermissionStatus
             switch result {
             case noErr:                              status = .granted
@@ -6101,18 +6466,118 @@ struct InlineSettingsView: View {
 
     /// Which model answers the decision calls: Copy Sense, emoji reactions, the
     /// link pre-check and the follow-up check.
+    /// Which model answers the decision calls. Under Notchi it is Jev, with
+    /// nothing to pick; under "Use Your Key", Jev on TypeSafe or the user's own
+    /// endpoint. The heading's tabs choose between the two.
     private var decisionModelRow: some View {
-        settingRow(label: L("decision.model"), info: L("decision.model.hint")) {
-            GlassMenu(title: decisionModel.label,
-                      items: DecisionModel.allCases.map { m in
-                GlassMenuItem(title: m.label, selected: m == decisionModel) {
-                    guard m != decisionModel else { return }
-                    decisionModel = m
-                    DecisionModel.current = m
-                    decisionTestResult = nil
-                }
-            })
+        settingRow(label: L("decision.model")) {
+            if decisionModel == .jev {
+                sourceValue("Jev")
+            } else {
+                SettingsTabs(items: DecisionModel.allCases.filter { $0 != .jev },
+                             selection: decisionModel,
+                             title: { $0.ownLabel },
+                             onSelect: { m in
+                                 withAnimation(Self.modeToggleAnimation) { selectDecisionModel(m) }
+                             },
+                             scrolls: false)
+            }
         }
+    }
+
+    /// A row whose control is the Notchi / "Use Your Key" tabs. The rows for
+    /// an own key's choice follow it.
+    private func sourceHeading(_ title: String, info: String? = nil, own: Bool,
+                               notchi: @escaping () -> Void,
+                               byok: @escaping () -> Void) -> some View {
+        settingRow(label: title, info: info) {
+            // Not the system segmented control: outside a toolbar it fills the
+            // selected segment with the accent colour. These tabs draw the
+            // Liquid Glass selection.
+            SettingsTabs(items: [false, true], selection: own,
+                         title: { $0 ? L("source.byok") : "Notchi" },
+                         // The rows under the heading fade in and out with
+                         // the switch, the same motion as a mode toggle.
+                         onSelect: { v in
+                             withAnimation(Self.modeToggleAnimation) { v ? byok() : notchi() }
+                         },
+                         scrolls: false)
+        }
+    }
+
+    /// A group of rows on one card, the way System Settings groups them: a
+    /// faint fill and no rim, rows inset from its edges, and `cardDivider`
+    /// between rows. The card is what sets a group apart from the next.
+    private func settingsCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) { content() }
+            .padding(.horizontal, SettingsMetrics.cardInset)
+            .padding(.vertical, SettingsMetrics.cardRowGap)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SettingsCardSurface())
+    }
+
+    /// A card under a heading. The heading sits outside the card, close to
+    /// it, lined up with the rows' labels, with extra room above it.
+    private func settingsSection<Content: View>(_ title: String, searchKey: String? = nil,
+                                                @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: SettingsMetrics.cardHeadingGap) {
+            Text(title)
+                .settingsHeading()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, SettingsMetrics.cardInset)
+                .searchTarget(searchKey, active: highlightedSearchKey)
+            settingsCard(content)
+        }
+        .padding(.top, SettingsMetrics.cardHeadingGap)
+    }
+
+    /// The rule between two rows on a card.
+    private var cardDivider: some View {
+        Rectangle()
+            .fill(Tokens.ink.opacity(0.07))
+            .frame(height: 0.5)
+    }
+
+    /// Rows that appear with the switch or tabs above them. They sit on the
+    /// same card with no indent: the card already says they belong together.
+    /// One block, so they come and go with one transition.
+    private func childRows<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) { content() }
+    }
+
+    /// The fixed value a row shows when there is nothing to pick.
+    private func sourceValue(_ text: String) -> some View {
+        Text(text)
+            .font(.sf(Tokens.TypeSize.form))
+            .foregroundStyle(Tokens.text2)
+    }
+
+    /// Notchi: make it the active backend. Use Your Key: make the brought
+    /// provider active when it can answer, else open its key field; it becomes
+    /// active when the key lands (`activateIfShown`).
+    private func selectChatSource(own: Bool) {
+        guard own != chatOwn else { return }
+        chatOwn = own
+        if own {
+            if ModelCatalogStore.ready(provider) {
+                APIKeyStore.selectedProvider = provider
+                notchiActive = false
+                NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
+            } else {
+                keySectionOpen = true
+            }
+        } else {
+            APIKeyStore.selectedProvider = .nono
+            notchiActive = true
+            NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
+        }
+    }
+
+    private func selectDecisionModel(_ m: DecisionModel) {
+        guard m != decisionModel else { return }
+        decisionModel = m
+        DecisionModel.current = m
+        decisionTestResult = nil
     }
 
     /// The user's endpoint: base URL, key (optional for a local server), and
@@ -6196,8 +6661,8 @@ struct InlineSettingsView: View {
                                commit: @escaping (String) -> Void) -> some View {
         HStack(spacing: 12) {
             Text(label)
-                .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                .foregroundStyle(Tokens.text2)
+                .modifier(SettingsTypeFont(size: SettingsType.label))
+                .foregroundStyle(Tokens.text1)
                 .frame(width: Self.decisionLabelWidth, alignment: .leading)
             Spacer(minLength: 0)
             SettingsTextField(
@@ -6311,8 +6776,8 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// How often Notchi writes first (`ProactiveLevel`), with its notebook link
-    /// tucked right underneath so the two read as one setting.
+    /// How deeply Notchi gathers context and writes first (`ProactiveLevel`),
+    /// with its notebook link tucked right underneath.
     private var proactiveSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             proactiveRow
@@ -6322,11 +6787,10 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// How often Notchi writes first (`ProactiveLevel`). One menu of four
-    /// levels, like `copySenseRow`'s three states. Picking a level other than
-    /// Off asks for Calendar and Reminders access, which the messages read.
+    /// How deeply Notchi gathers context and writes first (`ProactiveLevel`).
+    /// Picking a level other than Off asks for Calendar and Reminders access.
     private var proactiveRow: some View {
-        settingRow(label: L("proactive.title"), info: L("proactive.hint"), aligned: true) {
+        settingRow(label: L("proactive.title"), info: proactive.level.hint, aligned: true) {
             GlassMenu(title: proactive.level.label, items: ProactiveLevel.allCases.map { level in
                 GlassMenuItem(title: level.label, selected: proactive.level == level) {
                     guard proactive.level != level else { return }
@@ -6534,7 +6998,7 @@ struct InlineSettingsView: View {
     // MARK: - Signal Channel
 
     private var signalSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 10) {
                 Image("ConnectorLogo-signal")
                     .resizable()
@@ -6639,7 +7103,7 @@ struct InlineSettingsView: View {
                                         .resizable()
                                         .frame(width: 148, height: 148)
                                         .padding(10)
-                                        .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .background(Color.white, in: RoundedRectangle.control)
                                 }
                             }
                         } else if case .failed(let reason) = signal.state {
@@ -6980,23 +7444,39 @@ struct InlineSettingsView: View {
     /// instead of drifting toward the labels below.
     static let sliderHeight: CGFloat = 22
 
-    /// The global selected-text gesture has no keyboard binding: this is its one
-    /// setting. Four ordered positions, quantized like the hover-sensitivity
-    /// slider right above it — Off, Low, Balanced, Instant. Off disarms the
-    /// gesture entirely; the other three set how long a still hold must last.
+    /// Independent on/off switch for Hover mode (selected-text hold gesture).
+    /// Toggling on restores the user's last sensitivity level; toggling off
+    /// disarms the monitor via `.off`.
+    private var hoverModeRow: some View {
+        modeHeadingRow(L("appearance.hoverMode"),
+                       info: L("appearance.hoverMode.hint"),
+                       isOn: Binding(
+            get: { model.forceClickPressure.isEnabled },
+            set: { enabled in
+                Haptics.levelChange()
+                withAnimation(Self.modeToggleAnimation) {
+                    model.selectForceClickPressure(enabled ? ForceClickPressure.lastEnabled : .off)
+                }
+            }
+        ))
+    }
+
+    /// The global selected-text gesture has no keyboard binding: when Hover
+    /// mode is on, three ordered positions set how long a still hold must last
+    /// — Low, Balanced, Instant.
     private var forceClickPressureRow: some View {
-        let controlWidth: CGFloat = 190
+        let controlWidth: CGFloat = SettingsMetrics.sliderWidth
         return settingRow(label: L("general.forceClickPressure"),
                           info: L("general.forceClickPressure.hint"),
                           aligned: true,
                           verticalAlignment: .sliderTrack) {
             VStack(spacing: 1) {
                 NativeDetentSlider(value: forceClickPressurePosition,
-                                   ticks: ForceClickPressure.allCases.count)
+                                   ticks: ForceClickPressure.activeCases.count)
                     .frame(width: controlWidth, height: Self.sliderHeight)
                     .accessibilityLabel(L("general.forceClickPressure"))
 
-                tickLabelRow(ForceClickPressure.allCases,
+                tickLabelRow(ForceClickPressure.activeCases,
                              selected: model.forceClickPressure,
                              width: controlWidth)
             }
@@ -7092,15 +7572,17 @@ struct InlineSettingsView: View {
     }
 
     private var forceClickPressurePosition: Binding<Double> {
-        Binding(
+        let levels = ForceClickPressure.activeCases
+        return Binding(
             get: {
-                Double(ForceClickPressure.allCases.firstIndex(of: model.forceClickPressure) ?? 2)
+                Double(levels.firstIndex(of: model.forceClickPressure)
+                       ?? levels.firstIndex(of: .balanced) ?? 1)
             },
             set: { position in
-                let index = min(max(Int(position.rounded()), 0), ForceClickPressure.allCases.count - 1)
+                let index = min(max(Int(position.rounded()), 0), levels.count - 1)
                 // The gate (hold the rung while macOS's own lookup is armed) lives
                 // on the model, because the dialog it raises does too.
-                model.selectForceClickPressure(ForceClickPressure.allCases[index])
+                model.selectForceClickPressure(levels[index])
             }
         )
     }
@@ -7109,7 +7591,7 @@ struct InlineSettingsView: View {
     /// four ordered policies map directly to a native, tick-mark-only NSSlider:
     /// Click, Low, Balanced, and Instant.
     private var hoverSensitivityRow: some View {
-        let controlWidth: CGFloat = 190
+        let controlWidth: CGFloat = SettingsMetrics.sliderWidth
         return settingRow(label: L("general.hoverSensitivity"),
                           info: L("general.hoverSensitivity.hint"),
                           aligned: true,
@@ -7446,12 +7928,11 @@ struct InlineSettingsView: View {
                     id: \.offset) { index, group in
                 if index == 0 {
                     // The first group holds the screenshot shortcut; where its
-                    // capture lands sits under it.
-                    VStack(alignment: .leading, spacing: 14) {
-                        shortcutGroup(group.title, group.entries)
+                    // capture lands sits under it, on the same card.
+                    shortcutGroup(group.title, group.entries, trailing: AnyView(
                         screenshotDestinationRow
                             .searchTarget("screenshot.destination", active: highlightedSearchKey)
-                    }
+                    ))
                 } else {
                     shortcutGroup(group.title, group.entries)
                 }
@@ -7738,17 +8219,12 @@ struct InlineSettingsView: View {
 
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
-                Button {
+                SettingsButton(title: L("shortcuts.promptAction.templates.detail.add"),
+                               variant: .primary,
+                               size: .md) {
                     addPromptShortcut(from: template)
                     closePromptTemplateDetail()
-                } label: {
-                    Text(L("shortcuts.promptAction.templates.detail.add"))
-                        .font(.sf(Tokens.TypeSize.label, weight: .regular))
-                        .foregroundStyle(Tokens.text1)
-                        .padding(.horizontal, 20)
-                        .frame(minHeight: 32)
                 }
-                .buttonStyle(PromptCardActionStyle(kind: .primary))
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.top, 14)
@@ -8442,7 +8918,7 @@ struct InlineSettingsView: View {
                         .foregroundStyle(Tokens.text3)
                         .frame(width: Tokens.Control.inline, height: Tokens.Control.inline)
                 }
-                .buttonStyle(ShortcutChipStyle(rest: 0.035, restStroke: 0.08))
+                .buttonStyle(ShortcutChipStyle())
                 .accessibilityLabel(L("detached.close"))
             }
             .padding(.bottom, 14)
@@ -8452,7 +8928,7 @@ struct InlineSettingsView: View {
                     if binding.prompt.isEmpty {
                         Text(L("shortcuts.promptAction.placeholder"))
                             .font(.sf(Tokens.TypeSize.label))
-                            .foregroundStyle(Tokens.text4)
+                            .foregroundStyle(Tokens.placeholder)
                             .lineLimit(1)
                             .padding(.top, 1)
                             .allowsHitTesting(false)
@@ -8506,7 +8982,7 @@ struct InlineSettingsView: View {
             .padding(.bottom, 4)
             .frame(maxWidth: .infinity)
             .frame(height: Self.promptEditorHeight, alignment: .topLeading)
-            .recessedSurface(in: RoundedRectangle.inset, lit: false)
+            .recessedSurface(in: RoundedRectangle.control, lit: false)
             .padding(.bottom, 6)
 
             if let hint = shortcutHints[target] {
@@ -8517,40 +8993,20 @@ struct InlineSettingsView: View {
                     .padding(.top, 8)
             }
 
-            // Every field here writes through the moment it changes, but a card with
-            // no way to say "that's it" leaves the user guessing whether anything
-            // took — so the edit ends the way the app's other dialogs end: one
-            // primary capsule that closes it, with Delete beside it in the quiet
-            // register.
-            //
-            // Both are sized to their own words and parked at the bottom right, the
-            // corner every dialog's actions live in; split full-width, Delete would
-            // carry a primary action's weight for the one thing here that throws
-            // work away.
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
 
-                Button {
+                SettingsButton(title: L("shortcuts.promptAction.delete"),
+                               variant: .destructive,
+                               size: .md) {
                     deletePromptShortcut(binding.id)
-                } label: {
-                    Text(L("shortcuts.promptAction.delete"))
-                        .font(.sf(Tokens.TypeSize.label))
-                        .foregroundStyle(Tokens.danger)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 30)
                 }
-                .buttonStyle(PromptCardActionStyle(kind: .destructive))
 
-                Button {
+                SettingsButton(title: L("shortcuts.promptAction.done"),
+                               variant: .primary,
+                               size: .md) {
                     closePromptShortcutEditor(binding.id)
-                } label: {
-                    Text(L("shortcuts.promptAction.done"))
-                        .font(.sf(Tokens.TypeSize.label))
-                        .foregroundStyle(Tokens.text1)
-                        .padding(.horizontal, 20)
-                        .frame(minHeight: 30)
                 }
-                .buttonStyle(PromptCardActionStyle(kind: .primary))
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.top, 12)
@@ -8664,20 +9120,23 @@ struct InlineSettingsView: View {
     /// One titled block. The description reads down the left edge and the keycaps
     /// hang off the right, with a hairline between rows — a table, not a list of
     /// sentences, so the eye can drop straight to the chord it came for.
-    private func shortcutGroup(_ title: String, _ rows: [AppShortcutReference.Entry]) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Same heading register as every other settings group title in this
-            // pane, so the shortcuts list reads as one more Settings group.
+    private func shortcutGroup(_ title: String, _ rows: [AppShortcutReference.Entry],
+                               trailing: AnyView? = nil) -> some View {
+        // Heading outside, rows on a card with a divider between each: the
+        // same grouping as every other pane.
+        VStack(alignment: .leading, spacing: SettingsMetrics.cardHeadingGap) {
             Text(title)
                 .settingsHeading()
-                .padding(.bottom, 3)
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                .padding(.leading, SettingsMetrics.cardInset)
+            settingsCard {
+            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                 let anchorKey = Section.shortcuts.searchKeys.first { L($0) == row.label }
+                if index > 0 { cardDivider }
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 12) {
                         Text(row.label)
-                            .font(.sf(Tokens.TypeSize.label))
-                            .foregroundStyle(row.editable == nil ? Tokens.text3 : Tokens.text2)
+                            .modifier(SettingsTypeFont(size: SettingsType.label))
+                            .foregroundStyle(row.editable == nil ? Tokens.text2 : Tokens.text1)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 12)
                         if let editable = row.editable {
@@ -8710,7 +9169,6 @@ struct InlineSettingsView: View {
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                 }
-                .padding(.vertical, 7)
                 .searchTarget(anchorKey, active: highlightedSearchKey)
                 .contentShape(Rectangle())
                 .onHover { hovering in
@@ -8723,6 +9181,11 @@ struct InlineSettingsView: View {
                         }
                     }
                 }
+            }
+            if let trailing {
+                cardDivider
+                trailing
+            }
             }
         }
     }
@@ -8750,7 +9213,7 @@ struct InlineSettingsView: View {
                         .padding(.horizontal, 9)
                         .frame(minHeight: 24)
                 }
-                .buttonStyle(ShortcutChipStyle(rest: 0.055, restStroke: 0.1))
+                .buttonStyle(ShortcutChipStyle())
                 .glassMenuCard(open: menuOpen, items: (target == .screenshot ? [
                     GlassMenuItem(title: L("general.shortcut.bothOption")) {
                         restoreModifierTrigger(target, UInt32(optionKey), side: .both)
@@ -8785,7 +9248,7 @@ struct InlineSettingsView: View {
                         .foregroundStyle(Tokens.text3)
                         .frame(width: Tokens.Control.inline, height: Tokens.Control.inline)
                 }
-                .buttonStyle(ShortcutChipStyle(rest: 0.055, restStroke: 0.1))
+                .buttonStyle(ShortcutChipStyle())
                 .notchTooltip(L("shortcuts.reset"))
                 .opacity(hoveredShortcutRow == target ? 1 : 0)
                 .allowsHitTesting(hoveredShortcutRow == target)
@@ -9130,25 +9593,71 @@ struct InlineSettingsView: View {
 
     // MARK: - About
 
-    // MARK: - Stats
+    // MARK: - Privacy
 
-    /// Settings → **Stats**: what the archive adds up to, then the requests that
-    /// produced the tokens beside it. One pane because they answer one question —
-    /// the totals say how much, the flow chart says over what.
-    private var statsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // The request chart leads: it is the page's one live picture, and
-            // its detail footer has to be on screen without scrolling — the
-            // archive's own totals below it are already steady numbers.
-            // Where the record lives sits above it, at the top right.
-            HStack {
-                Spacer(minLength: 0)
-                StatsPane()
+    /// Settings → **Privacy**: request audit, how data travels and is stored,
+    /// and the policy & terms links — all in the same card language as every
+    /// other Settings pane.
+    @ViewBuilder
+    private var privacySection: some View {
+        settingsSection(L("sidebar.audit"), searchKey: "sidebar.audit") {
+            HStack(alignment: .center, spacing: 12) {
+                Text(L("stats.privacy.info"))
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(Tokens.text3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let url = RequestAudit.shared.fileURL {
+                    SettingActionButton(title: L("audit.viewRawData")) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
             }
-            .padding(.bottom, 6)
+            cardDivider
             AuditPane(onInAppCopy: { model.rebaselineClipboardAfterInAppWrite() })
         }
-        .task(id: statsFingerprint) { await refreshStats() }
+
+        settingsSection(L("privacy.section.data"), searchKey: "privacy.section.data") {
+            NonoPrivacyNote()
+            cardDivider
+            PrivacyLinkRow(title: L("memory.manage")) {
+                try? FileManager.default.createDirectory(at: UserMemory.folder,
+                                                         withIntermediateDirectories: true)
+                NSWorkspace.shared.open(UserMemory.folder)
+            }
+            .searchTarget("memory.manage", active: highlightedSearchKey)
+            if ClipboardHistory.available {
+                cardDivider
+                PrivacyLinkRow(title: L("clipboardHistory.title")) {
+                    let url = ClipboardHistory.fileURL
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } else {
+                        NSWorkspace.shared.open(url.deletingLastPathComponent())
+                    }
+                }
+                .searchTarget("clipboardHistory.title", active: highlightedSearchKey)
+            }
+        }
+
+        settingsSection(L("privacy.section.policies"), searchKey: "privacy.section.policies") {
+            privacyLinkRow(L("audit.privacyPolicy"),
+                           url: URL(string: "https://www.notch.website/privacy")!)
+                .searchTarget("audit.privacyPolicy", active: highlightedSearchKey)
+            cardDivider
+            privacyLinkRow(L("privacy.terms"),
+                           url: URL(string: "https://www.notch.website/terms")!)
+                .searchTarget("privacy.terms", active: highlightedSearchKey)
+            cardDivider
+            privacyLinkRow(L("privacy.permissionsGuide"),
+                           url: URL(string: "https://www.notch.website/permissions")!)
+        }
+    }
+
+    private func privacyLinkRow(_ title: String, url: URL) -> some View {
+        PrivacyLinkRow(title: title) {
+            LinkGate.shared.open(url)
+        }
     }
 
     /// What has to change for the digest to be stale. Not `history.count` alone:
@@ -9343,7 +9852,7 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// GitHub, X and Discord lead the About actions. The four quieter product/support
+    /// GitHub, X and Feedback lead the About actions. The three quieter product
     /// destinations remain directly visible underneath — no nested menu and no
     /// trip back to the prompt's More menu.
     private var aboutLinks: some View {
@@ -9357,9 +9866,9 @@ struct InlineSettingsView: View {
                                   title: L("about.followX")) {
                     LinkGate.shared.open(URL(string: "https://x.com/cyrusss_7")!)
                 }
-                AboutSocialButton(kind: .discord,
-                                  title: L("about.discord")) {
-                    LinkGate.shared.open(URL(string: "https://discord.gg/wdMH3CC9CW")!)
+                AboutSocialButton(kind: .feedback,
+                                  title: L("about.feedback")) {
+                    LinkGate.shared.open(URL(string: "https://github.com/\(UpdaterService.repo)/issues")!)
                 }
             }
 
@@ -9375,7 +9884,7 @@ struct InlineSettingsView: View {
                 .padding(.top, 14)
             }
 
-            VStack(spacing: 0) {
+            settingsCard {
                 AboutUtilityButton(title: L("about.whatsNew"), leaves: false) {
                     // In the window the notes are a page of this Settings (the
                     // reader fills the pane); in the panel they take the body
@@ -9390,26 +9899,12 @@ struct InlineSettingsView: View {
                 }
                 .searchTarget("whatsnew.title", active: highlightedSearchKey)
 
-                aboutUtilitySeparator
+                cardDivider
 
                 AboutUtilityButton(title: L("about.replayIntro"), leaves: false) {
                     replayIntro()
                 }
-
-                aboutUtilitySeparator
-
-                AboutUtilityButton(title: L("about.privacy"), leaves: true) {
-                    LinkGate.shared.open(URL(string: "https://www.notch.website/privacy")!)
-                }
-
-                aboutUtilitySeparator
-
-                AboutUtilityButton(title: L("about.feedback"), leaves: true) {
-                    LinkGate.shared.open(URL(string: "https://github.com/\(UpdaterService.repo)/issues")!)
-                }
             }
-            .recessedSurface(in: RoundedRectangle.control, lit: false)
-            .clipShape(RoundedRectangle.control)
             .padding(.top, 12)
         }
     }
@@ -9439,13 +9934,6 @@ struct InlineSettingsView: View {
 
     private func surveyAmount(_ usd: Double) -> String {
         usd.rounded() == usd ? String(Int(usd)) : String(format: "%.2f", usd)
-    }
-
-    private var aboutUtilitySeparator: some View {
-        Rectangle()
-            .fill(Tokens.ink.opacity(0.065))
-            .frame(height: 0.5)
-            .padding(.leading, 11)
     }
 
     /// Blend1 requests against this wallet: when, which model, tokens, and
@@ -9952,13 +10440,13 @@ struct InlineSettingsView: View {
     }
 
     private enum AboutSocialKind {
-        case github, x, discord
+        case github, x, feedback
     }
 
     /// The site's Star button translated to native SwiftUI: on hover the brand
     /// mark exits through the top while the action glyph rises from below. X
-    /// uses the same grammar with X's own like-heart red, and Discord with a
-    /// pair of chat bubbles in its blurple, so the three feel related without
+    /// uses the same grammar with X's own like-heart red, and Feedback a paper
+    /// plane rising out of a speech bubble, so the three feel related without
     /// adding decorative particles around any of the marks.
     private struct AboutSocialButton: View {
         let kind: AboutSocialKind
@@ -9973,7 +10461,7 @@ struct InlineSettingsView: View {
             switch kind {
             case .github: Color(red: 245 / 255, green: 166 / 255, blue: 35 / 255)
             case .x: Color(red: 249 / 255, green: 24 / 255, blue: 128 / 255)
-            case .discord: Color(red: 88 / 255, green: 101 / 255, blue: 242 / 255)
+            case .feedback: Color(red: 10 / 255, green: 132 / 255, blue: 255 / 255)
             }
         }
 
@@ -10006,8 +10494,7 @@ struct InlineSettingsView: View {
                 }
                 .padding(.horizontal, 13)
                 .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
-                .background(shape.fill(Tokens.ink.opacity(hovering ? 0.075 : 0.04)))
-                .overlay(shape.strokeBorder(Tokens.ink.opacity(hovering ? 0.18 : 0.10), lineWidth: 0.5))
+                .recessedSurface(in: shape, lit: hovering)
                 .clipShape(shape)
                 .contentShape(shape)
             }
@@ -10031,12 +10518,9 @@ struct InlineSettingsView: View {
                     .resizable()
                     .scaledToFit()
                     .frame(width: 14, height: 14)
-            case .discord:
-                Image("DiscordMark")
-                    .renderingMode(.template)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 17, height: 17)
+            case .feedback:
+                Image(icon: "bubble.left")
+                    .font(.sf(Tokens.TypeSize.label, weight: .regular))
             }
         }
 
@@ -10054,8 +10538,8 @@ struct InlineSettingsView: View {
                 Image(icon: "heart.fill")
                     .font(.sf(Tokens.TypeSize.reading, weight: .regular))
                     .foregroundStyle(accent)
-            case .discord:
-                Image(icon: "bubble.left.and.bubble.right.fill")
+            case .feedback:
+                Image(icon: "paperplane.fill")
                     .font(.sf(Tokens.TypeSize.label, weight: .regular))
                     .foregroundStyle(accent)
             }
@@ -10071,7 +10555,7 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// One of the four secondary About destinations: one action per row,
+    /// One of the three secondary About destinations: one action per row,
     /// grouped together underneath the social row.
     private struct AboutUtilityButton: View {
         let title: String
@@ -10079,27 +10563,20 @@ struct InlineSettingsView: View {
         let action: () -> Void
 
         @State private var hovering = false
-        @Environment(\.settingsWindowPaneHeight) private var windowPane
 
         var body: some View {
             Button(action: action) {
                 HStack(spacing: 8) {
-                    // In the window these are rows like the pane's others: row
-                    // label size, full ink. Gray rows there read as disabled.
                     Text(title)
-                        .font(.sf(windowPane != nil ? SettingsType.label + 1 : Tokens.TypeSize.meta,
-                                  weight: .regular))
-                        .foregroundStyle(windowPane != nil || hovering ? Tokens.text1 : Tokens.text3)
+                        .modifier(SettingsTypeFont(size: SettingsType.description))
+                        .foregroundStyle(hovering ? Tokens.text1 : Tokens.text1.opacity(0.92))
                         .lineLimit(1)
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 8)
                     Image(icon: leaves ? "arrow.up.right" : "chevron.right")
                         .font(.sf(Tokens.TypeSize.badge, weight: .regular))
-                        .foregroundStyle(Tokens.text4)
-                        .opacity(hovering ? 1 : 0.6)
+                        .foregroundStyle(hovering ? Tokens.text2 : Tokens.text4)
                 }
-                .padding(.horizontal, 11)
-                .frame(maxWidth: .infinity, minHeight: 33, maxHeight: 33)
-                .background(Tokens.ink.opacity(hovering ? 0.05 : 0))
+                .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -10135,8 +10612,7 @@ struct InlineSettingsView: View {
                 .padding(.leading, 13)
                 .padding(.trailing, 9)
                 .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
-                .background(Capsule(style: .continuous).fill(Tokens.ink.opacity(hovering ? 0.11 : 0.075)))
-                .overlay(Capsule(style: .continuous).strokeBorder(Tokens.ink.opacity(hovering ? 0.22 : 0.16), lineWidth: 0.5))
+                .prominentSurface(in: Capsule(style: .continuous), lit: hovering)
                 .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(AboutSocialPressStyle())
@@ -10286,8 +10762,17 @@ struct InlineSettingsView: View {
         @ViewBuilder _ content: () -> Content
     ) -> some View {
         // Label on the left, control on the right edge of the pane, in every row.
-        HStack(alignment: verticalAlignment, spacing: 12) {
+        // A row with a note keeps its control level with the label's first
+        // line rather than the middle of label and note, as System Settings
+        // does.
+        let hasNote = info != nil || richInfo != nil
+        let alignment = hasNote && verticalAlignment == .center ? .top : verticalAlignment
+        return HStack(alignment: alignment, spacing: 12) {
+            // The label goes first for width: without the priority its note
+            // and the spacer split what the control leaves, and the note
+            // wraps at half the room it has.
             settingLabel(label, info: info, richInfo: richInfo, aligned: aligned, tag: tag)
+                .layoutPriority(1)
             Spacer(minLength: 0)
             content()
         }
@@ -10397,6 +10882,7 @@ struct InlineSettingsView: View {
         guard p == provider, ModelCatalogStore.ready(p) else { return }
         APIKeyStore.selectedProvider = p
         notchiActive = false
+        chatOwn = true
     }
 
     /// Pick a model: point this pane at its provider (`selectProvider` re-syncs
@@ -10471,51 +10957,14 @@ struct InlineSettingsView: View {
     }
 }
 
-/// The prompt editor's two closing actions: fully rounded — the same capsule
-/// every other affordance on the island wears. `primary` is the island's own
-/// glass; `destructive` carries no resting
-/// surface at all, so ending the shortcut never reads as loud as finishing the
-/// edit — it only takes a whisper of red under the pointer.
-private struct PromptCardActionStyle: ButtonStyle {
-    enum Kind { case primary, destructive }
-    var kind: Kind
-
-    @State private var hovering = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        Group {
-            switch kind {
-            case .primary:
-                configuration.label
-                    .exemptsDoubleClickPin(pressed: configuration.isPressed)
-                    .glassCapsule(in: Capsule(style: .continuous), brighter: hovering)
-            case .destructive:
-                configuration.label
-                    .exemptsDoubleClickPin(pressed: configuration.isPressed)
-                    .background(Capsule(style: .continuous).fill(
-                        Tokens.danger.opacity(hovering ? 0.13 : 0)))
-            }
-        }
-        .contentShape(Capsule(style: .continuous))
-        .opacity(kind == .destructive && configuration.isPressed ? 0.72 : 1)
-        .scaleEffect(kind == .primary && configuration.isPressed ? Tokens.chipPressScale : 1)
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        .animation(Tokens.chipPressSpring, value: configuration.isPressed)
-    }
-}
-
 /// The trailing chips in the Shortcuts pane — chord recorders, reset, add. Fully
 /// rounded like every other affordance on the island (`PanelBackPill`), and they
-/// answer the pointer: wash and hairline brighten on hover, the same easeOut fade
-/// every hover on the panel uses. Recording keeps its own brighter, ringed state,
-/// which outranks hover so an armed chip never dims when the pointer leaves.
+/// answer the pointer using the shared recessed surface tokens. Recording keeps
+/// its own brighter, ringed state, which outranks hover so an armed chip never
+/// dims when the pointer leaves.
 private struct ShortcutChipStyle: ButtonStyle {
     /// The armed / recording chip: brighter wash and a full-weight ring.
     var active: Bool = false
-    /// Resting wash and hairline, for chips that sit quieter than a chord (reset).
-    var rest: Double = 0.06
-    var restStroke: Double = 0.12
 
     @State private var hovering = false
 
@@ -10525,12 +10974,11 @@ private struct ShortcutChipStyle: ButtonStyle {
         configuration.label
             .exemptsDoubleClickPin(pressed: configuration.isPressed)
             .background(
-                shape.fill(Tokens.ink.opacity(
-                    active ? 0.12 : (hovering ? rest + 0.05 : rest)))
+                shape.fill(active ? Tokens.prominentFill : (hovering ? Tokens.recessFillLit : Tokens.recessFill))
             )
             .overlay(
                 shape.strokeBorder(
-                    Tokens.ink.opacity(active ? 0.45 : (hovering ? restStroke + 0.10 : restStroke)),
+                    active ? Tokens.ink.opacity(0.45) : (hovering ? Tokens.recessRimLit : Tokens.recessRim),
                     lineWidth: active ? 1 : 0.5)
             )
             .contentShape(shape)
@@ -10624,10 +11072,11 @@ struct SettingActionButton: View {
             .lineLimit(1)
             .fixedSize()
             .foregroundStyle(hovering && isEnabled ? Tokens.text1 : tone)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 11)
             .frame(height: SettingsUI.heightSM)
             .background(shape.fill(Tokens.ink.opacity(hovering && isEnabled ? 0.08 : 0)))
             .contentShape(shape)
+            .opacity(isEnabled ? 1 : 0.45)
             .onHover { hovering = $0 }
             .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
     }
@@ -10728,6 +11177,35 @@ private enum SettingsType {
 /// A step of `SettingsType`, one point larger in the Settings window. The
 /// window is several times the panel's area, and at the panel's sizes its rows
 /// read as small text spread over a large surface.
+/// Only applies `.blur(radius:)` when `radius > 0`. Passing `radius: 0`
+/// unconditionally still wraps the entire Settings tree in an offscreen
+/// RenderBox compositing layer, starving the drawable queue during scrolling.
+private struct ConditionalBlur: ViewModifier {
+    var radius: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if radius > 0 {
+            content.blur(radius: radius)
+        } else {
+            content
+        }
+    }
+}
+
+/// A settings card's floor: a quiet translucent plate over the panel's own
+/// Liquid Glass. Painted rather than a per-card `.glassEffect` + blurred mask:
+/// stacking live backdrop glass layers inside a masked ScrollView stalls
+/// WindowServer compositing during scrolling and pane transitions.
+private struct SettingsCardSurface: View {
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius, style: .continuous)
+        shape
+            .fill(Tokens.ink.opacity(0.055))
+            .overlay(shape.strokeBorder(Tokens.ink.opacity(0.06), lineWidth: 0.5))
+    }
+}
+
 private struct SettingsTypeFont: ViewModifier {
     var size: CGFloat
     var panelWeight: Font.Weight = .regular
@@ -10741,13 +11219,23 @@ private struct SettingsTypeFont: ViewModifier {
     }
 }
 
-private extension View {
-    /// A group heading: larger than a row label, dimmer than it, and always
-    /// sentence case — the app's copy is written that way.
-    func settingsHeading(_ color: Color = Tokens.text2) -> some View {
-        modifier(SettingsTypeFont(size: SettingsType.heading, windowWeight: .medium))
-            .foregroundStyle(color)
+private struct SettingsHeadingStyle: ViewModifier {
+    @Environment(\.settingsWindowPaneHeight) private var windowPane
+
+    func body(content: Content) -> some View {
+        content
+            .modifier(SettingsTypeFont(size: SettingsType.heading, windowWeight: .semibold))
+            .foregroundStyle(windowPane != nil ? Tokens.text1 : Tokens.text2)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private extension View {
+    /// A group heading, always sentence case — the app's copy is written that
+    /// way. In the window it is the darkest, heaviest text on the pane, so it
+    /// reads above the rows it leads; the panel keeps its dimmer heading.
+    func settingsHeading() -> some View {
+        modifier(SettingsHeadingStyle())
     }
 
     /// A table or column label inside Settings: the smallest step.
@@ -10774,7 +11262,7 @@ private extension View {
             let lit = active == key
             self
                 .background {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle.inset
                         .fill(
                             LinearGradient(
                                 colors: [
@@ -10932,76 +11420,119 @@ private struct ChipLink: View {
     }
 }
 
-/// What happens to a request paid from Notchi Balance — the Privacy sub-page,
-/// behind the balance card's privacy link. Written the way What's New writes release
-/// notes — a caption heading over short bulleted lines — because it is the same
-/// kind of reading: separate facts, each scanned rather than read through.
-/// One column, top to bottom, at What's New's 18pt between groups.
-private struct NonoPrivacyNote: View {
-    private static let flow = ["mac", "gateway", "network"]
+/// External policy / terms link row inside a Privacy `settingsCard`, matching
+/// `settingRow`'s label weight and full-width hit target.
+private struct PrivacyLinkRow: View {
+    let title: String
+    let action: () -> Void
+
+    @State private var hovering = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(hovering ? Tokens.text1 : Tokens.text1.opacity(0.92))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Image(icon: "arrow.up.right")
+                    .font(.sf(Tokens.TypeSize.badge, weight: .regular))
+                    .foregroundStyle(hovering ? Tokens.text2 : Tokens.text4)
+            }
+            .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: Tokens.rowFade), value: hovering)
+    }
+}
+
+/// What happens to data in Notchi — rendered inside Settings → **Privacy**'s
+/// Data card. Each topic sits as a collapsed disclosure row separated by a
+/// hairline divider so the pane stays scannable until someone opens a topic.
+private struct NonoPrivacyNote: View {
+    @State private var expanded: Set<String> = []
+    @State private var hovered: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) {
+            group("route", count: 3)
+            divider
             group("stored", count: 4)
+            divider
             group("sent", count: 5)
-            group("route", flow: true)
+            divider
             group("thirdParty", count: 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func group(_ key: String, flow: Bool = false, count: Int = 3) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(L("nono.privacy.\(key).title"))
-                .settingsHeading()
-            if flow { flowLine }
-            ForEach(1...count, id: \.self) { i in
-                // The one fact that matters on this page: we don't keep the
-                // prompt, the answer, or the files. Same weight What's New
-                // uses for an emphasized bullet.
-                bullet(L("nono.privacy.\(key).\(i)"),
-                       emphasized: key == "stored" && i == 4)
+    private var divider: some View {
+        Rectangle()
+            .fill(Tokens.ink.opacity(0.07))
+            .frame(height: 0.5)
+    }
+
+    private func group(_ key: String, count: Int) -> some View {
+        let isOpen = expanded.contains(key)
+        let isHover = hovered == key
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                NotchPanel.exemptNextDoubleClick()
+                withAnimation(.easeOut(duration: 0.16)) {
+                    if isOpen { expanded.remove(key) }
+                    else { expanded.insert(key) }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(L("nono.privacy.\(key).title"))
+                        .modifier(SettingsTypeFont(size: SettingsType.label))
+                        .foregroundStyle(isHover || isOpen ? Tokens.text1 : Tokens.text1.opacity(0.92))
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Image(icon: "chevron.right")
+                        .font(.sf(Tokens.TypeSize.badge, weight: .regular))
+                        .foregroundStyle(isHover || isOpen ? Tokens.text2 : Tokens.text4)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                }
+                .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).exemptsDoubleClickPin()
+            .onHover { inside in
+                if inside { hovered = key }
+                else if hovered == key { hovered = nil }
+            }
+            .animation(.easeOut(duration: Tokens.rowFade), value: isHover)
+
+            if isOpen {
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(1...count, id: \.self) { i in
+                        // The one fact that matters on this page: we don't keep the
+                        // prompt, the answer, or the files.
+                        bullet(L("nono.privacy.\(key).\(i)"),
+                               emphasized: key == "stored" && i == 4)
+                    }
+                }
+                .padding(.top, 8)
+                .padding(.bottom, 2)
+                .transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Where a request goes, as a full-width strip of three equal stops —
-    /// recessed plates, not the hairline version tag. The chevron is the
-    /// About rows'.
-    private var flowLine: some View {
-        HStack(spacing: 6) {
-            ForEach(Array(Self.flow.enumerated()), id: \.offset) { index, node in
-                if index > 0 {
-                    Image(icon: "chevron.right")
-                        .font(.sf(Tokens.TypeSize.caption, weight: .regular))
-                        .foregroundStyle(Tokens.text4)
-                }
-                Text(L("nono.privacy.route.flow.\(node)"))
-                    .settingsCaption(Tokens.text1)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.85)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 8)
-                    .recessedSurface(in: RoundedRectangle.control, lit: false)
-            }
-        }
-    }
-
-    /// What's New's `bulletLine`. The "we don't store your content" line is
-    /// the one fact this page exists to make unmissable, so it takes the
-    /// emphasized weight.
     private func bullet(_ text: String, emphasized: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
             Circle()
-                .fill(Tokens.text4)
+                .fill(emphasized ? Tokens.text2 : Tokens.text4)
                 .frame(width: 3, height: 3)
-                .padding(.top, 7)
+                .padding(.top, 6)
             Text(text)
-                .font(.sf(Tokens.TypeSize.label, weight: .regular))
-                .lineSpacing(4)
+                .font(.sf(Tokens.TypeSize.meta, weight: emphasized ? .medium : .regular))
+                .lineSpacing(3)
                 .foregroundStyle(emphasized ? Tokens.text1 : Tokens.text2)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -11031,7 +11562,15 @@ struct GlassChipFace: View {
     static let compactMetrics: Metrics = (Tokens.TypeSize.meta, Tokens.TypeSize.badge, 5, 20, 10, 8, 12)
     static let regularMetrics: Metrics = (Tokens.TypeSize.label, Tokens.TypeSize.caption, 7, SettingsUI.heightMD, 11, 9, 15)
 
-    private var metrics: Metrics { compact ? Self.compactMetrics : Self.regularMetrics }
+    /// In the Settings window the chip steps down a size so it sits under the
+    /// row label instead of matching it.
+    static let windowMetrics: Metrics = (Tokens.TypeSize.meta + 0.5, Tokens.TypeSize.badge + 1, 6, 26, 11, 9, 13)
+
+    @Environment(\.settingsWindowPaneHeight) private var windowPane
+
+    private var metrics: Metrics {
+        compact ? Self.compactMetrics : (windowPane != nil ? Self.windowMetrics : Self.regularMetrics)
+    }
 
     static func compactWidth(for title: String) -> CGFloat {
         let m = compactMetrics
@@ -11120,6 +11659,7 @@ private struct GlassMenuCardHost: ViewModifier {
 /// menus use, in place of a system menu.
 struct GlassMenu: View {
     var title: String
+    var compact: Bool = false
     var logoVendor: String? = nil
     var logoFallback: String = ""
     var logoSymbol: String? = nil
@@ -11136,7 +11676,7 @@ struct GlassMenu: View {
             if !open { onOpen?() }
             open.toggle()
         } label: {
-            GlassChipFace(title: title, logoVendor: logoVendor,
+            GlassChipFace(title: title, compact: compact, logoVendor: logoVendor,
                           logoFallback: logoFallback, logoSymbol: logoSymbol,
                           hovering: hovering || open)
         }
@@ -11231,8 +11771,8 @@ private struct PickerCard<Content: View>: View {
     let action: () -> Void
     @ViewBuilder let content: () -> Content
 
-    static var thumbWidth: CGFloat { 96 }
-    static var thumbHeight: CGFloat { 56 }
+    static var thumbWidth: CGFloat { 84 }
+    static var thumbHeight: CGFloat { 50 }
 
     @State private var hovering = false
 
@@ -11748,8 +12288,8 @@ struct SettingsMetrics {
         notesUnclamped: false, scrimOpacity: 0.45)
 
     static let window = SettingsMetrics(
-        contentMaxWidth: 560, rowSpacing: 22, groupHeadingGap: 32,
-        labelNoteSpacing: 4, paneTopRunway: 24, paneTopFade: 20,
+        contentMaxWidth: 600, rowSpacing: 18, groupHeadingGap: 44,
+        labelNoteSpacing: 7, paneTopRunway: 6, paneTopFade: 20,
         paneSideInset: 18, sidebarWidth: 164, typeBump: 1,
         notesUnclamped: true, scrimOpacity: 0.25)
 
@@ -11760,6 +12300,16 @@ struct SettingsMetrics {
     /// those fields start (the label plus the row's 12pt gap).
     static let fieldLabelWidth: CGFloat = 64
     static let fieldIndent: CGFloat = fieldLabelWidth + 12
+    /// A settings card's side inset, and where a heading above it starts.
+    static let cardInset: CGFloat = 20
+    /// The width every settings slider takes.
+    static let sliderWidth: CGFloat = 160
+    /// A settings card's corner radius.
+    static let cardRadius: CGFloat = 32
+    /// The space above and below each row on a card, and around its dividers.
+    static let cardRowGap: CGFloat = 16
+    /// The gap between a heading and its card, and the extra room above it.
+    static let cardHeadingGap: CGFloat = 10
     /// Label column of the search-key rows, and the indent of their notes.
     static let searchKeyLabelWidth: CGFloat = 100
     static let searchKeyIndent: CGFloat = 88
@@ -11769,7 +12319,7 @@ struct SettingsMetrics {
     /// Window gutters 15 + 15, sidebar and its 12pt gap, the pane's 14pt
     /// leading inset, and the pane's side insets.
     static let windowWidth: CGFloat = 15 * 2 + window.sidebarWidth + 12 + 14
-        + window.paneSideInset * 2 + (window.contentMaxWidth ?? 560)
+        + window.paneSideInset * 2 + (window.contentMaxWidth ?? 600)
 
     /// Settings' width inside the panel: the island's settings width less the
     /// body's 15pt gutters.
@@ -11860,7 +12410,11 @@ struct ThirdPartyConnectorConsentOverlay: View {
     var floating: Bool = false
 
     var body: some View {
-        ConfirmationDialogOverlay(onDismiss: { auth.pendingThirdPartyConsent = nil }, floating: floating) {
+        ConfirmationDialogOverlay(
+            onDismiss: { auth.pendingThirdPartyConsent = nil },
+            outerPadding: floating ? 12 : 24,
+            floating: floating
+        ) {
             SettingsAlertDialog(
                 title: L("connector.thirdParty.title", connector.title),
                 description: L("connector.thirdParty.body", connector.title),
@@ -11881,6 +12435,59 @@ struct ThirdPartyConnectorConsentOverlay: View {
                 }
             }
         }
+    }
+}
+
+extension View {
+    /// Shows the third-party (Composio) privacy confirmation overlay on this
+    /// surface when a Connect button inside its window triggers consent.
+    func thirdPartyConsentHost(
+        active: Bool = true,
+        floating: Bool = false,
+        bleed: CGFloat = 0,
+        trailingInset: CGFloat = 0
+    ) -> some View {
+        modifier(ThirdPartyConsentHostModifier(
+            active: active,
+            floating: floating,
+            bleed: bleed,
+            trailingInset: trailingInset
+        ))
+    }
+}
+
+private struct ThirdPartyConsentHostModifier: ViewModifier {
+    var active: Bool
+    var floating: Bool
+    var bleed: CGFloat
+    var trailingInset: CGFloat
+    @ObservedObject private var auth = MCPConnectorAuth.shared
+    @State private var window: ObjectIdentifier?
+
+    private var shownConnector: MCPConnector? {
+        guard active, let connector = auth.pendingThirdPartyConsent else { return nil }
+        if let target = auth.pendingThirdPartyConsentWindow, let window, target != window {
+            return nil
+        }
+        return connector
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .background(WindowReader { window = $0 })
+            .overlay {
+                if let connector = shownConnector {
+                    ThirdPartyConnectorConsentOverlay(
+                        connector: connector,
+                        auth: auth,
+                        floating: floating
+                    )
+                    .padding(.trailing, trailingInset)
+                    .padding(-bleed)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                }
+            }
+            .animation(.easeOut(duration: 0.16), value: shownConnector?.id)
     }
 }
 

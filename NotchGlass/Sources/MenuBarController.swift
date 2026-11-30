@@ -52,8 +52,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// The mood of the work running now, nil when idle. With the face style
     /// the eyes play it, the same forms the resting notch's NotchiMark plays.
     private var workMood: NotchiMark.Mood?
-    /// Ticks at the display's refresh rate while the eyes move.
+    /// Ticks while the eyes move, at `eyeFrameRate`.
     private var displayLink: CADisplayLink?
+    /// The eyes' frame rate. Every new image makes AppKit redraw the status
+    /// item into a bitmap for each screen's menu bar, on the main thread; at
+    /// the display's rate that took a fifth of the main thread and dropped
+    /// frames from the panel's open and close.
+    private static let eyeFrameRate: Float = 20
+    /// The blobs last drawn, so an unchanged frame sets no image.
+    private var lastBlobs: [NotchiBlob]?
     /// Carries the eyes from their last frame back to rest when the work ends.
     private let outro = NotchiOutro()
     /// When the last left click landed, to tell a double-click from a single one.
@@ -103,6 +110,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if canAnimate && workMood != nil {
             guard displayLink == nil, let button = statusItem?.button else { return }
             let link = button.displayLink(target: self, selector: #selector(tick))
+            link.preferredFrameRateRange = CAFrameRateRange(
+                minimum: Self.eyeFrameRate, maximum: Self.eyeFrameRate,
+                preferred: Self.eyeFrameRate)
             // .common keeps it running while the menu is open.
             link.add(to: .main, forMode: .common)
             displayLink = link
@@ -117,6 +127,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         guard let link = displayLink else { return }
         link.invalidate()
         displayLink = nil
+        lastBlobs = nil
         statusItem?.button?.image = Self.statusIcon(MenuBarIconStyle.current)
     }
 
@@ -126,7 +137,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let blobs = outro.blobs(at: t, finale: mood == nil ? .rest : nil) {
             NotchiDirector.work.blobs(at: t, mood: mood ?? .composing)
         }
-        statusItem?.button?.image = Self.faceIcon(blobs)
+        if blobs != lastBlobs {
+            lastBlobs = blobs
+            statusItem?.button?.image = Self.faceIcon(blobs)
+        }
         if mood == nil && outro.isSettled { stopAnimation() }
     }
 
@@ -471,10 +485,22 @@ enum MenuBarCardPlacement: String, CaseIterable, Identifiable {
     static var current: MenuBarCardPlacement {
         get {
             UserDefaults.standard.string(forKey: key)
-                .flatMap(MenuBarCardPlacement.init) ?? .underIcon
+                .flatMap(MenuBarCardPlacement.init) ?? .right
         }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: key)
         }
+    }
+
+    /// Keep the old implicit `.underIcon` default for Macs that already had
+    /// Notchi installed, while new installs default to `.right`.
+    static func seedDefaultForExistingInstalls() {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: key) == nil else { return }
+        let launchedBefore = defaults.bool(forKey: "onboarding_intro_done")
+            || defaults.bool(forKey: "onboarding_opened_once")
+            || defaults.bool(forKey: "onboarding_guide_done")
+        guard launchedBefore else { return }
+        defaults.set(MenuBarCardPlacement.underIcon.rawValue, forKey: key)
     }
 }

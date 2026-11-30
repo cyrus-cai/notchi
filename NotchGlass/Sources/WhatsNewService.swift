@@ -125,6 +125,26 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.50",
+            date: "2026-11-30",
+            features: [
+                "Proactive mode now scans connected sources in the background without using model calls when nothing is new: Balanced checks mail, while Active also checks connected apps like Slack, GitHub, Linear, and Calendar, saving key facts to Memory and open items to your notebook.",
+                "Added a Notch toggle in Settings → Customize so you can turn off the top notch island and use the menu bar card and shortcuts on their own.",
+                "Added built-in Notchi web search with no API key required, included with a Notchi License.",
+            ],
+            improvements: [
+                "Reorganized Settings with card-grouped sections, renamed Appearance to Customize, moved Stats and Audit under Privacy, unified Notchi and Use Your Key tabs across Chat, Decision, and Search, and added an expandable search button to the taller in-notch Settings panel.",
+                "Refreshed inline charts with adaptive light and dark styling, hover readouts, and ascending rank order, and redesigned the Pages view into a tinted preview card grid.",
+                "Switching App Language now updates existing welcome and guide messages immediately.",
+                "Reduced idle memory and UI overhead by releasing inactive sub-thread caches, throttling menu bar eye redraws, and loading system permission checks asynchronously, while adding a keyless search fallback and cleaner search snippets.",
+            ],
+            fixes: [
+                "Fixed the notch island occasionally staying visible over apps after entering full screen.",
+                "Fixed code blocks having their left and right edges clipped inside replies and collapsed tool trails.",
+                "Fixed duplicate notification banners from sub-threads that report to the main thread, and removed redundant source link lists appended to Signal replies.",
+            ]
+        ),
+        Entry(
             version: "0.9.49",
             date: "2026-11-27",
             improvements: [

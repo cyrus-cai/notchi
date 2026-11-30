@@ -381,6 +381,10 @@ final class ChatLoopManager: ObservableObject {
     var runRound: ((_ threadID: UUID, _ prompt: String, _ round: Int, _ loopID: UUID) -> Bool)?
     /// Whether any round is streaming on the thread right now.
     var isThreadBusy: ((UUID) -> Bool)?
+    /// Whether the thread is a sub-thread whose rounds report in the main
+    /// thread. Its rounds get no banner of their own: the main thread's
+    /// screened report posts one.
+    var reportsInMainThread: ((UUID) -> Bool)?
 
     private init() {
         loadFromDisk()
@@ -818,6 +822,13 @@ final class ChatLoopManager: ObservableObject {
 
     private func notify(_ loop: ChatLoop, subtitle: String, silent: Bool,
                         answer: String) {
+        var answer = answer
+        if reportsInMainThread?(loop.threadID) == true {
+            // An ordinary round: the screened report banners instead.
+            if subtitle.isEmpty { return }
+            // A pause or end banner names the loop's task, not the raw output.
+            answer = ""
+        }
         NotificationService.shared.postAnswerReady(
             threadID: loop.threadID, title: nil, question: loop.prompt,
             answer: answer, subtitle: subtitle, silent: silent)
