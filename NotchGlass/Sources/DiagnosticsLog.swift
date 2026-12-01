@@ -518,7 +518,7 @@ final class ClientPerfMonitor: NSObject {
             .sink { [weak self] _ in self?.triggerBurst() }
             .store(in: &cancellables)
 
-        model.$sidePageTab
+        model.sidePage.$tab
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] _ in self?.triggerBurst() }

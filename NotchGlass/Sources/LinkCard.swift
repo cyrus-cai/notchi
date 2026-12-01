@@ -560,9 +560,19 @@ struct LinkCardView: View {
         return path.isEmpty || path == "/"
     }
 
+    private static func cardCornerRadius(forHeight height: CGFloat) -> CGFloat {
+        // A continuous corner needs ~1.53 × radius per corner; on a compact
+        // 44 pt LPLinkView card, `ChatBubbleChrome.cardRadius` (18 pt) leaves
+        // no straight edge and crowds the 32×32 icon. Scale with height so
+        // 44 pt cards land at ~13 pt (concentric with the icon) and taller
+        // cards grow up to `cardRadius`.
+        min(ChatBubbleChrome.cardRadius, max(12, height / 3.4))
+    }
+
     private var standardCard: some View {
         FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
             if let still {
+                let radius = Self.cardCornerRadius(forHeight: still.size.height)
                 Button {
                     LinkGate.shared.open(url)
                 } label: {
@@ -570,7 +580,7 @@ struct LinkCardView: View {
                         .resizable()
                         .aspectRatio(still.size, contentMode: .fit)
                         .frame(maxWidth: still.size.width)
-                        .clipShape(RoundedRectangle(cornerRadius: ChatBubbleChrome.cardRadius,
+                        .clipShape(RoundedRectangle(cornerRadius: radius,
                                                     style: .continuous))
                 }
                 .buttonStyle(PlatePressStyle())
@@ -941,7 +951,9 @@ final class LinkCardStore {
         Self.diskQueue.async {
             // "Stills2" held cards drawn when the page could not be read
             // (kimi.com showed its host and a compass).
-            for old in ["Stills", "Stills2"] {
+            // "Stills3" filled corners in `.deviceRGB`, leaving color-mismatched
+            // triangles on Display P3 captures.
+            for old in ["Stills", "Stills2", "Stills3"] {
                 try? FileManager.default.removeItem(
                     at: Self.directory.appendingPathComponent(old, isDirectory: true))
             }
@@ -955,7 +967,7 @@ final class LinkCardStore {
     private static let diskQueue = DispatchQueue(label: "LinkCardStore.disk", qos: .utility)
 
     private nonisolated static var stillsDirectory: URL {
-        directory.appendingPathComponent("Stills3", isDirectory: true)
+        directory.appendingPathComponent("Stills4", isDirectory: true)
     }
 
     private nonisolated static var sizesURL: URL {
@@ -1502,27 +1514,30 @@ final class LinkCardStore {
         let sampleY = max(0, rep.pixelsHigh - 1 - Int(4 * scale))
         guard let fill = rep.colorAt(x: rep.pixelsWide / 2, y: sampleY),
               fill.alphaComponent > 0.99,
-              let out = NSBitmapImageRep(bitmapDataPlanes: nil,
-                                         pixelsWide: rep.pixelsWide, pixelsHigh: rep.pixelsHigh,
-                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                         isPlanar: false, colorSpaceName: .deviceRGB,
-                                         bytesPerRow: 0, bitsPerPixel: 0),
-              let context = NSGraphicsContext(bitmapImageRep: out)
+              let cg = rep.cgImage,
+              let space = cg.colorSpace,
+              let ctx = CGContext(data: nil,
+                                  width: rep.pixelsWide,
+                                  height: rep.pixelsHigh,
+                                  bitsPerComponent: 8,
+                                  bytesPerRow: 0,
+                                  space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return fallback }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
         let w = CGFloat(rep.pixelsWide), h = CGFloat(rep.pixelsHigh)
         let corner = 24 * scale
-        fill.setFill()
+        let fillColor = fill.usingColorSpace(rep.colorSpace)?.cgColor ?? fill.cgColor
+        ctx.setFillColor(fillColor)
         for origin in [CGPoint(x: 0, y: 0), CGPoint(x: w - corner, y: 0),
                        CGPoint(x: 0, y: h - corner), CGPoint(x: w - corner, y: h - corner)] {
-            NSRect(origin: origin, size: CGSize(width: corner, height: corner)).fill()
+            ctx.fill(CGRect(origin: origin, size: CGSize(width: corner, height: corner)))
         }
-        rep.draw(in: NSRect(x: 0, y: 0, width: w, height: h), from: .zero,
-                 operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
-        NSGraphicsContext.restoreGraphicsState()
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let outCG = ctx.makeImage() else { return fallback }
+        let outRep = NSBitmapImageRep(cgImage: outCG)
+        outRep.size = size
         let image = NSImage(size: size)
-        image.addRepresentation(out)
+        image.addRepresentation(outRep)
         return image
     }
 

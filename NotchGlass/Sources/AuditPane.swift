@@ -122,22 +122,10 @@ private struct AuditFlow: View {
 
     private static let fadeWidth: CGFloat = 28
 
-    private func edgeFade(leading: Bool, trailing: Bool) -> some View {
-        HStack(spacing: 0) {
-            LinearGradient(colors: [.black.opacity(leading ? 0 : 1), .black],
-                           startPoint: .leading, endPoint: .trailing)
-                .frame(width: Self.fadeWidth)
-            Color.black
-            LinearGradient(colors: [.black, .black.opacity(trailing ? 0 : 1)],
-                           startPoint: .leading, endPoint: .trailing)
-                .frame(width: Self.fadeWidth)
-        }
-        .animation(.easeOut(duration: 0.15), value: leading)
-        .animation(.easeOut(duration: 0.15), value: trailing)
-    }
-
     private func scroll(by delta: CGFloat) {
-        back = min(max(0, back + delta), max(0, contentWidth - viewport))
+        let next = min(max(0, back + delta), max(0, contentWidth - viewport))
+        guard abs(next - back) > 0.01 else { return }
+        back = next
     }
 
     private var pageCount: Int { max(1, chart.dayCount) }
@@ -202,17 +190,10 @@ private struct AuditFlow: View {
                         let width = max(geo.size.width,
                                         CGFloat(axisLength) * Self.pointsPerSecond)
                         let start = max(0, width - geo.size.width - back)
-                        VStack(alignment: .leading, spacing: Self.laneGap) {
-                            ForEach(0..<4, id: \.self) { index in
-                                lane(chart.lanes[index], start: start, viewport: geo.size.width)
-                            }
-                        }
-                        .frame(width: geo.size.width, alignment: .leading)
-                        // An edge with more of the day past it fades out, which
-                        // is the cue that the lanes scroll sideways.
-                        .mask(edgeFade(leading: start > 0.5, trailing: back > 0.5))
-                        .onAppear { viewport = geo.size.width }
-                        .onChange(of: geo.size.width) { _, next in viewport = next }
+                        lanesCanvas(start: start, viewport: geo.size.width,
+                                    fadeLeading: start > 0.5, fadeTrailing: back > 0.5)
+                            .onAppear { viewport = geo.size.width }
+                            .onChange(of: geo.size.width) { _, next in viewport = next }
                     }
                     // A two-finger sideways swipe over the lanes moves along the
                     // day, and is consumed here so nothing around the card moves.
@@ -227,6 +208,7 @@ private struct AuditFlow: View {
                     .frame(height: 0.5)
                     .padding(.vertical, 2)
                 AuditDetail(entry: current, defaultDetailed: windowPane != nil, onInAppCopy: onInAppCopy)
+                    .equatable()
             }
         }
         .accessibilityElement(children: .contain)
@@ -246,46 +228,78 @@ private struct AuditFlow: View {
             .frame(height: Self.laneHeight)
     }
 
-    /// One lane, drawn as one `Canvas` over the visible stretch only: a busy
-    /// day is hundreds of bars, and a view per bar meant re-diffing all of them
-    /// on every hover and scroll step.
-    ///
-    /// The whole lane is the hover surface, not the bars: a 40 ms request is a
-    /// three-point sliver, and asking the pointer to land on it would make
-    /// "hover a request for details" a game of skill. The bar nearest the
-    /// pointer's x wins, so the lane answers wherever it is touched.
-    private func lane(_ segments: [Segment], start: CGFloat, viewport: CGFloat) -> some View {
+    /// All four lanes drawn in one `Canvas` over the visible stretch only:
+    /// avoids 4 separate Canvas backing stores and avoids a nested SwiftUI
+    /// `.mask` inside the masked Settings `ScrollView` by applying the
+    /// leading/trailing edge fades in-pass with `.destinationOut`.
+    private func lanesCanvas(start: CGFloat, viewport: CGFloat,
+                             fadeLeading: Bool, fadeTrailing: Bool) -> some View {
         let selected = hovered?.id
+        let totalHeight = Self.laneHeight * 4 + Self.laneGap * 3
         return Canvas { context, size in
-            // A faint track, so an empty lane still reads as a lane.
-            let track = CGRect(x: -start, y: 0, width: max(size.width + start, contentWidth),
-                               height: size.height)
-            context.fill(Path(roundedRect: track, cornerRadius: 3), with: .color(Tokens.ink.opacity(0.05)))
-            // With one bar selected the rest step back, so the card below and
-            // the bar it describes are unmistakably the same request.
-            for segment in segments where segment.x + segment.width >= start
-                                       && segment.x <= start + size.width {
-                let rect = CGRect(x: segment.x - start, y: 0, width: segment.width, height: size.height)
-                let path = Path(roundedRect: rect, cornerRadius: 3)
-                let isSelected = segment.entry.id == selected
-                let ink = isSelected ? 1 : (selected == nil ? 0.78 : 0.32)
-                context.fill(path, with: .color(segment.color.opacity(ink)))
-                if isSelected {
-                    context.stroke(Path(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 2.5),
-                                   with: .color(.white.opacity(0.85)), lineWidth: 1)
+            let stride = Self.laneHeight + Self.laneGap
+            for laneIndex in 0..<4 {
+                let y = CGFloat(laneIndex) * stride
+                // A faint track clipped to the viewport, so an empty lane still
+                // reads as a lane without building a multi-thousand-pt path.
+                let track = CGRect(x: 0, y: y, width: size.width, height: Self.laneHeight)
+                context.fill(Path(roundedRect: track, cornerRadius: 3), with: .color(Tokens.ink.opacity(0.05)))
+                // With one bar selected the rest step back, so the card below and
+                // the bar it describes are unmistakably the same request.
+                for segment in chart.lanes[laneIndex]
+                where segment.x + segment.width >= start && segment.x <= start + size.width {
+                    let rect = CGRect(x: segment.x - start, y: y, width: segment.width, height: Self.laneHeight)
+                    let path = Path(roundedRect: rect, cornerRadius: 3)
+                    let isSelected = segment.entry.id == selected
+                    let ink = isSelected ? 1 : (selected == nil ? 0.78 : 0.32)
+                    context.fill(path, with: .color(segment.color.opacity(ink)))
+                    if isSelected {
+                        context.stroke(Path(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 2.5),
+                                       with: .color(.white.opacity(0.85)), lineWidth: 1)
+                    }
+                }
+            }
+            if fadeLeading || fadeTrailing {
+                var fadeCtx = context
+                fadeCtx.blendMode = .destinationOut
+                let fw = min(Self.fadeWidth, size.width / 2)
+                if fadeLeading && fw > 0 {
+                    let rect = CGRect(x: 0, y: 0, width: fw, height: size.height)
+                    fadeCtx.fill(
+                        Path(rect),
+                        with: .linearGradient(
+                            Gradient(colors: [.black, .clear]),
+                            startPoint: CGPoint(x: 0, y: 0),
+                            endPoint: CGPoint(x: fw, y: 0)
+                        )
+                    )
+                }
+                if fadeTrailing && fw > 0 {
+                    let rect = CGRect(x: size.width - fw, y: 0, width: fw, height: size.height)
+                    fadeCtx.fill(
+                        Path(rect),
+                        with: .linearGradient(
+                            Gradient(colors: [.clear, .black]),
+                            startPoint: CGPoint(x: size.width - fw, y: 0),
+                            endPoint: CGPoint(x: size.width, y: 0)
+                        )
+                    )
                 }
             }
         }
-        .frame(width: viewport, height: Self.laneHeight)
+        .frame(width: viewport, height: totalHeight)
         .contentShape(Rectangle())
         .onContinuousHover { phase in
-            guard case .active(let point) = phase,
-                  let segment = nearest(in: segments, to: point.x + start),
+            guard case .active(let point) = phase else { return }
+            let stride = Self.laneHeight + Self.laneGap
+            let laneIndex = Int(point.y / stride)
+            guard laneIndex >= 0, laneIndex < 4,
+                  let segment = nearest(in: chart.lanes[laneIndex], to: point.x + start),
                   hovered?.id != segment.entry.id else { return }
             hovered = segment.entry
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(segments.last.map { barLabel($0.entry) } ?? "")
+        .accessibilityLabel(items.last.map { barLabel($0) } ?? "")
     }
 
     /// The bar closest to the pointer on x. Distance is measured to the bar's
@@ -340,16 +354,26 @@ private struct AuditFlow: View {
         .disabled(!enabled)
     }
 
-    /// A short stamp for the rail. Built from two fields rather than one locale
-    /// format so the glue word ("at") the English style inserts can't cost the
-    /// row the width the note needs.
+    private static let todayTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .short
+        return f
+    }()
+
+    private static let dayTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("MMM d jm")
+        return f
+    }()
+
+    /// A short stamp for the rail, using cached `DateFormatter`s so horizontal
+    /// scrolling doesn't allocate ICU `Date.FormatStyle` formatters per frame.
     private func stamp(_ date: Date) -> String {
-        guard !Calendar.current.isDateInToday(date) else {
-            return date.formatted(.dateTime.hour().minute())
+        if Calendar.current.isDateInToday(date) {
+            return Self.todayTimeFormatter.string(from: date)
         }
-        let day = date.formatted(.dateTime.month(.abbreviated).day())
-        let time = date.formatted(.dateTime.hour().minute())
-        return "\(day) \(time)"
+        return Self.dayTimeFormatter.string(from: date)
     }
 
     // MARK: Drawing model
@@ -519,9 +543,14 @@ private struct AuditPayload {
 /// Details ends with the copy of what went out (`RequestAudit.payload(for:)`),
 /// in the answer's code block so it copies the same way. Answers are never
 /// kept, so there is no response half to show.
-private struct AuditDetail: View {
+private struct AuditDetail: View, Equatable {
     let entry: RequestAudit.Entry
+    let defaultDetailed: Bool
     let onInAppCopy: (() -> Void)?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.entry.id == rhs.entry.id && lhs.defaultDetailed == rhs.defaultDetailed
+    }
 
     /// Whether the secondary half is unfolded. Expanded by default in the full
     /// Settings window where there is room; closed by default in the compact
@@ -534,6 +563,7 @@ private struct AuditDetail: View {
 
     init(entry: RequestAudit.Entry, defaultDetailed: Bool = false, onInAppCopy: (() -> Void)?) {
         self.entry = entry
+        self.defaultDetailed = defaultDetailed
         self.onInAppCopy = onInAppCopy
         self._detailed = State(initialValue: defaultDetailed)
     }
@@ -809,6 +839,8 @@ private struct AuditScrollMonitor: NSViewRepresentable {
         var active = false
         var onDelta: ((CGFloat) -> Void)?
         private var monitor: Any?
+        private var pendingDelta: CGFloat = 0
+        private var flushScheduled = false
 
         func install() {
             guard monitor == nil else { return }
@@ -816,7 +848,22 @@ private struct AuditScrollMonitor: NSViewRepresentable {
                 guard let self, self.active else { return event }
                 let dx = event.scrollingDeltaX
                 guard dx != 0, abs(dx) >= abs(event.scrollingDeltaY) else { return event }
-                self.onDelta?(event.hasPreciseScrollingDeltas ? dx : dx * 10)
+                let delta = event.hasPreciseScrollingDeltas ? dx : dx * 10
+                // Coalesce high-frequency trackpad/momentum scroll events to
+                // one SwiftUI state write per runloop turn so rapid sideways
+                // swipes cannot back up the main thread inside AppKit's handler.
+                self.pendingDelta += delta
+                if !self.flushScheduled {
+                    self.flushScheduled = true
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        self.flushScheduled = false
+                        let total = self.pendingDelta
+                        self.pendingDelta = 0
+                        guard total != 0 else { return }
+                        self.onDelta?(total)
+                    }
+                }
                 return nil
             }
         }
@@ -824,6 +871,8 @@ private struct AuditScrollMonitor: NSViewRepresentable {
         func remove() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
+            pendingDelta = 0
+            flushScheduled = false
         }
     }
 }

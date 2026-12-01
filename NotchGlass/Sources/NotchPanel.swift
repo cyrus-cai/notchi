@@ -196,6 +196,16 @@ final class NotchPanel: NSPanel {
                                       execute: work)
     }
 
+    override func resignKey() {
+        super.resignKey()
+        // Losing key ends any live IME composition for this window; climb back
+        // above the menu bar immediately so a pinned or backgrounded panel can
+        // never stay stranded at `editingLevel` under the menu bar.
+        if composing || restAfterComposition != nil || level != restLevel {
+            restRestingLevel()
+        }
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if SelectableTextCopy.copyIfNeeded(event, in: self) { return true }
         return super.performKeyEquivalent(with: event)
@@ -233,7 +243,6 @@ final class NotchPanel: NSPanel {
     }
 
     private func applyComposing(_ isComposing: Bool) {
-        guard composing != isComposing else { return }
         composing = isComposing
         let want = isComposing ? Self.editingLevel : restLevel
         if level != want { level = want }

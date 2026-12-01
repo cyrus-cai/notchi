@@ -99,10 +99,18 @@ final class InstaBoxAccount: ObservableObject {
     /// not reach deleting machines, which only the dashboard does.
     private static let scopes = ["machines:write"]
 
+    /// Enabled by default whenever an InstaBox key is configured, unless the
+    /// user explicitly turned it off in Settings.
+    nonisolated private static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: enabledKey) == nil
+            ? true
+            : UserDefaults.standard.bool(forKey: enabledKey)
+    }
+
     /// Whether a round offers `cloud_machine`.
     nonisolated static var isAvailable: Bool {
         DebugFeatureFlags.cloudMachine
-            && UserDefaults.standard.bool(forKey: enabledKey) && APIKeyStore.currentInstaBoxKey() != nil
+            && isEnabled && APIKeyStore.currentInstaBoxKey() != nil
     }
 
     /// Why a round goes without `cloud_machine` while the feature is built in:
@@ -111,7 +119,7 @@ final class InstaBoxAccount: ObservableObject {
     /// feature is off.
     nonisolated static var unavailableReason: String? {
         guard DebugFeatureFlags.cloudMachine, !isAvailable else { return nil }
-        if !UserDefaults.standard.bool(forKey: enabledKey) {
+        if !isEnabled {
             return "it is turned off in Settings → Chat → Cloud machine"
         }
         return "it is not connected to an InstaBox account; turning it on in Settings → Chat → Cloud machine connects it"
@@ -515,6 +523,8 @@ struct CloudMachineTool: NotchTool {
     action=show_image takes an image file on the machine (a screenshot you made, a \
     chart) and returns a Markdown image line for your answer; use it to show the user \
     a picture, not publish_port. pip install works without extra flags. \
+    A shell command that only fetches public pages or JSON with curl or wget and \
+    filters the reply is refused here: use read_page, or run_shell on this Mac. \
     It also has a Chromium that you drive, 1 to 3 seconds a call: action=browse opens a URL \
     and returns the page as numbered elements ([n role "name" value=…]) with its text. \
     action=fill_form fills a whole form in one call: `fields` (each {index, text}), \
@@ -2158,6 +2168,8 @@ const TARGET_FILE = '/tmp/notchi-cdp-target';
 // The URL of the last browse: the link a user can open themselves. A sign-in
 // page's own URL carries a session `state` that fails in another browser.
 const OPENED_FILE = '/tmp/notchi-cdp-opened';
+// The next element number, kept across pages until Chromium restarts.
+const NEXT_FILE = '/tmp/notchi-cdp-next';
 const TIMING = 'NOTCHI-TIMING ';
 const uid = process.getuid();
 const desktopEnv = {
@@ -2182,24 +2194,47 @@ async function cdpUp() {
 // Starts Chromium with the debugging port. A Chromium already running on the
 // same profile without the port would take the launch and exit, so it goes
 // first; the profile keeps cookies across the restart.
-async function ensureBrowser() {
-  if (await cdpUp()) return '';
-  try { execFileSync('pkill', ['-f', `user-data-dir=${PROFILE}`]); } catch {}
-  for (let i = 0; i < 20 && fs.existsSync(`${PROFILE}/SingletonLock`); i++) {
-    await sleep(150);
-    if (i === 10) try { fs.unlinkSync(`${PROFILE}/SingletonLock`); } catch {}
-  }
+//
+// A launch that does not come up is tried once more after every Chromium on
+// the machine is stopped and the profile's Singleton files are removed. On
+// 2026-11-30 the first launch failed, the model ran `pkill -f chromium` in the
+// shell itself, and the next call started it.
+const CHROMIUM_LOG = '/tmp/notchi-chromium.log';
+async function launch(waitMs) {
+  const log = fs.openSync(CHROMIUM_LOG, 'w');
   spawn('chromium', [
     `--remote-debugging-port=${CDP_PORT}`, '--remote-debugging-address=127.0.0.1',
     `--user-data-dir=${PROFILE}`, '--no-first-run', '--no-default-browser-check',
     '--disable-features=Translate', '--password-store=basic', '--window-size=1280,800',
     '--window-position=0,0', 'about:blank',
-  ], { detached: true, stdio: 'ignore', env: desktopEnv }).unref();
-  for (let i = 0; i < 100; i++) {
+  ], { detached: true, stdio: ['ignore', log, log], env: desktopEnv }).unref();
+  for (let i = 0; i < waitMs / 100; i++) {
     await sleep(100);
-    if (await cdpUp()) return 'started';
+    if (await cdpUp()) return true;
   }
-  throw new Error('Chromium did not start with its debugging port.');
+  return false;
+}
+
+async function ensureBrowser() {
+  if (await cdpUp()) return '';
+  try { fs.unlinkSync(NEXT_FILE); } catch {}
+  try { execFileSync('pkill', ['-f', `user-data-dir=${PROFILE}`]); } catch {}
+  for (let i = 0; i < 20 && fs.existsSync(`${PROFILE}/SingletonLock`); i++) {
+    await sleep(150);
+    if (i === 10) try { fs.unlinkSync(`${PROFILE}/SingletonLock`); } catch {}
+  }
+  if (await launch(10000)) return 'started';
+  try { execFileSync('pkill', ['-9', '-x', 'chromium']); } catch {}
+  await sleep(1000);
+  for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    try { fs.unlinkSync(`${PROFILE}/${f}`); } catch {}
+  }
+  if (await launch(20000)) return 'restarted';
+  let tail = '';
+  try { tail = fs.readFileSync(CHROMIUM_LOG, 'utf8').trim().split('\n').slice(-6).join('\n'); } catch {}
+  throw new Error('Chromium did not start with its debugging port after two launches, the second after '
+    + 'stopping every Chromium on the machine. Do not restart it from the shell; tell the user the cloud '
+    + 'browser is not starting.' + (tail ? `\nChromium printed:\n${tail}` : ''));
 }
 
 class Session {
@@ -2260,13 +2295,19 @@ async function pickTarget() {
 // Numbers interactive elements (data-notchi, kept across calls) and lists them
 // in document order with the visible text around them. Walks open shadow roots
 // and same-origin frames.
-const SNAPSHOT = String.raw`(() => {
+//
+// Numbering continues from `base`, the next number after the last page's, so a
+// number is never reused by another page in the same browser session. On
+// 2026-11-30 a model clicked 508 and 68 taken from earlier pages; a new page
+// that reused those numbers would have pressed something else without a word.
+const SNAPSHOT = String.raw`((base) => {
   const W = window;
   if (!W.__notchiNext) {
     let max = 0;
     document.querySelectorAll('[data-notchi]').forEach((e) => { max = Math.max(max, +e.dataset.notchi || 0); });
-    W.__notchiNext = max + 1;
+    W.__notchiNext = Math.max(max + 1, base || 1);
   }
+  W.__notchiDesc = W.__notchiDesc || {};
   const out = [];
   const vh = innerHeight, vw = innerWidth;
   const INTERACTIVE = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[role=searchbox],[contenteditable=""],[contenteditable=true],[onclick],[tabindex]:not([tabindex="-1"]),iframe,label[for]';
@@ -2342,6 +2383,8 @@ const SNAPSHOT = String.raw`(() => {
       if (r.bottom + dy < -vh || r.top + dy > 2 * vh) continue;
       if (role === 'label' && el.control) continue;
       if (!el.dataset.notchi) el.dataset.notchi = String(W.__notchiNext++);
+      W.__notchiDesc[el.dataset.notchi] = { tag: el.tagName.toLowerCase(),
+        name: clean(el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || '', 80) };
       seenInteractive.add(el);
       const field = /^(textbox|password|select|combobox|checkbox|radio|switch)/.test(role);
       const own = el.getAttribute('aria-label') || el.innerText || (el.tagName === 'INPUT' ? el.value : '') || el.getAttribute('title') || el.getAttribute('alt') || el.querySelector?.('img[alt]')?.alt || '';
@@ -2357,7 +2400,13 @@ const SNAPSHOT = String.raw`(() => {
         const c = el.checked ?? (el.getAttribute('aria-checked') === 'true');
         bits.push(c ? 'checked' : 'not checked');
       }
-      if (role === 'select') bits.push('value=' + JSON.stringify(clean(el.selectedOptions?.[0]?.text || '', 60)));
+      if (role === 'select') {
+        bits.push('value=' + JSON.stringify(clean(el.selectedOptions?.[0]?.text || '', 60)));
+        // The choices, so a select is not filled by guessing. On 2026-11-30 three
+        // of six selects on a grant form named options the list did not have.
+        const opts = [...el.options].map((o) => clean(o.text, 40)).filter(Boolean);
+        if (opts.length && opts.length <= 25) bits.push('options=' + JSON.stringify(opts.join(' | ')));
+      }
       if (role === 'link') { try { bits.push('→ ' + new URL(el.href).pathname.slice(0, 60)); } catch {} }
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') bits.push('disabled');
       if (role === 'frame') {
@@ -2390,12 +2439,18 @@ const SNAPSHOT = String.raw`(() => {
     ? '\nFocused: ' + (document.activeElement.dataset.notchi ? '[' + document.activeElement.dataset.notchi + ']' : document.activeElement.tagName.toLowerCase())
     : '';
   return head + focus + '\n' + lines.join('\n');
-})()`;
+})`;
 
 // An element by its number, searched through open shadow roots and
-// same-origin frames. Returns its box in the top page's coordinates, after
-// scrolling it into view.
-const LOCATE = String.raw`((n, scroll) => {
+// same-origin frames. Every expression that acts on one element goes through
+// it: on 2026-11-30 fill_form on an OrcaRouter sign-up field inside a shadow
+// root found it here, but the value setter looked it up with
+// document.querySelector, got null and failed with "Illegal invocation".
+//
+// An element a page drew again (React replacing a node) loses its number. The
+// snapshot keeps each number's tag and name, so a number that is gone is
+// matched to the one element with the same tag and name.
+const ELEMENT = String.raw`((n) => {
   const find = (root) => {
     const hit = root.querySelector('[data-notchi="' + n + '"]');
     if (hit) return hit;
@@ -2405,7 +2460,30 @@ const LOCATE = String.raw`((n, scroll) => {
     }
     return null;
   };
-  const el = find(document);
+  const hit = find(document);
+  if (hit) return hit;
+  const desc = (window.__notchiDesc || {})[n];
+  if (!desc) return null;
+  const same = [];
+  const scan = (root) => {
+    for (const el of root.querySelectorAll(desc.tag)) {
+      const name = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      if (name === desc.name) same.push(el);
+    }
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) scan(el.shadowRoot);
+      if (el.tagName === 'IFRAME') { try { const d = el.contentDocument; if (d) scan(d); } catch {} }
+    }
+  };
+  scan(document);
+  if (same.length !== 1) return null;
+  if (!same[0].dataset.notchi) same[0].dataset.notchi = n;
+  return same[0];
+})`;
+
+// The element's box in the top page's coordinates, after scrolling it into view.
+const LOCATE = String.raw`((n, scroll) => {
+  const el = ${ELEMENT}(n);
   if (!el) return null;
   if (scroll) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   let target = el;
@@ -2475,7 +2553,8 @@ class Browser {
 
   async locate(index, scroll = true) {
     const box = await this.eval(`${LOCATE}(${JSON.stringify(String(index))}, ${scroll})`);
-    if (!box) throw new Error(`No element ${index} on the page now. Use a number from the latest page below.`);
+    if (!box) throw new Error(`No element ${index} on the page now. Numbers are not reused, so ${index} is from an `
+      + 'earlier page or the page removed it. Use a number from the latest page below.');
     return box;
   }
 
@@ -2517,7 +2596,16 @@ class Browser {
     }
   }
 
-  async snapshot() { return this.eval(SNAPSHOT); }
+  async snapshot() {
+    let base = 1;
+    try { base = +fs.readFileSync(NEXT_FILE, 'utf8') || 1; } catch {}
+    const state = await this.eval(`${SNAPSHOT}(${base})`);
+    try {
+      const next = await this.eval('window.__notchiNext', 3000);
+      if (next > base) fs.writeFileSync(NEXT_FILE, String(next));
+    } catch {}
+    return state;
+  }
 
   // Waits for what an action set off: a navigation to finish loading, or the
   // page to stop changing. Returns early once the page is quiet.
@@ -2572,7 +2660,7 @@ class Browser {
     let now = (await this.locate(index, false)).checked;
     if (now === box.checked && box.checked !== null) {
       // The mouse landed on something that does not toggle it: use the element's own click.
-      await this.eval(`(() => { const e = document.querySelector('[data-notchi="${index}"]'); e && e.click(); })()`);
+      await this.eval(`(() => { const e = ${ELEMENT}(${JSON.stringify(String(index))}); e && e.click(); })()`);
       await sleep(120);
       now = (await this.locate(index, false)).checked;
     }
@@ -2584,17 +2672,23 @@ class Browser {
     const box = await this.locate(index);
     if (box.tag === 'select') return this.select(index, text);
     await this.mouse(box.x, box.y);
-    await this.eval(`(() => { const e = document.querySelector('[data-notchi="${index}"]'); if (e && document.activeElement !== e) e.focus(); })()`);
+    await this.eval(`(() => { const e = ${ELEMENT}(${JSON.stringify(String(index))}); if (e && e.ownerDocument.activeElement !== e) e.focus(); })()`);
     await this.combo('ctrl+a');
     await this.key('Backspace');
     if (text) await this.page.send('Input.insertText', { text });
     const after = await this.locate(index, false);
     if (after.value !== null && box.type !== 'password' && after.value !== text) {
       // A field that ignores typed input (a masked or custom field): set it the way React reads it.
+      // The setter comes from the element's own window: an input in a frame
+      // has its own HTMLInputElement, and the top page's setter refuses it.
       await this.eval(`((n, v) => {
-        const e = document.querySelector('[data-notchi="' + n + '"]');
-        const proto = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, v);
+        const e = ${ELEMENT}(n);
+        if (!e) return;
+        if (e.isContentEditable && !('value' in e)) { e.innerText = v; e.dispatchEvent(new Event('input', { bubbles: true })); return; }
+        const win = e.ownerDocument.defaultView || window;
+        const proto = e instanceof win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (e instanceof win.HTMLTextAreaElement || e instanceof win.HTMLInputElement) desc.set.call(e, v); else e.value = v;
         e.dispatchEvent(new Event('input', { bubbles: true }));
         e.dispatchEvent(new Event('change', { bubbles: true }));
       })(${JSON.stringify(String(index))}, ${JSON.stringify(text)})`);
@@ -2608,7 +2702,7 @@ class Browser {
 
   async select(index, text) {
     const r = await this.eval(`((n, want) => {
-      const e = document.querySelector('[data-notchi="' + n + '"]');
+      const e = ${ELEMENT}(n);
       if (!e || e.tagName !== 'SELECT') return null;
       const w = want.toLowerCase();
       const opt = [...e.options].find((o) => o.text.trim().toLowerCase() === w || o.value.toLowerCase() === w)
@@ -2738,7 +2832,7 @@ async function run() {
       case 'scroll': {
         const dir = job.direction === 'up' ? -1 : 1;
         if (job.index !== undefined) {
-          await b.eval(`(() => { const e = document.querySelector('[data-notchi="${job.index}"]'); e && e.scrollBy(0, ${dir} * e.clientHeight * 0.9); })()`);
+          await b.eval(`(() => { const e = ${ELEMENT}(${JSON.stringify(String(job.index))}); e && e.scrollBy(0, ${dir} * e.clientHeight * 0.9); })()`);
         } else {
           await b.eval(`scrollBy(0, ${dir} * innerHeight * 0.9)`);
         }
@@ -2805,8 +2899,9 @@ async function run() {
     let opened = '';
     try { opened = fs.readFileSync(OPENED_FILE, 'utf8').trim(); } catch {}
     const where = `Give the user ${opened || 'the site\'s address'} to open in their own browser and list the `
-      + 'values to enter there; what was typed here stays in the cloud browser. Not this page\'s URL, whose '
-      + 'session state fails in another browser.';
+      + 'values to enter there; what was typed here stays in the cloud browser, so the user starts from the '
+      + 'first step and none of the steps done here count as done: do not say you filled or finished any. '
+      + 'Not this page\'s URL, whose session state fails in another browser.';
     lines.push(`This page has a ${check} check, which the cloud browser cannot pass. `
       + (tried
         ? 'This step stayed on the same page, and that check is the likely reason: stop now. Do not retry, reload or '
@@ -2905,6 +3000,7 @@ struct CloudMachineStatusMenuRow: View {
     /// The model menu's type size; off for the `/` menu's, in a menu whose
     /// other rows use it.
     var compact: Bool = true
+    var showDivider: Bool = true
     @ObservedObject private var account = InstaBoxAccount.shared
     @Environment(\.menuCardLight) private var menuCardLight
 
@@ -2934,11 +3030,13 @@ struct CloudMachineStatusMenuRow: View {
             let fontSize = compact ? MenuCard.pickerFontSize : MenuCard.fontSize
             let pad = compact ? MenuCard.pickerRowPad : MenuCard.rowPad
             VStack(alignment: .leading, spacing: 4) {
-                Rectangle()
-                    .fill(Tokens.hairline)
-                    .frame(height: 0.5)
-                    .padding(.horizontal, pad)
-                    .padding(.vertical, 2)
+                if showDivider {
+                    Rectangle()
+                        .fill(Tokens.hairline)
+                        .frame(height: 0.5)
+                        .padding(.horizontal, pad)
+                        .padding(.vertical, 2)
+                }
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(L("cloud.title"))

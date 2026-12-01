@@ -643,6 +643,7 @@ final class TelegramBridge: ObservableObject {
                   let mapped = threadForMessage(chatID: chatID, messageID: id) else { return false }
             target = mapped
         }
+        target = model.channelThread(target)
         let text = messages
             .compactMap { ($0["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -751,6 +752,8 @@ final class TelegramBridge: ObservableObject {
         // A thread deleted from Recent starts over.
         if let id = threadID, !model.history.contains(where: { $0.id == id }) { threadID = nil }
         if action != nil { threadID = nil }
+        // Everything sent here lands in the main thread when there is one.
+        threadID = model.channelThread(threadID)
         // Another lane can still be answering this thread.
         while let id = threadID, model.liveThread(id) != nil {
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1038,6 +1041,7 @@ final class TelegramBridge: ObservableObject {
     /// continues that thread, and replying to the message does too.
     func mirror(threadID: UUID, question: String, answer: String) {
         guard case .connected = state, let owner else { return }
+        guard model?.channelAccepts(threadID) ?? true else { return }
         let (withoutVisuals, charts) = Self.renderVisuals(answer)
         let (shownText, photos) = Self.localImages(withoutVisuals)
         let pictures = photos + charts
@@ -1092,6 +1096,7 @@ final class TelegramBridge: ObservableObject {
     /// The answer follows later through `mirror` without quoting it again.
     func mirrorSignalMessage(threadID: UUID, text: String, images: [NSImage]) {
         guard case .connected = state, let owner else { return }
+        guard model?.channelAccepts(threadID) ?? true else { return }
         let shown = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(3500))
         guard !shown.isEmpty || !images.isEmpty else { return }
         setThread(threadID, chat: owner)

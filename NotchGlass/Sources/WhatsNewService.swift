@@ -125,6 +125,26 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.51",
+            date: "2026-12-01",
+            features: [
+                "Multi-step work now runs in background tasks with live status links so you can keep chatting in the main thread while it works, steer or stop it anytime, and get a report when it finishes.",
+                "Added DeepRelay and GLM Coding Plan as model providers.",
+                "Running a Prompt Shortcut without selected text now automatically switches to area screenshot OCR, with OCR service settings available in Settings.",
+            ],
+            improvements: [
+                "Unified Sub-threads and Routines into a single Threads sidebar grouped into Active, Scheduled, Stopped, and Archived, with a consistent translucent drawer and sidebar toggle across the notch and menu bar card.",
+                "Proactive background scans now triage incoming items before drafting replies, poll every 2–5 minutes in Active mode, slow down while you are away, and catch up when you return.",
+                "Improved cloud browser reliability for forms, iframes, Shadow DOM, and startup recovery, added automatic offline wait-and-retry during network drops, and automatically resume interrupted chat rounds after a relaunch.",
+                "Removed the hover detail popup in model pickers and made sending messages, pulling threads, toggling the sidebar, and scrolling the Audit timeline smoother.",
+            ],
+            fixes: [
+                "Fixed Telegram and Signal messages and sub-thread updates occasionally landing in the wrong thread or mirroring to channels unexpectedly.",
+                "Fixed the notch panel occasionally staying below the menu bar after losing focus during IME input.",
+                "Fixed the menu bar eyes icon clipping at the edges during side-glancing animations and refined its vertical alignment.",
+            ]
+        ),
+        Entry(
             version: "0.9.50",
             date: "2026-11-30",
             features: [

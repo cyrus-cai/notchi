@@ -694,6 +694,9 @@ struct AgentHarness {
     /// results are cut down as the run goes (`pruneOldResults`), so a long run
     /// stays affordable.
     var maxIterations: Int = .max
+    /// Appended to the tool results one turn before the capped one, when set:
+    /// the last turn that can still call a tool.
+    var capWarning: String? = nil
 
     /// Ceiling on *search* rounds specifically, hit well before `maxIterations`.
     ///
@@ -1418,6 +1421,9 @@ struct AgentHarness {
             // text (`<tool_call>…`).
             if iteration + 1 >= maxIterations, !resultsToSend.isEmpty {
                 resultsToSend[resultsToSend.count - 1].result += Self.stepCapNote
+            }
+            if let capWarning, iteration + 2 == maxIterations, !resultsToSend.isEmpty {
+                resultsToSend[resultsToSend.count - 1].result += capWarning
             }
             if !exhausted.isEmpty, !resultsToSend.isEmpty {
                 resultsToSend[resultsToSend.count - 1].result += Self.withdrawnNote(exhausted)

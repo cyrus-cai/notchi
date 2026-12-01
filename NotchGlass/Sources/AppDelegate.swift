@@ -428,6 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GrokCLIService.warmUp()
         CursorCLIService.warmUp()
         CommandCodeCLIService.warmUp()
+        APIKeyStore.warmDeepRelayCLIToken()
         PiCLIService.warmUp()
         DshCLIService.warmUp()
         // Connect the signed-in connectors now, so their tools are ready by
@@ -1369,6 +1370,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for recovered in AgentTaskManager.shared.recoverInterruptedRuns() {
             model.recordAgentHistory(recovered)
         }
+        // Ask rounds the previous process was killed during run again.
+        model.armAskResume()
         // Start the path monitor now, so its first reading is in before a loop
         // round asks whether the Mac is online.
         _ = NetworkReachability.shared
@@ -1657,7 +1660,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Capture the outside selection before opening Notch (activation changes the
     /// system focused element), then start a fresh Chat and submit immediately.
-    /// Missing/unsupported selections deliberately do not fall back to clipboard.
+    /// When no text selection can be captured, automatically falls back to
+    /// interactive area screenshot OCR (never falling back to clipboard).
     private func runPromptShortcut(id: UUID) {
         guard let binding = PromptShortcutStore.shortcut(id: id), binding.canRunFromHotKey else { return }
         if openLockedPromptIfLocked() { return }
@@ -1679,13 +1683,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        captureSelectedText { [weak self] selectedText, triggerPoint, sourceApplication in
+        let execute: (String, NSPoint, NSRunningApplication?) -> Void = {
+            [weak self] text, triggerPoint, sourceApplication in
             guard let self else { return }
             if binding.opensInPointerWindow {
                 self.model.runPromptShortcutInWindow(
                     shortcutID: id,
                     prompt: binding.prompt,
-                    selectedText: selectedText,
+                    selectedText: text,
                     pin: binding.pin,
                     title: binding.displayName,
                     near: triggerPoint,
@@ -1693,12 +1698,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
                     self.model.runPromptShortcut(prompt: binding.prompt,
-                                                 selectedText: selectedText,
+                                                 selectedText: text,
                                                  pin: binding.pin,
                                                  on: self.displayForSummon())
                 }
             }
         }
+
+        let fallbackToOCR: () -> Void = { [weak self] in
+            self?.model.runPromptShortcutWithScreenOCR(
+                shortcutID: id,
+                prompt: binding.prompt,
+                pin: binding.pin,
+                title: binding.displayName
+            )
+        }
+
+        captureSelectedText(
+            retryWebTree: false,
+            noSelection: { _, _ in fallbackToOCR() },
+            action: { selectedText, triggerPoint, sourceApplication in
+                guard !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    fallbackToOCR()
+                    return
+                }
+                execute(selectedText, triggerPoint, sourceApplication)
+            }
+        )
     }
 
     /// The fixed no-prompt action: capture first, then open its one-off composer
@@ -1806,6 +1832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `return`: that leaves whatever the caller already put on screen standing.
     private func captureSelectedText(
         pointed: Bool = false,
+        retryWebTree: Bool = true,
         firstPassEmpty: ((NSPoint, NSRunningApplication?) -> Void)? = nil,
         noSelection: @escaping (NSPoint, NSRunningApplication?) -> Void = { _, _ in },
         unavailable: @escaping () -> Void = {},
@@ -1833,6 +1860,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // press lets the capture skip a Command-C that would land on nothing
             // (`SelectedTextCapture.nothingToCopy(under:)`).
             pointedAt: pointed ? triggerPoint : nil,
+            retryWebTree: retryWebTree,
             firstPassEmpty: early,
             pasteboardDidChange: { [weak self] in
                 // The compatibility probe restored the user's pasteboard, but

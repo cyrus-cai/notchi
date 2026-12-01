@@ -958,6 +958,21 @@ final class MCPHub: ObservableObject {
         if loaded.fingerprint != loadedFingerprint { apply(loaded) }
     }
 
+    /// Off-main-thread variant of `reloadIfChanged()` for the Enter-to-send
+    /// path: stats and parses MCP config files (including `~/.claude.json`) on
+    /// a background task so pressing Enter never blocks `@MainActor`.
+    func reloadIfChangedAsync() async {
+        let currentStamps = loadedStamps
+        let result: (stamps: [Date?], loaded: MCPConfig.Loaded)? = await Task.detached(priority: .userInitiated) {
+            let stamps = MCPConfig.modificationDates
+            guard stamps != currentStamps else { return nil }
+            return (stamps, MCPConfig.load())
+        }.value
+        guard let result else { return }
+        loadedStamps = result.stamps
+        if result.loaded.fingerprint != loadedFingerprint { apply(result.loaded) }
+    }
+
     /// Waits until `name` finishes connecting and listing its tools (or fails / times out).
     func waitUntilReady(_ name: String, timeout: TimeInterval = 12) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)

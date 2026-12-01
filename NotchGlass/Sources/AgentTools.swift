@@ -784,7 +784,7 @@ Supported setting ids and values:
 - prompt_shortcut: value is the key chord itself (e.g. option+a), or remove to delete, or keep to edit only its text — never a name. prompt is the instruction it runs on the selected text, required when creating one. scope picks an existing binding by chord or prompt text; omit scope to create. Example, "Option+A 做语句优化": {"setting":"prompt_shortcut","value":"option+a","prompt":"Polish the selected text: clearer and shorter, same meaning, same language. Output only the result."}
 - custom_instructions: text (empty clears it); proxy: URL/host, or auto to clear
 - weather_city: city the weather uses when Location access is off (empty clears it)
-- ai_provider: openrouter, vercel, openai, codex, claude_code, grok_code, pi_code, anthropic, gemini, deepseek, qwen, glm, kimi, minimax, mimo, custom
+- ai_provider: openrouter, vercel, openai, codex, claude_code, grok_code, pi_code, anthropic, gemini, deepseek, qwen, glm, glm_coding, kimi, minimax, mimo, custom
 - ai_model: model id or default; optional scope is a provider
 - api_key: key text or empty to remove; scope is the provider. Never read keys back.
 - search_backend: native, notchi, keenable, exa, anysearch, or deepseek (notchi is Exa through the Notchi balance; deepseek uses the DeepSeek provider key)
@@ -3182,79 +3182,142 @@ extension ToolRegistry {
     ]) }
 }
 
-// MARK: - Sub-threads
+// MARK: - Background tasks
 
-/// Files this round in a new sub-thread instead of the main thread. Offered on
-/// main-thread rounds only. The round's question and answer move there when
-/// the answer settles, and the main thread keeps a line that links to it.
-struct CreateThreadTool: NotchTool {
-    static let toolName = "create_thread"
+/// The main conversation hands work that takes more than a few steps to a
+/// background task: a sub-thread with its own context that runs on its own and
+/// reports back to the main conversation when it ends. The main conversation
+/// stays free to answer the user meanwhile.
+struct StartTaskTool: NotchTool {
+    static let toolName = "start_task"
     let name = toolName
     let description = """
-    Files this exchange in a new sub-thread instead of the main conversation. \
-    Use it when the user starts a separate piece of work that will run over \
-    several exchanges or days: a project, a research topic, a recurring job \
-    (call it before manage_loop, so the loop runs in the sub-thread). Do not \
-    use it for a one-off question, small talk, or a follow-up on what was just \
-    said. If one of the sub-threads listed with the message already covers the \
-    topic, use move_to_thread instead. Call it at most once, before answering, \
-    then answer normally.
+    Starts a background task that does a piece of work on its own, in its own \
+    sub-thread, while you keep talking with the user. Use it for work that \
+    takes more than a few tool calls: research across several sources, \
+    writing or changing files, a multi-step job on this Mac or the cloud \
+    machine, anything that would keep the user waiting. Do not use it for a \
+    quick answer, small talk, or one or two tool calls: do those yourself. \
+    The task does not see this conversation: put everything it needs in \
+    `brief` (the goal, the facts and constraints the user gave, file paths, \
+    what a finished result looks like). To continue an earlier task with new \
+    work, pass its id as `task_id`. After calling it, tell the user in one \
+    short line that it is running. When the task ends, its report reaches you \
+    and the user; do not wait for it and do not repeat its work.
     """
     let schema: [String: Any] = [
         "type": "object",
         "properties": [
             "title": [
                 "type": "string",
-                "description": "The sub-thread's name, 2 to 6 words, in the user's language.",
+                "description": "The task's name, 2 to 6 words, in the user's language.",
+            ],
+            "brief": [
+                "type": "string",
+                "description": "Everything the task needs to do the work without this conversation.",
+            ],
+            "task_id": [
+                "type": "string",
+                "description": "Optional. The id of an earlier task to continue, from the task list.",
             ],
         ],
-        "required": ["title"],
+        "required": ["title", "brief"],
     ]
 
-    let create: @Sendable (String) async -> String
+    let start: @Sendable (_ title: String, _ brief: String, _ taskID: String?) async throws -> String
 
     func execute(_ input: [String: Any]) async throws -> String {
-        let title = (input["title"] as? String ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { throw SubThreadToolError(message: "title is required") }
-        return await create(String(title.prefix(40)))
+        let title = (input["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let brief = (input["brief"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = (input["task_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !brief.isEmpty else { throw TaskToolError(message: "brief is required") }
+        return try await start(String(title.prefix(40)), brief, id?.isEmpty == true ? nil : id)
     }
 }
 
-/// Files this round in an existing sub-thread. Returns that thread's recent
-/// messages so the answer can build on them.
-struct MoveToThreadTool: NotchTool {
-    static let toolName = "move_to_thread"
+/// Sends a running task more instructions, or gives a finished one its next
+/// piece of work.
+struct MessageTaskTool: NotchTool {
+    static let toolName = "message_task"
     let name = toolName
     let description = """
-    Files this exchange in an existing sub-thread, by the id from the \
-    sub-thread list sent with the message. Use it when the message continues \
-    the topic of one of those sub-threads. Returns that sub-thread's recent \
-    messages: read them, then answer as a follow-up in it. Call it at most \
-    once, before answering.
+    Sends a message to a background task, by the id from the task list: a \
+    correction, a detail the user added, a change of plan. A running task \
+    reads it after its current step; a finished task starts working again on \
+    it. Use it when the user says something about a task that is in the list.
     """
     let schema: [String: Any] = [
         "type": "object",
         "properties": [
-            "thread_id": [
-                "type": "string",
-                "description": "The sub-thread's id from the list.",
-            ],
+            "task_id": ["type": "string", "description": "The task's id from the task list."],
+            "message": ["type": "string", "description": "What to tell the task, complete on its own."],
         ],
-        "required": ["thread_id"],
+        "required": ["task_id", "message"],
     ]
 
-    let move: @Sendable (String) async throws -> String
+    let send: @Sendable (_ taskID: String, _ message: String) async throws -> String
 
     func execute(_ input: [String: Any]) async throws -> String {
-        let id = (input["thread_id"] as? String ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty else { throw SubThreadToolError(message: "thread_id is required") }
-        return try await move(id)
+        let id = (input["task_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = (input["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { throw TaskToolError(message: "task_id is required") }
+        guard !message.isEmpty else { throw TaskToolError(message: "message is required") }
+        return try await send(id, message)
     }
 }
 
-struct SubThreadToolError: LocalizedError {
+/// Stops a running task.
+struct StopTaskTool: NotchTool {
+    static let toolName = "stop_task"
+    let name = toolName
+    let description = """
+    Stops a running background task, by the id from the task list. Use it \
+    when the user asks to stop or cancel it, or when it is no longer needed.
+    """
+    let schema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "task_id": ["type": "string", "description": "The task's id from the task list."],
+        ],
+        "required": ["task_id"],
+    ]
+
+    let stop: @Sendable (_ taskID: String) async throws -> String
+
+    func execute(_ input: [String: Any]) async throws -> String {
+        let id = (input["task_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { throw TaskToolError(message: "task_id is required") }
+        return try await stop(id)
+    }
+}
+
+/// Reads a task's progress and recent messages.
+struct ReadTaskTool: NotchTool {
+    static let toolName = "read_task"
+    let name = toolName
+    let description = """
+    Reads a background task's status, what it is doing now and its recent \
+    messages, by the id from the task list. Use it when the user asks how a \
+    task is going or what it found, and the list line is not enough.
+    """
+    let schema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "task_id": ["type": "string", "description": "The task's id from the task list."],
+        ],
+        "required": ["task_id"],
+    ]
+
+    let read: @Sendable (_ taskID: String) async throws -> String
+
+    func execute(_ input: [String: Any]) async throws -> String {
+        let id = (input["task_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { throw TaskToolError(message: "task_id is required") }
+        return try await read(id)
+    }
+}
+
+struct TaskToolError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 }

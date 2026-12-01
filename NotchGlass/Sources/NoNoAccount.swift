@@ -35,6 +35,8 @@ struct NoNoRequestContext: Sendable {
     static let telegram = "telegram"
     /// A message sent to Notchi via Signal (`SignalBridge`).
     static let signal = "signal"
+    /// A background task the main conversation started (`start_task`).
+    static let task = "task"
     /// Background naming of a new prompt shortcut.
     static let naming = "naming"
     /// Background titling of a conversation thread.

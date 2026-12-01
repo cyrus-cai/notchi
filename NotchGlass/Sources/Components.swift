@@ -83,6 +83,23 @@ final class PromptTextView: NSTextView {
             onInitialNoteTrigger(character)
         }
         super.insertText(insertString, replacementRange: replacementRange)
+        (window as? NotchPanel)?.setComposing(hasMarkedText())
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        (window as? NotchPanel)?.setComposing(hasMarkedText())
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        (window as? NotchPanel)?.setComposing(hasMarkedText())
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted { (window as? NotchPanel)?.setComposing(false) }
+        return accepted
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -362,6 +379,7 @@ struct PromptField: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        ((scroll.documentView as? NSTextView)?.window as? NotchPanel)?.setComposing(false)
         NotificationCenter.default.removeObserver(coordinator)
         ViewPool.recycle(scroll)
     }
@@ -396,6 +414,7 @@ struct PromptField: NSViewRepresentable {
                 tv.inputContext?.discardMarkedText()
                 if tv.hasMarkedText() { tv.unmarkText() }
                 coord.isApplyingText = false
+                (tv.window as? NotchPanel)?.setComposing(tv.hasMarkedText())
             }
         }
         let composing = tv.hasMarkedText()
@@ -629,6 +648,8 @@ struct PromptField: NSViewRepresentable {
             if let tv = textView { syncCompositionLevel(tv) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, let tv = self.textView else { return }
+                // Re-sync after `NSTextView` finishes clearing `markedRange` on commit.
+                self.syncCompositionLevel(tv)
                 self.report(for: tv)
             }
         }
@@ -1066,6 +1087,10 @@ struct HistorySearchField: NSViewRepresentable {
         @objc private func editorStorageDidProcessEditing() {
             guard let editor else { return }
             (editor.window as? NotchPanel)?.setComposing(editor.hasMarkedText())
+            DispatchQueue.main.async { [weak self] in
+                guard let editor = self?.editor else { return }
+                (editor.window as? NotchPanel)?.setComposing(editor.hasMarkedText())
+            }
         }
 
         private func syncCompositionLevel(_ field: NSTextField) {
@@ -4617,14 +4642,13 @@ struct BubbleHoverTimestamp: ViewModifier {
             .fixedSize()
             .padding(.horizontal, 7)
             .padding(.vertical, 2.5)
-            .background {
-                if #available(macOS 26.0, *) {
-                    shape.fill(.clear)
-                        .glassEffect(.regular, in: shape)
-                } else {
-                    LegacyGlassBackdrop(light: isLight).clipShape(shape)
-                }
-            }
+            .background(
+                // Painted translucent capsule rather than live `.glassEffect`:
+                // bubbles live inside a `.scrollEdgeFade`-masked ScrollView over
+                // the panel's own Liquid Glass, and mounting/unmounting backdrop
+                // glass on every hover while scrolling stalls WindowServer.
+                shape.fill(isLight ? Color.white.opacity(0.82) : Color(white: 0.14, opacity: 0.88))
+            )
             .overlay(
                 shape.strokeBorder(
                     LinearGradient(
@@ -7112,7 +7136,11 @@ private struct MarkdownTableView: View {
                 .foregroundStyle(Tokens.text1)
                 .contentTransition(.symbolEffect(.replace))
                 .frame(width: 26, height: 26)
-                .glassCapsule(in: Circle(), brighter: true)
+                // Painted translucent circle rather than `.glassCapsule` (`.glassEffect`):
+                // tables live inside a `.scrollEdgeFade`-masked ScrollView over the panel's
+                // own Liquid Glass, where nested backdrop glass stalls WindowServer on scroll.
+                .background(Circle().fill(Tokens.ink.opacity(0.10)))
+                .overlay(Circle().strokeBorder(Tokens.ink.opacity(0.16), lineWidth: 0.5))
                 .contentShape(Circle())
         }
         .buttonStyle(GlassPressStyle())

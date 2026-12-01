@@ -7,17 +7,17 @@ import SwiftUI
 
 /// How deeply Notchi proactively gathers context and writes first (Settings → Chat).
 ///
-/// Levels progress by perception scope rather than sheer interruption frequency:
-/// - `off`: never wakes, scans, or writes first.
-/// - `minimal`: only due reminders/events and explicit things the user asked
-///   Notchi to track in its notebook. No background scanning.
-/// - `balanced`: periodically scans connected mail sources (Apple Mail + Gmail /
-///   Outlook connectors), distills durable facts into `UserMemory` and open loops
-///   into the notebook, and messages only when warranted.
-/// - `active`: high-frequency incremental scan across mail and all connected
-///   stream connectors (Slack, GitHub, Linear, Calendar, Notion, Granola, etc.),
-///   zero-LLM when nothing new arrived, distilling into `UserMemory` / notebook
-///   and messaging when warranted.
+/// Event-driven pipeline:
+/// - `off`: never scans or writes first.
+/// - `minimal`: deterministic local reminders/events only (plus explicit
+///   scheduled tasks the user created in chat). No background scanning.
+/// - `balanced`: incrementally scans connected mail sources (Apple Mail + Gmail /
+///   Outlook) every 10 min during daytime, triages through the Decision Model
+///   (`ignore` / `note` / `notify`), silently distills durable facts into
+///   `UserMemory`, and messages only when warranted.
+/// - `active`: high-frequency incremental scan across mail and connected stream
+///   connectors (2 min realtime / 5 min moderate), triages through the Decision
+///   Model, distills durable facts into `UserMemory`, and messages when needed.
 enum ProactiveLevel: String, CaseIterable, Identifiable {
     case off, minimal, balanced, active
 
@@ -31,21 +31,23 @@ enum ProactiveLevel: String, CaseIterable, Identifiable {
     /// Whether this level also scans connected stream connectors in the background.
     var scansConnectors: Bool { self == .active }
 
-    /// Whether background digests may distill durable facts into `UserMemory`.
+    /// Whether background scans may distill durable facts into `UserMemory`.
     var writesMemory: Bool { self == .balanced || self == .active }
 
     /// How often the lightweight incremental scanner checks external sources
-    /// during daytime hours. Zero LLM calls are made when no new items arrive.
+    /// during daytime hours when the user is active at the Mac. Zero LLM calls
+    /// are made when no new items arrive.
     var scanInterval: TimeInterval? {
         switch self {
         case .off, .minimal: return nil
-        case .balanced: return 30 * 60
-        case .active: return 5 * 60
+        case .balanced: return 10 * 60
+        case .active: return 2 * 60
         }
     }
 
-    /// Messages in any 24 hours, every source counted. `active` has none:
-    /// the user's replies set its pace (`ProactiveEngine.messageGap`).
+    /// AI proactive messages in any 24 hours (deterministic local calendar
+    /// events and reminders do not count toward this cap). `active` has none:
+    /// the cooldown backoff sets its pace.
     var dailyCap: Int {
         switch self {
         case .off: return 0
@@ -55,53 +57,14 @@ enum ProactiveLevel: String, CaseIterable, Identifiable {
         }
     }
 
-    /// The gap an agent message keeps from the message before it. A due
-    /// reminder or a starting event has a time of its own and is held to the
-    /// cap only.
-    var messageGap: TimeInterval {
-        switch self {
-        case .off, .minimal: return 30 * 60
-        case .balanced: return 45 * 60
-        case .active: return 15 * 60
-        }
-    }
-
-    /// How long the agent goes without a notebook check in working hours.
-    var wakeInterval: TimeInterval? {
-        switch self {
-        case .off: return nil
-        case .minimal: return 4 * 3600
-        case .balanced: return 2 * 3600
-        case .active: return 3600
-        }
-    }
-
-    /// Minimum spacing between two LLM wake digests.
-    var wakeGap: TimeInterval {
-        switch self {
-        case .off, .minimal: return 30 * 60
-        case .balanced: return 15 * 60
-        case .active: return 5 * 60
-        }
-    }
-
-    /// Maximum LLM wake digests per 24 hours.
-    var wakesPerDay: Int {
-        switch self {
-        case .off, .minimal: return 24
-        case .balanced: return 36
-        case .active: return 96
-        }
-    }
-
-    /// The lowest score Jev may give a message for it to be sent
-    /// (`NoNoAccount.checkProactive`).
-    var floor: Double {
+    /// The lowest score the Decision Model must give a scanned batch to
+    /// escalate into a proactive message (`notify`).
+    var notifyFloor: Double {
         switch self {
         case .off: return 1
-        case .minimal: return 0.55
-        case .balanced: return 0.45
-        case .active: return 0.35
+        case .minimal: return 0.60
+        case .balanced: return 0.60
+        case .active: return 0.45
         }
     }
 
@@ -130,21 +93,23 @@ enum ProactiveLevel: String, CaseIterable, Identifiable {
 
 // MARK: - Engine
 
-/// Decides when Notchi writes first, in three parts.
+/// Event-driven proactive pipeline:
 ///
-/// Wake: the agent wakes on the level's interval in working hours, at a time it
-/// set for itself last time, and when the user comes back to the Mac. After
-/// every Ask round it also updates its notebook, without writing to the user.
-///
-/// Think: one agent run (`think`) with read-only tools (time, calendar,
-/// reminders, web, pages, mail, clipboard, the user's history here) and its
-/// notebook (`notebook`, a Markdown file the user can open and edit). It
-/// rewrites the notebook, picks its next wake, and may hand over one message.
-///
-/// Speak: every message passes the same gate (`allows`): quiet hours, not in a
-/// meeting, the user at the Mac, the daily cap, the gap, and Jev's score. Due
-/// reminders and starting events are found without the agent and pass the cap
-/// and Jev only.
+/// 1. Deterministic local reminders & calendar events (`dueReminders` / `dueEvents`):
+///    delivered directly from EventKit with local deduplication, zero model calls,
+///    and outside the AI daily cap.
+/// 2. External scan (`ProactiveScanner` on `balanced` / `active`):
+///    zero-LLM incremental polling (10m mail / 2m realtime / 5m moderate, 3× slower
+///    while away ≥ 10 min, immediate catch-up on return).
+/// 3. Decision Model triage (`triage`):
+///    routes non-empty scan batches into `ignore`, `note` (lightweight no-tool
+///    `UserMemory` extraction), or `notify` (full generation with optional read-only
+///    tools). When no Decision Model is configured/signed-in (pure BYOK), falls back
+///    to letting the generation model decide.
+/// 4. Local politeness gate (`allowsAgent`):
+///    daytime 08:00–22:00, not in a meeting, user active (< 5m idle), daily cap, and
+///    20m cooldown (doubling per consecutive ignored message up to 8h; reset on reply).
+///    Generated messages are not second-guessed by the Decision Model.
 @MainActor
 final class ProactiveEngine: ObservableObject {
     static let shared = ProactiveEngine()
@@ -159,14 +124,11 @@ final class ProactiveEngine: ObservableObject {
 
     weak var model: NotchModel?
 
-    /// A message Notchi sent on its own and what the user did with it. The
-    /// last `outcomeLimit` go to the agent, so what it writes next follows
-    /// what the user answered and what they let pass.
+    /// A proactive AI message Notchi sent and what the user did with it.
     struct Outcome: Codable, Equatable {
         var text: String
         var sentAt: Date
-        /// The user's next message in that thread, when they wrote one
-        /// within `replyWindow`.
+        /// The user's next message in that thread, when written within `replyWindow`.
         var reply: String?
     }
 
@@ -184,62 +146,52 @@ final class ProactiveEngine: ObservableObject {
 
     private static let sentAtKey = "proactive.sentAt"
     private static let seenKey = "proactive.seen"
-    private static let lastWakeKey = "proactive.lastWake"
-    private static let nextWakeKey = "proactive.nextWake"
-    private static let wakeLogKey = "proactive.wakes"
-    /// Follow-ups stored before the agent existed; moved into the notebook once.
-    private static let legacyFollowUpsKey = "proactive.followUps"
+    private static let lastScanKey = "proactive.lastScan"
+    private static let genLogKey = "proactive.generations"
 
     private static let tickInterval: TimeInterval = 60
-    /// How long before its start an event is announced.
+    /// Deterministic local calendar & reminder windows.
     private static let eventLead: TimeInterval = 10 * 60
-    /// How long after its time a message is still worth sending.
     private static let eventGrace: TimeInterval = 5 * 60
     private static let reminderGrace: TimeInterval = 30 * 60
-    /// The hour reminders due today with no time are sent.
     private static let dayReminderHour = 9
 
-    /// Weekdays, from `workStartHour` to `workEndHour` local time: when the
-    /// agent wakes on its own interval.
-    private static let workStartHour = 9
-    private static let workEndHour = 19
-    /// Any day, from `dayStartHour` to `dayEndHour`: when an agent message may
-    /// be sent and a wake the agent set for itself may run.
+    /// Daytime window (local time) for scanning and sending AI proactive messages.
     private static let dayStartHour = 8
     private static let dayEndHour = 22
-    /// Away from the Mac this long: an agent message waits for the user.
+    /// Away from the Mac this long: an AI message waits for the user.
     private static let awayAfter: TimeInterval = 5 * 60
-    /// Away this long and back: the agent wakes.
-    private static let returnAfter: TimeInterval = 10 * 60
-    /// Tool rounds in one wake, and search rounds among them.
+    /// Away this long: slow scanning by 3× and run a catch-up scan on return.
+    private static let awayScanAfter: TimeInterval = 10 * 60
+    private static let awayScanMultiplier: Double = 3
+    /// Base cooldown between AI proactive messages (doubles per ignored message, up to 8h).
+    private static let baseMessageGap: TimeInterval = 20 * 60
+    private static let maxMessageGap: TimeInterval = 8 * 3600
+    /// How long a generated AI message waits for the politeness gate before dropping.
+    private static let messageGrace: TimeInterval = 2 * 3600
+    /// Circuit breaker: maximum generation-model runs per 24 hours.
+    private static let maxGenerationsPerDay = 60
+    /// Tool rounds in one `notify` generation, and search rounds among them.
     private static let toolRounds = 4
     private static let searchRounds = 2
-    /// How long an agent message waits for the gate before it is dropped.
-    private static let messageGrace: TimeInterval = 2 * 3600
-    private static let notebookLimit = 6000
-    private static let digestLimit = 8000
-    private static let lastScanKey = "proactive.lastScan"
+    private static let digestLimit = 6000
+    private static let memoryFloor: Double = 0.5
 
     private var timer: Timer?
     private var ticking = false
     private let eventKit = ProactiveEventKitReader()
     private let scanner = ProactiveScanner()
 
-    /// The message the last wake handed over, until it is sent or dropped.
+    /// The AI message waiting for the local politeness gate.
     private var pending: Candidate?
-    /// Agent runs and notebook updates, one after another, so two never
-    /// write the notebook at once.
+    /// Serial queue for generation runs so `UserMemory` writes never overlap.
     private var job: Task<Void, Never>?
-    private var thinking = false
+    private var processing = false
     private var scanning = false
-    private var wasAway = false
-    private var cameBack = false
+    private var isAwayForScan = false
+    private var scanOnReturn = false
 
-    /// The notebook's text, for Settings.
-    @Published private(set) var notebook: String = ""
-
-    /// Human-readable names of external sources currently scanned for `level`,
-    /// for Settings transparency.
+    /// Human-readable names of external sources currently scanned for `level`.
     func activeScanSources() -> [String] {
         scanner.activeSourceTitles(for: level)
     }
@@ -249,8 +201,6 @@ final class ProactiveEngine: ObservableObject {
            let saved = try? JSONDecoder().decode([Outcome].self, from: data) {
             outcomes = saved
         }
-        notebook = (try? String(contentsOf: Self.notebookURL, encoding: .utf8)) ?? ""
-        migrateFollowUps()
     }
 
     /// Start the minute timer. Called once from `NotchModel.init`.
@@ -265,57 +215,13 @@ final class ProactiveEngine: ObservableObject {
         timer = t
     }
 
-    /// When the last message was sent. Announcements and feature nudges keep
-    /// an hour from it (`NotchModel.maybeShowAnnouncement`).
+    /// When the last AI proactive message was sent. Announcements and feature
+    /// nudges keep an hour from it (`NotchModel.maybeShowAnnouncement`).
     var lastSentAt: Date? { sentDates.last }
 
     func sentRecently(within seconds: TimeInterval) -> Bool {
         guard let last = lastSentAt else { return false }
         return Date().timeIntervalSince(last) < seconds
-    }
-
-    // MARK: Notebook
-
-    static var notebookURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("Notch", isDirectory: true)
-            .appendingPathComponent("proactive-notebook.md")
-    }
-
-    /// The notebook as the agent reads it: the file on disk, which the user
-    /// may have edited.
-    private func readNotebook() -> String {
-        let text = (try? String(contentsOf: Self.notebookURL, encoding: .utf8)) ?? ""
-        if text != notebook { notebook = text }
-        return text
-    }
-
-    private func writeNotebook(_ text: String) {
-        let trimmed = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.notebookLimit))
-        try? FileManager.default.createDirectory(at: Self.notebookURL.deletingLastPathComponent(),
-                                                 withIntermediateDirectories: true)
-        try? (trimmed.isEmpty ? "" : trimmed + "\n").write(to: Self.notebookURL, atomically: true, encoding: .utf8)
-        notebook = trimmed
-    }
-
-    /// Open the notebook in the user's editor, from Settings.
-    func openNotebook() {
-        if !FileManager.default.fileExists(atPath: Self.notebookURL.path) { writeNotebook(notebook) }
-        NSWorkspace.shared.open(Self.notebookURL)
-    }
-
-    /// Follow-ups stored before the agent existed become notebook lines, and
-    /// the earliest one the next wake.
-    private func migrateFollowUps() {
-        struct FollowUp: Codable { var text: String; var fireAt: Date }
-        let defaults = UserDefaults.standard
-        guard let data = defaults.data(forKey: Self.legacyFollowUpsKey) else { return }
-        defaults.removeObject(forKey: Self.legacyFollowUpsKey)
-        guard let saved = try? JSONDecoder().decode([FollowUp].self, from: data), !saved.isEmpty else { return }
-        let stamp = Self.stampFormatter("yyyy-MM-dd HH:mm")
-        let lines = saved.map { "- Bring up at \(stamp.string(from: $0.fireAt)): \($0.text)" }
-        writeNotebook((readNotebook() + "\n" + lines.joined(separator: "\n")))
-        if let first = saved.map(\.fireAt).min(), first > Date() { nextWake = first }
     }
 
     // MARK: Tick
@@ -327,27 +233,21 @@ final class ProactiveEngine: ObservableObject {
         let glance: String
         let due: Date
         let expires: Date
-        /// Written by the agent; passes the whole gate.
+        /// Generated by the AI pipeline (subject to politeness gate & daily cap).
         var fromAgent = false
-
-        /// `reminder`, `event` or `followup`: the key's own prefix, and what
-        /// the gateway's `kind` takes.
-        var kind: String {
-            if fromAgent { return "followup" }
-            return key.hasPrefix("event:") ? "event" : "reminder"
-        }
     }
 
     private func tick() {
         guard level != .off, model != nil, !LicenseLock.isLocked else { return }
         let now = Date()
-        noteAway(now: now)
-        maybeScanAndWake(now: now)
+        noteAway()
+        maybeScan(now: now)
         guard !ticking else { return }
         ticking = true
         Task { [weak self] in
             guard let self else { return }
             defer { self.ticking = false }
+
             var candidates = await self.dueReminders(now: now) + (await self.dueEvents(now: now))
             if let pending = self.pending {
                 if pending.expires < now { self.pending = nil } else { candidates.append(pending) }
@@ -361,53 +261,47 @@ final class ProactiveEngine: ObservableObject {
                     seen[candidate.key] = now
                     continue
                 }
-                guard self.level != .off, await self.allows(candidate, now: now) else { continue }
-                // The main thread is taking a round: Jev is not asked for a
-                // message that cannot be written yet.
-                guard self.model?.canPostProactiveMessage == true else { return }
-                if let score = await self.worth(candidate, now: now), score < self.level.floor {
-                    seen[candidate.key] = now
-                    if candidate.fromAgent { self.pending = nil }
-                    continue
+                guard self.level != .off else { return }
+                if candidate.fromAgent {
+                    guard await self.allowsAgent(now: now) else { continue }
                 }
-                // A round is being written into the main thread: next minute.
+                guard self.model?.canPostProactiveMessage == true else { return }
                 guard self.model?.postProactiveMessage(candidate.text, glance: candidate.glance) == true
                 else { return }
                 seen[candidate.key] = now
-                self.sentDates = self.sentDates + [now]
-                self.outcomes = Array((self.outcomes + [Outcome(text: candidate.text, sentAt: now)])
-                    .suffix(Self.outcomeLimit))
-                if candidate.fromAgent { self.pending = nil }
+                if candidate.fromAgent {
+                    self.sentDates = self.sentDates + [now]
+                    self.outcomes = Array((self.outcomes + [Outcome(text: candidate.text, sentAt: now)])
+                        .suffix(Self.outcomeLimit))
+                    self.pending = nil
+                }
                 // One message a minute at most.
                 return
             }
         }
     }
 
-    /// The gate. Every message: the daily cap. An agent message also: the
-    /// hours of the day, not during a meeting, the user at the Mac, and the
-    /// level's gap, doubled for each message in a row the user let pass.
-    private func allows(_ candidate: Candidate, now: Date) async -> Bool {
+    /// Local politeness gate for AI proactive messages: daily cap, daytime hours,
+    /// user active at Mac, not in a meeting, and cooldown with ignore backoff.
+    private func allowsAgent(now: Date) async -> Bool {
         let sent = sentDates
         guard sent.count < level.dailyCap else { return false }
-        guard candidate.fromAgent else { return true }
-        let hour = Calendar.current.component(.hour, from: now)
-        guard hour >= Self.dayStartHour, hour < Self.dayEndHour else { return false }
+        guard Self.isDaytime(now) else { return false }
         guard Self.idleSeconds() < Self.awayAfter else { return false }
         if await inMeeting(now: now) { return false }
         if let last = sent.last, now.timeIntervalSince(last) < messageGap(now: now) { return false }
         return true
     }
 
-    /// The level's gap, doubled for each message in a row the user let pass,
-    /// up to eight hours. One reply brings it back.
+    /// Unified 20m cooldown, doubled for each consecutive ignored message up to 8h.
+    /// One reply resets it.
     private func messageGap(now: Date) -> TimeInterval {
         var ignored = 0
         for outcome in outcomes.reversed() {
             if outcome.reply != nil { break }
             if now.timeIntervalSince(outcome.sentAt) >= Self.replyWindow { ignored += 1 }
         }
-        return min(level.messageGap * pow(2, Double(min(ignored, 5))), 8 * 3600)
+        return min(Self.baseMessageGap * pow(2, Double(min(ignored, 5))), Self.maxMessageGap)
     }
 
     /// The user wrote `reply` right after Notchi's own message `to`: keep it as
@@ -418,7 +312,6 @@ final class ProactiveEngine: ObservableObject {
         outcomes[i].reply = String(reply.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
     }
 
-    /// The outcomes as lines for the agent.
     private func outcomeLines(now: Date) -> String {
         let stamp = Self.stampFormatter("MM-dd HH:mm")
         return outcomes.compactMap { o in
@@ -434,21 +327,9 @@ final class ProactiveEngine: ObservableObject {
         }.joined(separator: "\n")
     }
 
-    /// Jev's score for sending `candidate` now, or nil when there is none: no
-    /// account, a failed request, or text that looks like a credential, which
-    /// is never sent to be judged.
-    private func worth(_ candidate: Candidate, now: Date) async -> Double? {
-        let message = String(candidate.text.prefix(600))
-        guard !ClipPrivacy.containsSecret(message) else { return nil }
-        let clock = Self.stampFormatter("EEEE HH:mm")
-        return await NoNoAccount.shared.checkProactive(
-            kind: candidate.kind, message: message,
-            localTime: clock.string(from: now), sentToday: sentDates.count)?.probability
-    }
+    // MARK: State logs
 
-    // MARK: Sent log
-
-    /// The sends of the last 24 hours, oldest first.
+    /// AI proactive sends in the last 24 hours, oldest first.
     private var sentDates: [Date] {
         get {
             let all = UserDefaults.standard.array(forKey: Self.sentAtKey) as? [Date] ?? []
@@ -457,8 +338,16 @@ final class ProactiveEngine: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: Self.sentAtKey) }
     }
 
-    /// What has been sent or let go, by candidate key, so the same reminder or
-    /// event is never written twice. Entries older than a week are dropped.
+    /// Generation-model runs in the last 24 hours (circuit breaker).
+    private var generationDates: [Date] {
+        get {
+            let all = UserDefaults.standard.array(forKey: Self.genLogKey) as? [Date] ?? []
+            return all.filter { Date().timeIntervalSince($0) < 24 * 3600 }
+        }
+        set { UserDefaults.standard.set(newValue, forKey: Self.genLogKey) }
+    }
+
+    /// Deduplication table for delivered/expired candidates (7-day retention).
     private var seen: [String: Date] {
         get {
             let all = UserDefaults.standard.dictionary(forKey: Self.seenKey) as? [String: Date] ?? [:]
@@ -467,32 +356,9 @@ final class ProactiveEngine: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: Self.seenKey) }
     }
 
-    // MARK: Wake
-
-    private var lastWake: Date? {
-        get { UserDefaults.standard.object(forKey: Self.lastWakeKey) as? Date }
-        set { UserDefaults.standard.set(newValue, forKey: Self.lastWakeKey) }
-    }
-
-    /// The time the agent set for its next look, if any.
-    private var nextWake: Date? {
-        get { UserDefaults.standard.object(forKey: Self.nextWakeKey) as? Date }
-        set { UserDefaults.standard.set(newValue, forKey: Self.nextWakeKey) }
-    }
-
-    /// The wakes of the last 24 hours.
-    private var wakeDates: [Date] {
-        get {
-            let all = UserDefaults.standard.array(forKey: Self.wakeLogKey) as? [Date] ?? []
-            return all.filter { Date().timeIntervalSince($0) < 24 * 3600 }
-        }
-        set { UserDefaults.standard.set(newValue, forKey: Self.wakeLogKey) }
-    }
-
-    static func isWorkingHours(_ date: Date, calendar: Calendar = .current) -> Bool {
-        guard !calendar.isDateInWeekend(date) else { return false }
-        let hour = calendar.component(.hour, from: date)
-        return hour >= workStartHour && hour < workEndHour
+    private var lastScan: Date? {
+        get { UserDefaults.standard.object(forKey: Self.lastScanKey) as? Date }
+        set { UserDefaults.standard.set(newValue, forKey: Self.lastScanKey) }
     }
 
     private static func isDaytime(_ date: Date) -> Bool {
@@ -506,121 +372,143 @@ final class ProactiveEngine: ObservableObject {
         return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
     }
 
-    /// Notes a return to the Mac after `returnAfter` away, for `maybeWake`.
-    private func noteAway(now: Date) {
+    /// Slows scanning 3× while away ≥ 10 min and schedules one catch-up scan on return.
+    private func noteAway() {
         let idle = Self.idleSeconds()
-        if idle >= Self.returnAfter {
-            wasAway = true
-        } else if wasAway, idle < 60 {
-            wasAway = false
-            cameBack = true
+        if idle >= Self.awayScanAfter {
+            isAwayForScan = true
+        } else if isAwayForScan, idle < 60 {
+            isAwayForScan = false
+            scanOnReturn = true
         }
     }
 
-    private var lastScan: Date? {
-        get { UserDefaults.standard.object(forKey: Self.lastScanKey) as? Date }
-        set { UserDefaults.standard.set(newValue, forKey: Self.lastScanKey) }
+    // MARK: Event-driven Scan & Triage
+
+    private func maybeScan(now: Date) {
+        guard level != .off,
+              !scanning,
+              !processing,
+              let baseInterval = level.scanInterval,
+              let model,
+              let service = model.proactiveService,
+              Self.isDaytime(now) else { return }
+
+        let multiplier = isAwayForScan ? Self.awayScanMultiplier : 1
+        let dueByTimer = lastScan.map({ now.timeIntervalSince($0) >= baseInterval * multiplier }) ?? true
+        let forceCatchUp = scanOnReturn
+        guard dueByTimer || forceCatchUp else { return }
+
+        let currentLevel = level
+        scanning = true
+        scanOnReturn = false
+        lastScan = now
+
+        Task { [weak self] in
+            guard let self else { return }
+            let items = await self.scanner.scan(
+                level: currentLevel,
+                now: now,
+                awayMultiplier: multiplier,
+                force: forceCatchUp
+            )
+            self.scanning = false
+            guard !items.isEmpty else { return }
+            await self.handleScanned(items, level: currentLevel, service: service, model: model, now: now)
+        }
     }
 
-    /// Coordinate incremental source scanning (for `balanced` / `active`) and
-    /// notebook-driven wakes. Scanning costs zero LLM tokens when no new items
-    /// arrive; an LLM digest runs only when new items arrive or a notebook wake
-    /// is due.
-    private func maybeScanAndWake(now: Date) {
-        guard level != .off, !thinking, let model, let service = model.proactiveService else { return }
+    private enum TriageRoute {
+        case ignore
+        case note
+        case notify(alsoWriteMemory: Bool)
+    }
 
-        if let scanInterval = level.scanInterval,
-           !scanning,
-           Self.isDaytime(now),
-           lastScan.map({ now.timeIntervalSince($0) >= scanInterval }) ?? true {
-            let currentLevel = level
-            scanning = true
-            lastScan = now
-            Task { [weak self] in
+    /// Route a non-empty scan batch through the Decision Model before touching any
+    /// generation model: `ignore` → drop; `note` → lightweight no-tool memory
+    /// extraction; `notify` → full message composition.
+    private func triage(items: [ProactiveScanner.ScannedItem], level: ProactiveLevel,
+                        canWriteMemory: Bool, now: Date) async -> TriageRoute {
+        let hasDecisionModel = DecisionModel.usesOwn || NoNoAccount.shared.hasToken
+        guard hasDecisionModel else {
+            // Pure BYOK without a Notchi token or custom Decision Model:
+            // let the configured generation model decide directly.
+            return .notify(alsoWriteMemory: canWriteMemory)
+        }
+
+        let summary = Self.triageSummary(items)
+        let notifyText = String(summary.prefix(600))
+        let memoryText = String(summary.prefix(1500))
+        guard !notifyText.isEmpty, !ClipPrivacy.containsSecret(memoryText) else { return .ignore }
+
+        let clock = Self.stampFormatter("EEEE HH:mm").string(from: now)
+        let sentToday = sentDates.count
+        let sources = Array(Set(items.map(\.source))).sorted().prefix(4).joined(separator: ", ")
+
+        async let notifyVerdict = NoNoAccount.shared.checkProactive(
+            kind: "followup",
+            message: notifyText,
+            localTime: clock,
+            sentToday: sentToday
+        )
+        async let memoryVerdict: NoNoAccount.MemoryCheckVerdict? = canWriteMemory
+            ? NoNoAccount.shared.checkMemory(
+                question: "New items scanned from \(sources)",
+                answer: memoryText
+            )
+            : nil
+
+        let (nv, mv) = await (notifyVerdict, memoryVerdict)
+        let shouldNotify = (nv?.probability ?? 0) >= level.notifyFloor
+        let shouldNote = canWriteMemory && (mv?.probability ?? 0) >= Self.memoryFloor
+
+        if shouldNotify { return .notify(alsoWriteMemory: shouldNote) }
+        if shouldNote { return .note }
+        return .ignore
+    }
+
+    private static func triageSummary(_ items: [ProactiveScanner.ScannedItem]) -> String {
+        items.prefix(10).map { item in
+            let who = item.sender.isEmpty ? "" : " (\(item.sender))"
+            let snippet = item.snippet.isEmpty ? "" : ": \(String(item.snippet.prefix(120)))"
+            return "[\(item.source)]\(who) \(String(item.title.prefix(100)))\(snippet)"
+        }.joined(separator: "\n")
+    }
+
+    private func handleScanned(_ items: [ProactiveScanner.ScannedItem], level: ProactiveLevel,
+                               service: AIService, model: NotchModel, now: Date) async {
+        guard self.level != .off, !processing else { return }
+        guard generationDates.count < Self.maxGenerationsPerDay else { return }
+
+        let canWriteMemory = level.writesMemory && UserMemory.shared.enabled
+        let route = await triage(items: items, level: level, canWriteMemory: canWriteMemory, now: now)
+        guard case .ignore = route else {
+            processing = true
+            generationDates = generationDates + [now]
+            enqueue { [weak self] in
                 guard let self else { return }
-                let items = await self.scanner.scan(level: currentLevel, now: now)
-                self.scanning = false
-                if !items.isEmpty {
-                    self.startDigest(service: service, model: model,
-                                     reason: "new items arrived from your connected sources",
-                                     scanned: items, now: now)
-                } else {
-                    self.maybeWakeFromNotebook(service: service, model: model, now: now)
+                defer { self.processing = false }
+                switch route {
+                case .ignore:
+                    return
+                case .note:
+                    await self.extractMemory(service: service, scanned: items, now: now)
+                case .notify(let alsoWriteMemory):
+                    await self.composeMessage(
+                        service: service,
+                        model: model,
+                        level: level,
+                        scanned: items,
+                        canWriteMemory: alsoWriteMemory,
+                        now: now
+                    )
                 }
             }
             return
         }
-
-        maybeWakeFromNotebook(service: service, model: model, now: now)
     }
 
-    /// Notebook-driven wake when no new scanned items triggered a digest.
-    /// In `minimal`, only wakes when an explicit `nextWake` is due or the
-    /// notebook has explicit items the user asked to track.
-    private func maybeWakeFromNotebook(service: AIService, model: NotchModel, now: Date) {
-        guard let interval = level.wakeInterval, !thinking, pending == nil else { return }
-        let back = cameBack
-        cameBack = false
-        if let last = lastWake, now.timeIntervalSince(last) < level.wakeGap { return }
-        guard wakeDates.count < level.wakesPerDay else { return }
-
-        let notes = readNotebook()
-        let reason: String
-        if let at = nextWake, now >= at, Self.isDaytime(now) {
-            reason = "the time you set for yourself last time"
-        } else if Self.isWorkingHours(now), back {
-            if level == .minimal, notes.isEmpty { return }
-            reason = "the user just came back to the Mac"
-        } else if Self.isWorkingHours(now), lastWake.map({ now.timeIntervalSince($0) >= interval }) ?? true {
-            if level == .minimal, notes.isEmpty { return }
-            reason = "your regular check"
-        } else {
-            return
-        }
-
-        let since = lastWake ?? now.addingTimeInterval(-24 * 3600)
-        let conversation = conversationDigest(model.history, unified: model.unifiedThreadsEnabled,
-                                              since: since, now: now)
-        if level == .minimal {
-            guard !notes.isEmpty else {
-                lastWake = now
-                return
-            }
-        } else {
-            guard !notes.isEmpty || !conversation.isEmpty || !outcomes.isEmpty else {
-                lastWake = now
-                return
-            }
-        }
-        startDigest(service: service, model: model, reason: reason, scanned: [], now: now,
-                    precomputedNotes: notes, precomputedConversation: conversation)
-    }
-
-    private func startDigest(service: AIService, model: NotchModel, reason: String,
-                             scanned: [ProactiveScanner.ScannedItem], now: Date,
-                             precomputedNotes: String? = nil,
-                             precomputedConversation: String? = nil) {
-        guard !thinking else { return }
-        if scanned.isEmpty, let last = lastWake, now.timeIntervalSince(last) < level.wakeGap { return }
-        guard wakeDates.count < level.wakesPerDay else { return }
-
-        let since = lastWake ?? now.addingTimeInterval(-24 * 3600)
-        let notes = precomputedNotes ?? readNotebook()
-        let conversation = precomputedConversation
-            ?? conversationDigest(model.history, unified: model.unifiedThreadsEnabled, since: since, now: now)
-        lastWake = now
-        wakeDates = wakeDates + [now]
-        if nextWake.map({ $0 <= now }) == true { nextWake = nil }
-        thinking = true
-        enqueue { [weak self] in
-            guard let self else { return }
-            defer { self.thinking = false }
-            await self.think(service: service, reason: reason, notes: notes,
-                             conversation: conversation, scanned: scanned, now: now)
-        }
-    }
-
-    /// Run `work` after every earlier agent run and notebook update.
+    /// Run generation jobs serially so `UserMemory` writes never race.
     private func enqueue(_ work: @escaping @MainActor () async -> Void) {
         let previous = job
         job = Task { @MainActor in
@@ -629,70 +517,87 @@ final class ProactiveEngine: ObservableObject {
         }
     }
 
-    // MARK: Think
+    // MARK: Generation (`note` & `notify`)
 
-    /// One wake: the agent reads its notebook, any newly scanned items, and
-    /// recent chat; distills durable facts into `UserMemory` (when enabled on
-    /// `balanced`/`active`), rewrites the notebook, sets its next wake, and
-    /// may hand over one message for the gate.
-    private func think(service: AIService, reason: String, notes: String,
-                       conversation: String, scanned: [ProactiveScanner.ScannedItem],
-                       now: Date) async {
-        let currentLevel = level
-        let canWriteMemory = currentLevel.writesMemory && UserMemory.shared.enabled
+    /// Lightweight, tool-free memory extraction for `note`-triaged items.
+    private func extractMemory(service: AIService, scanned: [ProactiveScanner.ScannedItem],
+                               now: Date) async {
+        guard UserMemory.shared.enabled else { return }
+        let memList = UserMemory.shared.promptList
+        let prompt = """
+        Now: \(Self.stampFormatter("yyyy-MM-dd HH:mm EEEE").string(from: now)) (\(TimeZone.current.identifier))
 
+        Existing long-term memory files (append durable facts only, never duplicate):
+        \(memList.isEmpty ? "(empty)" : memList)
+
+        Newly scanned items:
+        \(ProactiveScanner.formatForPrompt(scanned))
+        """
+        guard let reply = await ask(service, system: proactiveMemoryOnlySystemPrompt(), prompt: prompt),
+              let parsed = Self.parse(reply),
+              !parsed.memoryUpdates.isEmpty else { return }
+        applyMemoryUpdates(parsed.memoryUpdates)
+    }
+
+    /// Full message composition for `notify`-triaged items (with optional read-only
+    /// tools and optional `UserMemory` extraction).
+    private func composeMessage(service: AIService, model: NotchModel, level: ProactiveLevel,
+                                scanned: [ProactiveScanner.ScannedItem],
+                                canWriteMemory: Bool, now: Date) async {
         var context = "Now: \(Self.stampFormatter("yyyy-MM-dd HH:mm EEEE").string(from: now)) "
-            + "(\(TimeZone.current.identifier))\nMode: \(currentLevel.rawValue)\nWhy you woke: \(reason)\n\n"
-        if !scanned.isEmpty {
-            context += "New items scanned since last check:\n"
-                + ProactiveScanner.formatForPrompt(scanned) + "\n\n"
-        }
-        context += "Your notebook:\n" + (notes.isEmpty ? "(empty)" : notes) + "\n\n"
+            + "(\(TimeZone.current.identifier))\nMode: \(level.rawValue)\n\n"
+        context += "New items scanned:\n" + ProactiveScanner.formatForPrompt(scanned) + "\n\n"
+
         if canWriteMemory {
             let memList = UserMemory.shared.promptList
             context += "Existing long-term memory files (append durable facts only, never duplicate):\n"
                 + (memList.isEmpty ? "(empty)" : memList) + "\n\n"
         }
-        context += "Conversation with the user since you last woke, oldest first:\n"
-            + (conversation.isEmpty ? "(none)" : conversation) + "\n\n"
+
+        let conversation = conversationDigest(
+            model.history,
+            unified: model.unifiedThreadsEnabled,
+            since: now.addingTimeInterval(-12 * 3600)
+        )
+        if !conversation.isEmpty {
+            context += "Recent conversation with the user, oldest first:\n" + conversation + "\n\n"
+        }
+
         let history = outcomeLines(now: now)
         if !history.isEmpty {
             context += "Messages you sent on your own, and what the user did with them:\n" + history + "\n\n"
         }
-        let loops = ChatLoopManager.shared.loops.filter(\.active).map { "- every \($0.intervalMinutes) min: \(String($0.prompt.prefix(160)))" }
+
+        let loops = ChatLoopManager.shared.loops.filter(\.active).map {
+            "- every \($0.intervalMinutes) min: \(String($0.prompt.prefix(160)))"
+        }
         if !loops.isEmpty {
             context += "Scheduled tasks that already run on their own (leave their topics to them):\n"
                 + loops.joined(separator: "\n") + "\n\n"
         }
 
-        let tools = agentTools(for: currentLevel)
-        let system = proactiveWakeSystemPrompt(level: currentLevel, tools: !tools.isEmpty,
-                                               canWriteMemory: canWriteMemory)
+        let tools = agentTools(for: level)
+        let system = proactiveNotifySystemPrompt(level: level, tools: !tools.isEmpty,
+                                                 canWriteMemory: canWriteMemory)
         let reply: String?
         if let agent = service as? AgentCapableService, APIKeyStore.selectedProvider.supportsTools, !tools.isEmpty {
             reply = await runAgent(agent, tools: tools, system: system, context: context)
         } else {
-            reply = await ask(service, system: proactiveWakeSystemPrompt(level: currentLevel, tools: false,
-                                                                         canWriteMemory: canWriteMemory),
+            reply = await ask(service,
+                              system: proactiveNotifySystemPrompt(level: level, tools: false,
+                                                                  canWriteMemory: canWriteMemory),
                               prompt: context)
         }
-        guard let reply, let parsed = Self.parse(reply, now: now) else { return }
+        guard let reply, let parsed = Self.parse(reply) else { return }
         if canWriteMemory, !parsed.memoryUpdates.isEmpty {
             applyMemoryUpdates(parsed.memoryUpdates)
         }
-        if let book = parsed.notebook { writeNotebook(book) }
-        if let wake = parsed.wake {
-            nextWake = wake
-        } else if scanned.isEmpty {
-            nextWake = nil
-        }
-        guard level != .off, pending == nil, let text = parsed.message else { return }
+        guard self.level != .off, pending == nil, let text = parsed.message else { return }
         pending = Candidate(key: "agent:\(Int(now.timeIntervalSince1970))", text: text, glance: text,
                             due: now, expires: now.addingTimeInterval(Self.messageGrace), fromAgent: true)
     }
 
-    /// Append distilled durable facts into `UserMemory`, skipping secrets and
-    /// duplicate lines.
+    /// Append distilled durable facts into `UserMemory`, skipping secrets and duplicate lines.
     private func applyMemoryUpdates(_ updates: [MemoryUpdate]) {
         guard UserMemory.shared.enabled else { return }
         var grouped: [String: [String]] = [:]
@@ -728,9 +633,7 @@ final class ProactiveEngine: ObservableObject {
         }
     }
 
-    /// The agent's read-only tools. Scoped to the active level so `minimal`
-    /// never reads external mail/connectors unless explicitly needed, while
-    /// `active` also exposes strictly read-only connected MCP tools.
+    /// Strictly read-only tools for `notify` composition.
     private func agentTools(for level: ProactiveLevel) -> [NotchTool] {
         var tools: [NotchTool] = [DateTimeTool(), ReadPageTool()]
         tools.append(WebSearchTool(provider: APIKeyStore.resolvedSearchBackend()?.searchProvider
@@ -801,31 +704,21 @@ final class ProactiveEngine: ObservableObject {
     }
 
     struct Parsed: Equatable {
-        /// Durable facts to append to `UserMemory`.
         var memoryUpdates: [MemoryUpdate] = []
-        /// Nil when the reply had no NOTEBOOK section: the notebook stays.
-        var notebook: String?
-        var wake: Date?
         var message: String?
     }
 
-    /// The sections that end the agent's reply. Nil when there is no MEMORY,
-    /// NOTEBOOK, or MESSAGE section: a reply off the format changes nothing.
-    /// A wake is kept between five minutes and fourteen days out.
-    static func parse(_ reply: String, now: Date) -> Parsed? {
+    /// Parse trailing `MEMORY:` and/or `MESSAGE:` sections from a generation reply.
+    static func parse(_ reply: String) -> Parsed? {
         let lines = reply.components(separatedBy: .newlines)
         let startCandidates = [
             lines.lastIndex(where: { NotchModel.keyedLine($0).uppercased().hasPrefix("MEMORY:") }),
-            lines.lastIndex(where: { NotchModel.keyedLine($0).uppercased().hasPrefix("NOTEBOOK:") }),
             lines.lastIndex(where: { NotchModel.keyedLine($0).uppercased().hasPrefix("MESSAGE:") }),
         ].compactMap { $0 }
         guard let start = startCandidates.min() else { return nil }
 
-        enum Section { case none, memory, notebook }
         var parsed = Parsed()
-        var section: Section = .none
-        var book: [String]?
-        let stamp = stampFormatter("yyyy-MM-dd HH:mm")
+        var inMemory = false
         for raw in lines[start...] {
             let line = NotchModel.keyedLine(raw)
             let upper = line.uppercased()
@@ -833,37 +726,17 @@ final class ProactiveEngine: ObservableObject {
                 line.dropFirst(key.count).trimmingCharacters(in: .whitespaces)
             }
             if upper.hasPrefix("MEMORY:") {
-                if let lines = book { parsed.notebook = lines.joined(separator: "\n"); book = nil }
-                section = .memory
-                let rest = value("MEMORY:")
-                if let update = parseMemoryLine(rest) { parsed.memoryUpdates.append(update) }
-            } else if upper.hasPrefix("NOTEBOOK:") {
-                section = .notebook
-                let rest = value("NOTEBOOK:")
-                book = rest.isEmpty ? [] : [rest]
-            } else if upper.hasPrefix("WAKE:") {
-                if let lines = book { parsed.notebook = lines.joined(separator: "\n"); book = nil }
-                section = .none
-                parsed.wake = stamp.date(from: value("WAKE:")).flatMap {
-                    $0 > now.addingTimeInterval(5 * 60) && $0 < now.addingTimeInterval(14 * 24 * 3600) ? $0 : nil
-                }
+                inMemory = true
+                if let update = parseMemoryLine(value("MEMORY:")) { parsed.memoryUpdates.append(update) }
             } else if upper.hasPrefix("MESSAGE:") {
-                if let lines = book { parsed.notebook = lines.joined(separator: "\n"); book = nil }
-                section = .none
+                inMemory = false
                 let text = value("MESSAGE:")
                 if !text.isEmpty, text.uppercased() != "NONE", text.count <= 400 { parsed.message = text }
             } else if upper.hasPrefix("BASIS:") {
-                section = .none
-                continue
-            } else if section == .memory {
+                inMemory = false
+            } else if inMemory {
                 if let update = parseMemoryLine(raw) { parsed.memoryUpdates.append(update) }
-            } else if section == .notebook {
-                book?.append(raw)
             }
-        }
-        if let lines = book { parsed.notebook = lines.joined(separator: "\n") }
-        if let text = parsed.notebook, text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "(EMPTY)" {
-            parsed.notebook = ""
         }
         return parsed
     }
@@ -887,45 +760,10 @@ final class ProactiveEngine: ObservableObject {
         return MemoryUpdate(file: "context.md", fact: trimmed)
     }
 
-    // MARK: After a round
-
-    /// After an Ask round: the agent updates its notebook from the exchange
-    /// and may set its next wake. It writes nothing to the user here. One
-    /// request with no tools, on the model that answers background questions.
-    func roundEnded(question: String, answer: String, service: AIService) {
-        guard level != .off, !(service is StubAIService), !LicenseLock.isLocked else { return }
-        let asked = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !asked.isEmpty, !ClipPrivacy.containsSecret(asked) else { return }
-        let now = Date()
-        let isMinimal = level == .minimal
-        enqueue { [weak self] in
-            guard let self else { return }
-            let notes = self.readNotebook()
-            var prompt = "Now: \(Self.stampFormatter("yyyy-MM-dd HH:mm EEEE").string(from: now)) "
-                + "(\(TimeZone.current.identifier))\n\n"
-            prompt += "Your notebook:\n" + (notes.isEmpty ? "(empty)" : notes) + "\n\n"
-            if let wake = self.nextWake {
-                prompt += "Your next wake is set for \(Self.stampFormatter("yyyy-MM-dd HH:mm").string(from: wake)).\n\n"
-            }
-            prompt += "The exchange that just ended:\nUser: \(String(asked.prefix(1500)))\n\n"
-                + "You: \(String(answer.prefix(1500)))"
-            guard let reply = await self.ask(service, system: proactiveNoteSystemPrompt(minimal: isMinimal),
-                                             prompt: prompt),
-                  let parsed = Self.parse(reply, now: now) else { return }
-            if let book = parsed.notebook { self.writeNotebook(book) }
-            if let wake = parsed.wake, self.nextWake.map({ wake < $0 }) ?? true { self.nextWake = wake }
-        }
-    }
-
     // MARK: Conversation
 
-    /// The conversation since `since` as text for the agent, the newest kept
-    /// first up to `digestLimit`. With unified threads that is the main thread
-    /// alone; otherwise every thread, merged by time. An answer has no
-    /// `sentAt` of its own and takes the time of the message before it. Loop
-    /// rounds and turns that look like a credential are left out.
-    func conversationDigest(_ history: [NotchModel.HistoryItem], unified: Bool,
-                            since: Date, now: Date) -> String {
+    private func conversationDigest(_ history: [NotchModel.HistoryItem], unified: Bool,
+                                    since: Date) -> String {
         let threads = unified
             ? history.filter { $0.mainThread && $0.source == .ask }
             : history.filter { $0.t > since }
@@ -958,19 +796,12 @@ final class ProactiveEngine: ObservableObject {
         return lines.reversed().joined(separator: "\n")
     }
 
-    // MARK: Meetings
+    // MARK: Meetings & Deterministic Local Reminders
 
-    /// An event with someone else in it is on now, and the user has not
-    /// declined it. Runs off `@MainActor` so EventKit XPC never stalls the UI.
     private func inMeeting(now: Date) async -> Bool {
         await eventKit.inMeeting(now: now)
     }
 
-    // MARK: Reminders and events
-
-    /// Reads only with access already granted. The engine never raises a
-    /// permission prompt; Settings asks when a level is picked
-    /// (`requestAccess`).
     private func dueEvents(now: Date) async -> [Candidate] {
         let found = await eventKit.dueEvents(now: now, eventGrace: Self.eventGrace, eventLead: Self.eventLead)
         let clock = DateFormatter()
@@ -997,7 +828,6 @@ final class ProactiveEngine: ObservableObject {
                                  text: L("proactive.reminder", due.title), glance: due.title,
                                  due: due.date, expires: due.date.addingTimeInterval(Self.reminderGrace)))
         }
-        // Reminders due today with no time: one message for all of them.
         let dayTitles = found.filter { !$0.timed && cal.isDate($0.date, inSameDayAs: now) }
             .map(\.title)
         if !dayTitles.isEmpty,
@@ -1013,12 +843,6 @@ final class ProactiveEngine: ObservableObject {
         return out
     }
 
-    private static func clean(_ text: String?) -> String? {
-        let line = text?.split(whereSeparator: \.isNewline).first.map(String.init)?
-            .trimmingCharacters(in: .whitespaces) ?? ""
-        return line.isEmpty ? nil : line
-    }
-
     private static func stampFormatter(_ format: String) -> DateFormatter {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -1028,8 +852,7 @@ final class ProactiveEngine: ObservableObject {
 
     // MARK: Access
 
-    /// Ask for Calendar and Reminders read access, from Settings when a level
-    /// is picked. Either one refused just leaves that source out.
+    /// Ask for Calendar and Reminders read access, from Settings when a level is picked.
     func requestAccess() {
         Task {
             let store = EKEventStore()
@@ -1045,43 +868,36 @@ final class ProactiveEngine: ObservableObject {
 
 // MARK: - Prompts
 
-/// A wake's system prompt. `tools` is false for a backend that runs no tools
-/// (a CLI, a provider without tool calls): it works from what it is given.
-func proactiveWakeSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemory: Bool) -> String {
+/// Lightweight prompt for `note`-triaged batches: extract durable facts only, never write a message.
+func proactiveMemoryOnlySystemPrompt() -> String {
+    """
+    You are Notchi, a Mac assistant silently maintaining the user's long-term memory.
+    Extract 0 to 5 durable facts from the newly scanned items below (people, ongoing \
+    projects, bookings/travel, preferences, key decisions — NEVER transient \
+    notifications, OTPs, marketing copy, or secrets). Do not duplicate existing memory.
+
+    Reply with only this section and nothing else:
+    MEMORY:
+    <Format each line as:
+    - [filename.md] concise durable fact
+    Pick an existing filename when it fits, or a short topical one like \
+    travel.md / projects.md / contacts.md. Write NONE if nothing is worth storing.>
+    """
+}
+
+/// Prompt for `notify`-triaged batches: optionally check read-only tools and write
+/// one concise proactive message (plus optional durable memory facts).
+func proactiveNotifySystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemory: Bool) -> String {
     let checking: String
     if tools {
         let extra = level.scansConnectors ? ", and read-only tools from connected apps" : ""
         checking = """
-        Use your tools only if a scanned item or your notebook genuinely needs \
-        more detail (the time, calendar, reminders, mail, web/pages, clipboard, \
-        history\(extra)). Do not re-scan what is already provided below, and \
-        check each thing at most once.
+        Use your tools only if a scanned item genuinely needs more detail (the time, \
+        calendar, reminders, mail, web/pages, clipboard, history\(extra)). Do not \
+        re-scan what is already provided below, and check each thing at most once.
         """
     } else {
         checking = "Work from what is below; you cannot check anything else."
-    }
-
-    let modeRule: String
-    switch level {
-    case .off, .minimal:
-        modeRule = """
-        Mode is MINIMAL: only act on things the user explicitly asked you to \
-        track, watch, or follow up on. Never invent unsolicited topics.
-        """
-    case .balanced:
-        modeRule = """
-        Mode is BALANCED: you receive newly scanned mail items. Most new mail \
-        should only be silently distilled into long-term memory (durable facts) \
-        or your notebook (open loops / waiting on a reply or deadline). Message \
-        the user only when something genuinely deserves their attention now.
-        """
-    case .active:
-        modeRule = """
-        Mode is ACTIVE: you receive high-frequency incremental updates from mail \
-        and connected apps. Silently distill durable facts into long-term memory \
-        and open loops into your notebook. Keep messaging selective — high-frequency \
-        scanning is for awareness and memory, not for interrupting on routine noise.
-        """
     }
 
     let memorySection = canWriteMemory
@@ -1098,77 +914,22 @@ func proactiveWakeSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemor
         : ""
 
     return """
-    You are Notchi, a Mac assistant. This is not a chat turn: you woke up on \
-    your own to digest updates and decide whether to write to the user \
-    unprompted. Nobody is waiting for a reply.
+    You are Notchi, a Mac assistant. New items from the user's connected sources \
+    were flagged as potentially worth their attention right now. \(checking)
 
-    \(modeRule)
-
-    You keep a notebook of short-term things you are following for the user. \
-    It is below, with any newly scanned items and recent conversation. \(checking)
-
-    Write to the user only when one thing is worth their attention now and \
-    they would be glad you said it unprompted: an urgent or important incoming \
-    message/update, something they are waiting on changed, something they \
-    explicitly asked to be reminded about is due, or a time-sensitive deadline \
-    approaches. Not: newsletters, promotions, automated build noise, small talk, \
-    anything they already know, anything you already wrote about that they did \
-    not take up, anything a scheduled task below already covers, or anything \
-    they turned down. Write more of the kinds they replied to and fewer of the \
-    kinds they let pass. When in doubt, write nothing (MESSAGE: NONE).
+    Write to the user only if one concrete thing genuinely deserves their attention \
+    now: an urgent or important incoming message/update, a booking/delivery/deadline \
+    change, or something time-sensitive they would be glad you flagged unprompted. \
+    Do NOT message for newsletters, promotions, routine build noise, anything they \
+    already know, anything you already wrote about that they ignored, or anything a \
+    scheduled task below already covers. Write more of the kinds they replied to and \
+    fewer of the kinds they let pass. When in doubt, write nothing (MESSAGE: NONE).
 
     End your reply with exactly these sections and nothing after them:
-    \(memorySection)NOTEBOOK:
-    <the whole notebook, rewritten: one "- " line per short-term open item you \
-    follow, saying what it is, why, when and how to check it next, and what you \
-    found last. Add new open loops from scanned items or conversation. Drop what \
-    is settled, no longer wanted, or out of date. At most 30 lines. (empty) when \
-    there is nothing.>
-    WAKE: <yyyy-MM-dd HH:mm local time, the next time something here needs a \
-    look, or NONE>
-    MESSAGE: <one or two short sentences to send now, in the language the user \
+    \(memorySection)MESSAGE: <one or two short sentences to send now, in the language the user \
     writes in, addressed to them as "you" ("你"), naming the thing so it reads \
     clearly on its own, no greeting; or NONE>
-    BASIS: <what the message rests on: the source, conversation line, or URL; empty with NONE>
-    """
-}
-
-/// After an Ask round: update the notebook only.
-func proactiveNoteSystemPrompt(minimal: Bool) -> String {
-    let criteria = minimal
-        ? """
-        Mode is MINIMAL. ONLY add a line when the user EXPLICITLY instructed \
-        you to watch, track, check back on, or remind them about something \
-        (e.g. "let me know when…", "follow up on…", "remind me later", \
-        "帮我盯着…", "有回复告诉我"). Do NOT infer follow-ups from ordinary \
-        questions, casual chat, or tasks you already answered.
-        """
-        : """
-        Worth a line: something the user is waiting on that may change (a \
-        release, a price, a reply, a result, an order); something they said they \
-        would do, with its time; a question you asked them that you cannot go on \
-        without; something you said you would do or could not finish; how \
-        something they are working on turned out, when that is worth asking \
-        about later. Not worth a line: small talk, a question fully answered, \
-        anything they turned down or you refused, anything a reminder or event \
-        was just set for.
-        """
-    return """
-    You are Notchi, a Mac assistant that also writes to the user on its own at \
-    times you choose. You keep a notebook of what you are following for the user. \
-    An exchange with the user just ended. Update the notebook from it; you do not \
-    write to the user now.
-
-    \(criteria) Settle lines this exchange answered or the user no longer wants. \
-    Change nothing when there is nothing.
-
-    Reply with exactly these sections and nothing else:
-    NOTEBOOK:
-    <the whole notebook, rewritten: one "- " line per thing, saying what it is, \
-    why, when and how to check it next. At most 30 lines. (empty) when there is \
-    nothing.>
-    WAKE: <yyyy-MM-dd HH:mm local time, when something here first needs a look, \
-    or NONE>
+    BASIS: <what the message rests on: the source or sender; empty with NONE>
     """
 }
 
@@ -1200,7 +961,7 @@ final class ProactiveScanner {
         "slack", "github", "linear", "googlecalendar", "notion",
         "granola", "fathom", "jira", "asana", "discord", "microsoft_teams",
     ]
-    /// Realtime connectors poll every 5 min in `active`; moderate ones every 15 min.
+    /// Realtime connectors poll every 2 min in `active`; moderate ones every 5 min.
     private static let moderatePollIDs: Set<String> = [
         "googlecalendar", "notion", "granola", "fathom", "jira", "asana",
     ]
@@ -1250,7 +1011,7 @@ final class ProactiveScanner {
 
     /// Poll all due sources for `level`, returning only new, non-secret,
     /// non-noise items since each source's last cursor.
-    func scan(level: ProactiveLevel, now: Date) async -> [ScannedItem] {
+    func scan(level: ProactiveLevel, now: Date, awayMultiplier: Double = 1, force: Bool = false) async -> [ScannedItem] {
         guard level.scansMail else { return [] }
 
         let live = MCPHub.shared.liveConnections()
@@ -1266,8 +1027,14 @@ final class ProactiveScanner {
 
         var targets: [Target] = []
         func minInterval(for sourceID: String) -> TimeInterval {
-            if level == .balanced { return 25 * 60 }
-            return Self.moderatePollIDs.contains(sourceID) ? 14 * 60 : 4 * 60
+            if force { return 30 }
+            let base: TimeInterval
+            if level == .balanced {
+                base = 9 * 60
+            } else {
+                base = Self.moderatePollIDs.contains(sourceID) ? 270 : 100
+            }
+            return base * max(1, awayMultiplier)
         }
         func initialLookback(for sourceID: String) -> TimeInterval {
             Self.mailConnectorIDs.contains(sourceID) || sourceID == "apple-mail" ? 2 * 3600 : 3600

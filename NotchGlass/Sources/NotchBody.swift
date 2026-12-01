@@ -391,36 +391,17 @@ struct NotchBody: View {
                 // or heightens the panel. A click on the thread to its left
                 // closes it too.
                 resultView
-                    .simultaneousGesture(TapGesture().onEnded {
-                        guard model.showRoutines else { return }
-                        DispatchQueue.main.async {
-                            guard Date().timeIntervalSince(sidePageToggledAt) > 0.3 else { return }
-                            withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
-                                model.showRoutines = false
-                            }
-                        }
-                    }, including: model.showRoutines ? .all : .subviews)
-                    .onChange(of: model.showRoutines) { _, isOpen in
-                        if isOpen { sidePageToggledAt = Date() }
-                    }
                     .overlay {
-                        if model.showRoutines {
-                            GeometryReader { geo in
-                                RoutinesPanel(tab: model.sidePageTab, model: model, onClose: {
-                                    withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
-                                        model.showRoutines = false
-                                    }
-                                }, copies: { AnyView(copyThreadTab) },
-                                   subThread: { id in AnyView(subThreadTab(id)) })
-                                .frame(width: geo.size.width * ((metrics.floating || model.activeSubThreadID != nil) ? 0.75 : 0.58))
-                                .frame(maxWidth: .infinity, alignment: .trailing)
-                                .animation(.spring(response: 0.36, dampingFraction: 0.86), value: model.activeSubThreadID)
-                            }
-                            .padding(.trailing, -NotchBody.panelPadding)
-                            .padding(.top, -NotchBody.panelPadding)
-                            .padding(.bottom, -panelBottomPadding)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                        }
+                        SidePageOverlay(
+                            model: model,
+                            sidePage: model.sidePage,
+                            floating: metrics.floating,
+                            trailingPad: NotchBody.panelPadding,
+                            topPad: NotchBody.panelPadding,
+                            bottomPad: panelBottomPadding,
+                            copies: { AnyView(copyThreadTab) },
+                            subThread: { id in AnyView(subThreadTab(id)) }
+                        )
                     }
             }
         }
@@ -1077,35 +1058,6 @@ struct NotchBody: View {
             thread: RevealStill(key: RevealThreadKey(turns: shown, measures: pulling)) {
                 revealThread(shown, in: thread, itemID: item.id, measures: pulling)
                     .frame(width: resultStackWidth, alignment: .leading)
-            }
-            .equatable(),
-            frost: RevealStill(key: RevealFrostKey(turns: resting,
-                                                   width: resultStackWidth,
-                                                   height: peekHeight,
-                                                   floating: metrics.floating)) {
-                let peekAlpha: CGFloat = metrics.floating ? 0.65 : 0.85
-                let peekBlurRadius: CGFloat = metrics.floating ? 9 : 6
-                let frostSolidUntil: CGFloat = metrics.floating ? 0.7 : 0.45
-                let frostClearAt: CGFloat = metrics.floating ? 1 : 0.9
-                Color.clear
-                    .frame(width: resultStackWidth, height: peekHeight)
-                    .overlay(alignment: .bottomLeading) {
-                        revealThread(resting, in: live ?? item.conversation, itemID: item.id, measures: false)
-                            .frame(width: resultStackWidth, alignment: .leading)
-                    }
-                    .clipped()
-                    .mask(ThreadRevealFade(length: peekHeight, alpha: peekAlpha))
-                    .drawingGroup()
-                    .blur(radius: peekBlurRadius)
-                    .mask(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .black, location: 0),
-                                .init(color: .black, location: frostSolidUntil),
-                                .init(color: .clear, location: frostClearAt),
-                                .init(color: .clear, location: 1),
-                            ],
-                            startPoint: .top, endPoint: .bottom))
             }
             .equatable())
         .contentShape(Rectangle())
@@ -4041,7 +3993,7 @@ struct NotchBody: View {
                     subThreadTitle: subReportTitle,
                     onOpenSubThread: subReportTarget.map { target in {
                         sidePageToggledAt = Date()
-                        withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
                             model.openSubThread(target)
                         }
                     } },
@@ -5267,15 +5219,28 @@ struct NotchBody: View {
         }
     }
 
+    private func toggleSidebar() {
+        if !model.sidePage.isOpen { copyWindowStartID = nil }
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+            if model.sidePage.isOpen {
+                model.sidePage.isOpen = false
+            } else {
+                if model.sidePage.tab == .websites { model.sidePage.tab = .copies }
+                model.sidePage.isOpen = true
+            }
+        }
+    }
+
     /// The ⋯ menu's Routines and From copies rows: open the side page on
     /// that tab, switch to it, or close the page when it is already showing.
     private func toggleSidePage(_ tab: NotchModel.SidePageTab) {
         sidePageToggledAt = Date()
         if !model.showRoutines { copyWindowStartID = nil }
-        withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
-            if model.showRoutines, model.sidePageTab == tab {
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+            if model.showRoutines, model.sidePageTab == tab, model.activeSubThreadID == nil {
                 model.showRoutines = false
             } else {
+                model.activeSubThreadID = nil
                 model.sidePageTab = tab
                 model.showRoutines = true
             }
@@ -5301,12 +5266,13 @@ struct NotchBody: View {
         } else {
             let start = copyWindowStart(of: turns)
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(turns[start...]) { turn in
                         turnView(turn, thread: turns)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+                .padding(.top, 4)
                 .padding(.bottom, NotchBody.panelPadding)
                 .background(OlderTurnsLoader(hasOlder: start > 0, load: {
                     let current = copyWindowStart(of: turns)
@@ -5315,6 +5281,15 @@ struct NotchBody: View {
                 }))
             }
             .scrollIndicators(.never)
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 10)
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 14)
+                }
+            }
             .modifier(SidePageScrollAnchor())
             .environment(\.cardWidthFraction, 1)
             .onChange(of: id) { _, _ in copyWindowStartID = nil }
@@ -5334,12 +5309,13 @@ struct NotchBody: View {
         } else {
             let start = copyWindowStart(of: turns)
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(turns[start...]) { turn in
                         turnView(turn, thread: turns)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+                .padding(.top, 4)
                 .padding(.bottom, NotchBody.panelPadding)
                 .background(OlderTurnsLoader(hasOlder: start > 0, load: {
                     let current = copyWindowStart(of: turns)
@@ -5348,6 +5324,15 @@ struct NotchBody: View {
                 }))
             }
             .scrollIndicators(.never)
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 10)
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 14)
+                }
+            }
             .modifier(SidePageScrollAnchor())
             // The column is narrow: bubbles and cards run to its right edge.
             .environment(\.cardWidthFraction, 1)
@@ -6262,7 +6247,7 @@ struct NotchBody: View {
         let thread = thread ?? model.turns
         let turnTime = index.flatMap { thread.timestamp(at: $0) } ?? turn.sentAt
         if let target = turn.threadLink, !turn.threadReport {
-            SubThreadLinkLine(title: turn.text) { model.openSubThread(target) }
+            TaskLinkLine(model: model, target: target, title: turn.text)
         } else if let example = turn.example {
             WelcomeExampleCard(example: example,
                                showsAnswer: !model.welcomeHeldAnswers.contains(turn.id),
@@ -6383,7 +6368,7 @@ struct NotchBody: View {
                     subThreadTitle: subReportTitle,
                     onOpenSubThread: subReportTarget.map { target in {
                         sidePageToggledAt = Date()
-                        withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
                             model.openSubThread(target)
                         }
                     } },
@@ -6477,23 +6462,19 @@ struct NotchBody: View {
                 ResultTrailingCluster(
                     pinned: model.isAnswerPinned,
                     moreOpen: $model.isResultMoreMenuOpen,
+                    sidePage: model.sidePage,
                     togglePin: {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
                             model.toggleAnswerPin()
                         }
                     },
+                    toggleSidebar: { toggleSidebar() },
                     detach: NotchModel.detachedWindowsEnabled
                         ? {
                             model.isResultMoreMenuOpen = false
                             model.openDetachedWindow()
                         }
                         : nil as (() -> Void)?,
-                    routinesOpen: model.showRoutines && model.sidePageTab == .routines,
-                    toggleRoutines: { toggleSidePage(.routines) },
-                    copiesOpen: model.showRoutines && model.sidePageTab == .copies,
-                    toggleCopies: { toggleSidePage(.copies) },
-                    websitesOpen: model.showRoutines && model.sidePageTab == .websites,
-                    toggleWebsites: { toggleSidePage(.websites) },
                     openCloud: {
                         model.isResultMoreMenuOpen = false
                         model.settingsSection = InlineSettingsView.Section.chat.rawValue
@@ -7677,17 +7658,11 @@ struct HistoryRowStyle: ButtonStyle {
         return configuration.label
             .exemptsDoubleClickPin(pressed: configuration.isPressed)
             .background(
-                shape
-                    // Faint white floor so the row reads even where the material has
-                    // nothing dark behind it to refract.
-                    .fill(.white.opacity(0.03 * presence))
-                    // A whisper of real glass on top — thin material, held to a low
-                    // opacity so it shimmers rather than slabs.
-                    .overlay(
-                        shape
-                            .fill(.thinMaterial)
-                            .opacity(0.22 * presence)
-                    )
+                // Painted translucent wash rather than `.fill(.thinMaterial)`:
+                // every row sits inside a `.scrollEdgeFade`-masked ScrollView over
+                // the panel's own Liquid Glass, and mounting a live material layer
+                // per row stalls WindowServer compositing on scroll.
+                shape.fill(Tokens.ink.opacity(0.08 * presence))
             )
             .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed ? Tokens.platePressScale : 1)
@@ -8056,40 +8031,88 @@ private struct CopyMarkLine: View {
         .accessibilityLabel(mark.summary)
     }
 }
-/// Where a round was filed in a sub-thread: the sub-thread's title in plain
-/// grey text with an arrow, like `CopyMarkLine`. Opens it.
-struct SubThreadLinkLine: View {
-    /// The sub-thread's title, then on a second line of the text what its
-    /// newest round said (a report line).
+/// A link line to a background task the round started: `SubThreadLinkLine`,
+/// matching `SubThreadList`'s status — "Running" while working, a dotted
+/// circle while its loop is active, and a check once done.
+struct TaskLinkLine: View {
+    @ObservedObject var model: NotchModel
+    @ObservedObject private var chatLoops = ChatLoopManager.shared
+    let target: UUID
     let title: String
+
+    var body: some View {
+        let running = model.isTaskRunning(target)
+        let active = running || chatLoops.hasActiveLoop(onThread: target)
+        let incomplete = !active && model.isTaskIncomplete(target)
+        SubThreadLinkLine(title: title, running: running, active: active, incomplete: incomplete) {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                model.openSubThread(target)
+            }
+        }
+    }
+}
+
+/// Where a round was filed in a sub-thread: a soft curved branch connector,
+/// thread icon, title, and status mark. Opens the sub-thread drawer.
+struct SubThreadLinkLine: View {
+    /// The sub-thread's title, optionally followed by a newline and subtitle.
+    let title: String
+    var running: Bool = false
+    var active: Bool = false
+    var incomplete: Bool = false
     let open: () -> Void
     @State private var hovering = false
 
     var body: some View {
         let parts = title.split(separator: "\n", maxSplits: 1).map(String.init)
         Button(action: open) {
-            HStack(spacing: 6) {
-                Image(icon: "arrow.turn.down.right")
-                    .sfFont(Tokens.TypeSize.badge, weight: .semibold)
-                Text(parts.first ?? title)
-                    .sfFont(Tokens.TypeSize.meta, weight: parts.count > 1 ? .medium : .regular)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                if parts.count > 1 {
-                    Text(parts[1])
-                        .sfFont(Tokens.TypeSize.meta)
+            HStack(alignment: .center, spacing: 8) {
+                Path { path in
+                    path.move(to: CGPoint(x: 1, y: 0))
+                    path.addQuadCurve(to: CGPoint(x: 11, y: 10), control: CGPoint(x: 1, y: 10))
+                }
+                .stroke(hovering ? Tokens.text3.opacity(0.75) : Tokens.text4.opacity(0.55),
+                        style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
+                .frame(width: 11, height: 10)
+                .offset(y: -3)
+
+                HStack(spacing: 6) {
+                    Text(parts.first ?? title)
+                        .sfFont(Tokens.TypeSize.label, weight: .regular)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .layoutPriority(1)
+                    if parts.count > 1 {
+                        Text(parts[1])
+                            .sfFont(Tokens.TypeSize.meta)
+                            .foregroundStyle(Tokens.text4)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    if running {
+                        Image(icon: "circle.dotted")
+                            .sfFont(Tokens.TypeSize.label, weight: .regular)
+                            .foregroundStyle(Tokens.accent)
+                        Text(L("task.running"))
+                            .sfFont(Tokens.TypeSize.meta)
+                            .foregroundStyle(Tokens.text4)
+                    } else if active {
+                        Image(icon: "circle.dotted")
+                            .sfFont(Tokens.TypeSize.label, weight: .regular)
+                            .foregroundStyle(hovering ? Tokens.text2 : Tokens.text3)
+                    } else {
+                        Image(icon: incomplete ? "stop.circle" : "checkmark.circle.fill")
+                            .sfFont(Tokens.TypeSize.label, weight: .regular)
+                            .foregroundStyle(hovering ? Tokens.text2 : Tokens.text4)
+                    }
                 }
-                Image(icon: "chevron.right")
-                    .sfFont(Tokens.TypeSize.badge, weight: .semibold)
-                    .offset(x: hovering ? 2 : 0)
+                .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
             }
-            .foregroundStyle(hovering ? Tokens.text2 : Tokens.text4)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .padding(.leading, 12)
+        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .padding(.leading, 16)
+        .padding(.vertical, 2)
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         .accessibilityLabel(title)
@@ -8217,13 +8240,9 @@ private struct RecallSlide: ViewModifier {
     var offset: CGFloat
     var active: Bool
     func body(content: Content) -> some View {
-        if active {
-            content
-                .offset(y: offset)
-                .opacity(1 - min(abs(offset) / 7, 1) * 0.6)
-        } else {
-            content
-        }
+        content
+            .offset(y: active ? offset : 0)
+            .opacity(active ? 1 - min(abs(offset) / 7, 1) * 0.6 : 1)
     }
 }
 
@@ -8763,32 +8782,54 @@ struct CardGrabber: View {
 ///
 /// Toggling routes back through the model so an un-pin can immediately re-arm
 /// the leave-fold if the pointer is already gone.
+/// Phosphor-matched right-sidebar glyph (`sidebar-simple`): clean rounded frame
+/// with a right pane divider, filling the right pane when open — matching
+/// `PinStateGlyph`'s visual weight beside it in the header pill.
+struct SidebarGlyph: View {
+    var open: Bool
+    var size: CGFloat = 12.5
+
+    var body: some View {
+        let w = size
+        let h = size * 0.80
+        let r: CGFloat = 2.1
+        let stroke: CGFloat = 0.9
+        let splitX = w * 0.64
+        ZStack {
+            if open {
+                Path { p in
+                    p.addRoundedRect(
+                        in: CGRect(x: splitX, y: 0.5, width: w - splitX - 0.5, height: h - 1.0),
+                        cornerSize: CGSize(width: r * 0.7, height: r * 0.7)
+                    )
+                }
+                .fill(.primary.opacity(0.32))
+            }
+            RoundedRectangle(cornerRadius: r, style: .continuous)
+                .strokeBorder(.primary, lineWidth: stroke)
+            Path { p in
+                p.move(to: CGPoint(x: splitX, y: 0.5))
+                p.addLine(to: CGPoint(x: splitX, y: h - 0.5))
+            }
+            .stroke(.primary, style: StrokeStyle(lineWidth: stroke, lineCap: .butt))
+        }
+        .frame(width: w, height: h)
+    }
+}
+
 struct ResultTrailingCluster: View {
     var pinned: Bool
     @Binding var moreOpen: Bool
+    @ObservedObject var sidePage: NotchModel.SidePageStore
     var togglePin: () -> Void
+    var toggleSidebar: (() -> Void)? = nil
     /// Tear-off action. When set, a more mark sits to the pin's right and this
     /// action is the row in the menu it opens.
     var detach: (() -> Void)? = nil
-    /// The Routines column beside the thread. With no detach to offer, the ⋯
-    /// toggles it directly; otherwise it is a row in the ⋯ menu.
-    var routinesOpen = false
-    var toggleRoutines: (() -> Void)? = nil
-    /// The side page on its From copies tab, a row in the ⋯ menu under Routines.
-    var copiesOpen = false
-    var toggleCopies: (() -> Void)? = nil
-    var codeOpen = false
-    var toggleCode: (() -> Void)? = nil
-    /// The side page on its Websites tab, a row in the ⋯ menu under Sub-thread.
-    var websitesOpen = false
-    var toggleWebsites: (() -> Void)? = nil
     /// The cloud machine's row in the ⋯ menu (`CloudMachineStatusMenuRow`).
-    /// With no detach, a ⋯ of its own follows the side-page mark while the
-    /// machine is on, as on the top-right card.
     var openCloud: (() -> Void)? = nil
-    @ObservedObject private var cloudAccount = InstaBoxAccount.shared
 
-    private var showsCloud: Bool { openCloud != nil && CloudMachineStatusMenuRow.isShown }
+    private var showsMoreMenu: Bool { detach != nil }
 
     var body: some View {
         GlassSegmentCluster(segments: {
@@ -8798,7 +8839,15 @@ struct ResultTrailingCluster: View {
                               action: togglePin) {
                 PinStateGlyph(pinned: pinned, size: 12, weight: .light)
             })
-            if detach != nil {
+            if let toggleSidebar {
+                segs.append(.init(id: "sidebar",
+                                  engaged: sidePage.isOpen,
+                                  tooltip: L("copyThread.tab"),
+                                  action: toggleSidebar) {
+                    SidebarGlyph(open: sidePage.isOpen, size: 12.5)
+                })
+            }
+            if showsMoreMenu {
                 var more = GlassSegmentCluster.Segment(id: "more",
                                   engaged: moreOpen,
                                   tooltip: L("recent.manage"),
@@ -8809,110 +8858,33 @@ struct ResultTrailingCluster: View {
                 more.showsTooltip = false
                 segs.append(more)
             }
-            if detach == nil && (showsCloud || toggleRoutines != nil || toggleCopies != nil || toggleCode != nil || toggleWebsites != nil) {
-                var cloudMore = GlassSegmentCluster.Segment(id: "cloudMore",
-                                  engaged: moreOpen,
-                                  tooltip: L("nono.more"),
-                                  action: { moreOpen.toggle() }) {
-                    Image(icon: "ellipsis")
-                        .sfFont(15, weight: .bold)
-                }
-                cloudMore.showsTooltip = false
-                segs.append(cloudMore)
-            }
             return segs
         }(), showsTooltips: !moreOpen)
+        .opacity(sidePage.isOpen ? 0 : 1)
+        .allowsHitTesting(!sidePage.isOpen)
+        .animation(.easeOut(duration: 0.16), value: sidePage.isOpen)
         .modifier(MenuCardWindow(
             open: moreOpen,
             lowerTrailing: true,
             onDismiss: { _ in moreOpen = false },
-            card: { AnyView(detach == nil ? AnyView(cloudMenu) : AnyView(moreMenu)) }
+            card: { AnyView(moreMenu) }
         ))
-    }
-
-    /// The ⋯ menu with no detach to offer: Routines, Sub-thread, Websites and the cloud
-    /// machine, as on the top-right card.
-    private var cloudMenu: some View {
-        let routines = L("routines.title")
-        let copies = L("copyThread.tab")
-        let websites = "Websites"
-        return VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
-            if toggleRoutines != nil {
-                MenuCardRow(title: routines, selected: routinesOpen) {
-                    moreOpen = false
-                    toggleRoutines?()
-                }
-            }
-            if let toggleCopies {
-                MenuCardRow(title: copies, selected: copiesOpen) {
-                    moreOpen = false
-                    toggleCopies()
-                }
-            }
-            if let toggleCode {
-                MenuCardRow(title: L("codeThread.tab"), selected: codeOpen) {
-                    moreOpen = false
-                    toggleCode()
-                }
-            }
-            if let toggleWebsites {
-                MenuCardRow(title: websites, selected: websitesOpen) {
-                    moreOpen = false
-                    toggleWebsites()
-                }
-            }
-            if showsCloud {
-                CloudMachineStatusMenuRow(compact: false)
-            }
-        }
-        .padding(MenuCard.cardPad)
-        .frame(width: max(MenuCard.pickerCardWidth,
-                          MenuCard.width(titles: [(routines, ""), (copies, ""), (websites, "")])),
-               alignment: .leading)
-        .manageMenuCardBackground()
     }
 
     private var moreMenu: some View {
         let title = Self.actionTitle("detached.open")
         let chord = AppShortcutStore.chord(for: .detach).displayString
-        let routines = L("routines.title")
-        let copies = L("copyThread.tab")
-        let websites = "Websites"
         return VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
-            MenuCardRow(title: title, accessory: chord, selected: false) {
-                moreOpen = false
-                detach?()
-            }
-            if toggleRoutines != nil {
-                MenuCardRow(title: routines, selected: routinesOpen) {
+            if let detach {
+                MenuCardRow(title: title, accessory: chord, selected: false) {
                     moreOpen = false
-                    toggleRoutines?()
+                    detach()
                 }
-            }
-            if let toggleCopies {
-                MenuCardRow(title: copies, selected: copiesOpen) {
-                    moreOpen = false
-                    toggleCopies()
-                }
-            }
-            if let toggleCode {
-                MenuCardRow(title: L("codeThread.tab"), selected: codeOpen) {
-                    moreOpen = false
-                    toggleCode()
-                }
-            }
-            if let toggleWebsites {
-                MenuCardRow(title: websites, selected: websitesOpen) {
-                    moreOpen = false
-                    toggleWebsites()
-                }
-            }
-            if showsCloud {
-                CloudMachineStatusMenuRow(compact: false)
             }
         }
         .padding(MenuCard.cardPad)
-        .frame(width: MenuCard.width(titles: [(title, chord), (routines, ""), (copies, ""), (websites, "")]))
+        .frame(width: max(MenuCard.pickerCardWidth, MenuCard.width(titles: [(title, chord)])),
+               alignment: .leading)
         .manageMenuCardBackground()
     }
 
@@ -9312,7 +9284,10 @@ struct UserQuestionBubble: View {
                     .frame(width: 22, height: 22)
                     .background(
                         Circle()
-                            .fill(.ultraThinMaterial)
+                            .fill(Tokens.adaptive(
+                                dark: NSColor(white: 0.16, alpha: 0.88),
+                                light: NSColor(white: 1, alpha: 0.86)
+                            ))
                             .overlay(Circle().strokeBorder(Tokens.hairline, lineWidth: 1))
                     )
                     .offset(x: Self.reactionOverhang, y: -Self.reactionOverhang)
@@ -10629,13 +10604,6 @@ fileprivate struct RevealMeasure: Equatable {
     var measures: Bool
 }
 
-fileprivate struct RevealFrostKey: Equatable {
-    var turns: [NotchModel.Turn]
-    var width: CGFloat
-    var height: CGFloat
-    var floating: Bool
-}
-
 /// A view that redraws only when `key` changes. The reveal hands its parts in
 /// through these, so an animation frame — which recomputes the reveal's
 /// geometry — doesn't re-run the bodies of everything inside it.
@@ -10664,53 +10632,37 @@ private func revealSmoothstep(_ from: CGFloat, _ to: CGFloat, _ x: CGFloat) -> C
 /// out at its full height and bottom-aligned in a viewport that grows with
 /// the pull, so its last card stays put under the fingers and the turns
 /// above it come into view.
-///
-/// The peek's frost is a blurred copy of the newest answer alone, over the
-/// bottom of the viewport. It is there at rest and fades out as the motion
-/// starts: a blurred copy of the whole thread would double what the reveal
-/// draws, and one resized every frame is re-rasterized every frame.
-fileprivate struct ThreadRevealTop<Header: View, Thread: View, Frost: View>: View {
+fileprivate struct ThreadRevealTop<Header: View, Thread: View>: View {
     @ObservedObject var live: ThreadPullLive
     /// A pull is under way; at rest the reveal is the peek (progress 0).
     let active: Bool
     let targets: ThreadRevealTargets
     let peekHeight: CGFloat
     let peekGap: CGFloat
-    /// The floating card's peek is shorter, so its fade and frost are stronger.
+    /// The floating card's peek is shorter, so its fade is stronger.
     let floating: Bool
     let sideInset: CGFloat
     let showsHeader: Bool
     let header: Header
     let thread: Thread
-    let frost: Frost
 
     /// The peek's own fade (clear at the top to this at the bottom).
     private var peekAlpha: CGFloat { floating ? 0.65 : 0.85 }
 
     var body: some View {
         let p = active ? min(max(live.progress, 0), 1) : 0
-        let frostOpacity = 1 - revealSmoothstep(0, 0.2, p)
+        let viewportHeight = revealLerp(peekHeight, targets.viewport, p)
         VStack(alignment: .leading, spacing: 0) {
             Color.clear.frame(height: revealLerp(0, targets.headerSlot, p))
-            ZStack(alignment: .bottomLeading) {
-                Color.clear
-                    .frame(maxWidth: .infinity)
-                    .frame(height: revealLerp(peekHeight, targets.viewport, p))
-                    .overlay(alignment: .bottomLeading) { thread }
-                    .clipped()
-                    .mask(ThreadRevealFade(length: revealLerp(peekHeight, targets.fade, p),
-                                           alpha: revealLerp(peekAlpha, 1, p)))
-                // Keep `frost` mounted across the whole pull/collapse so
-                // collapsing past p = 0.2 modulates opacity smoothly instead of
-                // building and blurring the texture mid-animation.
-                Color.clear
-                    .frame(maxWidth: .infinity)
-                    .frame(height: peekHeight)
-                    .overlay(alignment: .bottomLeading) { frost }
-                    .clipped()
-                    .opacity(frostOpacity)
-            }
-            .allowsHitTesting(false)
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: viewportHeight)
+                .overlay(alignment: .bottomLeading) { thread }
+                .clipped()
+                .mask(ThreadRevealFade(height: viewportHeight,
+                                       length: revealLerp(peekHeight, targets.fade, p),
+                                       alpha: revealLerp(peekAlpha, 1, p)))
+                .allowsHitTesting(false)
         }
         .padding(.bottom, revealLerp(peekGap, targets.gap, p))
         .overlay(alignment: .top) {
@@ -10724,23 +10676,36 @@ fileprivate struct ThreadRevealTop<Header: View, Thread: View, Frost: View>: Vie
     }
 }
 
-/// The reveal's opacity mask: clear at the top, ramping over `length` to
-/// `alpha`, which holds to the bottom. A zero length is `alpha` everywhere.
+/// The reveal's opacity mask: clear at the top, ramping over `length` with a
+/// smooth cubic ease-in-out curve to `alpha`, which holds to the bottom. Takes
+/// `height` directly from `ThreadRevealTop` so it needs no `GeometryReader`
+/// layout pass inside `.mask` on every 120Hz pull frame.
 fileprivate struct ThreadRevealFade: View {
+    let height: CGFloat
     let length: CGFloat
     let alpha: CGFloat
 
     var body: some View {
-        GeometryReader { geo in
-            let height = max(geo.size.height, 1)
-            LinearGradient(
-                stops: [
-                    .init(color: .black.opacity(length < 0.5 ? alpha : 0), location: 0),
-                    .init(color: .black.opacity(alpha), location: min(length / height, 1)),
+        let safeHeight = max(height, 1)
+        let end = min(length / safeHeight, 1)
+        let stops: [Gradient.Stop] = {
+            guard length >= 0.5, end > 0 else {
+                return [
+                    .init(color: .black.opacity(alpha), location: 0),
                     .init(color: .black.opacity(alpha), location: 1),
-                ],
-                startPoint: .top, endPoint: .bottom)
-        }
+                ]
+            }
+            let samples: [CGFloat] = [0, 0.25, 0.5, 0.75, 1]
+            var result = samples.map { t -> Gradient.Stop in
+                let eased = Double(t * t * (3 - 2 * t)) * Double(alpha)
+                return .init(color: .black.opacity(eased), location: end * t)
+            }
+            if end < 1 {
+                result.append(.init(color: .black.opacity(alpha), location: 1))
+            }
+            return result
+        }()
+        LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
 }
 
@@ -11328,6 +11293,56 @@ private struct UnifiedIntroLearnMoreCard: View {
     }
 }
 
+/// Owns the side-page drawer's observation of `SidePageStore` so opening or
+/// closing a sub-thread never re-evaluates `NotchBody` or the main thread.
+private struct SidePageOverlay: View {
+    let model: NotchModel
+    @ObservedObject var sidePage: NotchModel.SidePageStore
+    let floating: Bool
+    let trailingPad: CGFloat
+    let topPad: CGFloat
+    let bottomPad: CGFloat
+    let copies: () -> AnyView
+    let subThread: (UUID) -> AnyView
+
+    var body: some View {
+        GeometryReader { geo in
+            if sidePage.isOpen {
+                ZStack(alignment: .trailing) {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                sidePage.isOpen = false
+                            }
+                        }
+                    RoutinesPanel(
+                        tab: sidePage.tab,
+                        model: model,
+                        sidePage: sidePage,
+                        onClose: {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                sidePage.isOpen = false
+                            }
+                        },
+                        copies: copies,
+                        subThread: subThread
+                    )
+                    .frame(width: geo.size.width * ((floating || sidePage.activeSubThreadID != nil) ? 0.75 : 0.58))
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(.trailing, -trailingPad)
+        .padding(.top, -topPad)
+        .padding(.bottom, -bottomPad)
+        .allowsHitTesting(sidePage.isOpen)
+        .animation(.spring(response: 0.30, dampingFraction: 0.88), value: sidePage.isOpen)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: sidePage.activeSubThreadID)
+    }
+}
+
 /// The result page's right column, opened from the header's ⋯: every loop,
 /// Ask and agent, with a switch that stops or resumes it.
 struct RoutinesPanel: View {
@@ -11335,10 +11350,12 @@ struct RoutinesPanel: View {
     @ObservedObject private var agentManager = AgentTaskManager.shared
     @ObservedObject private var pages = PagesService.shared
     @State private var copiedPageSlug: String?
+    @State private var artifactsExpanded = true
 
-    /// Which page this is: Routines or Sub-thread. Each ⋯ row opens its own.
+    /// Threads, or Code-thread.
     var tab: NotchModel.SidePageTab
     var model: NotchModel
+    @ObservedObject var sidePage: NotchModel.SidePageStore
     var onClose: () -> Void
     /// The copy thread's content, drawn by `NotchBody` (it reads the
     /// thread the way the result page does).
@@ -11351,134 +11368,160 @@ struct RoutinesPanel: View {
     /// On the card: the bubbles' share of the column (`cardWidthFraction`).
     @Environment(\.cardWidthFraction) private var cardFraction
 
-    private struct Item: Identifiable {
-        let id: UUID
-        let title: String
-        let intervalMinutes: Int
-        let weekdaysOnly: Bool
-        let nextRoundAt: Date?
-        let active: Bool
-        let agent: Bool
-        let startedAt: Date
-        /// When the round running now started; nil between rounds.
-        let runningSince: Date?
-    }
 
-    private var items: [Item] {
-        let agentLoops = agentManager.tasks.compactMap { task -> Item? in
-            guard let loop = task.loop else { return nil }
-            return Item(id: task.id, title: task.prompt, intervalMinutes: loop.intervalMinutes,
-                        weekdaysOnly: false, nextRoundAt: loop.nextRoundAt,
-                        active: loop.active, agent: true, startedAt: loop.startedAt,
-                        runningSince: task.isRunning ? task.startedAt : nil)
-        }
-        // Every loop, the ones cleared from the idle list too: this page is
-        // where a stopped loop is found again and resumed.
-        let askLoops = chatLoops.loops.map { loop in
-            Item(id: loop.id, title: loop.prompt, intervalMinutes: loop.intervalMinutes,
-                 weekdaysOnly: loop.weekdaysOnly, nextRoundAt: loop.nextRoundAt,
-                 active: loop.active, agent: false, startedAt: loop.startedAt,
-                 runningSince: loop.roundStartedAt)
-        }
-        return (agentLoops + askLoops).sorted { $0.startedAt > $1.startedAt }
-    }
-
-    /// The tallest the Routines list grows before it scrolls: three rows.
-    private static let routinesCap: CGFloat = 3 * 64
-
-    /// One page per ⋯ row: the routines, or the copy thread. The × closes it.
+    /// The Threads page: the title and ×, then published Websites as a
+    /// compact strip above one list of every sub-thread, the repeating ones
+    /// with their schedule and switch. Inside a thread: that thread.
+    /// Shared across both the Notch panel and Menu Bar Chat overlay.
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            switch tab {
-            case .routines where onCard:
-                cardListPage(L("routines.title")) { cardRoutinesList }
-            case .routines:
-                sectionHead(L("routines.title"), closes: true)
-                let rows = items
-                if rows.isEmpty {
-                    Text(L("routines.empty"))
-                        .sfFont(Tokens.TypeSize.label)
-                        .foregroundStyle(Tokens.text4)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    routines(rows, fills: true)
-                    Spacer(minLength: 0)
-                }
-            case .copies:
-                if let subID = model.activeSubThreadID {
-                    subThreadHead(model.subThreadTitle(for: subID) ?? L("copyThread.tab"))
-                    subThread(subID)
+            if let subID = sidePage.activeSubThreadID {
+                subThreadHead(model.subThreadTitle(for: subID) ?? L("copyThread.tab"),
+                              routine: ScheduledRoutine.on(thread: subID))
+                subThread(subID)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else {
+                threadsHead
+                if tab == .codeThreads {
+                    SubThreadList(model: model, code: true, onCard: false, onOpen: onClose)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                } else if onCard {
-                    cardListPage(L("copyThread.tab")) {
-                        SubThreadList(model: model, code: false, onCard: true, onOpen: onClose)
-                    }
                 } else {
-                    sectionHead(L("copyThread.tab"), closes: true)
-                    SubThreadList(model: model, code: false, onCard: onCard, onOpen: onClose)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                }
-            case .codeThreads:
-                if onCard {
-                    cardListPage(L("codeThread.tab")) {
-                        SubThreadList(model: model, code: true, onCard: true, onOpen: onClose)
-                    }
-                } else {
-                    sectionHead(L("codeThread.tab"), closes: true)
-                    SubThreadList(model: model, code: true, onCard: onCard, onOpen: onClose)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                }
-            case .websites:
-                if onCard {
-                    cardListPage("Websites") { cardWebsitesList }
-                        .task { await pages.refreshList() }
-                } else {
-                    sectionHead("Websites", closes: true)
-                    websitesBody
-                        .task { await pages.refreshList() }
+                    threadsSidebarBody
                 }
             }
         }
         .modifier(SidePageChrome(onCard: onCard))
     }
 
-    /// Header when viewing a specific sub-thread inside the right-side drawer:
-    /// `<` returns to the sub-thread list, `×` closes the drawer.
-    private func subThreadHead(_ title: String) -> some View {
-        let head = HStack(spacing: 6) {
-            Button {
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                    model.activeSubThreadID = nil
-                }
-            } label: {
-                Image(icon: "chevron.left")
-                    .sfFont(Tokens.TypeSize.badge, weight: .semibold)
-                    .foregroundStyle(Tokens.text3)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            Text(title)
-                .captionLabel()
+    /// The page's title and ×, in `subThreadHead`'s type.
+    private var threadsHead: some View {
+        HStack(spacing: 8) {
+            Text(L("copyThread.tab"))
+                .sfFont(Tokens.TypeSize.label, weight: .medium)
+                .foregroundStyle(Tokens.text1)
                 .lineLimit(1)
-                .truncationMode(.tail)
             Spacer(minLength: 0)
             SidePageCloseButton(action: onClose)
         }
-        .frame(height: 24)
-        return Group {
-            if onCard {
-                head
-                    .padding(.leading, 8)
-                    .padding(.trailing, 8)
-                    .padding(.vertical, 6)
-                    .smokedGlass(radius: 18)
-                    .frame(width: NotchMetrics.chatWidth * cardFraction)
-            } else {
-                head
+        .padding(.leading, 8)
+        .frame(height: 30)
+    }
+
+
+    /// Threads tab body: collapsible Websites (Artifacts) horizontal strip at the
+    /// top, followed by the sub-thread list underneath, scrolling together.
+    private var threadsSidebarBody: some View {
+        SubThreadList(
+            model: model,
+            code: false,
+            onCard: false,
+            header: pages.pages.isEmpty ? nil : AnyView(artifactsStrip),
+            onOpen: onClose
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .task {
+            if pages.pages.isEmpty { await pages.refreshList() }
+        }
+    }
+
+    /// Compact horizontal Artifacts strip of published Pages above Threads,
+    /// reusing `NotchiPageCard` in compact mode.
+    private var artifactsStrip: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    artifactsExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(L("pages.title"))
+                        .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                    Text("· \(pages.pages.count)")
+                        .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                        .foregroundStyle(Tokens.text4)
+                    Image(icon: artifactsExpanded ? "chevron.down" : "chevron.right")
+                        .sfFont(Tokens.TypeSize.badge, weight: .semibold)
+                }
+                .foregroundStyle(Tokens.text3)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).exemptsDoubleClickPin()
+
+            if artifactsExpanded {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(pages.pages) { page in
+                            artifactCard(page)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+                .frame(height: 102)
+                .transition(.opacity)
             }
         }
     }
+
+    private func artifactCard(_ page: PagesService.PageSummary) -> some View {
+        let updated = websiteRelativeTime(page.updatedAt)
+        return PagesLibraryCard(
+            page: page,
+            dateLabel: updated,
+            isCopied: copiedPageSlug == page.slug,
+            isBusy: false,
+            compact: true,
+            onOpen: {
+                if let url = page.pageURL { PagesService.shared.open(url) }
+            },
+            onCopyLink: {
+                Task { await PagesService.shared.copyLink(page) }
+                copiedPageSlug = page.slug
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    if copiedPageSlug == page.slug { copiedPageSlug = nil }
+                }
+            },
+            onToggleVisibility: { isPublic in
+                Task { try? await PagesService.shared.setVisibility(slug: page.slug, isPublic: isPublic) }
+            },
+            onDelete: {
+                Task { try? await PagesService.shared.delete(slug: page.slug) }
+            }
+        )
+        .frame(width: 142)
+        .contextMenu { websiteMenu(page) }
+    }
+
+    /// Header when viewing a specific sub-thread inside the right-side drawer:
+    /// `<` returns to the thread list, `×` closes the drawer. A thread that
+    /// repeats shows its schedule under the title and the switch that stops
+    /// or resumes it.
+    private func subThreadHead(_ title: String, routine: ScheduledRoutine?) -> some View {
+        HStack(spacing: 8) {
+            SidePageBackButton {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    sidePage.activeSubThreadID = nil
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .sfFont(Tokens.TypeSize.label, weight: .medium)
+                    .foregroundStyle(Tokens.text1)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let routine {
+                    ScheduledRoutine.ScheduleLine(routine: routine)
+                }
+            }
+            Spacer(minLength: 0)
+            if let routine {
+                ScheduledRoutine.Switch(routine: routine)
+            }
+            SidePageCloseButton(action: onClose)
+        }
+        .frame(minHeight: 30)
+    }
+
 
     /// A list page on the menu bar card: one menu card in the bubbles'
     /// column, left-aligned with the composer, its caption and × on the first
@@ -11690,134 +11733,78 @@ struct RoutinesPanel: View {
         formatter.unitsStyle = .abbreviated
         return formatter.localizedString(for: Date(timeIntervalSince1970: ms / 1000), relativeTo: Date())
     }
+}
 
-    /// `fills`: the page holds nothing else, so the list scrolls in the
-    /// page's height instead of stopping at three rows.
-    private func routines(_ rows: [Item], fills: Bool = false) -> some View {
-        Group {
-            panelRoutines(rows, fills: fills)
+/// A repeating task on the Threads page: an Ask loop and the sub-thread its
+/// rounds run in, or an agent task's loop and its code thread.
+@MainActor
+struct ScheduledRoutine: Identifiable {
+    /// The loop's id, or the agent task's.
+    let id: UUID
+    /// The thread the rounds go to.
+    let threadID: UUID
+    let prompt: String
+    let intervalMinutes: Int
+    let weekdaysOnly: Bool
+    let nextRoundAt: Date?
+    let active: Bool
+    let agent: Bool
+    let startedAt: Date
+    /// When the round running now started; nil between rounds.
+    let runningSince: Date?
+
+    /// Every loop, Ask and agent, stopped ones too: the Threads page is where
+    /// a stopped loop is found again and resumed. Newest first.
+    static func all() -> [ScheduledRoutine] {
+        let agentLoops = AgentTaskManager.shared.tasks.compactMap { task -> ScheduledRoutine? in
+            guard let loop = task.loop else { return nil }
+            return ScheduledRoutine(id: task.id, threadID: task.id, prompt: task.prompt,
+                                    intervalMinutes: loop.intervalMinutes, weekdaysOnly: false,
+                                    nextRoundAt: loop.nextRoundAt, active: loop.active, agent: true,
+                                    startedAt: loop.startedAt,
+                                    runningSince: task.isRunning ? task.startedAt : nil)
         }
+        let askLoops = ChatLoopManager.shared.loops.map { loop in
+            ScheduledRoutine(id: loop.id, threadID: loop.threadID, prompt: loop.prompt,
+                             intervalMinutes: loop.intervalMinutes, weekdaysOnly: loop.weekdaysOnly,
+                             nextRoundAt: loop.nextRoundAt, active: loop.active, agent: false,
+                             startedAt: loop.startedAt, runningSince: loop.roundStartedAt)
+        }
+        return (agentLoops + askLoops).sorted { $0.startedAt > $1.startedAt }
     }
 
-    /// Routines inside `cardListPage`'s menu card, in Sub-thread's rows: the
-    /// prompt, its schedule, and a switch; a click on the row flips it.
-    @ViewBuilder
-    private var cardRoutinesList: some View {
-        let rows = items
-        if rows.isEmpty {
-            Text(L("routines.empty"))
-                .sfFont(Tokens.TypeSize.label)
-                .foregroundStyle(Tokens.text4)
-                .padding(.horizontal, MenuCard.rowPad)
-                .frame(height: MenuCard.rowHeight)
-        } else {
-            let stack = VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
-                ForEach(rows) { item in
-                    MenuCardRow(title: item.title, accessory: rule(item),
-                                isOn: item.active, selected: false) {
-                        setActive(item, !item.active)
-                    }
-                }
-            }
-            ViewThatFits(in: .vertical) {
-                stack
-                ScrollView { stack }.scrollIndicators(.never)
-            }
-        }
+    /// The newest loop whose rounds go to thread `id`.
+    static func on(thread id: UUID) -> ScheduledRoutine? {
+        all().first { $0.threadID == id }
     }
 
-    private func setActive(_ item: Item, _ on: Bool) {
-        Haptics.levelChange()
-        if item.agent {
-            on ? agentManager.unpauseLoop(taskID: item.id)
-               : agentManager.pauseLoop(taskID: item.id)
-        } else {
-            on ? chatLoops.unpause(item.id) : chatLoops.pause(item.id)
-        }
-    }
-
-    private func panelRoutines(_ rows: [Item], fills: Bool) -> some View {
-        let list = VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
-                if index > 0 {
-                    Rectangle().fill(Tokens.hairline).frame(height: 0.5)
-                        .padding(.horizontal, 12)
-                }
-                row(item)
-            }
-        }
-        return Group {
-            if fills {
-                ScrollView { list }
-                    .scrollIndicators(.never)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if rows.count > 3 {
-                ScrollView { list }
-                    .scrollIndicators(.never)
-                    .frame(height: Self.routinesCap)
-            } else {
-                list
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: Tokens.Radius.menu, style: .continuous)
-                .fill(Tokens.recessFill)
-                .overlay(
-                    RoundedRectangle(cornerRadius: Tokens.Radius.menu, style: .continuous)
-                        .strokeBorder(Tokens.recessRim, lineWidth: 0.5)))
-        .clipShape(RoundedRectangle(cornerRadius: Tokens.Radius.menu, style: .continuous))
-    }
-
-    private func row(_ item: Item) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                // The thread's own text, one step down.
-                Text(item.title)
-                    .sfFont(Tokens.TypeSize.label)
-                    .foregroundStyle(item.active ? Tokens.text1 : Tokens.text3)
-                    .lineLimit(1)
-                Text(rule(item))
-                    .sfFont(Tokens.TypeSize.meta)
-                    .foregroundStyle(Tokens.text3)
-                    .lineLimit(1)
-                if let state = state(item) {
-                    Text(state)
-                        .sfFont(Tokens.TypeSize.meta)
-                        .foregroundStyle(Tokens.text4)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 0)
-            Toggle("", isOn: Binding(
-                get: { item.active },
-                set: { setActive(item, $0) }))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .tint(Tokens.switchTint)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-    }
-
-    /// "Weekdays · Every 1h · Next round at 3:20 PM", or "Every 1h · Stopped".
-    /// The schedule itself: "Every 1d", "Every 1d · Weekdays".
-    private func rule(_ item: Item) -> String {
-        var parts = [L("loop.every", LoopInterval.short(item.intervalMinutes))]
-        if item.weekdaysOnly { parts.append(L("routines.weekdays")) }
-        return parts.joined(separator: " · ")
+    /// The schedule: "Every 1d", then "Weekdays" when it skips weekends.
+    var ruleParts: [String] {
+        var parts = [L("loop.every", LoopInterval.short(intervalMinutes))]
+        if weekdaysOnly { parts.append(L("routines.weekdays")) }
+        return parts
     }
 
     /// Where the schedule stands: "Next Tomorrow at 8:20 AM",
     /// "Running since 3:12 PM", "Stopped".
-    private func state(_ item: Item) -> String? {
-        if !item.active { return L("routines.stopped") }
-        if let since = item.runningSince { return L("routines.runningSince", Self.moment(since)) }
-        return item.nextRoundAt.map { L("routines.next", Self.moment($0)) }
+    var state: String? {
+        if !active { return L("routines.stopped") }
+        if let since = runningSince { return L("routines.runningSince", Self.moment(since)) }
+        return nextRoundAt.map { L("routines.next", Self.moment($0)) }
+    }
+
+    func setActive(_ on: Bool) {
+        Haptics.levelChange()
+        if agent {
+            on ? AgentTaskManager.shared.unpauseLoop(taskID: id)
+               : AgentTaskManager.shared.pauseLoop(taskID: id)
+        } else {
+            on ? ChatLoopManager.shared.unpause(id) : ChatLoopManager.shared.pause(id)
+        }
     }
 
     /// "Today at 3:20 PM" / "Tomorrow at 8:20 AM", the date past those.
-    private static func moment(_ date: Date) -> String {
+    static func moment(_ date: Date) -> String {
         let fmt = DateFormatter()
         fmt.locale = NotchModel.localeForInterfaceLanguage()
         let cal = Calendar.current
@@ -11829,6 +11816,63 @@ struct RoutinesPanel: View {
             fmt.setLocalizedDateFormatFromTemplate("MMMdjmm")
         }
         return fmt.string(from: date)
+    }
+
+    /// The schedule and where it stands, as separate texts:
+    /// "Every 1d   Next Tomorrow at 10:00 AM".
+    struct ScheduleLine: View {
+        let routine: ScheduledRoutine
+        /// Off in the Stopped section, whose title already says it.
+        var showsStopped = true
+
+        var body: some View {
+            HStack(spacing: 6) {
+                ForEach(Array(routine.ruleParts.enumerated()), id: \.offset) { _, part in
+                    Text(part).foregroundStyle(Tokens.text3)
+                }
+                if let state = routine.state, showsStopped || routine.active {
+                    Text(state).foregroundStyle(Tokens.text4)
+                }
+            }
+            .sfFont(Tokens.TypeSize.meta)
+            .lineLimit(1)
+            .truncationMode(.tail)
+        }
+    }
+
+    /// The switch that stops or resumes the loop.
+    struct Switch: View {
+        let routine: ScheduledRoutine
+
+        var body: some View {
+            Toggle("", isOn: Binding(
+                get: { routine.active },
+                set: { routine.setActive($0) }))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(Tokens.switchTint)
+        }
+    }
+}
+
+/// The side page's `<`: matches `SidePageCloseButton` with a faint circle under hover.
+struct SidePageBackButton: View {
+    var action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(icon: "chevron.left")
+                .sfFont(Tokens.TypeSize.meta, weight: .semibold)
+                .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
+                .frame(width: 24, height: 24)
+                .background(Circle().fill(Tokens.text1.opacity(hovering ? 0.1 : 0)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.15), value: hovering)
     }
 }
 
@@ -11846,7 +11890,7 @@ struct SidePageCloseButton: View {
                 .background(Circle().fill(Tokens.text1.opacity(hovering ? 0.1 : 0)))
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plain).exemptsDoubleClickPin()
         .help(L("detached.close"))
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.15), value: hovering)
@@ -11859,60 +11903,61 @@ struct SidePageCloseButton: View {
 struct SidePageChrome: ViewModifier {
     /// How far left of the page its background fades in.
     static let edgeFade: CGFloat = 40
-    /// How far down from the page's top its background fades in.
+    /// How far down from the page's top its background fades in. The glass
+    /// draws a specular line along its top edge; the fade hides it.
     static let topFade: CGFloat = 12
-    /// On the menu bar chat's card: the card's own glass, the same as its
-    /// composer and bubbles (`GlassMaterial` with `floating`), light or dark
-    /// with the system. The panel's dark veil and faded left edge belong to
-    /// the panel, where the page covers a thread; on the light card the veil
-    /// read as a grey slab under dark text.
+    /// On the card: how far the background fades in at the top and out at
+    /// the bottom.
+    static let cardEdgeFade: CGFloat = 32
+    /// On the menu bar chat's card: the same faded veil as in the panel, in
+    /// the card's appearance (white glass in light mode, dark in dark mode).
     var onCard = false
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if onCard {
-            // No panel of its own: the page's header and rows are glass
-            // bubbles on the desktop, like the card's messages.
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        } else {
-            panelChrome(content)
-        }
-    }
+    @Environment(\.colorScheme) private var colorScheme
 
-    private func panelChrome(_ content: Content) -> some View {
-        content
-            .padding(.top, NotchBody.panelPadding)
-            .padding(.leading, NotchBody.panelPadding)
-            .padding(.trailing, NotchBody.panelPadding + NotchBody.resultSideInset)
+    func body(content: Content) -> some View {
+        let fade = Self.edgeFade
+        let light = onCard && colorScheme == .light
+        return content
+            .padding(.top, onCard ? 12 : NotchBody.panelPadding)
+            .padding(.leading, onCard ? 14 : NotchBody.panelPadding)
+            .padding(.trailing, onCard ? 12 : NotchBody.panelPadding + NotchBody.resultSideInset)
+            .padding(.bottom, onCard ? 10 : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            // No drawn edge: the page's glass and veil reach `edgeFade` past its
-            // left side and fade out there, so the thread dissolves into it.
             .background {
                 ZStack {
-                    Rectangle().fill(.clear).nativeGlass(in: Rectangle())
-                    Color.black.opacity(0.6)
+                    Rectangle().fill(.clear)
+                        .nativeGlass(
+                            in: Rectangle(),
+                            tintOpacity: GlassMaterial.bakedTint,
+                            tint: light ? .white : .black,
+                            frosted: true
+                        )
+                    light ? Color.white.opacity(0.4) : Color.black.opacity(0.45)
                 }
-                .mask {
-                    HStack(spacing: 0) {
-                        LinearGradient(colors: [.clear, .black],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .frame(width: Self.edgeFade)
-                        Color.black
-                    }
-                }
-                // The glass draws a lit rim along its top edge, which sits on the
-                // panel's top. Fade the top out so the page meets the panel there
-                // the way the panel meets the notch: no edge.
+                .compositingGroup()
                 .mask {
                     VStack(spacing: 0) {
                         LinearGradient(colors: [.clear, .black],
                                        startPoint: .top, endPoint: .bottom)
-                            .frame(height: Self.topFade)
+                            .frame(height: onCard ? Self.cardEdgeFade : Self.topFade)
                         Color.black
+                        if onCard {
+                            LinearGradient(colors: [.black, .clear],
+                                           startPoint: .top, endPoint: .bottom)
+                                .frame(height: Self.cardEdgeFade)
+                        }
+                    }
+                    .mask {
+                        HStack(spacing: 0) {
+                            LinearGradient(colors: [.clear, .black],
+                                           startPoint: .leading, endPoint: .trailing)
+                                .frame(width: fade)
+                            Color.black
+                        }
                     }
                 }
-                .padding(.leading, -Self.edgeFade)
+                .padding(.leading, -fade)
             }
             .contentShape(Rectangle())
     }
@@ -11925,13 +11970,19 @@ struct SidePageChrome: ViewModifier {
 struct SubThreadList: View {
     @ObservedObject var model: NotchModel
     @ObservedObject private var chatLoops = ChatLoopManager.shared
+    @ObservedObject private var agentManager = AgentTaskManager.shared
     /// Code-threads (agent runs) instead of sub-threads.
     let code: Bool
     /// On the menu bar chat's card: each row is a glass bubble in the
     /// bubbles' column, like the card's Websites rows.
     var onCard = false
+    /// Optional header placed inside the vertical scroll view so it scrolls
+    /// together with the threads instead of staying pinned.
+    var header: AnyView? = nil
     /// Closes the side page once a thread opens.
     let onOpen: () -> Void
+    @State private var stoppedExpanded = false
+    @State private var archivedExpanded = false
 
     private var rows: [NotchModel.HistoryItem] {
         code ? model.history.filter { $0.source == .agent && !$0.pending } : model.subThreads
@@ -11939,9 +11990,13 @@ struct SubThreadList: View {
 
     var body: some View {
         let rows = rows
+        // Threads: every loop, under Scheduled; its thread is not listed again.
+        let scheduled = code ? [] : ScheduledRoutine.all()
+        let scheduledThreads = Set(scheduled.map(\.threadID))
+        let unscheduled = rows.filter { !scheduledThreads.contains($0.id) }
         if onCard {
             cardBody(rows)
-        } else if rows.isEmpty {
+        } else if rows.isEmpty && scheduled.isEmpty && header == nil {
             Text(L(code ? "codeThread.empty" : "subThread.empty"))
                 .sfFont(Tokens.TypeSize.label)
                 .foregroundStyle(Tokens.text4)
@@ -11949,18 +12004,130 @@ struct SubThreadList: View {
                 .padding(.top, 8)
             Spacer(minLength: 0)
         } else {
+            let activeRows = code ? [] : unscheduled.filter { model.isTaskRunning($0.id) }
+            let archivedRows = code ? rows : unscheduled.filter { !model.isTaskRunning($0.id) }
+            let runningLoops = scheduled.filter(\.active)
+            let stoppedLoops = scheduled.filter { !$0.active }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(rows) { item in
-                        Button { open(item) } label: {
-                            rowLabel(item)
-                                .padding(.vertical, 9)
-                                .padding(.horizontal, 8)
-                                .contentShape(Rectangle())
+                    if let header {
+                        header
+                            .padding(.bottom, 12)
+                    }
+                    if rows.isEmpty && scheduled.isEmpty {
+                        Text(L(code ? "codeThread.empty" : "subThread.empty"))
+                            .sfFont(Tokens.TypeSize.label)
+                            .foregroundStyle(Tokens.text4)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 8)
+                    }
+                    if !activeRows.isEmpty {
+                        sectionTitle(L("threads.active"), count: activeRows.count)
+                        ForEach(activeRows) { item in
+                            Button { open(item) } label: {
+                                rowLabel(item, active: true)
+                                    .padding(.vertical, 8)
+                                    .padding(.horizontal, 8)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(HistoryRowStyle())
                         }
-                        .buttonStyle(HistoryRowStyle())
+                    }
+                    if !runningLoops.isEmpty {
+                        sectionTitle(L("threads.scheduled"), count: runningLoops.count)
+                            .padding(.top, activeRows.isEmpty ? 0 : 10)
+                        ForEach(runningLoops) { routine in
+                            scheduledRow(routine)
+                        }
+                    }
+                    if !stoppedLoops.isEmpty {
+                        collapsibleSectionTitle(L("threads.stopped"), count: stoppedLoops.count,
+                                                expanded: $stoppedExpanded)
+                            .padding(.top, activeRows.isEmpty && runningLoops.isEmpty ? 0 : 10)
+                        if stoppedExpanded {
+                            ForEach(stoppedLoops) { routine in
+                                scheduledRow(routine)
+                            }
+                        }
+                    }
+                    if !archivedRows.isEmpty {
+                        let showArchivedHeader = !activeRows.isEmpty || !scheduled.isEmpty
+                        if showArchivedHeader {
+                            collapsibleSectionTitle(L("threads.archived"), count: archivedRows.count,
+                                                    expanded: $archivedExpanded)
+                                .padding(.top, 10)
+                        }
+                        if !showArchivedHeader || archivedExpanded {
+                            ForEach(archivedRows) { item in
+                                Button { open(item) } label: {
+                                    rowLabel(item, active: false)
+                                        .padding(.vertical, 8)
+                                        .padding(.horizontal, 8)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(HistoryRowStyle())
+                            }
+                        }
                     }
                 }
+                .padding(.top, 6)
+                .padding(.bottom, 16)
+            }
+            .scrollIndicators(.never)
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 6)
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 16)
+                }
+            }
+        }
+    }
+
+    /// A repeating thread: the `rowLabel` layout with the schedule under the
+    /// title and the switch in place of the time. The row opens the thread;
+    /// the switch stops or resumes the loop.
+    private func scheduledRow(_ routine: ScheduledRoutine) -> some View {
+        let item = model.history.first { $0.id == routine.threadID }
+        let title = item.map(\.displayTitle).flatMap { $0.isEmpty ? nil : $0 } ?? routine.prompt
+        return HStack(alignment: .center, spacing: 8) {
+            Button {
+                if let item { openScheduled(item, agent: routine.agent) }
+            } label: {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title.split(whereSeparator: \.isNewline).joined(separator: " "))
+                            .sfFont(Tokens.TypeSize.label, weight: routine.active ? .medium : .regular)
+                            .foregroundStyle(routine.active ? Tokens.text1 : Tokens.text3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        ScheduledRoutine.ScheduleLine(routine: routine, showsStopped: false)
+                    }
+                    .layoutPriority(-1)
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+                .padding(.leading, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(HistoryRowStyle())
+            .disabled(item == nil)
+            ScheduledRoutine.Switch(routine: routine)
+                .padding(.trailing, 8)
+        }
+    }
+
+    /// An agent loop opens its code thread the way Code-thread does; an Ask
+    /// loop opens its sub-thread in the drawer.
+    private func openScheduled(_ item: NotchModel.HistoryItem, agent: Bool) {
+        if agent {
+            onOpen()
+            model.openHistory(item)
+        } else {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                _ = model.openSubThread(item.id)
             }
         }
     }
@@ -12000,24 +12167,67 @@ struct SubThreadList: View {
         }
     }
 
-    private func rowLabel(_ item: NotchModel.HistoryItem) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+    private func sectionTitle(_ title: String, count: Int) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                .foregroundStyle(Tokens.text3)
+            Text("· \(count)")
+                .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                .foregroundStyle(Tokens.text4)
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 4)
+    }
+
+    private func collapsibleSectionTitle(_ title: String, count: Int, expanded: Binding<Bool>) -> some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.16)) {
+                expanded.wrappedValue.toggle()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                    .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                    .foregroundStyle(Tokens.text3)
+                Text("· \(count)")
+                    .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                    .foregroundStyle(Tokens.text4)
+                Image(icon: expanded.wrappedValue ? "chevron.down" : "chevron.right")
+                    .sfFont(Tokens.TypeSize.badge, weight: .semibold)
+                    .foregroundStyle(Tokens.text3)
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).exemptsDoubleClickPin()
+    }
+
+    private func rowLabel(_ item: NotchModel.HistoryItem, active: Bool) -> some View {
+        let running = !code && model.isTaskRunning(item.id)
+        let incomplete = !code && !active && model.isTaskIncomplete(item.id)
+        return HStack(alignment: .center, spacing: 8) {
+            Image(icon: active ? "circle.dotted" : (incomplete ? "stop.circle" : "checkmark.circle.fill"))
+                .sfFont(Tokens.TypeSize.label, weight: .regular)
+                .foregroundStyle(running ? Tokens.accent : (active ? Tokens.text2 : Tokens.text4.opacity(0.75)))
             Text(item.displayTitle)
-                .sfFont(Tokens.TypeSize.form)
-                .foregroundStyle(Tokens.text2)
+                .sfFont(Tokens.TypeSize.label, weight: active ? .medium : .regular)
+                .foregroundStyle(active ? Tokens.text1 : Tokens.text3)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(-1)
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
             Text(meta(for: item))
                 .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
-                .foregroundStyle(Tokens.text4)
+                .foregroundStyle(active ? Tokens.text3 : Tokens.text4)
         }
     }
 
     /// A thread with a running loop shows its next round; any other its last
     /// activity.
     private func meta(for item: NotchModel.HistoryItem) -> String {
+        if !code, model.isTaskRunning(item.id) { return L("task.running") }
         if !code,
            let next = chatLoops.loops
             .filter({ $0.threadID == item.id && $0.active })

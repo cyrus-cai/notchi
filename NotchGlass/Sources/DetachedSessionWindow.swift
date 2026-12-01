@@ -4593,6 +4593,7 @@ struct DetachedThreadView: View {
                     // appended turns have been laid out, when the anchor can actually
                     // be reached. (Same shape as the panel's own result view.)
                     .onChange(of: store.turns.count) { _, _ in
+                        if compactShortcut, !compactAnswerIsCapped { return }
                         proxy.scrollTo(Self.bottomID, anchor: .bottom)
                         DispatchQueue.main.async {
                             proxy.scrollTo(Self.bottomID, anchor: .bottom)

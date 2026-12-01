@@ -668,7 +668,7 @@ struct NotchiPagesPane: View {
             } else {
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(service.pages) { page in
-                        NotchiPageCard(
+                        PagesLibraryCard(
                             page: page,
                             dateLabel: formattedDate(page.updatedAt),
                             isCopied: copiedSlug == page.slug,
@@ -742,11 +742,12 @@ struct NotchiPagesPane: View {
     }
 }
 
-private struct NotchiPageCard: View {
+struct PagesLibraryCard: View {
     let page: PagesService.PageSummary
     let dateLabel: String
     let isCopied: Bool
     let isBusy: Bool
+    var compact: Bool = false
     let onOpen: () -> Void
     let onCopyLink: () -> Void
     let onToggleVisibility: (Bool) -> Void
@@ -754,8 +755,8 @@ private struct NotchiPageCard: View {
 
     @State private var isHovered = false
 
-    private static let cardRadius: CGFloat = 22
-    private static let sheetRadius: CGFloat = 14
+    private var cardRadius: CGFloat { compact ? 14 : 22 }
+    private var sheetRadius: CGFloat { compact ? 9 : 14 }
 
     /// Deterministic soft tint palette per page slug, tuned for both dark glass
     /// (notch panel) and light mode (standalone Settings window).
@@ -804,7 +805,7 @@ private struct NotchiPageCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Self.cardRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
 
         Button(action: onOpen) {
             VStack(spacing: 0) {
@@ -813,32 +814,32 @@ private struct NotchiPageCard: View {
                     stageTint
 
                     UnevenRoundedRectangle(
-                        topLeadingRadius: Self.sheetRadius,
+                        topLeadingRadius: sheetRadius,
                         bottomLeadingRadius: 0,
                         bottomTrailingRadius: 0,
-                        topTrailingRadius: Self.sheetRadius,
+                        topTrailingRadius: sheetRadius,
                         style: .continuous
                     )
                     .fill(sheetFill)
                     .overlay(
                         UnevenRoundedRectangle(
-                            topLeadingRadius: Self.sheetRadius,
+                            topLeadingRadius: sheetRadius,
                             bottomLeadingRadius: 0,
                             bottomTrailingRadius: 0,
-                            topTrailingRadius: Self.sheetRadius,
+                            topTrailingRadius: sheetRadius,
                             style: .continuous
                         )
                         .strokeBorder(Tokens.ink.opacity(0.08), lineWidth: 0.5)
                     )
                     .overlay {
                         Image(icon: "doc.text")
-                            .font(.system(size: 18, weight: .regular))
+                            .font(.system(size: compact ? 14 : 18, weight: .regular))
                             .foregroundStyle(Tokens.text3.opacity(0.72))
                     }
-                    .padding(.top, 16)
-                    .padding(.horizontal, 18)
+                    .padding(.top, compact ? 10 : 16)
+                    .padding(.horizontal, compact ? 12 : 18)
                 }
-                .frame(height: 100)
+                .frame(height: compact ? 54 : 100)
                 .clipped()
 
                 Rectangle()
@@ -849,19 +850,21 @@ private struct NotchiPageCard: View {
                 HStack(alignment: .center, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(page.title)
-                            .font(.sf(Tokens.TypeSize.label, weight: .medium))
+                            .font(.sf(compact ? Tokens.TypeSize.meta : Tokens.TypeSize.label, weight: .medium))
                             .foregroundStyle(Tokens.text1)
                             .lineLimit(1)
                         Text(dateLabel)
-                            .font(.sf(Tokens.TypeSize.meta))
+                            .font(.sf(compact ? Tokens.TypeSize.caption : Tokens.TypeSize.meta))
                             .foregroundStyle(Tokens.text3)
                             .lineLimit(1)
                     }
 
-                    Spacer(minLength: 68)
+                    if !compact {
+                        Spacer(minLength: 68)
+                    }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+                .padding(.horizontal, compact ? 10 : 12)
+                .padding(.vertical, compact ? 8 : 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(footerFill)
             }
@@ -876,25 +879,27 @@ private struct NotchiPageCard: View {
         }
         .buttonStyle(PageCardButtonStyle())
         .overlay(alignment: .bottomTrailing) {
-            GlassMenu(
-                title: page.isPublic ? "Public" : "Private",
-                compact: true,
-                items: [
-                    GlassMenuItem(title: "Private", selected: !page.isPublic) {
-                        guard page.isPublic else { return }
-                        Haptics.levelChange()
-                        onToggleVisibility(false)
-                    },
-                    GlassMenuItem(title: "Public", selected: page.isPublic) {
-                        guard !page.isPublic else { return }
-                        Haptics.levelChange()
-                        onToggleVisibility(true)
-                    },
-                ]
-            )
-            .disabled(isBusy)
-            .padding(.trailing, 10)
-            .padding(.bottom, 12)
+            if !compact {
+                GlassMenu(
+                    title: page.isPublic ? "Public" : "Private",
+                    compact: true,
+                    items: [
+                        GlassMenuItem(title: "Private", selected: !page.isPublic) {
+                            guard page.isPublic else { return }
+                            Haptics.levelChange()
+                            onToggleVisibility(false)
+                        },
+                        GlassMenuItem(title: "Public", selected: page.isPublic) {
+                            guard !page.isPublic else { return }
+                            Haptics.levelChange()
+                            onToggleVisibility(true)
+                        },
+                    ]
+                )
+                .disabled(isBusy)
+                .padding(.trailing, 10)
+                .padding(.bottom, 12)
+            }
         }
         .overlay(alignment: .topTrailing) {
             HStack(spacing: 2) {

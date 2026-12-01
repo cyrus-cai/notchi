@@ -106,9 +106,6 @@ private struct ModelMenuPresenter: NSViewRepresentable {
         /// The visible height of the display the menu opens on, read at present
         /// time. A list taller than this is nested (see `addRows`).
         private var screenHeight: CGFloat = 800
-        /// The card that rides beside the menu. Built lazily so a copy that never
-        /// opens the picker never makes a window.
-        private let detail = ModelDetailPanel.shared
 
         init(_ parent: ModelMenuPresenter) { self.parent = parent }
 
@@ -134,19 +131,14 @@ private struct ModelMenuPresenter: NSViewRepresentable {
                 let x = self.parent.centered
                     ? max(0, (view.bounds.width - menu.size.width) / 2)
                     : 0
-                // A click on the companion card must not end tracking — swallow
-                // those events for the length of this nested loop.
-                self.detail.retainParentMenu(menu)
                 // Blocks in a nested event loop until the menu closes.
                 menu.popUp(positioning: nil, at: NSPoint(x: x, y: bottom), in: view)
-                self.detail.releaseParentMenu()
                 self.finish()
             }
         }
 
         private func finish() {
             showing = false
-            detail.scheduleHide()
             if parent.isPresented { parent.isPresented = false }
         }
 
@@ -461,9 +453,6 @@ private struct ModelMenuPresenter: NSViewRepresentable {
             item.representedObject = Box(m)
             item.state = (m.provider == parent.selectedProvider
                           && m.info.id == parent.selectedID) ? .on : .off
-            if let value = Provider.modelStats(m.info.id)?.value {
-                item.badge = NSMenuItemBadge(string: "\(value)")
-            }
             // A model whose provider has no key can still be picked — it just routes
             // to that provider's key setup instead of switching the backend, and says
             // so rather than sitting there greyed with no explanation. Pre-14.4 has no
@@ -507,24 +496,6 @@ private struct ModelMenuPresenter: NSViewRepresentable {
             s.append(NSAttributedString(attachment: chip))
             return s
         }
-
-        // MARK: Detail card
-
-        /// Follow the highlight. Rows that aren't a model — a provider, "More
-        /// models", a section header, or nothing at all — take the card away
-        /// rather than leaving the last model's figures stranded next to
-        /// something they don't describe.
-        func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
-            guard let m = (item?.representedObject as? Box)?.model else {
-                detail.scheduleHide()
-                return
-            }
-            detail.show(m)
-        }
-
-        /// Covers the submenu case too: stepping back out of a provider closes
-        /// that menu, and the card has to go with it.
-        func menuDidClose(_ menu: NSMenu) { detail.scheduleHide() }
 
         /// `representedObject` is `Any?`; `PickerModel` is a struct, so it rides in a
         /// class box rather than relying on bridging.
@@ -2980,7 +2951,6 @@ struct AskRecentModelPickerView: View {
         }
         .onDisappear {
             removeKeyMonitor()
-            ModelDetailPanel.shared.scheduleHide()
         }
     }
 
@@ -3008,19 +2978,10 @@ struct AskRecentModelPickerView: View {
                 // Menu semantics: one click picks and dismisses.
                 if Self.showsNewTag(r) { ModelNewMarks.markSeen(r.id) }
                 arm(r)
-                // The card goes with the menu, in the same click. Left to the
-                // list's `onDisappear` it hides a beat late, so the detail card
-                // hangs in the air after the menu it belonged to is gone.
-                ModelDetailPanel.shared.hide()
                 onDone()
             }
             .onHover { inside in
                 if inside, listAnchor.containsPointer { openSubmenu = nil }
-                if inside, listAnchor.containsPointer, let frame = detailAnchor.frame {
-                    ModelDetailPanel.shared.show(Self.detailModel(for: r), beside: frame, light: menuLight)
-                } else if !inside {
-                    ModelDetailPanel.shared.scheduleHide()
-                }
             }
     }
 
@@ -3043,7 +3004,6 @@ struct AskRecentModelPickerView: View {
             }
             .onHover { inside in
                 guard inside, listAnchor.containsPointer else { return }
-                ModelDetailPanel.shared.scheduleHide()
                 openSubmenu = section.title
             }
             .modifier(MenuCardWindow(
@@ -3059,7 +3019,6 @@ struct AskRecentModelPickerView: View {
                         onPick: { r in
                             if Self.showsNewTag(r) { ModelNewMarks.markSeen(r.id) }
                             arm(r)
-                            ModelDetailPanel.shared.hide()
                             onDone()
                         },
                         onAddCredit: {
@@ -4022,7 +3981,6 @@ struct AgentModelPickerView: View {
         }
         .onDisappear {
             removeKeyMonitor()
-            ModelDetailPanel.shared.scheduleHide()
         }
         .onChange(of: choices) { syncMirrors() }
         .onChange(of: efforts) { syncMirrors() }
@@ -4046,24 +4004,9 @@ struct AgentModelPickerView: View {
             // model AND closes — no lingering card after the choice is made. The
             // effort dial below is what keeps the card open.
             if !isSelected(c) { arm(c) }
-            // Detail card in the same click — see the Ask menu's row.
-            ModelDetailPanel.shared.hide()
             onDone()
         }
         .id(c)
-        .onHover { inside in
-            guard inside else {
-                ModelDetailPanel.shared.scheduleHide()
-                return
-            }
-            guard listAnchor.containsPointer,
-                  let frame = detailAnchor.frame,
-                  let model = detailModel(for: c) else {
-                ModelDetailPanel.shared.scheduleHide()
-                return
-            }
-            ModelDetailPanel.shared.show(model, beside: frame, light: menuLight)
-        }
     }
 
     /// Project an Agent CLI choice into the catalog model the shared detail card

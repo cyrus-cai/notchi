@@ -22,6 +22,7 @@ final class UserMemory: ObservableObject {
     }
 
     @Published private(set) var entries: [Entry] = []
+    private var cachedPromptList: String?
     /// The master switch, on for new installs, off for existing ones. Off, nothing reads or writes the
     /// folder, and copies are not judged for memory
     /// (`ClipboardHistory.feedsMemory`); copy history itself has its own switch. Turning it on builds the memory from past
@@ -117,6 +118,7 @@ final class UserMemory: ObservableObject {
     }
 
     private func reload() {
+        cachedPromptList = nil
         entries = fileURLs().map { url in
             let lines = ((try? String(contentsOf: url, encoding: .utf8)) ?? "")
                 .split(whereSeparator: \.isNewline)
@@ -323,12 +325,62 @@ final class UserMemory: ObservableObject {
     /// The folder as the system prompt shows it: each file's name and opening
     /// lines, newest first, within a fixed budget.
     var promptList: String {
+        if let cachedPromptList { return cachedPromptList }
+        let built = Self.buildPromptList(from: fileURLs(), folder: Self.folder)
+        cachedPromptList = built
+        return built
+    }
+
+    /// Off-main-thread variant for the Enter-to-send path: returns the cached
+    /// list immediately when warm, otherwise enumerates and reads the memory
+    /// files on a background task so pressing Enter never stalls on disk I/O.
+    func loadPromptList() async -> String {
+        if let cachedPromptList { return cachedPromptList }
+        let folder = Self.folder
+        let built = await Task.detached(priority: .userInitiated) {
+            let urls = Self.listFileURLs(in: folder)
+            return Self.buildPromptList(from: urls, folder: folder)
+        }.value
+        cachedPromptList = built
+        return built
+    }
+
+    private nonisolated static func listFileURLs(in folder: URL) -> [URL] {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey, .isDirectoryKey]
+        let fm = FileManager.default
+        func list(_ dir: URL) -> [URL] {
+            (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys,
+                                         options: [.skipsHiddenFiles])) ?? []
+        }
+        var files: [URL] = []
+        for url in list(folder) {
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
+            if values?.isDirectory == true {
+                files += list(url).filter {
+                    (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                }
+            } else if values?.isRegularFile == true {
+                files.append(url)
+            }
+        }
+        return files.sorted {
+            let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return a > b
+        }
+    }
+
+    private nonisolated static func buildPromptList(from urls: [URL], folder: URL) -> String {
+        let root = folder.standardizedFileURL.path + "/"
         var out = ""
-        for url in fileURLs() {
+        for url in urls {
             let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-            let lines = text.split(whereSeparator: \.isNewline).prefix(Self.headLines)
-            var block = "\n## \(relativeName(url))\n" + lines.joined(separator: "\n")
-            if text.split(whereSeparator: \.isNewline).count > Self.headLines { block += "\n…" }
+            let allLines = text.split(whereSeparator: \.isNewline)
+            let lines = allLines.prefix(Self.headLines)
+            let path = url.standardizedFileURL.path
+            let rel = path.hasPrefix(root) ? String(path.dropFirst(root.count)) : url.lastPathComponent
+            var block = "\n## \(rel)\n" + lines.joined(separator: "\n")
+            if allLines.count > Self.headLines { block += "\n…" }
             if out.count + block.count > Self.promptCharLimit {
                 out += "\n(more files: call memory action=list)"
                 break

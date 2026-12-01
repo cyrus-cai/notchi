@@ -1420,6 +1420,10 @@ private struct NotchTooltip: ViewModifier {
     var edge: VerticalEdge = .top
     /// Seconds the cursor must rest on the control before the tip appears.
     var delay: TimeInterval = 0.45
+    /// When `false`, the modifier stays structurally attached (preserving the
+    /// wrapped control's SwiftUI identity when `shows` toggles dynamically) but
+    /// never schedules a tip or installs the click-dismiss monitor.
+    var shows: Bool = true
 
     @State private var hovering = false
     @State private var shown = false
@@ -1434,16 +1438,29 @@ private struct NotchTooltip: ViewModifier {
             // as an anchor the layer resolves into its own space, and only while
             // the tip is actually up.
             .anchorPreference(key: TooltipRequestKey.self, value: .bounds) { anchor in
-                shown ? TooltipRequest(text: text, edge: edge, anchor: anchor) : nil
+                (shows && shown) ? TooltipRequest(text: text, edge: edge, anchor: anchor) : nil
             }
             .onHover { inside in
                 hovering = inside
                 showTask?.cancel()
-                if inside {
+                if inside && shows {
                     scheduleShow()
                 } else {
                     suppressed = false
-                    withAnimation(.easeOut(duration: 0.10)) { shown = false }
+                    if shown {
+                        withAnimation(.easeOut(duration: 0.10)) { shown = false }
+                    }
+                }
+            }
+            .onChange(of: shows) { _, enabled in
+                showTask?.cancel()
+                if !enabled {
+                    suppressed = false
+                    if shown {
+                        withAnimation(.easeOut(duration: 0.10)) { shown = false }
+                    }
+                } else if hovering {
+                    scheduleShow()
                 }
             }
             // A control can leave while its hint is up (a row scrolls away, the
@@ -1461,16 +1478,16 @@ private struct NotchTooltip: ViewModifier {
             // control with a tip kept an AppKit view that a scrolling list
             // had to move on every frame.
             .background {
-                if hovering { TooltipClickDismiss(enabled: true, hide: hide) }
+                if shows && hovering { TooltipClickDismiss(enabled: true, hide: hide) }
             }
     }
 
     private func scheduleShow() {
-        guard !suppressed, !TooltipOverlayGate.blocked else { return }
+        guard shows, !suppressed, !TooltipOverlayGate.blocked else { return }
         let d = delay
         showTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(d))
-            guard !Task.isCancelled, hovering, !suppressed, !TooltipOverlayGate.blocked else { return }
+            guard !Task.isCancelled, shows, hovering, !suppressed, !TooltipOverlayGate.blocked else { return }
             withAnimation(.easeOut(duration: 0.14)) { shown = true }
         }
     }
@@ -1634,13 +1651,8 @@ extension View {
     /// any other island control that wants a hover hint in the panel's own voice.
     /// Pass `shows: false` to keep the control a silent chip (hover shows nothing)
     /// while the accessibility label still rides the caller's own `.accessibilityLabel`.
-    @ViewBuilder
     func notchTooltip(_ text: String, edge: VerticalEdge = .top, delay: TimeInterval = 0.45, shows: Bool = true) -> some View {
-        if shows {
-            modifier(NotchTooltip(text: text, edge: edge, delay: delay))
-        } else {
-            self
-        }
+        modifier(NotchTooltip(text: text, edge: edge, delay: delay, shows: shows))
     }
 }
 

@@ -311,8 +311,6 @@ struct InlineSettingsView: View {
     /// The license landed while this row was on screen: the row stays, as a
     /// confirmation, until it leaves the screen.
     @State private var licenseJustActivated = false
-    /// The purchase popup, opened from the sidebar's Buy License entry.
-    @State private var licenseOfferOpen = false
     /// The window this view is drawn in, for the popup's window to hang off.
     @State private var settingsHostWindow = HostWindowBox()
     @State private var copyKeyHovering = false
@@ -335,19 +333,82 @@ struct InlineSettingsView: View {
     @State private var telegramToken = ""
     @State private var telegramOpenedBotFather = false
     @State private var telegramSetupOpen = false
-    @State private var telegramConfirmForget = false
     @State private var telegramBoardCount = NSPasteboard.general.changeCount
     @State private var signalSetupOpen = false
-    @State private var signalConfirmForget = false
     @State private var signalCopiedBrew = false
     /// The open group in the connectors table. One tab shows one category's
     /// rows, so the table keeps a single heading over a short list.
     @State private var connectorCategory: MCPConnector.Category = .recommended
     @ObservedObject private var clipboardHistory = ClipboardHistory.shared
-    /// A Forget waiting on its confirmation (turning Memory off deletes every file).
-    @State private var memoryForgetTarget: MemoryForgetTarget?
-    /// A Copy history change that deletes saved copies, waiting on its confirmation.
-    @State private var clipboardConfirm: ClipboardConfirm?
+    /// The one popup Settings is showing, if any. Every popup lives here, so at
+    /// most one is open, and `SettingsModalHost` draws it above the pane without
+    /// any modifier on the pane itself.
+    @State private var modal: SettingsModal?
+    private enum SettingsModal: Equatable {
+        case promptTemplatePicker
+        /// The shortcut whose editor card is open.
+        case promptShortcut(UUID)
+        /// The purchase popup. The card is its own window (`LicenseOfferWindow`);
+        /// the host draws only the dim behind it.
+        case licenseOffer
+        /// A Forget waiting on its confirmation (turning Memory off deletes every file).
+        case memoryForget(MemoryForgetTarget)
+        /// A Copy history change that deletes saved copies.
+        case clipboard(ClipboardConfirm)
+        case signalForget
+        case telegramForget
+        /// Mirrors `model.confirmingDisconnect`, which the main window shares;
+        /// never stored in `modal`.
+        case disconnect
+    }
+    /// What the host shows: the local popup, else the shared disconnect confirm.
+    private var activeModal: SettingsModal? {
+        modal ?? (model.confirmingDisconnect ? .disconnect : nil)
+    }
+    /// Opens `new`, or with nil closes the popup only if it is one `matches` accepts.
+    private func setModal(_ new: SettingsModal?, closing matches: (SettingsModal) -> Bool) {
+        if let new { modal = new } else if let m = modal, matches(m) { modal = nil }
+    }
+    private var licenseOfferOpen: Bool {
+        get { modal == .licenseOffer }
+        nonmutating set { setModal(newValue ? .licenseOffer : nil) { $0 == .licenseOffer } }
+    }
+    private var telegramConfirmForget: Bool {
+        get { modal == .telegramForget }
+        nonmutating set { setModal(newValue ? .telegramForget : nil) { $0 == .telegramForget } }
+    }
+    private var signalConfirmForget: Bool {
+        get { modal == .signalForget }
+        nonmutating set { setModal(newValue ? .signalForget : nil) { $0 == .signalForget } }
+    }
+    private var promptTemplatePickerOpen: Bool {
+        get { modal == .promptTemplatePicker }
+        nonmutating set { setModal(newValue ? .promptTemplatePicker : nil) { $0 == .promptTemplatePicker } }
+    }
+    private var memoryForgetTarget: MemoryForgetTarget? {
+        get { if case .memoryForget(let t) = modal { return t }; return nil }
+        nonmutating set {
+            setModal(newValue.map(SettingsModal.memoryForget)) {
+                if case .memoryForget = $0 { return true }; return false
+            }
+        }
+    }
+    private var clipboardConfirm: ClipboardConfirm? {
+        get { if case .clipboard(let c) = modal { return c }; return nil }
+        nonmutating set {
+            setModal(newValue.map(SettingsModal.clipboard)) {
+                if case .clipboard = $0 { return true }; return false
+            }
+        }
+    }
+    private var presentedPromptShortcutID: UUID? {
+        get { if case .promptShortcut(let id) = modal { return id }; return nil }
+        nonmutating set {
+            setModal(newValue.map(SettingsModal.promptShortcut)) {
+                if case .promptShortcut = $0 { return true }; return false
+            }
+        }
+    }
     private enum ClipboardConfirm: Equatable {
         case turnOff(count: Int)
         case shorten(ClipboardRetention, count: Int)
@@ -631,7 +692,7 @@ struct InlineSettingsView: View {
             switch self {
             case .model:
                 return ["nono.credit", "model.chat", "model.provider", "model.label", "model.keys.section",
-                        "decision.title", "search.backend"]
+                        "decision.title", "search.backend", "ocr.service"]
             case .chat:
                 return ["general.customInstructions", "chat.suggestFollowUp", "proactive.title",
                         "pages.title", "capture.sources", "general.copySense"]
@@ -1045,7 +1106,6 @@ struct InlineSettingsView: View {
     /// The add flow begins with the remotely maintained starter library. It is
     /// seeded synchronously from the last manifest (or its bundled fallback),
     /// then refreshed through the manifest's existing request while visible.
-    @State private var promptTemplatePickerOpen = false
     /// The summon row's "Reset to" menu card.
     @State private var summonResetMenuOpen = false
     @State private var cardResetMenuOpen = false
@@ -1064,10 +1124,6 @@ struct InlineSettingsView: View {
     /// is read before it is added: tapping the focused card opens this, and the
     /// card's `+` remains the shortcut past it.
     @State private var promptTemplateDetailID: String?
-    /// The shortcut whose independent editor popover is open. The list itself
-    /// never expands or changes height; one id also guarantees only one editor is
-    /// presented at a time.
-    @State private var presentedPromptShortcutID: UUID?
     /// Prompt rows stay visually still; hover reveals only the explicit Edit
     /// action in the reserved trailing slot.
     @State private var hoveredPromptShortcutID: UUID?
@@ -1243,180 +1299,18 @@ struct InlineSettingsView: View {
                 .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
         }
-        // Only soften the Settings content behind the template picker. A small
-        // radius breaks the legibility of the old cards without erasing their
-        // shapes or colours, and the modal overlay mounted below stays crisp.
         // The whole body at the panel's exact width too, so nothing below
         // (a header item, a pushed page) can widen it and shift the gutters.
         .frame(width: inWindow ? nil : SettingsMetrics.panelBodyWidth, alignment: .topLeading)
         .environment(\.menuCardLight, inWindow && colorScheme == .light)
-        .modifier(ConditionalBlur(radius: promptTemplatePickerOpen ? 2.5 : 0))
+        // Popups sit in their own layer: opening or closing one changes
+        // nothing on the pane above.
         .overlay {
-            if promptTemplatePickerOpen {
-                ConfirmationDialogOverlay(
-                    onDismiss: { closePromptTemplatePicker() },
-                    edgeGlow: true
-                ) {
-                    promptTemplatePicker
-                        .frame(width: 420)
-                }
-                .padding(.horizontal, -NotchBody.panelPadding)
-                .padding(.top, -NotchBody.panelPadding)
-                .padding(.bottom, -NotchBody.panelPadding)
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else if let id = presentedPromptShortcutID,
-               let shortcut = promptShortcuts.first(where: { $0.id == id }) {
-                ConfirmationDialogOverlay(
-                    onDismiss: { closePromptShortcutEditor(id) }
-                ) {
-                    promptShortcutCard(shortcut)
-                        .frame(width: 372)
-                }
-                // Settings is inset inside `NotchBody`; without reclaiming that
-                // inset, the scrim stops at the settings content and leaves the
-                // glass body's side and bottom gutters uncovered.
-                .padding(.horizontal, -NotchBody.panelPadding)
-                .padding(.top, -NotchBody.panelPadding)
-                .padding(.bottom, -NotchBody.panelPadding)
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else if licenseOfferOpen {
-                // The card itself is in its own window (`LicenseOfferWindow`)
-                // so it can run past the island; here only the dim behind it.
-                Color.black.opacity(metrics.scrimOpacity)
-                    .contentShape(Rectangle())
-                    .onTapGesture { closeLicenseOffer() }
-                .padding(.horizontal, -NotchBody.panelPadding)
-                .padding(.top, -NotchBody.panelPadding)
-                .padding(.bottom, -NotchBody.panelPadding)
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else if let target = memoryForgetTarget {
-                // Forgetting cannot be undone, so it asks first.
-                ConfirmationDialogOverlay(onDismiss: { memoryForgetTarget = nil }) {
-                    SettingsAlertDialog(
-                        title: L("memory.clearAll"),
-                        description: target.turnsOff ? L("memory.off.confirm") : L("memory.forgetAll.confirm"),
-                        confirmTitle: L("memory.clearAll"),
-                        cancelTitle: L("clear.cancel"),
-                        destructive: true,
-                        onCancel: { memoryForgetTarget = nil },
-                        onConfirm: {
-                            memoryForgetTarget = nil
-                            withAnimation(.easeOut(duration: Tokens.hoverFade)) {
-                                if target.turnsOff {
-                                    memory.enabled = false   // which forgets everything
-                                } else {
-                                    memory.deleteAll()
-                                }
-                            }
-                        }
-                    )
-                }
-                .padding(.horizontal, -NotchBody.panelPadding)
-                .padding(.top, -NotchBody.panelPadding)
-                .padding(.bottom, -NotchBody.panelPadding)
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else if let confirm = clipboardConfirm {
-                ConfirmationDialogOverlay(onDismiss: { clipboardConfirm = nil }) {
-                    SettingsAlertDialog(
-                        title: clipboardConfirmTitle(confirm),
-                        description: clipboardConfirmText(confirm),
-                        confirmTitle: clipboardConfirmTitle(confirm),
-                        cancelTitle: L("clear.cancel"),
-                        destructive: true,
-                        onCancel: { clipboardConfirm = nil },
-                        onConfirm: {
-                            clipboardConfirm = nil
-                            withAnimation(.easeOut(duration: Tokens.hoverFade)) {
-                                switch confirm {
-                                case .turnOff: clipboardHistory.enabled = false   // which deletes every copy
-                                case .shorten(let option, _): clipboardHistory.retention = option
-                                case .clearAll: clipboardHistory.clear()
-                                }
-                            }
-                        }
-                    )
-                }
-                .padding(.horizontal, -NotchBody.panelPadding)
-                .padding(.top, -NotchBody.panelPadding)
-                .padding(.bottom, -NotchBody.panelPadding)
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else if signalConfirmForget, case .connected(let account) = signal.state {
-                ConfirmationDialogOverlay(onDismiss: { signalConfirmForget = false }) {
-                    SettingsAlertDialog(
-                        title: L("telegram.forget"),
-                        description: L("signal.forget.confirm", account),
-                        confirmTitle: L("telegram.forget"),
-                        cancelTitle: L("clear.cancel"),
-                        destructive: true,
-                        onCancel: { signalConfirmForget = false },
-                        onConfirm: {
-                            signalConfirmForget = false
-                            withAnimation(.easeOut(duration: Tokens.hoverFade)) {
-                                signalSetupOpen = true
-                                signal.forget(relink: true)
-                            }
-                        }
-                    )
-                }
-                .padding(.horizontal, -NotchBody.panelPadding)
-                .padding(.top, -NotchBody.panelPadding)
-                .padding(.bottom, -NotchBody.panelPadding)
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else if telegramConfirmForget, case .connected(let bot, _) = telegram.state {
-                // Starting over unpairs the bot, and pairing again takes the
-                // whole setup, so it asks first. Same card as Forget memories.
-                ConfirmationDialogOverlay(onDismiss: { telegramConfirmForget = false }) {
-                    SettingsAlertDialog(
-                        title: L("telegram.forget"),
-                        description: L("telegram.forget.confirm", "@" + bot),
-                        confirmTitle: L("telegram.forget"),
-                        cancelTitle: L("clear.cancel"),
-                        destructive: true,
-                        onCancel: { telegramConfirmForget = false },
-                        onConfirm: {
-                            telegramConfirmForget = false
-                            withAnimation(.easeOut(duration: Tokens.hoverFade)) {
-                                telegramOpenedBotFather = false
-                                telegramSetupOpen = true
-                                telegram.forget()
-                            }
-                        }
-                    )
-                }
-                .padding(.horizontal, -NotchBody.panelPadding)
-                .padding(.top, -NotchBody.panelPadding)
-                .padding(.bottom, -NotchBody.panelPadding)
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else if model.confirmingDisconnect {
-                // Disconnecting drops the stored sign-in, and getting it back
-                // takes the browser flow again, so it asks first.
-                AccountDisconnectConfirm(
-                    account: Provider.openrouter.displayName,
-                    onCancel: {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                            model.confirmingDisconnect = false
-                        }
-                    },
-                    onConfirm: {
-                        model.confirmingDisconnect = false
-                        disconnectOpenRouter()
-                    }
-                )
-                .padding(.horizontal, -NotchBody.panelPadding)
-                .padding(.top, -NotchBody.panelPadding)
-                .padding(.bottom, -NotchBody.panelPadding)
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            SettingsModalHost(modal: activeModal, bleed: NotchBody.panelPadding) { m in
+                settingsModalContent(m)
             }
         }
         .thirdPartyConsentHost(active: inWindow, bleed: NotchBody.panelPadding)
-        .animation(.easeOut(duration: 0.16), value: model.confirmingDisconnect)
-        .animation(.easeOut(duration: 0.16), value: memoryForgetTarget)
-        .animation(.easeOut(duration: 0.16), value: clipboardConfirm)
-        .animation(.easeOut(duration: 0.16), value: telegramConfirmForget)
-        .animation(.easeOut(duration: 0.16), value: signalConfirmForget)
-        .animation(.easeOut(duration: 0.16), value: promptTemplatePickerOpen)
-        .animation(.easeOut(duration: 0.16), value: presentedPromptShortcutID)
-        .animation(.easeOut(duration: 0.16), value: licenseOfferOpen)
         .background(HostWindowProbe(box: settingsHostWindow))
         .onDisappear { if licenseOfferOpen { closeLicenseOffer() } }
         // The prompt card's "Enter key" opens the popup with the field out.
@@ -1826,22 +1720,21 @@ struct InlineSettingsView: View {
                         .transition(.opacity)
                     }
                 }
-                // OCR service is hidden from Settings for now.
-                // settingsCard {
-                //     sourceHeading(L("ocr.service"), info: L("ocr.hint"), own: ocrBackend != .notchi,
-                //                   notchi: { selectOCRBackend(.notchi) },
-                //                   byok: { selectOCRBackend(APIKeyStore.lastOwnOCRBackend) })
-                //         .searchTarget("ocr.service", active: highlightedSearchKey)
-                //     if ocrBackend != .notchi {
-                //         cardDivider
-                //         childRows {
-                //             ocrBackendRow
-                //             cardDivider
-                //             googleOCRKeyRow
-                //         }
-                //         .transition(.opacity)
-                //     }
-                // }
+                settingsCard {
+                    sourceHeading(L("ocr.service"), info: L("ocr.hint"), own: ocrBackend != .notchi,
+                                  notchi: { selectOCRBackend(.notchi) },
+                                  byok: { selectOCRBackend(APIKeyStore.lastOwnOCRBackend) })
+                        .searchTarget("ocr.service", active: highlightedSearchKey)
+                    if ocrBackend != .notchi {
+                        cardDivider
+                        childRows {
+                            ocrBackendRow
+                            cardDivider
+                            googleOCRKeyRow
+                        }
+                        .transition(.opacity)
+                    }
+                }
             case .license:
                 licensePane
             case .chat:
@@ -2128,11 +2021,6 @@ struct InlineSettingsView: View {
                             topFade: metrics.paneTopFade, bottomFade: 32)
             // A pane swap starts at the top again; the observer only reports on
             // the next bounds change, so clear the flag here.
-            .onAppear {
-                // Once per appearance: a tag marked read while this pane is up
-                // stays up, and is gone the next time Settings opens.
-                showsRefreshedTag = !SettingsNewMarks.copySenseSeen
-            }
             .onChange(of: section) {
                 paneScrolledOffTop = false
                 statsHover = nil
@@ -3176,6 +3064,10 @@ struct InlineSettingsView: View {
             nonoAccountRow
         } else if keyScope == .openrouter && !manualKeyEntry && !envOverride {
             openRouterAccountRow
+        } else if keyScope == .deeprelay && !manualKeyEntry && !envOverride
+            && APIKeyStore.stored(for: .deeprelay).isEmpty
+            && APIKeyStore.hasDeepRelayCLICredentials() {
+            deepRelayAccountRow
         } else {
             keyRow
         }
@@ -4113,6 +4005,138 @@ struct InlineSettingsView: View {
         .transition(.opacity)
     }
 
+    /// The popup for `m`, drawn by `SettingsModalHost` (which adds the bleed
+    /// over the panel's gutters and the transition).
+    @ViewBuilder
+    private func settingsModalContent(_ m: SettingsModal) -> some View {
+        switch m {
+        case .promptTemplatePicker:
+            ConfirmationDialogOverlay(
+                onDismiss: { closePromptTemplatePicker() },
+                edgeGlow: true
+            ) {
+                promptTemplatePicker
+                    .frame(width: 420)
+            }
+        case .promptShortcut(let id):
+            if let shortcut = promptShortcuts.first(where: { $0.id == id }) {
+                ConfirmationDialogOverlay(
+                    onDismiss: { closePromptShortcutEditor(id) }
+                ) {
+                    promptShortcutCard(shortcut)
+                        .frame(width: 372)
+                }
+            }
+        case .licenseOffer:
+            // The card itself is in its own window (`LicenseOfferWindow`)
+            // so it can run past the island; here only the dim behind it.
+            Color.black.opacity(metrics.scrimOpacity)
+                .contentShape(Rectangle())
+                .onTapGesture { closeLicenseOffer() }
+        case .memoryForget(let target):
+            // Forgetting cannot be undone, so it asks first.
+            ConfirmationDialogOverlay(onDismiss: { memoryForgetTarget = nil }) {
+                SettingsAlertDialog(
+                    title: L("memory.clearAll"),
+                    description: target.turnsOff ? L("memory.off.confirm") : L("memory.forgetAll.confirm"),
+                    confirmTitle: L("memory.clearAll"),
+                    cancelTitle: L("clear.cancel"),
+                    destructive: true,
+                    onCancel: { memoryForgetTarget = nil },
+                    onConfirm: {
+                        memoryForgetTarget = nil
+                        withAnimation(.easeOut(duration: Tokens.hoverFade)) {
+                            if target.turnsOff {
+                                memory.enabled = false   // which forgets everything
+                            } else {
+                                memory.deleteAll()
+                            }
+                        }
+                    }
+                )
+            }
+        case .clipboard(let confirm):
+            ConfirmationDialogOverlay(onDismiss: { clipboardConfirm = nil }) {
+                SettingsAlertDialog(
+                    title: clipboardConfirmTitle(confirm),
+                    description: clipboardConfirmText(confirm),
+                    confirmTitle: clipboardConfirmTitle(confirm),
+                    cancelTitle: L("clear.cancel"),
+                    destructive: true,
+                    onCancel: { clipboardConfirm = nil },
+                    onConfirm: {
+                        clipboardConfirm = nil
+                        withAnimation(.easeOut(duration: Tokens.hoverFade)) {
+                            switch confirm {
+                            case .turnOff: clipboardHistory.enabled = false   // which deletes every copy
+                            case .shorten(let option, _): clipboardHistory.retention = option
+                            case .clearAll: clipboardHistory.clear()
+                            }
+                        }
+                    }
+                )
+            }
+        case .signalForget:
+            if case .connected(let account) = signal.state {
+                ConfirmationDialogOverlay(onDismiss: { signalConfirmForget = false }) {
+                    SettingsAlertDialog(
+                        title: L("telegram.forget"),
+                        description: L("signal.forget.confirm", account),
+                        confirmTitle: L("telegram.forget"),
+                        cancelTitle: L("clear.cancel"),
+                        destructive: true,
+                        onCancel: { signalConfirmForget = false },
+                        onConfirm: {
+                            signalConfirmForget = false
+                            withAnimation(.easeOut(duration: Tokens.hoverFade)) {
+                                signalSetupOpen = true
+                                signal.forget(relink: true)
+                            }
+                        }
+                    )
+                }
+            }
+        case .telegramForget:
+            // Starting over unpairs the bot, and pairing again takes the
+            // whole setup, so it asks first. Same card as Forget memories.
+            if case .connected(let bot, _) = telegram.state {
+                ConfirmationDialogOverlay(onDismiss: { telegramConfirmForget = false }) {
+                    SettingsAlertDialog(
+                        title: L("telegram.forget"),
+                        description: L("telegram.forget.confirm", "@" + bot),
+                        confirmTitle: L("telegram.forget"),
+                        cancelTitle: L("clear.cancel"),
+                        destructive: true,
+                        onCancel: { telegramConfirmForget = false },
+                        onConfirm: {
+                            telegramConfirmForget = false
+                            withAnimation(.easeOut(duration: Tokens.hoverFade)) {
+                                telegramOpenedBotFather = false
+                                telegramSetupOpen = true
+                                telegram.forget()
+                            }
+                        }
+                    )
+                }
+            }
+        case .disconnect:
+            // Disconnecting drops the stored sign-in, and getting it back
+            // takes the browser flow again, so it asks first.
+            AccountDisconnectConfirm(
+                account: Provider.openrouter.displayName,
+                onCancel: {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                        model.confirmingDisconnect = false
+                    }
+                },
+                onConfirm: {
+                    model.confirmingDisconnect = false
+                    disconnectOpenRouter()
+                }
+            )
+        }
+    }
+
     private func openLicenseOffer(keyField: Bool = false) {
         guard let host = settingsHostWindow.window else { return }
         licenseOfferOpen = true
@@ -4672,10 +4696,6 @@ struct InlineSettingsView: View {
     /// where Stripe's flat fee costs the most per dollar and a default should
     /// not steer people into it.
     @State private var topUpUSD: Double = 5
-    /// Whether the Copy sensing row wears its tag. Read ONCE per appearance of
-    /// Settings (see `onAppear`) rather than tracked live: opening the menu
-    /// records the tag as read, and this visit keeps showing it anyway.
-    @State private var showsRefreshedTag = false
     @State private var addCreditHovering = false
     @State private var usageLines: [NoNoAccount.UsageLine] = []
     @State private var usageLoading = false
@@ -5083,6 +5103,41 @@ struct InlineSettingsView: View {
 
     /// The Command Code row's re-detect arrow is running its probe.
     @State private var commandCodeRedetecting = false
+    @State private var deepRelayRedetecting = false
+
+    /// Shown for DeepRelay when credentials from `deeprelay login` are present and
+    /// no manual key or env override is set. Lets the user re-detect or switch to
+    /// pasting an API key directly.
+    @ViewBuilder
+    private var deepRelayAccountRow: some View {
+        HStack(spacing: 12) {
+            Text(L("model.account"))
+                .modifier(SettingsTypeFont(size: SettingsType.label))
+                .foregroundStyle(Tokens.text1)
+                .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
+
+            statusPill(ok: true, message: L("deeprelay.status.connected"))
+            Spacer(minLength: 8)
+            SettingActionButton(title: L("deeprelay.action.useKey")) {
+                manualKeyEntry = true
+                editingKey = true
+            }
+            SettingsButton(title: "",
+                           variant: .ghost,
+                           size: .icon,
+                           systemImage: "arrow.clockwise",
+                           loading: deepRelayRedetecting) {
+                deepRelayRedetecting = true
+                APIKeyStore.redetectDeepRelayCLIToken { deepRelayRedetecting = false }
+            }
+            .disabled(deepRelayRedetecting)
+            .notchTooltip(L("deeprelay.action.redetect"))
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .cliAvailabilityResolved)) { _ in
+            cliTick &+= 1
+        }
+        .id(cliTick)
+    }
     @AppStorage(CommandCodeCLIService.zeroDataRetentionKey) private var commandCodeZeroDataRetention = false
 
     // MARK: - pi sign-in status
@@ -5477,17 +5532,7 @@ struct InlineSettingsView: View {
         return modelID.isEmpty ? provider.defaultModel : modelID
     }
 
-    /// The mark on a setting that changed since the user last looked. Same tag
-    /// shape as the Jev row's, so a badge is one species on this pane.
-    struct RefreshedBadge: View {
-        var body: some View {
-            SenseTopUpTag(text: L("tag.refreshed"), lit: true,
-                          tint: Tokens.accent, filled: true)
-        }
-    }
-
-    /// The mark on a model added recently, in the Ask model menu. The
-    /// Refreshed badge's fill and size, at a regular weight.
+    /// The mark on a model added recently, in the Ask model menu.
     struct NewBadge: View {
         var text = L("tag.new")
         var tint = Tokens.accent
@@ -5575,9 +5620,6 @@ struct InlineSettingsView: View {
     private var providerRow: some View {
         settingRow(label: L("model.provider")) {
             GlassMenu(title: provider.displayName,
-                      logoVendor: provider.brandVendor,
-                      logoFallback: provider.displayName,
-                      logoSymbol: provider.brandSymbol,
                       items: providerMenuItems)
         }
     }
@@ -5679,23 +5721,17 @@ struct InlineSettingsView: View {
     /// type scale, and hover lift in both the panel and the Settings window.
     private func modelPickerLabel(provider: Provider, modelID: String) -> some View {
         ModelPickerChipFace(
-            title: ModelRatings.prettyName(for: modelID, provider: provider),
-            logoVendor: ModelRatings.vendor(for: modelID, provider: provider),
-            logoFallback: modelID
+            title: ModelRatings.prettyName(for: modelID, provider: provider)
         )
     }
 
     private struct ModelPickerChipFace: View {
         let title: String
-        let logoVendor: String
-        let logoFallback: String
         @State private var hovering = false
 
         var body: some View {
             GlassChipFace(
                 title: title,
-                logoVendor: logoVendor,
-                logoFallback: logoFallback,
                 hovering: hovering
             )
             .onHover { hovering = $0 }
@@ -6776,15 +6812,9 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// How deeply Notchi gathers context and writes first (`ProactiveLevel`),
-    /// with its notebook link tucked right underneath.
+    /// How deeply Notchi gathers context and writes first (`ProactiveLevel`).
     private var proactiveSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            proactiveRow
-            if proactive.level != .off {
-                UnderlineLink(title: L("proactive.notebook.open"), external: true) { proactive.openNotebook() }
-            }
-        }
+        proactiveRow
     }
 
     /// How deeply Notchi gathers context and writes first (`ProactiveLevel`).
@@ -7692,10 +7722,6 @@ struct InlineSettingsView: View {
                     .foregroundStyle(Tokens.text2)
                     .lineLimit(1)
                     .fixedSize()
-                if showsRefreshedTag {
-                    RefreshedBadge()
-                        .padding(.leading, 3)
-                }
                 SettingInfoPopover { copySenseComparisonTable }
             }
             .frame(minWidth: 64, alignment: .leading)
@@ -7705,14 +7731,8 @@ struct InlineSettingsView: View {
                 }
             )
             .modifier(LabelColumnFloor(aligned: true))
-            // Opening the menu marks the tag read, but does NOT take it off
-            // the row: something disappearing under the cursor at the moment of
-            // the click reads as a glitch, and the tag is still the label for
-            // what is on screen. It is gone the next time Settings is opened.
             Spacer(minLength: 0)
-            GlassMenu(title: copySenseModeLabel, items: copySenseMenuItems) {
-                SettingsNewMarks.copySenseSeen = true
-            }
+            GlassMenu(title: copySenseModeLabel, items: copySenseMenuItems)
         }
     }
 
@@ -10726,6 +10746,15 @@ struct InlineSettingsView: View {
         // The custom endpoint has no key console to link to — the footer explains
         // what the fields above accept, and that the key is optional.
         if keyScope == .custom { return AttributedString(L("model.custom.footer")) }
+        if keyScope == .deeprelay {
+            var text = AttributedString(L("deeprelay.footer.pre"))
+            var host = AttributedString(keyScope.signupHost)
+            host.link = keyScope.signupURL
+            host.foregroundColor = Tokens.text2
+            text.append(host)
+            text.append(AttributedString(L("deeprelay.footer.post")))
+            return text
+        }
         var text = AttributedString(L("model.footer.byok.pre"))
         var host = AttributedString(keyScope.signupHost)
         host.link = keyScope.signupURL
@@ -10962,6 +10991,27 @@ struct InlineSettingsView: View {
 /// answer the pointer using the shared recessed surface tokens. Recording keeps
 /// its own brighter, ringed state, which outranks hover so an armed chip never
 /// dims when the pointer leaves.
+/// Settings' popup layer. It sits in an overlay of its own and carries the
+/// popup's transition and animation, so showing or dismissing a popup changes
+/// no modifier on the pane underneath. `bleed` reclaims the inset Settings sits
+/// in inside `NotchBody`, so the scrim covers the glass body's gutters too.
+private struct SettingsModalHost<Modal: Equatable, Content: View>: View {
+    let modal: Modal?
+    let bleed: CGFloat
+    @ViewBuilder let content: (Modal) -> Content
+
+    var body: some View {
+        ZStack {
+            if let modal {
+                content(modal)
+                    .padding(-bleed)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: modal)
+    }
+}
+
 private struct ShortcutChipStyle: ButtonStyle {
     /// The armed / recording chip: brighter wash and a full-weight ring.
     var active: Bool = false
@@ -11177,21 +11227,6 @@ private enum SettingsType {
 /// A step of `SettingsType`, one point larger in the Settings window. The
 /// window is several times the panel's area, and at the panel's sizes its rows
 /// read as small text spread over a large surface.
-/// Only applies `.blur(radius:)` when `radius > 0`. Passing `radius: 0`
-/// unconditionally still wraps the entire Settings tree in an offscreen
-/// RenderBox compositing layer, starving the drawable queue during scrolling.
-private struct ConditionalBlur: ViewModifier {
-    var radius: CGFloat
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if radius > 0 {
-            content.blur(radius: radius)
-        } else {
-            content
-        }
-    }
-}
 
 /// A settings card's floor: a quiet translucent plate over the panel's own
 /// Liquid Glass. Painted rather than a per-card `.glassEffect` + blurred mask:
@@ -11783,9 +11818,14 @@ private struct PickerCard<Content: View>: View {
                 content()
                     .frame(width: Self.thumbWidth, height: Self.thumbHeight)
                     .background {
+                        // Painted translucent surface rather than `.glassCapsule`
+                        // (`.glassEffect`): this picker lives inside the masked
+                        // Settings ScrollView over the panel's own Liquid Glass.
                         if selected {
-                            cardShape.fill(.clear)
-                                .glassCapsule(in: cardShape, brighter: true, rim: 1.25)
+                            cardShape.fill(Tokens.ink.opacity(0.14))
+                                .overlay(
+                                    cardShape.strokeBorder(Tokens.ink.opacity(0.28), lineWidth: 1)
+                                )
                         } else {
                             cardShape.fill(Tokens.ink.opacity(hovering ? 0.075 : 0.04))
                                 .overlay(
@@ -12036,22 +12076,42 @@ private struct PromptTemplateCoverflowScrollMonitor: NSViewRepresentable {
                 guard horizontal else { return event }
                 trackingHorizontal = true
                 swallowingMomentum = false
-                if deltaX != 0 { onDelta?(deltaX) }
+                if deltaX != 0 { enqueueDelta(deltaX) }
                 return nil
 
             case .ended, .cancelled:
                 guard trackingHorizontal else { return event }
                 trackingHorizontal = false
                 swallowingMomentum = true
+                flushPendingDelta()
                 onEnd?()
                 return nil
 
             default:
                 guard trackingHorizontal || horizontal else { return event }
                 trackingHorizontal = true
-                if horizontal, deltaX != 0 { onDelta?(deltaX) }
+                if horizontal, deltaX != 0 { enqueueDelta(deltaX) }
                 return nil
             }
+        }
+
+        private var pendingDelta: CGFloat = 0
+        private var flushScheduled = false
+
+        private func enqueueDelta(_ dx: CGFloat) {
+            pendingDelta += dx
+            guard !flushScheduled else { return }
+            flushScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                self?.flushPendingDelta()
+            }
+        }
+
+        private func flushPendingDelta() {
+            flushScheduled = false
+            let total = pendingDelta
+            pendingDelta = 0
+            if total != 0 { onDelta?(total) }
         }
 
         func remove() {
@@ -12059,6 +12119,8 @@ private struct PromptTemplateCoverflowScrollMonitor: NSViewRepresentable {
             monitor = nil
             trackingHorizontal = false
             swallowingMomentum = false
+            pendingDelta = 0
+            flushScheduled = false
         }
 
         deinit { remove() }
@@ -12187,7 +12249,6 @@ private struct HotKeyRecorder: NSViewRepresentable {
 
 /// The "New" marks on the settings pane, and whether they have been answered.
 enum SettingsNewMarks {
-    private static let copySenseKey = "settingsCopySenseSeen"
     private static let auditKey = "settingsAuditSeen"
     private static let surveyGrantKey = "settingsSurveyGrantSeen"
     private static let surveyWaitedKey = "settingsSurveyWaited"
@@ -12208,11 +12269,6 @@ enum SettingsNewMarks {
     static var surveyGrantSeen: Bool {
         get { UserDefaults.standard.bool(forKey: surveyGrantKey) }
         set { UserDefaults.standard.set(newValue, forKey: surveyGrantKey) }
-    }
-
-    static var copySenseSeen: Bool {
-        get { UserDefaults.standard.bool(forKey: copySenseKey) }
-        set { UserDefaults.standard.set(newValue, forKey: copySenseKey) }
     }
 }
 

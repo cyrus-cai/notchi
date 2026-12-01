@@ -77,9 +77,7 @@ struct MenuBarChat: View {
     private var shownComposerHeight: CGFloat { showsComposer ? composerHeight : 0 }
     /// A card unfolded for a reply shows its composer once the pointer is over it.
     private var showsComposer: Bool {
-        // The side pages (Routines, Sub-thread, Websites) take no message.
-        if model.showRoutines { return false }
-        return !model.replyOnly || model.replyComposerShown
+        !model.replyOnly || model.replyComposerShown
     }
     /// The messages have outgrown `maxMessagesHeight` for this thread. Held
     /// once true, so the lazy list's height estimates, which shift as rows
@@ -167,11 +165,7 @@ struct MenuBarChat: View {
     var body: some View {
         let turns = shownTurns
         VStack(alignment: .leading, spacing: 10) {
-            if model.showRoutines && (!showsCopies || turns.isEmpty) {
-                sidePage
-                    .transition(.opacity)
-                    .transaction(stillWhileClosed)
-            } else if !turns.isEmpty {
+            if !turns.isEmpty {
                 messages(turns)
                     // Messages that don't scroll start under the header row;
                     // scrolling ones already leave it `topFade`.
@@ -191,7 +185,11 @@ struct MenuBarChat: View {
                                 .transition(.opacity.combined(with: .move(edge: .top)))
                             }
                             Spacer(minLength: 0)
-                            if !(model.threadSearchOpen && !showsCopies) { headerChips }
+                            if !(model.threadSearchOpen && !showsCopies) {
+                                MenuBarHeaderChipsHost(sidePage: model.sidePage) {
+                                    headerChips
+                                }
+                            }
                         }
                         .frame(width: NotchMetrics.chatWidth * Self.bubbleWidthFraction)
                         .padding(.top, 10)
@@ -215,6 +213,20 @@ struct MenuBarChat: View {
             }
         }
         .frame(width: NotchMetrics.chatWidth)
+        // Unified right-side translucent overlay covering BOTH messages and
+        // composer underneath (without removing the composer or re-rendering
+        // MenuBarChat), matching NotchBody's SidePageOverlay.
+        .overlay(alignment: .topLeading) {
+            MenuBarSidePageOverlay(
+                model: model,
+                sidePage: model.sidePage,
+                disabled: showsCopies,
+                width: NotchMetrics.chatWidth * Self.bubbleWidthFraction,
+                copies: { AnyView(copyThreadTab) },
+                subThread: { id in AnyView(subThreadTab(id)) }
+            )
+            .transaction(stillWhileClosed)
+        }
         .opacity(revealed ? 1 : 0)
         .background(CardFoldAnchor(fold: fold))
         .padding(.top, NotchMetrics.chatTopGap)
@@ -249,7 +261,6 @@ struct MenuBarChat: View {
                 fold.reset()
             }
         }
-        .animation(.spring(response: 0.4, dampingFraction: 0.86), value: model.showRoutines)
         .onAppear { openPagesInWindows(whatsNew: false) }
         .onChange(of: model.showHistory) { _, _ in openPagesInWindows() }
         .onChange(of: model.showWhatsNew) { _, _ in openPagesInWindows() }
@@ -372,12 +383,20 @@ struct MenuBarChat: View {
                     PinStateGlyph(pinned: model.isAnswerPinned, size: 12, weight: .light)
                 },
             ]) + [
-                .init(id: "more",
-                      engaged: model.isCardMoreMenuOpen,
-                      tooltip: L("nono.more"),
-                      action: { model.isCardMoreMenuOpen.toggle() }) {
-                    Image(icon: "ellipsis")
-                        .sfFont(12, weight: .light)
+                .init(id: "sidebar",
+                      engaged: model.sidePage.isOpen,
+                      tooltip: L("copyThread.tab"),
+                      action: {
+                          withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                              if model.sidePage.isOpen {
+                                  model.sidePage.isOpen = false
+                              } else {
+                                  if model.sidePage.tab == .websites { model.sidePage.tab = .copies }
+                                  model.sidePage.isOpen = true
+                              }
+                          }
+                      }) {
+                    SidebarGlyph(open: model.sidePage.isOpen, size: 12.5)
                 },
             ], glass: false, bareChip: false, restsBright: true)
             .modifier(MenuCardWindow(
@@ -415,40 +434,21 @@ struct MenuBarChat: View {
     /// the cloud machine's row follows while it is on. Same rows as the
     /// notch's ⋯ menu (`ResultTrailingCluster.cloudMenu`).
     private var cardMoreMenu: some View {
-        let routines = L("routines.title")
-        let copies = L("copyThread.tab")
-        let websites = "Websites"
-        return VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
-            MenuCardRow(title: routines,
-                        selected: model.showRoutines && model.sidePageTab == .routines) {
-                model.isCardMoreMenuOpen = false
-                openSidePage(.routines)
-            }
-            MenuCardRow(title: copies,
-                        selected: model.showRoutines && model.sidePageTab == .copies) {
-                model.isCardMoreMenuOpen = false
-                openSidePage(.copies)
-            }
-            MenuCardRow(title: websites,
-                        selected: model.showRoutines && model.sidePageTab == .websites) {
-                model.isCardMoreMenuOpen = false
-                openSidePage(.websites)
-            }
+        VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
             if CloudMachineStatusMenuRow.isShown {
-                CloudMachineStatusMenuRow(compact: false)
+                CloudMachineStatusMenuRow(compact: false, showDivider: false)
             }
         }
         .padding(MenuCard.cardPad)
-        .frame(width: max(MenuCard.pickerCardWidth,
-                          MenuCard.width(titles: [(routines, ""), (copies, ""), (websites, "")])),
-               alignment: .leading)
+        .frame(width: MenuCard.pickerCardWidth, alignment: .leading)
         .manageMenuCardBackground()
     }
 
     private func openSidePage(_ tab: NotchModel.SidePageTab) {
-        if model.showRoutines, model.sidePageTab == tab {
+        if model.showRoutines, model.sidePageTab == tab, model.activeSubThreadID == nil {
             model.showRoutines = false
         } else {
+            model.activeSubThreadID = nil
             model.sidePageTab = tab
             model.showRoutines = true
         }
@@ -456,17 +456,24 @@ struct MenuBarChat: View {
 
     // MARK: - Side page
 
-    /// Routines and Sub-thread, in the messages' place. The card has no
-    /// panel for the side page to cover, so it takes the messages' column.
-    private var sidePage: some View {
-        RoutinesPanel(tab: model.sidePageTab, model: model, onClose: { model.showRoutines = false },
-                      copies: { AnyView(copyThreadTab) },
-                      subThread: { id in AnyView(subThreadTab(id)) },
-                      onCard: true)
-            // The messages' column: full width, bubbles at the card's own
-            // fraction (`cardWidthFraction` from the body), so every bubble
-            // and its actions sit where the thread's do.
-            .frame(width: NotchMetrics.chatWidth, height: sidePageHeight)
+    /// Unified sidebar overlay covering the right side of the messages column
+    /// in Menu Bar Chat, matching NotchBody's translucent fade-in chrome.
+    private var sidePageView: some View {
+        RoutinesPanel(
+            tab: model.sidePage.tab,
+            model: model,
+            sidePage: model.sidePage,
+            onClose: {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                    model.sidePage.isOpen = false
+                }
+            },
+            copies: { AnyView(copyThreadTab) },
+            subThread: { id in AnyView(subThreadTab(id)) },
+            onCard: true
+        )
+        .frame(width: NotchMetrics.chatWidth * Self.bubbleWidthFraction * 0.90,
+               height: sidePageHeight)
     }
 
     @ViewBuilder
@@ -1006,7 +1013,7 @@ private struct ChatRow: View, Equatable {
 
     var body: some View {
         if let target = turn.threadLink, !turn.threadReport {
-            SubThreadLinkLine(title: turn.text) { model.openSubThread(target) }
+            TaskLinkLine(model: model, target: target, title: turn.text)
         } else if let example = turn.example {
             WelcomeExampleCard(example: example, showsAnswer: !holdsAnswer, showsLink: !holdsLink)
         } else if turn.licenseCard {
@@ -1412,6 +1419,7 @@ final class ChatHeightPull: ObservableObject {
 
     /// Back to the short height at once.
     func reset() {
+        pendingProgress = nil
         settleID += 1
         ticker?.invalidate()
         ticker = nil
@@ -1560,6 +1568,8 @@ final class ChatHeightPull: ObservableObject {
         return true
     }
 
+    private var pendingProgress: CGFloat?
+
     /// The height follows the fingers point for point. Reaching either
     /// height ends the move without waiting for the fingers to lift.
     private func track(_ dy: CGFloat) {
@@ -1569,14 +1579,30 @@ final class ChatHeightPull: ObservableObject {
         samples.append((now, step))
         samples.removeAll { now - $0.time > 0.08 }
         let travelled = min(distance / max(room, 1), 1)
-        set(closing ? 1 - travelled : travelled)
+        let target: CGFloat = closing ? 1 - travelled : travelled
         if travelled >= 1 {
+            pendingProgress = nil
+            set(target)
             gesture = .coasting
+            return
         }
+        let shouldSchedule = pendingProgress == nil
+        pendingProgress = target
+        guard shouldSchedule else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.flushPendingProgress()
+        }
+    }
+
+    private func flushPendingProgress() {
+        guard let target = pendingProgress else { return }
+        pendingProgress = nil
+        set(target)
     }
 
     /// Fingers lifted mid-way: the same thresholds as the notch's thread pull.
     private func release() {
+        flushPendingProgress()
         let times = samples.map(\.time)
         let elapsed = max((times.max() ?? 0) - (times.min() ?? 0), 1.0 / 120)
         let velocity = samples.reduce(0) { $0 + $1.delta } / elapsed
@@ -2038,5 +2064,69 @@ private struct QuotedShortcutCard: View {
         .buttonStyle(.plain)
         .onHover { if $0 { onHover() } }
         .animation(.easeOut(duration: Tokens.hoverFade), value: selected)
+    }
+}
+
+/// Fades `headerChips` out when the side page is open without making `MenuBarChat`
+/// observe `SidePageStore`.
+private struct MenuBarHeaderChipsHost<Content: View>: View {
+    @ObservedObject var sidePage: NotchModel.SidePageStore
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        content()
+            .opacity(sidePage.isOpen ? 0 : 1)
+            .allowsHitTesting(!sidePage.isOpen)
+            .animation(.easeOut(duration: 0.16), value: sidePage.isOpen)
+    }
+}
+
+/// Owns the side-page drawer's observation of `SidePageStore` on `MenuBarChat`
+/// so opening or closing the sidebar never re-evaluates `MenuBarChat`, its
+/// messages, or its composer.
+private struct MenuBarSidePageOverlay: View {
+    let model: NotchModel
+    @ObservedObject var sidePage: NotchModel.SidePageStore
+    let disabled: Bool
+    let width: CGFloat
+    let copies: () -> AnyView
+    let subThread: (UUID) -> AnyView
+
+    private var shown: Bool { sidePage.isOpen && !disabled }
+
+    var body: some View {
+        GeometryReader { geo in
+            if shown {
+                ZStack(alignment: .trailing) {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                sidePage.isOpen = false
+                            }
+                        }
+                    RoutinesPanel(
+                        tab: sidePage.tab,
+                        model: model,
+                        sidePage: sidePage,
+                        onClose: {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                sidePage.isOpen = false
+                            }
+                        },
+                        copies: copies,
+                        subThread: subThread,
+                        onCard: true
+                    )
+                    .frame(width: geo.size.width * 0.90, height: max(geo.size.height, 260))
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+                .frame(width: geo.size.width, height: max(geo.size.height, 260))
+            }
+        }
+        .frame(width: width)
+        .clipped()
+        .allowsHitTesting(shown)
+        .animation(.spring(response: 0.30, dampingFraction: 0.88), value: shown)
     }
 }

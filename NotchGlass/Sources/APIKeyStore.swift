@@ -155,8 +155,180 @@ enum APIKeyStore {
             return env
         }
         if let stored = read(provider) { return stored }
+        if provider == .deeprelay, let cli = deepRelayCLIToken() { return cli }
         let bundled = bundledKey(for: provider)
         return bundled.isEmpty ? nil : bundled
+    }
+
+    // MARK: - DeepRelay CLI credentials (`deeprelay login`)
+
+    private static let deepRelayCLILock = NSLock()
+    /// Cached token from `deeprelay auth token` when `credentials.json` wasn't
+    /// directly readable or didn't match known keys. Double-optional: `nil` = not
+    /// probed yet; `.some(nil)` = probed and unavailable.
+    private static var cachedDeepRelayCLIToken: String??
+    private static var warmingDeepRelayCLI = false
+
+    /// Paths where `deeprelay login` stores its credentials file.
+    private static func deepRelayCredentialsPaths() -> [String] {
+        var paths: [String] = []
+        if let raw = getenv("XDG_CONFIG_HOME") {
+            let xdg = String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !xdg.isEmpty { paths.append("\(xdg)/deeprelay/credentials.json") }
+        }
+        paths.append("\(NSHomeDirectory())/.config/deeprelay/credentials.json")
+        return paths
+    }
+
+    /// Read the CLI inference key from `deeprelay login`'s credentials file, or
+    /// the cached `deeprelay auth token` output. Render-safe (never spawns).
+    static func deepRelayCLIToken() -> String? {
+        if let fileToken = readDeepRelayCredentialsFile() { return fileToken }
+        deepRelayCLILock.lock()
+        let cached = cachedDeepRelayCLIToken
+        deepRelayCLILock.unlock()
+        if let cached { return cached }
+        warmDeepRelayCLIToken()
+        return nil
+    }
+
+    /// True when the local `deeprelay login` CLI provides a usable token.
+    static func hasDeepRelayCLICredentials() -> Bool {
+        deepRelayCLIToken() != nil
+    }
+
+    /// Probe `deeprelay auth token` off the main thread when the credentials file
+    /// wasn't found or parsed. Idempotent per launch.
+    static func warmDeepRelayCLIToken() {
+        if readDeepRelayCredentialsFile() != nil { return }
+        deepRelayCLILock.lock()
+        guard cachedDeepRelayCLIToken == nil, !warmingDeepRelayCLI else {
+            deepRelayCLILock.unlock()
+            return
+        }
+        warmingDeepRelayCLI = true
+        deepRelayCLILock.unlock()
+
+        DispatchQueue.global(qos: .utility).async {
+            let token = probeDeepRelayAuthToken()
+            deepRelayCLILock.lock()
+            cachedDeepRelayCLIToken = .some(token)
+            warmingDeepRelayCLI = false
+            deepRelayCLILock.unlock()
+            if token != nil {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .cliAvailabilityResolved, object: nil)
+                }
+            }
+        }
+    }
+
+    /// Manual re-detection from Settings: re-reads the credentials file and, if
+    /// needed, re-runs `deeprelay auth token` off the main thread.
+    static func redetectDeepRelayCLIToken(completion: @escaping () -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let token = readDeepRelayCredentialsFile() ?? probeDeepRelayAuthToken()
+            deepRelayCLILock.lock()
+            cachedDeepRelayCLIToken = .some(token)
+            warmingDeepRelayCLI = false
+            deepRelayCLILock.unlock()
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .cliAvailabilityResolved, object: nil)
+                NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
+                completion()
+            }
+        }
+    }
+
+    private static func readDeepRelayCredentialsFile() -> String? {
+        let fm = FileManager.default
+        for path in deepRelayCredentialsPaths() where fm.fileExists(atPath: path) {
+            guard let data = fm.contents(atPath: path),
+                  let obj = try? JSONSerialization.jsonObject(with: data),
+                  let token = extractDeepRelayToken(from: obj)
+            else { continue }
+            return token
+        }
+        return nil
+    }
+
+    /// Extract the CLI inference key from `credentials.json`. DeepRelay stores a
+    /// login key plus a CLI inference key (`deeprelay_live_...`); prefer any
+    /// inference-named key, then generic api_key/token fields, then any non-login
+    /// `deeprelay_` key.
+    private static func extractDeepRelayToken(from json: Any) -> String? {
+        var pairs: [(key: String, value: String)] = []
+        func walk(_ node: Any, path: String) {
+            if let dict = node as? [String: Any] {
+                for (k, v) in dict {
+                    let next = path.isEmpty ? k.lowercased() : "\(path).\(k.lowercased())"
+                    if let s = v as? String {
+                        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { pairs.append((next, trimmed)) }
+                    } else {
+                        walk(v, path: next)
+                    }
+                }
+            } else if let arr = node as? [Any] {
+                for item in arr { walk(item, path: path) }
+            }
+        }
+        walk(json, path: "")
+        if let hit = pairs.first(where: { $0.key.contains("inference") && $0.value.hasPrefix("deeprelay_") }) {
+            return hit.value
+        }
+        if let hit = pairs.first(where: { $0.key.contains("inference") && $0.key.contains("key") }) {
+            return hit.value
+        }
+        if let hit = pairs.first(where: { $0.key.contains("inference") }) {
+            return hit.value
+        }
+        let standardKeys: Set<String> = ["api_key", "apikey", "token", "access_token"]
+        if let hit = pairs.first(where: {
+            let leaf = $0.key.split(separator: ".").last.map(String.init) ?? $0.key
+            return standardKeys.contains(leaf) && !$0.key.contains("login")
+        }) {
+            return hit.value
+        }
+        if let hit = pairs.first(where: { !$0.key.contains("login") && $0.value.hasPrefix("deeprelay_") }) {
+            return hit.value
+        }
+        if let hit = pairs.first(where: { $0.value.hasPrefix("deeprelay_") }) {
+            return hit.value
+        }
+        return nil
+    }
+
+    /// Spawn `deeprelay auth token` as a fallback when `credentials.json` isn't
+    /// directly readable.
+    private static func probeDeepRelayAuthToken() -> String? {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let candidates = [
+            "\(home)/.local/bin/deeprelay",
+            "/opt/homebrew/bin/deeprelay",
+            "/usr/local/bin/deeprelay",
+        ]
+        let binary = candidates.first(where: { fm.isExecutableFile(atPath: $0) })
+            ?? ShellEnvironment.which(["deeprelay"])
+        guard let binary else { return nil }
+
+        let p = ShellEnvironment.makeProcess(binary, ["auth", "token"])
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let deadline = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5, execute: deadline)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        deadline.cancel()
+        guard p.terminationStatus == 0,
+              let text = String(data: data, encoding: .utf8)
+        else { return nil }
+        let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
     }
 
     /// The key the user saved in Settings for `provider` (ignores the env

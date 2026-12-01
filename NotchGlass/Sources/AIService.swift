@@ -188,7 +188,7 @@ enum StreamRetry {
             switch urlError.code {
             case .timedOut, .networkConnectionLost, .notConnectedToInternet,
                  .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
-                 .resourceUnavailable, .badServerResponse:
+                 .resourceUnavailable, .badServerResponse, .secureConnectionFailed:
                 return true
             default:
                 return false
@@ -217,9 +217,24 @@ enum StreamRetry {
         if case .http(_, _, _, let secs)? = error as? OpenAICompatAIService.ServiceError {
             hinted = secs
         }
+        // Offline: a retry sent before the Mac has a network path fails the
+        // same way. On 2026-11-30 a 46-call hotel price check lost its answer
+        // to three tries inside one outage ("The Internet connection appears
+        // to be offline"). Wait up to `offlineWait` for the path to return.
+        if let code = (error as? URLError)?.code,
+           [.notConnectedToInternet, .networkConnectionLost, .secureConnectionFailed,
+            .cannotFindHost, .dnsLookupFailed].contains(code) {
+            let until = Date().addingTimeInterval(offlineWait)
+            while !NetworkReachability.shared.isOnline, Date() < until {
+                try await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
         let secs = hinted ?? backoff(forRetry: n)
         try await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
     }
+
+    /// How long a retry after a lost connection waits for the network to return.
+    static let offlineWait: TimeInterval = 60
 }
 
 extension AIService {
@@ -753,6 +768,15 @@ memory file → rewrite that file. "Forget …" → rewrite it, or memory action
 the file that holds it. Do not use `memory` as a log for recurring reports, \
 trackers, or digests meant for the user to read — those belong on a `page`.
 """),
+    (["start_task"], """
+- Answer quick questions yourself. Work that needs more than a few tool calls \
+(research across sources, writing or changing files, a multi-step job) → \
+start_task with a brief that holds everything the task needs, then one short \
+line to the user; keep talking with them while it runs. A question about a \
+task in the list → answer from its status line, or read_task; a correction or \
+new detail for it → message_task; "stop it" → stop_task. Never redo a task's \
+work here, and never claim a task finished before its report arrives.
+"""),
     (["manage_loop"], """
 - Work to do again on a schedule or to watch over time — "every hour check X", \
 "tell me when Y changes", "每天早上总结…" → manage_loop action=start with a \
@@ -1213,6 +1237,11 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
     // models across OpenAI/Anthropic/Google/xAI/… with automatic provider
     // fallback. Sits right after OpenRouter, its keyless sibling in kind.
     case vercel
+    // DeepRelay (deeprelay.ai) — OpenAI-compatible inference router for frontier
+    // open-weight models (DeepSeek, GLM, Kimi, Qwen, …). Works with either a
+    // pasted API key (`DEEPRELAY_API_KEY`) or the local `deeprelay login` CLI
+    // credentials (`~/.config/deeprelay/credentials.json` / `deeprelay auth token`).
+    case deeprelay
     // International majors first, then domestic providers by familiarity.
     case openai
     // OpenAI's Codex CLI, driven as a keyless backend: it reuses the user's
@@ -1259,6 +1288,10 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
     case deepseek
     case qwen
     case glm
+    // Zhipu's GLM Coding Plan subscription — separate API key and dedicated
+    // `/api/coding/paas/v4` endpoint, mutually incompatible with standard pay-as-you-go
+    // GLM keys.
+    case glmCoding
     case kimi
     case minimax
     case mimo
@@ -1374,6 +1407,16 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
                 signupHost: "vercel.com",
                 signupURL: "https://vercel.com/d?to=%2F%5Bteam%5D%2F~%2Fai%2Fapi-keys",
                 envVarName: "VERCEL_AI_GATEWAY_API_KEY")
+        case .deeprelay:
+            return ProviderSpec(
+                displayName: "DeepRelay",
+                // OpenAI-compatible chat/completions. The live `/v1/models` fetch
+                // fills the full catalog; this shortlist is only the offline fallback.
+                endpoint: "https://api.deeprelay.ai/v1/chat/completions",
+                models: ["deepseek-v4", "glm-5.4", "kimi-k3"],
+                signupHost: "deeprelay.ai",
+                signupURL: "https://deeprelay.ai/cloud/connect",
+                envVarName: "DEEPRELAY_API_KEY")
         case .mimo:
             return ProviderSpec(
                 displayName: "MiMo",
@@ -1528,8 +1571,16 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
                 endpoint: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
                 models: ["glm-5", "glm-5.1", "glm-5-turbo", "glm-4.6"],
                 signupHost: "open.bigmodel.cn",
-                signupURL: "https://open.bigmodel.cn/coding-plan/personal/overview",
+                signupURL: "https://open.bigmodel.cn/usercenter/apikeys",
                 envVarName: "GLM_API_KEY")
+        case .glmCoding:
+            return ProviderSpec(
+                displayName: "GLM Coding Plan",
+                endpoint: "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions",
+                models: ["glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.1", "glm-5", "glm-5-turbo", "glm-4.7"],
+                signupHost: "open.bigmodel.cn",
+                signupURL: "https://open.bigmodel.cn/coding-plan/personal/overview",
+                envVarName: "GLM_CODING_API_KEY")
         case .qwen:
             return ProviderSpec(
                 displayName: "Qwen",
@@ -1663,7 +1714,7 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
         // The aggregator CLIs (Cursor, Command Code, pi) are the same kind: their
         // ids name their own vendor — pi's are `<pi-provider>/<model>`, whose
         // model half names the real lab (see `PiCLIService.vendor(forID:)`).
-        case .openrouter, .vercel, .custom, .cursorCode, .commandCode, .piCode: return nil
+        case .openrouter, .vercel, .deeprelay, .custom, .cursorCode, .commandCode, .piCode: return nil
         // nono's ids name no vendor on purpose — that is the product. The mark
         // the picker draws is Notchi's own, never the model actually running.
         case .nono:                   return "Notchi"
@@ -1673,7 +1724,7 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
         case .gemini:                 return "Google"
         case .deepseek, .dshCode:     return "DeepSeek"
         case .qwen:                   return "Qwen"
-        case .glm:                    return "Zhipu"
+        case .glm, .glmCoding:        return "Zhipu"
         case .kimi:                   return "Moonshot"
         case .minimax:                return "MiniMax"
         case .mimo:                   return "MiMo"
@@ -1692,6 +1743,7 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .openrouter:  return "OpenRouter"
         case .vercel:      return "Vercel"
+        case .deeprelay:   return "DeepRelay"
         case .cursorCode:  return "Cursor"
         case .commandCode: return "Command Code"
         case .piCode:      return "PI"
@@ -4179,6 +4231,9 @@ enum ModelRatings {
         ("deepseek-v3",        3, 4, nil),
         ("deepseek",           3, 3, nil),
         // ── Zhipu GLM ─────────────────────────────────────────────────────────────
+        ("glm-5.4",            3, 5, .advanced),
+        ("glm-5.3-flash",      5, 3, nil),
+        ("glm-5.3",            3, 5, .advanced),
         ("glm-5v-turbo",       5, 3, nil),
         ("glm-5-turbo",        5, 3, nil),
         ("glm-5.2",            3, 5, .advanced),   // …-fast via variantAdjust
@@ -4930,9 +4985,15 @@ enum ConnectivityTest {
         req.timeoutInterval = 12
 
         do {
-            let (_, response) = try await ProxyConfig.urlSession.data(for: req)
+            let (data, response) = try await ProxyConfig.urlSession.data(for: req)
             guard let http = response as? HTTPURLResponse else {
                 return .failed(L("conn.unexpected"))
+            }
+            if provider == .glmCoding, (200..<300).contains(http.statusCode),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ok = obj["success"] as? Bool, !ok {
+                let code = (obj["code"] as? Int) ?? 401
+                return (code == 401 || code == 403) ? .unauthorized(code) : .http(code)
             }
             switch http.statusCode {
             case 200..<300:   return .ok
@@ -4961,6 +5022,12 @@ enum ConnectivityTest {
     private static func probeURL(for provider: Provider) -> URL? {
         if provider == .openrouter {
             return URL(string: "https://openrouter.ai/api/v1/key")
+        }
+        if provider == .glmCoding {
+            // GLM Coding Plan's `/api/coding/paas/v4` gateway does not serve
+            // `/models`; its quota monitor endpoint validates the Coding Plan
+            // key without consuming tokens.
+            return URL(string: "https://open.bigmodel.cn/api/monitor/usage/quota/limit")
         }
         let s = provider.endpoint.absoluteString
         for suffix in ["/chat/completions", "/messages"] where s.hasSuffix(suffix) {
@@ -5133,7 +5200,7 @@ extension OpenAICompatAIService: AgentCapableService {
     /// Keep provider wire quirks at the service boundary. The registry and
     /// harness only ever deal in the canonical `web_search` capability.
     func canonicalToolName(_ name: String) -> String {
-        if provider == .glm, name == "lookup_web" { return WebSearchTool.toolName }
+        if (provider == .glm || provider == .glmCoding), name == "lookup_web" { return WebSearchTool.toolName }
         if provider == .kimi, name == "$web_search" { return WebSearchTool.toolName }
         return name
     }
@@ -5143,7 +5210,7 @@ extension OpenAICompatAIService: AgentCapableService {
         // GLM confuses a client function named `web_search` with its broken
         // server-side builtin. Keep that workaround as a wire alias, not as a
         // second capability identity.
-        if provider == .glm { return "lookup_web" }
+        if provider == .glm || provider == .glmCoding { return "lookup_web" }
         // Moonshot requires its native builtin's literal `$web_search` name.
         // A user-selected standalone backend is an ordinary client function and
         // therefore keeps the canonical name.

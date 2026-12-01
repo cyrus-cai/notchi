@@ -1094,7 +1094,7 @@ final class SignalBridge: ObservableObject {
                 chosen = message.text
             }
             model?.chooseUserOption(chosen, questionID: q.id)
-            if let thread = currentThread ?? defaultThread() {
+            if let thread = defaultThread() {
                 TelegramBridge.shared.mirrorSignalMessage(threadID: thread, text: message.text, images: [])
             }
             return
@@ -1120,7 +1120,8 @@ final class SignalBridge: ObservableObject {
         }
 
         // 5. If a round is currently running on the target thread, steer it instead of queuing.
-        let targetThread = message.quoteTimestamp.flatMap { threadForTimestamp($0) } ?? defaultThread()
+        let quotedThread = message.quoteTimestamp.flatMap { threadForTimestamp($0) }
+        let targetThread = model?.channelThread(quotedThread) ?? quotedThread ?? defaultThread()
         if let targetThread, let model, model.liveThread(targetThread) != nil,
            message.attachments.isEmpty, !message.text.isEmpty {
             let tag = Int(message.timestamp % Int64(Int.max))
@@ -1215,7 +1216,7 @@ final class SignalBridge: ObservableObject {
             """
         }
 
-        let existingThread = action != nil ? nil : (repliedThread ?? defaultThread())
+        let existingThread = model.channelThread(action != nil ? nil : (repliedThread ?? defaultThread()))
         let previousAnswer = existingThread.flatMap { id in
             model.history.first(where: { $0.id == id })?.conversation.last(where: { $0.role == "assistant" })?.text
         } ?? ""
@@ -1359,6 +1360,7 @@ final class SignalBridge: ObservableObject {
     /// Mirrors a loop round or Mac-side continuation on a Signal thread back to Signal.
     func mirror(threadID: UUID, question: String, answer: String) {
         guard case .connected = state else { return }
+        guard model?.channelAccepts(threadID) ?? true else { return }
         let (withoutVisuals, charts) = TelegramBridge.renderVisuals(answer)
         let (shownText, photos) = TelegramBridge.localImages(withoutVisuals)
         let pictures = photos + charts
@@ -1396,6 +1398,7 @@ final class SignalBridge: ObservableObject {
     /// answer follows later through `mirror` without quoting it again.
     func mirrorTelegramMessage(threadID: UUID, text: String, images: [NSImage]) {
         guard case .connected = state else { return }
+        guard model?.channelAccepts(threadID) ?? true else { return }
         let shown = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(3500))
         guard !shown.isEmpty || !images.isEmpty else { return }
         currentThread = threadID

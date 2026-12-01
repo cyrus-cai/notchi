@@ -1666,6 +1666,7 @@ enum SelectedTextCapture {
     /// aimed at whatever owns focus and there is no meaningful pointer to read.
     static func current(promptForPermission: Bool = true,
                         pointedAt: NSPoint? = nil,
+                        retryWebTree: Bool = true,
                         firstPassEmpty: (() -> Void)? = nil,
                         pasteboardDidChange: (() -> Void)? = nil,
                         completion: @escaping (CaptureResult) -> Void) {
@@ -1694,9 +1695,14 @@ enum SelectedTextCapture {
             enableWebAccessibility(for: front)
         }
         // What happens when no copied selection arrives: open on nothing, then keep
-        // re-reading the tree that is still warming up.
+        // re-reading the tree that is still warming up (unless the caller wants to
+        // fall back immediately, e.g. to interactive screenshot OCR).
         let keepReading = {
             firstPassEmpty?()
+            guard retryWebTree else {
+                completion(.noSelection)
+                return
+            }
             DispatchQueue.global(qos: .userInitiated).async {
                 for wait in webTreeRetryWaits {
                     Thread.sleep(forTimeInterval: wait)

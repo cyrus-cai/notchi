@@ -650,10 +650,17 @@ private struct WhatsNewActionStyle: ButtonStyle {
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
+        let shape = Capsule(style: .continuous)
         configuration.label
             .exemptsDoubleClickPin(pressed: configuration.isPressed)
-            .glassCapsule(in: Capsule(style: .continuous), brighter: hovering)
-            .contentShape(Capsule(style: .continuous))
+            // Painted translucent capsule rather than `.glassCapsule`
+            // (`.glassEffect`): lives inside a `.scrollEdgeFade`-masked ScrollView
+            // over the panel's own Liquid Glass.
+            .background(
+                shape.fill(Tokens.ink.opacity(hovering ? 0.14 : 0.08))
+                    .overlay(shape.strokeBorder(Tokens.ink.opacity(hovering ? 0.24 : 0.14), lineWidth: 0.5))
+            )
+            .contentShape(shape)
             .scaleEffect(configuration.isPressed ? Tokens.chipPressScale : 1)
             .onHover { hovering = $0 }
             .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
