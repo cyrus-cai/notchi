@@ -8046,7 +8046,7 @@ struct TaskLinkLine: View {
         let incomplete = !active && model.isTaskIncomplete(target)
         SubThreadLinkLine(title: title, running: running, active: active, incomplete: incomplete) {
             withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                model.openSubThread(target)
+                _ = model.openSubThread(target)
             }
         }
     }
@@ -12162,7 +12162,7 @@ struct SubThreadList: View {
             model.openHistory(item)
         } else {
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                model.openSubThread(item.id)
+                _ = model.openSubThread(item.id)
             }
         }
     }
