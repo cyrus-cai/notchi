@@ -196,7 +196,7 @@ struct WhatsNewView: View {
     /// between releases so one block's FEATURES can't be mistaken for the next.
     private var notesColumn: some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            NotchScrollView(fade: .custom(start: true, end: true, startFade: 28, endFade: edgeFade)) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(displayedEntries.enumerated()), id: \.element.id) { index, entry in
                         VStack(alignment: .leading, spacing: 0) {
@@ -254,11 +254,7 @@ struct WhatsNewView: View {
             }
         }
         .frame(height: columnHeight)
-        .scrollIndicators(.never)
         .coordinateSpace(name: scrollSpace)
-        // Both edges taper, so the notes dissolve into the header the same
-        // way they dissolve into the bottom.
-        .scrollEdgeFade(top: true, bottom: true, topFade: 28, bottomFade: edgeFade)
         .onPreferenceChange(SectionOffsetsKey.self) { offsets in
             guard Date() >= trackingResumesAt else { return }
             if let version = activeVersion(from: offsets), version != active {

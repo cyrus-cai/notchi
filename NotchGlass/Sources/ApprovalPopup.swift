@@ -65,12 +65,14 @@ final class ApprovalPopup {
         hosting.frame.size.height = height
 
         let panel = self.panel ?? ToastPanel()
+        panel.takesKeyboard = !question.secureFields.isEmpty
         panel.contentView = hosting
         panel.setFrame(NSRect(x: 0, y: 0, width: Self.width, height: height), display: true)
         // Arrives the way the answer cards do: whole, flying in from the edge.
         let home = homeOrigin(height: height)
         panel.setFrameOrigin(NSPoint(x: home.x + NotchMetrics.floatingTravel, y: home.y))
         panel.orderFrontRegardless()
+        if panel.takesKeyboard { panel.makeKey() }
         // Drawn before it moves: the glass's first draw would eat the flight.
         panel.displayIfNeeded()
         flight.fly(panel, to: home, on: screen)

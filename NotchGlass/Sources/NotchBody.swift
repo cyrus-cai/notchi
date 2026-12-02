@@ -403,6 +403,33 @@ struct NotchBody: View {
                             subThread: { id in AnyView(subThreadTab(id)) }
                         )
                     }
+                    .overlay(alignment: .topTrailing) {
+                        ResultTrailingCluster(
+                            pinned: model.isAnswerPinned,
+                            moreOpen: $model.isResultMoreMenuOpen,
+                            sidePage: model.sidePage,
+                            togglePin: {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                    model.toggleAnswerPin()
+                                }
+                            },
+                            toggleSidebar: { toggleSidebar() },
+                            detach: NotchModel.detachedWindowsEnabled
+                                ? {
+                                    model.isResultMoreMenuOpen = false
+                                    model.openDetachedWindow()
+                                }
+                                : nil as (() -> Void)?,
+                            openCloud: {
+                                model.isResultMoreMenuOpen = false
+                                model.settingsSection = InlineSettingsView.Section.chat.rawValue
+                                model.openSettings()
+                            },
+                            forOpenSidePage: true
+                        )
+                        .padding(.trailing, NotchBody.resultSideInset)
+                        .arrowCursor()
+                    }
             }
         }
         .padding(.horizontal, composerOnly ? NotchBody.composerPadding : NotchBody.panelPadding)
@@ -2520,7 +2547,11 @@ struct NotchBody: View {
             agentDetailHeader(task)
             ZStack(alignment: .bottom) {
                 ScrollViewReader { proxy in
-                    ScrollView {
+                    NotchScrollView(
+                        fade: .custom(start: true, end: true,
+                                      startFade: ThreadScroll.runway,
+                                      endFade: agentDetailFollowUpReach)
+                    ) {
                         // What the record is made of — shared with the torn-off
                         // window so the page reads identically on both sides of a
                         // tear (`AgentRecordBody`).
@@ -2550,14 +2581,6 @@ struct NotchBody: View {
                             <= Self.agentDetailTailSlack
                         if atTail != agentDetailFollowsTail { agentDetailFollowsTail = atTail }
                     }
-                    // The shared dissolve at BOTH edges: up behind the header, down
-                    // behind the floating composer. Each taper is exactly its own
-                    // runway, so the resting trail — which sits above the bottom one
-                    // — stays at full strength and only text that has travelled into
-                    // a runway is dimmed.
-                    .scrollEdgeFade(top: true, bottom: true,
-                                    topFade: ThreadScroll.runway,
-                                    bottomFade: agentDetailFollowUpReach)
                     // The round column parks below the top dissolve, not under
                     // it (same reach the detached window hands its sticky
                     // affordances).
@@ -3531,7 +3554,11 @@ struct NotchBody: View {
         items: [NotchModel.HistoryItem],
         selectedID: UUID?
     ) -> some View {
-        ScrollView {
+        NotchScrollView(
+            fade: .custom(start: true, end: true,
+                          startFade: immersiveTopReach,
+                          endFade: immersiveBottomReach)
+        ) {
             LazyVStack(alignment: .leading, spacing: 2) {
                 if model.unifiedHistoryCount > 6, model.showHistoryFilter {
                     HistorySearchField(
@@ -3687,13 +3714,6 @@ struct NotchBody: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             Color.clear.frame(height: immersiveTopReach)
         }
-        .scrollIndicators(.never)
-        .scrollEdgeFade(
-            top: true,
-            bottom: true,
-            topFade: immersiveTopReach,
-            bottomFade: immersiveBottomReach
-        )
         // Nothing in the column may reach into the thread beside it: a long title
         // and the footer pills both size from their own content, and without this
         // they spill across the gap onto the transcript.
@@ -3708,7 +3728,11 @@ struct NotchBody: View {
         let attachmentReach: CGFloat = agentDetailFollowUpImages.isEmpty ? 0 : 40
         let bottomReach = splitDetailBottomReach + attachmentReach
         return ScrollViewReader { proxy in
-            ScrollView {
+            NotchScrollView(
+                fade: .custom(start: true, end: true,
+                              startFade: immersiveTopReach,
+                              endFade: bottomReach)
+            ) {
                 AgentRecordBody(
                     task: task,
                     bottomID: bottomID,
@@ -3729,13 +3753,6 @@ struct NotchBody: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 Color.clear.frame(height: immersiveTopReach)
             }
-            .scrollIndicators(.never)
-            .scrollEdgeFade(
-                top: true,
-                bottom: true,
-                topFade: immersiveTopReach,
-                bottomFade: bottomReach
-            )
             .onPreferenceChange(AgentDetailContentBottomKey.self) { bottom in
                 let atTail = bottom - Self.immersiveListHeight
                     <= Self.agentDetailTailSlack
@@ -3834,7 +3851,11 @@ struct NotchBody: View {
                 let detailBottomReach = splitDetailBottomReach
                     + (splitFollowUpImages.isEmpty ? 0 : 40)
                     + (showsResume ? 47 : 0)
-                ScrollView {
+                NotchScrollView(
+                    fade: .custom(start: true, end: true,
+                                  startFade: immersiveTopReach,
+                                  endFade: detailBottomReach)
+                ) {
                     VStack(alignment: .leading, spacing: 16) {
                         ForEach(item.conversation.filter(\.isDrawn)) { turn in
                             savedTurnView(turn, item: item)
@@ -3879,13 +3900,6 @@ struct NotchBody: View {
                         splitComposerForced = false
                     }
                 }
-                .scrollIndicators(.never)
-                .scrollEdgeFade(
-                    top: true,
-                    bottom: true,
-                    topFade: immersiveTopReach,
-                    bottomFade: detailBottomReach
-                )
                 // The record's continuation, floating over the transcript's tail
                 // the way the result view's own follow-up floats over a clipped
                 // answer. Inset past the collapse chevron in the manage bar, which
@@ -4324,7 +4338,14 @@ struct NotchBody: View {
         let contentHeight = compactEstimatedContentHeight
         let overflowing = compactListOverflows
         return ScrollViewReader { proxy in
-        ScrollView {
+        NotchScrollView(
+            fade: .custom(
+                start: immersive ? true : overflowing,
+                end: immersive ? true : overflowing,
+                startFade: immersive ? immersiveTopReach : compactTopFade,
+                endFade: immersive ? immersiveBottomReach : edgeFade
+            )
+        ) {
             // Lazy: the data holds up to `notchRecentCap` (100) rows but only ~6–9
             // fit the frame — no need to build and lay out the off-screen ones.
             LazyVStack(alignment: .leading, spacing: 0) {
@@ -4529,19 +4550,6 @@ struct NotchBody: View {
         .frame(height: immersive ? nil
                : min(compactContentHeight ?? contentHeight, compactListHeight))
         .frame(maxHeight: immersive ? Self.immersiveListHeight : nil)
-        .scrollIndicators(.never)
-        // BOTH edges taper in either layout — the top dissolves rows sliding up under
-        // the header (immersive: the floating input), the bottom dissolves rows sliding
-        // DOWN behind the floating manage bar (so reaching the end reads as rows sliding
-        // under the ⋯ chip, mirroring the top). Each edge's taper length tracks its own
-        // runway (`immersiveTopReach` / `immersiveBottomReach`; compact: `compactTopFade`
-        // / `edgeFade`), and the compact top only arms once the list actually overflows.
-        .scrollEdgeFade(
-            top: immersive ? true : overflowing,
-            bottom: immersive ? true : overflowing,
-            topFade: immersive ? immersiveTopReach : compactTopFade,
-            bottomFade: immersive ? immersiveBottomReach : edgeFade
-        )
         // Immersive only: frost the rows as they scroll UP into the runway behind the
         // floating input, so they read as pushed back — present but soft — not
         // hard-clipped. The band is kept SHORTER than the runway (`immersiveBlurReach`
@@ -5265,7 +5273,7 @@ struct NotchBody: View {
             Spacer(minLength: 0)
         } else {
             let start = copyWindowStart(of: turns)
-            ScrollView {
+            NotchScrollView(fade: .auto(start: 16, end: 18)) {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(turns[start...]) { turn in
                         turnView(turn, thread: turns)
@@ -5279,16 +5287,6 @@ struct NotchBody: View {
                     guard current > 0 else { return }
                     copyWindowStartID = turns[Self.threadWindowStart(of: turns, before: current)].id
                 }))
-            }
-            .scrollIndicators(.never)
-            .mask {
-                VStack(spacing: 0) {
-                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 10)
-                    Color.black
-                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 14)
-                }
             }
             .modifier(SidePageScrollAnchor())
             .environment(\.cardWidthFraction, 1)
@@ -5308,7 +5306,7 @@ struct NotchBody: View {
             Spacer(minLength: 0)
         } else {
             let start = copyWindowStart(of: turns)
-            ScrollView {
+            NotchScrollView(fade: .auto(start: 16, end: 18)) {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(turns[start...]) { turn in
                         turnView(turn, thread: turns)
@@ -5322,16 +5320,6 @@ struct NotchBody: View {
                     guard current > 0 else { return }
                     copyWindowStartID = turns[Self.threadWindowStart(of: turns, before: current)].id
                 }))
-            }
-            .scrollIndicators(.never)
-            .mask {
-                VStack(spacing: 0) {
-                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 10)
-                    Color.black
-                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 14)
-                }
             }
             .modifier(SidePageScrollAnchor())
             // The column is narrow: bubbles and cards run to its right edge.
@@ -5990,7 +5978,11 @@ struct NotchBody: View {
     /// above the input's top edge, entirely in the dissolve zone.
     private var clippedConversation: some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            NotchScrollView(
+                fade: .custom(start: true, end: true,
+                              startFade: resultHeaderReach,
+                              endFade: clippedBottomTail)
+            ) {
                 // Keep the conversation's inter-turn rhythm separate from the tail
                 // geometry. If the runway and anchor live in the 16pt-spaced stack,
                 // SwiftUI inserts spacing on BOTH sides of the runway, turning the
@@ -6162,11 +6154,6 @@ struct NotchBody: View {
                 }
             }
         }
-        // Per-edge fades: each taper tracks its own runway. The top matches the
-        // floating header block (`resultHeaderReach`, 44pt) so text dissolves to
-        // nothing across the back/pin zone; the bottom matches its runway (62pt)
-        // so the taper falls entirely across the empty space above the input box.
-        .scrollEdgeFade(top: true, bottom: true, topFade: resultHeaderReach, bottomFade: clippedBottomTail)
         // Progressive blur on the top runway, mirroring the immersive input header:
         // text scrolling up behind the back/pin chrome frosts out as it goes, so the
         // header zone reads as one continuous surface, not a hard cut. Band kept 4pt
@@ -6355,8 +6342,6 @@ struct NotchBody: View {
                     onChooseOption: { questionID, option in
                         model.chooseUserOption(option, questionID: questionID)
                     },
-                    onReplaceOriginal: model.replaceTargets[turn.id] == nil ? nil
-                        : { model.replaceOriginal(turnID: turn.id) },
                     onContinue: showsContinue && turn.interrupted && isLastTurn && !model.isStreaming
                         ? { model.continueAnswer(turnID: turn.id) } : nil,
                     question: index.map { thread.question(at: $0) } ?? "",
@@ -7644,12 +7629,14 @@ struct HistoryRowStyle: ButtonStyle {
     /// single-line row in a narrow column, where a capsule matches the panel's
     /// other small controls better than a squarish plate.
     var capsule: Bool = false
+    /// Custom corner radius override for taller two-line rows (e.g. `SubThreadList`).
+    var cornerRadius: CGFloat? = nil
     @State private var hovering = false
 
     /// One shape either way — a radius past half the row's height clamps to a
     /// capsule, so the capsule case needs no second, type-erased shape.
     private var shape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: capsule ? 100 : Tokens.Radius.control, style: .continuous)
+        RoundedRectangle(cornerRadius: capsule ? 100 : (cornerRadius ?? Tokens.Radius.control), style: .continuous)
     }
 
     func makeBody(configuration: Configuration) -> some View {
@@ -8061,17 +8048,28 @@ struct SubThreadLinkLine: View {
     var active: Bool = false
     var incomplete: Bool = false
     let open: () -> Void
+    @Environment(\.chatBubbleGlass) private var onDesktop
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
+
+    private var ink: Color {
+        onDesktop && colorScheme == .dark ? Color(white: 0.16) : Tokens.ink
+    }
 
     var body: some View {
         let parts = title.split(separator: "\n", maxSplits: 1).map(String.init)
+        let text1 = ink.opacity(0.96)
+        let text2 = ink.opacity(0.74)
+        let text3 = ink.opacity(0.55)
+        let text4 = ink.opacity(0.40)
+
         Button(action: open) {
             HStack(alignment: .center, spacing: 8) {
                 Path { path in
                     path.move(to: CGPoint(x: 1, y: 0))
                     path.addQuadCurve(to: CGPoint(x: 11, y: 10), control: CGPoint(x: 1, y: 10))
                 }
-                .stroke(hovering ? Tokens.text3.opacity(0.75) : Tokens.text4.opacity(0.55),
+                .stroke(hovering ? text3.opacity(0.75) : text4.opacity(0.55),
                         style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
                 .frame(width: 11, height: 10)
                 .offset(y: -3)
@@ -8085,7 +8083,7 @@ struct SubThreadLinkLine: View {
                     if parts.count > 1 {
                         Text(parts[1])
                             .sfFont(Tokens.TypeSize.meta)
-                            .foregroundStyle(Tokens.text4)
+                            .foregroundStyle(text4)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -8095,18 +8093,18 @@ struct SubThreadLinkLine: View {
                             .foregroundStyle(Tokens.accent)
                         Text(L("task.running"))
                             .sfFont(Tokens.TypeSize.meta)
-                            .foregroundStyle(Tokens.text4)
+                            .foregroundStyle(text4)
                     } else if active {
                         Image(icon: "circle.dotted")
                             .sfFont(Tokens.TypeSize.label, weight: .regular)
-                            .foregroundStyle(hovering ? Tokens.text2 : Tokens.text3)
+                            .foregroundStyle(hovering ? text2 : text3)
                     } else {
                         Image(icon: incomplete ? "stop.circle" : "checkmark.circle.fill")
                             .sfFont(Tokens.TypeSize.label, weight: .regular)
-                            .foregroundStyle(hovering ? Tokens.text2 : Tokens.text4)
+                            .foregroundStyle(hovering ? text2 : text4)
                     }
                 }
-                .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
+                .foregroundStyle(hovering ? text1 : text3)
             }
             .contentShape(Rectangle())
         }
@@ -8828,8 +8826,13 @@ struct ResultTrailingCluster: View {
     var detach: (() -> Void)? = nil
     /// The cloud machine's row in the ⋯ menu (`CloudMachineStatusMenuRow`).
     var openCloud: (() -> Void)? = nil
+    /// When true, this instance is the overlay pinned above `SidePageOverlay`
+    /// while the side drawer is open (visible only when `sidePage.isOpen`);
+    /// when false, it's the header's own instance (visible when `!sidePage.isOpen`).
+    var forOpenSidePage: Bool = false
 
     private var showsMoreMenu: Bool { detach != nil }
+    private var isShown: Bool { forOpenSidePage ? sidePage.isOpen : !sidePage.isOpen }
 
     var body: some View {
         GlassSegmentCluster(segments: {
@@ -8841,10 +8844,10 @@ struct ResultTrailingCluster: View {
             })
             if let toggleSidebar {
                 segs.append(.init(id: "sidebar",
-                                  engaged: sidePage.isOpen,
+                                  engaged: false,
                                   tooltip: L("copyThread.tab"),
                                   action: toggleSidebar) {
-                    SidebarGlyph(open: sidePage.isOpen, size: 12.5)
+                    SidebarGlyph(open: false, size: 12.5)
                 })
             }
             if showsMoreMenu {
@@ -8860,9 +8863,9 @@ struct ResultTrailingCluster: View {
             }
             return segs
         }(), showsTooltips: !moreOpen)
-        .opacity(sidePage.isOpen ? 0 : 1)
-        .allowsHitTesting(!sidePage.isOpen)
-        .animation(.easeOut(duration: 0.16), value: sidePage.isOpen)
+        .opacity(isShown ? 1 : 0)
+        .allowsHitTesting(isShown)
+        .animation(nil, value: sidePage.isOpen)
         .modifier(MenuCardWindow(
             open: moreOpen,
             lowerTrailing: true,
@@ -9170,7 +9173,11 @@ struct UserQuestionBubble: View {
             // frame instead of pushing the bubble (and the whole result view) past
             // any height. Collapsed: the plain clamped text, no scroll container.
             if expanded {
-                ScrollView(.vertical, showsIndicators: false) {
+                NotchScrollView(
+                    .vertical,
+                    fade: .custom(start: expandedOverflows, end: expandedOverflows,
+                                  startFade: 16, endFade: 28)
+                ) {
                     questionText
                         // Breathing room each fade falls across, so the first / last
                         // line can rest outside its taper at full strength at either
@@ -9179,12 +9186,6 @@ struct UserQuestionBubble: View {
                         .padding(.bottom, expandedOverflows ? 28 : 0)
                 }
                 .frame(maxHeight: expandedMaxHeight)
-                // The shared dissolve instead of a hard cut where the text scrolls
-                // past either of the bubble's edges. Gated on actual overflow — a
-                // bubble whose full text fits sizes to content, and fading it would
-                // dim real lines. A thin feather up top: one line leaving is all it
-                // has to swallow.
-                .scrollEdgeFade(top: expandedOverflows, bottom: expandedOverflows, topFade: 16, bottomFade: 28)
             } else if !text.isEmpty {
                 // A ⌘↵ message can be pictures alone: no empty line above its note.
                 questionText
@@ -10002,7 +10003,7 @@ struct SlashCommandMenu: View {
     }
 
     var body: some View {
-        ScrollView(.vertical) {
+        NotchScrollView(.vertical) {
             LazyVStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
                 ForEach(Array(model.slashMatches.enumerated()), id: \.element.id) { index, match in
                     MenuCardRow(
@@ -10021,7 +10022,6 @@ struct SlashCommandMenu: View {
             }
             .padding(MenuCard.cardPad)
         }
-        .scrollIndicators(.hidden)
         .frame(height: menuHeight)
         // Sized by its own words, pinned left under the caret — a menu, not a bar.
         // An explicit width rather than `fixedSize()`: under a fixed size every row
@@ -11295,6 +11295,9 @@ private struct UnifiedIntroLearnMoreCard: View {
 
 /// Owns the side-page drawer's observation of `SidePageStore` so opening or
 /// closing a sub-thread never re-evaluates `NotchBody` or the main thread.
+///
+/// Mounts offscreen first, then drives a single continuous spring on offset
+/// and opacity so first-frame layout never eats the opening animation.
 private struct SidePageOverlay: View {
     let model: NotchModel
     @ObservedObject var sidePage: NotchModel.SidePageStore
@@ -11305,41 +11308,80 @@ private struct SidePageOverlay: View {
     let copies: () -> AnyView
     let subThread: (UUID) -> AnyView
 
+    @State private var mounted = false
+    @State private var presented = false
+    @State private var unmountGeneration = 0
+
+    private static let openSpring = Animation.spring(response: 0.38, dampingFraction: 0.90)
+    private static let closeSpring = Animation.spring(response: 0.34, dampingFraction: 0.92)
+
     var body: some View {
         GeometryReader { geo in
-            if sidePage.isOpen {
+            if mounted {
+                let drawerWidth = geo.size.width * ((floating || sidePage.activeSubThreadID != nil) ? 0.75 : 0.58)
                 ZStack(alignment: .trailing) {
-                    Color.clear
+                    Color.black.opacity(presented ? 0.14 : 0)
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                                sidePage.isOpen = false
-                            }
+                            sidePage.isOpen = false
                         }
                     RoutinesPanel(
                         tab: sidePage.tab,
                         model: model,
                         sidePage: sidePage,
                         onClose: {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                                sidePage.isOpen = false
-                            }
+                            sidePage.isOpen = false
                         },
                         copies: copies,
                         subThread: subThread
                     )
-                    .frame(width: geo.size.width * ((floating || sidePage.activeSubThreadID != nil) ? 0.75 : 0.58))
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                    .frame(width: drawerWidth)
+                    .offset(x: presented ? 0 : drawerWidth + SidePageChrome.edgeFade)
+                    .opacity(presented ? 1 : 0)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .clipped()
         .padding(.trailing, -trailingPad)
         .padding(.top, -topPad)
         .padding(.bottom, -bottomPad)
         .allowsHitTesting(sidePage.isOpen)
-        .animation(.spring(response: 0.30, dampingFraction: 0.88), value: sidePage.isOpen)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: sidePage.activeSubThreadID)
+        .onAppear {
+            if sidePage.isOpen {
+                mounted = true
+                presented = true
+            }
+        }
+        .onChange(of: sidePage.isOpen) { _, open in
+            unmountGeneration += 1
+            let gen = unmountGeneration
+            if open {
+                if !mounted {
+                    var quiet = Transaction()
+                    quiet.disablesAnimations = true
+                    withTransaction(quiet) {
+                        mounted = true
+                        presented = false
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard unmountGeneration == gen, sidePage.isOpen else { return }
+                    withAnimation(Self.openSpring) {
+                        presented = true
+                    }
+                }
+            } else {
+                withAnimation(Self.closeSpring) {
+                    presented = false
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) {
+                    guard unmountGeneration == gen, !sidePage.isOpen else { return }
+                    mounted = false
+                }
+            }
+        }
+        .animation(.spring(response: 0.34, dampingFraction: 0.90), value: sidePage.activeSubThreadID)
     }
 }
 
@@ -11393,7 +11435,8 @@ struct RoutinesPanel: View {
         .modifier(SidePageChrome(onCard: onCard))
     }
 
-    /// The page's title and ×, in `subThreadHead`'s type.
+    /// The page's title, leaving trailing room for the existing pin + sidebar
+    /// cluster that remains in place above the drawer.
     private var threadsHead: some View {
         HStack(spacing: 8) {
             Text(L("copyThread.tab"))
@@ -11401,9 +11444,9 @@ struct RoutinesPanel: View {
                 .foregroundStyle(Tokens.text1)
                 .lineLimit(1)
             Spacer(minLength: 0)
-            SidePageCloseButton(action: onClose)
         }
         .padding(.leading, 8)
+        .padding(.trailing, 76)
         .frame(height: 30)
     }
 
@@ -11420,7 +11463,7 @@ struct RoutinesPanel: View {
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .task {
-            if pages.pages.isEmpty { await pages.refreshList() }
+            await pages.refreshList()
         }
     }
 
@@ -11436,7 +11479,7 @@ struct RoutinesPanel: View {
                 HStack(spacing: 4) {
                     Text(L("pages.title"))
                         .sfFont(Tokens.TypeSize.meta, weight: .medium)
-                    Text("· \(pages.pages.count)")
+                    Text("(\(pages.pages.count))")
                         .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
                         .foregroundStyle(Tokens.text4)
                     Image(icon: artifactsExpanded ? "chevron.down" : "chevron.right")
@@ -11449,8 +11492,8 @@ struct RoutinesPanel: View {
             .buttonStyle(.plain).exemptsDoubleClickPin()
 
             if artifactsExpanded {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 8) {
+                NotchScrollView(.horizontal) {
+                    HStack(spacing: 8) {
                         ForEach(pages.pages) { page in
                             artifactCard(page)
                         }
@@ -11517,8 +11560,8 @@ struct RoutinesPanel: View {
             if let routine {
                 ScheduledRoutine.Switch(routine: routine)
             }
-            SidePageCloseButton(action: onClose)
         }
+        .padding(.trailing, 76)
         .frame(minHeight: 30)
     }
 
@@ -11624,7 +11667,7 @@ struct RoutinesPanel: View {
             }
             ViewThatFits(in: .vertical) {
                 stack
-                ScrollView { stack }.scrollIndicators(.never)
+                NotchScrollView { stack }
             }
         }
     }
@@ -11656,8 +11699,7 @@ struct RoutinesPanel: View {
                 websiteRow(page)
             }
         }
-        return ScrollView { list }
-            .scrollIndicators(.never)
+        return NotchScrollView { list }
             .fixedSize(horizontal: false, vertical: true)
             .background(
                 RoundedRectangle(cornerRadius: Tokens.Radius.menu, style: .continuous)
@@ -12008,7 +12050,7 @@ struct SubThreadList: View {
             let archivedRows = code ? rows : unscheduled.filter { !model.isTaskRunning($0.id) }
             let runningLoops = scheduled.filter(\.active)
             let stoppedLoops = scheduled.filter { !$0.active }
-            ScrollView {
+            NotchScrollView(fade: .auto(start: 14, end: 18)) {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if let header {
                         header
@@ -12030,7 +12072,7 @@ struct SubThreadList: View {
                                     .padding(.horizontal, 8)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(HistoryRowStyle())
+                            .buttonStyle(HistoryRowStyle(cornerRadius: 14))
                         }
                     }
                     if !runningLoops.isEmpty {
@@ -12065,23 +12107,13 @@ struct SubThreadList: View {
                                         .padding(.horizontal, 8)
                                         .contentShape(Rectangle())
                                 }
-                                .buttonStyle(HistoryRowStyle())
+                                .buttonStyle(HistoryRowStyle(cornerRadius: 14))
                             }
                         }
                     }
                 }
                 .padding(.top, 6)
                 .padding(.bottom, 16)
-            }
-            .scrollIndicators(.never)
-            .mask {
-                VStack(spacing: 0) {
-                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 6)
-                    Color.black
-                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 16)
-                }
             }
         }
     }
@@ -12112,7 +12144,7 @@ struct SubThreadList: View {
                 .padding(.leading, 8)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(HistoryRowStyle())
+            .buttonStyle(HistoryRowStyle(cornerRadius: 14))
             .disabled(item == nil)
             ScheduledRoutine.Switch(routine: routine)
                 .padding(.trailing, 8)
@@ -12151,7 +12183,7 @@ struct SubThreadList: View {
             }
             ViewThatFits(in: .vertical) {
                 stack
-                ScrollView { stack }.scrollIndicators(.never)
+                NotchScrollView { stack }
             }
         }
     }
@@ -12172,7 +12204,7 @@ struct SubThreadList: View {
             Text(title)
                 .sfFont(Tokens.TypeSize.meta, weight: .medium)
                 .foregroundStyle(Tokens.text3)
-            Text("· \(count)")
+            Text("(\(count))")
                 .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
                 .foregroundStyle(Tokens.text4)
         }
@@ -12190,7 +12222,7 @@ struct SubThreadList: View {
                 Text(title)
                     .sfFont(Tokens.TypeSize.meta, weight: .medium)
                     .foregroundStyle(Tokens.text3)
-                Text("· \(count)")
+                Text("(\(count))")
                     .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
                     .foregroundStyle(Tokens.text4)
                 Image(icon: expanded.wrappedValue ? "chevron.down" : "chevron.right")

@@ -556,7 +556,7 @@ struct SettingsTabs<Item: Hashable>: View {
             // rounded ends and glass edge. It reaches `bleed` past the column
             // on each side and the track is inset by the same amount, so the
             // track stays aligned with the rows and draws whole.
-            ScrollView(.horizontal, showsIndicators: false) {
+            NotchScrollView(.horizontal) {
                 track
                     .padding(.horizontal, Self.bleed)
                     .padding(.vertical, Self.bleed)

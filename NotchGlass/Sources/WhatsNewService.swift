@@ -125,6 +125,28 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.52",
+            date: "2026-12-02",
+            features: [
+                "Read public Telegram channels passively via @handle, t.me links, or forwarded posts without joining, including incremental only_new checks in /loop routines.",
+                "Added a secure credentials card and local vault so passwords and API keys are entered hidden on your Mac without entering chat or reaching the model, and substituted locally when used on your cloud machine.",
+                "Background tasks now require explicit grants to upload files, export thread records, or publish ports from your Mac, with every outbound send reported in the main thread.",
+                "Prompt Shortcuts can now always capture via area screenshot OCR and follow your app's default model instead of staying pinned to one model.",
+            ],
+            improvements: [
+                "Signal replies now support rich text styles (bold, italic, monospace, strikethrough, spoilers) and link previews, and Telegram replies add blockquotes, tables, strikethrough, spoilers, dividers, and language-tagged code blocks.",
+                "Multi-step replies now send a brief opening acknowledgement before tool calls (delivered immediately to Telegram and Signal), and running background tasks show a live-updating status message in Telegram.",
+                "Loops can now stay silent when nothing new matches, and their prompts can be updated in place without resetting their schedule or grants.",
+                "Unified smooth edge-fade scrolling across the app, refined the Threads drawer animation with stationary top-right controls, aligned the Settings right pane with the sidebar bottom, and cached the Websites list for faster loading.",
+                "Opening the notch panel no longer automatically pulls in outside selected text.",
+            ],
+            fixes: [
+                "Fixed expired third-party app connections still appearing connected; Notchi now marks them disconnected and shows an in-chat reconnect card.",
+                "Fixed replaced loop updates occasionally remaining behind in Telegram when syncing the main thread.",
+                "Fixed cloud machine shell commands that combine local file commands with curl being falsely rejected.",
+            ]
+        ),
+        Entry(
             version: "0.9.51",
             date: "2026-12-01",
             features: [

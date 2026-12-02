@@ -143,6 +143,20 @@ enum Tokens {
         }
     }
 
+    // MARK: Scroll fade
+    //
+    // One shared taper scale for every scrolling viewport (`NotchScrollView`).
+    // Keeps horizontal rails, vertical drawers, and deep threads speaking the
+    // exact same edge-dissolve language instead of per-view magic numbers.
+    enum ScrollFade {
+        /// Horizontal rails (Pages cards, shortcut chips, tables).
+        static let horizontal: CGFloat = 24
+        /// Standard vertical lists, side drawers, pickers, and popovers.
+        static let vertical: CGFloat = 28
+        /// Deep vertical threads and full-height panels.
+        static let deep: CGFloat = 64
+    }
+
     // Danger accent — used sparingly for genuine errors and destructive actions
     // (update failure, a destructive menu item). Success/confirmation states stay
     // neutral ink instead: no coloured dots, no green pills.
@@ -791,6 +805,230 @@ extension View {
         modifier(ScrollEdgeFade(top: leading, bottom: trailing,
                                 topFade: leadingFade, bottomFade: trailingFade,
                                 axis: .horizontal))
+    }
+}
+
+// MARK: - Unified scroll container
+
+/// How `NotchScrollView` drives its edge-dissolve mask.
+enum ScrollEdgeFadeMode: Equatable {
+    /// Automatically dissolves whichever edge currently has off-screen content
+    /// (start edge once scrolled past 0.5pt; end edge while more content
+    /// remains). When content fits without overflowing, both edges stay crisp.
+    /// `nil` lengths fall back to `Tokens.ScrollFade` for the scroll axis.
+    case auto(start: CGFloat? = nil, end: CGFloat? = nil)
+    /// Explicit edge flags and taper lengths for regions with custom runways
+    /// under floating chrome (e.g. an immersive thread under a floating header).
+    case custom(start: Bool, end: Bool, startFade: CGFloat, endFade: CGFloat)
+
+    /// Convenience for a symmetric custom taper.
+    static func custom(start: Bool, end: Bool, fade: CGFloat) -> ScrollEdgeFadeMode {
+        .custom(start: start, end: end, startFade: fade, endFade: fade)
+    }
+}
+
+/// The one scroll container used across Notchi. Wraps SwiftUI's `ScrollView`
+/// with the shared `ScrollEdgeFade` built in by default so no scrolling region
+/// can accidentally hard-clip at its viewport boundary.
+///
+/// Use `NotchScrollView` everywhere instead of raw `ScrollView` (enforced by
+/// `scripts/check-scrollview.sh`).
+struct NotchScrollView<Content: View>: View {
+    let axis: ScrollEdgeFade.Axis
+    let showsIndicators: Bool
+    let fade: ScrollEdgeFadeMode
+    @ViewBuilder let content: () -> Content
+
+    @State private var autoStartFade = false
+    @State private var autoEndFade = false
+
+    init(
+        _ axis: ScrollEdgeFade.Axis = .vertical,
+        showsIndicators: Bool = false,
+        fade: ScrollEdgeFadeMode = .auto(),
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.axis = axis
+        self.showsIndicators = showsIndicators
+        self.fade = fade
+        self.content = content
+    }
+
+    private var swiftUIAxis: Axis.Set {
+        axis == .vertical ? .vertical : .horizontal
+    }
+
+    private var resolvedFade: (start: Bool, end: Bool, startLen: CGFloat, endLen: CGFloat) {
+        switch fade {
+        case let .auto(start, end):
+            let fallback = axis == .vertical ? Tokens.ScrollFade.vertical : Tokens.ScrollFade.horizontal
+            return (autoStartFade, autoEndFade, start ?? fallback, end ?? fallback)
+        case let .custom(start, end, startFade, endFade):
+            return (start, end, startFade, endFade)
+        }
+    }
+
+    private var isAutoMode: Bool {
+        if case .auto = fade { return true }
+        return false
+    }
+
+    var body: some View {
+        let resolved = resolvedFade
+        ScrollView(swiftUIAxis, showsIndicators: showsIndicators) { // raw-scrollview: NotchScrollView canonical implementation
+            if isAutoMode {
+                content()
+                    .background(
+                        ScrollEdgeOverflowObserver(axis: axis) { start, end in
+                            if start != autoStartFade { autoStartFade = start }
+                            if end != autoEndFade { autoEndFade = end }
+                        }
+                    )
+            } else {
+                content()
+            }
+        }
+        .modifier(ScrollEdgeFade(
+            top: resolved.start,
+            bottom: resolved.end,
+            topFade: resolved.startLen,
+            bottomFade: resolved.endLen,
+            axis: axis
+        ))
+    }
+}
+
+/// Observes the enclosing `NSScrollView`'s clip bounds and document size to
+/// report whether off-screen content exists past the start (top/leading) and
+/// end (bottom/trailing) edges. Only fires when the boolean pair changes, so
+/// mid-scroll frames trigger zero SwiftUI re-renders.
+private struct ScrollEdgeOverflowObserver: NSViewRepresentable {
+    var axis: ScrollEdgeFade.Axis
+    var onChange: (Bool, Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(axis: axis, onChange: onChange) }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { context.coordinator.attach(from: view) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.onChange = onChange
+        DispatchQueue.main.async { context.coordinator.refreshIfNeeded(from: nsView) }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class Coordinator {
+        let axis: ScrollEdgeFade.Axis
+        var onChange: (Bool, Bool) -> Void
+        weak var scrollView: NSScrollView?
+        weak var clipView: NSClipView?
+        weak var docView: NSView?
+        private var lastReported: (Bool, Bool)?
+        private var scheduled = false
+
+        init(axis: ScrollEdgeFade.Axis, onChange: @escaping (Bool, Bool) -> Void) {
+            self.axis = axis
+            self.onChange = onChange
+        }
+
+        func attach(from view: NSView) {
+            guard let sv = view.enclosingScrollView else { return }
+            let clip = sv.contentView
+            let doc = sv.documentView
+            if clipView === clip, docView === doc {
+                scheduleReport()
+                return
+            }
+            detach()
+            scrollView = sv
+            clipView = clip
+            docView = doc
+            clip.postsBoundsChangedNotifications = true
+            clip.postsFrameChangedNotifications = true
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(geometryChanged(_:)),
+                name: NSView.boundsDidChangeNotification, object: clip
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(geometryChanged(_:)),
+                name: NSView.frameDidChangeNotification, object: clip
+            )
+            if let doc {
+                doc.postsFrameChangedNotifications = true
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(geometryChanged(_:)),
+                    name: NSView.frameDidChangeNotification, object: doc
+                )
+            }
+            scheduleReport()
+        }
+
+        func refreshIfNeeded(from view: NSView) {
+            if clipView == nil || scrollView?.documentView !== docView {
+                attach(from: view)
+            } else {
+                scheduleReport()
+            }
+        }
+
+        func detach() {
+            NotificationCenter.default.removeObserver(self)
+            scrollView = nil
+            clipView = nil
+            docView = nil
+        }
+
+        @objc private func geometryChanged(_ note: Notification) {
+            scheduleReport()
+        }
+
+        private func scheduleReport() {
+            guard !scheduled else { return }
+            scheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.scheduled = false
+                self.evaluate()
+            }
+        }
+
+        private func evaluate() {
+            guard let clip = clipView, let doc = scrollView?.documentView else { return }
+            let startActive: Bool
+            let endActive: Bool
+            let threshold: CGFloat = 0.5
+            switch axis {
+            case .horizontal:
+                let offset = clip.bounds.origin.x
+                let viewport = clip.bounds.width
+                let content = doc.bounds.width
+                startActive = offset > threshold
+                endActive = (content - viewport - offset) > threshold
+            case .vertical:
+                let viewport = clip.bounds.height
+                let content = doc.bounds.height
+                if clip.isFlipped {
+                    let offset = clip.bounds.origin.y
+                    startActive = offset > threshold
+                    endActive = (content - viewport - offset) > threshold
+                } else {
+                    let offsetFromBottom = clip.bounds.origin.y
+                    startActive = (content - viewport - offsetFromBottom) > threshold
+                    endActive = offsetFromBottom > threshold
+                }
+            }
+            if let last = lastReported, last.0 == startActive, last.1 == endActive {
+                return
+            }
+            lastReported = (startActive, endActive)
+            onChange(startActive, endActive)
+        }
     }
 }
 

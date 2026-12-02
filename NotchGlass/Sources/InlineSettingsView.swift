@@ -1407,6 +1407,13 @@ struct InlineSettingsView: View {
     private var settingsPaneHeight: CGFloat {
         windowPaneHeight ?? (NotchBody.threadPageHeight - Self.headerChrome)
     }
+    /// Full height of the right pane column. In the panel, the sidebar sits
+    /// below `metrics.paneTopRunway` (`14pt`), so the HStack is `settingsPaneHeight + 14`
+    /// tall; giving the right pane that same full height lets it run flush with
+    /// the sidebar's bottom instead of leaving an unused band underneath.
+    private var paneColumnHeight: CGFloat {
+        inWindow ? settingsPaneHeight : settingsPaneHeight + metrics.paneTopRunway
+    }
 
     /// The window's titlebar is a unified toolbar row; the header sits in it,
     /// right of the traffic lights.
@@ -1516,7 +1523,7 @@ struct InlineSettingsView: View {
             // The release notes scroll in two columns of their own (the version
             // rail and the notes), so this page replaces the pane's scroller
             // instead of nesting inside it.
-            WhatsNewView(model: model, showsHeader: false, height: settingsPaneHeight)
+            WhatsNewView(model: model, showsHeader: false, height: paneColumnHeight)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .transition(.asymmetric(insertion: .opacity, removal: .identity))
         } else if section == .connect {
@@ -1548,7 +1555,10 @@ struct InlineSettingsView: View {
                 .padding(.bottom, 8)
                 .padding(.horizontal, metrics.paneSideInset)
 
-                ScrollView {
+                NotchScrollView(
+                    fade: .custom(start: paneScrolledOffTop, end: paneOverflows,
+                                  startFade: 18, endFade: 20)
+                ) {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(MCPConnector.connectors(in: activeConnectorCategory)) { connector in
                             ConnectorTableRow(connector: connector, auth: connectorAuth, hub: mcp) {
@@ -1573,17 +1583,14 @@ struct InlineSettingsView: View {
                     }
                 }
                 .id(activeConnectorCategory)
-                .scrollIndicators(.never)
                 .onPreferenceChange(PaneContentHeightKey.self) { height in
                     let headerBudget: CGFloat = metrics.paneTopRunway + 38 + (inWindow ? 40 : 0)
-                    let over = height > settingsPaneHeight - headerBudget + 0.5
+                    let over = height > paneColumnHeight - headerBudget + 0.5
                     if over != paneOverflows { paneOverflows = over }
                 }
-                .scrollEdgeFade(top: paneScrolledOffTop, bottom: paneOverflows,
-                                topFade: 18, bottomFade: 32)
             }
         }
-        .frame(height: settingsPaneHeight, alignment: .topLeading)
+        .frame(height: paneColumnHeight, alignment: .topLeading)
         .onChange(of: activeConnectorCategory) {
             paneScrolledOffTop = false
         }
@@ -1621,7 +1628,10 @@ struct InlineSettingsView: View {
             // columns' HStack, which widened the columns and pushed both of them
             // left for a frame.
             ZStack(alignment: .topLeading) {
-            ScrollView {
+            NotchScrollView(
+                fade: .custom(start: paneScrolledOffTop, end: paneOverflows,
+                              startFade: metrics.paneTopFade, endFade: 20)
+            ) {
                 VStack(alignment: .leading, spacing: metrics.rowSpacing) {
                     // The window names the open category at the top of its
                     // pane; the panel's back pill already says where you are.
@@ -1957,7 +1967,7 @@ struct InlineSettingsView: View {
                 // The runway is empty by definition, so the rows only overflow
                 // once they outgrow what is left under it.
                 guard pane == section else { return }
-                let over = height > settingsPaneHeight - metrics.paneTopRunway + 0.5
+                let over = height > paneColumnHeight - metrics.paneTopRunway + 0.5
                 if over != paneOverflows { paneOverflows = over }
             }
             .onPreferenceChange(LabelColumnWidthKey.self) { width in
@@ -1966,10 +1976,10 @@ struct InlineSettingsView: View {
                 if abs(width - labelColumnWidth) > 0.5 { labelColumnWidth = width }
             }
             .scrollIndicators(.never)
-            // One fixed height for every pane (see `settingsPaneHeight`) — the
+            // One fixed height for every pane (see `paneColumnHeight`) — the
             // island never resizes between categories, and a greedy ScrollView
             // never gets to claim the whole panel.
-            .frame(height: settingsPaneHeight)
+            .frame(height: paneColumnHeight)
             // Key the scroll container by the open section: each category gets
             // its OWN scroll state, so leaving Model scrolled halfway doesn't
             // carry that offset into General (and vice versa) — a fresh scroll
@@ -2010,15 +2020,6 @@ struct InlineSettingsView: View {
                 }
             }
             // The top taper exists only once the pane is actually scrolled: it is
-            // there to dissolve rows leaving past the back pill, and nothing is
-            // leaving while the pane sits at top. It starts above the first row
-            // and runs long (see `paneTopFade`) so rows thin out gradually
-            // instead of snapping off at the runway's edge.
-            // The bottom taper is gated on the pane actually overflowing, as
-            // `scrollEdgeFade` documents — otherwise it washes out the last 32pt
-            // of panes that fit (About's colophon, Stats' bottom card).
-            .scrollEdgeFade(top: paneScrolledOffTop, bottom: paneOverflows,
-                            topFade: metrics.paneTopFade, bottomFade: 32)
             // A pane swap starts at the top again; the observer only reports on
             // the next bounds change, so clear the flag here.
             .onChange(of: section) {
@@ -2032,7 +2033,7 @@ struct InlineSettingsView: View {
             }
             }
         }
-        .frame(height: settingsPaneHeight)
+        .frame(height: paneColumnHeight)
         .padding(.horizontal, inWindow ? 0 : -8)
     }
 
@@ -2066,7 +2067,11 @@ struct InlineSettingsView: View {
                 settingsSearchField(measuring: measuring)
                     .padding(.bottom, 8)
                     .zIndex(1)
-                ScrollView(.vertical) {
+                NotchScrollView(
+                    .vertical,
+                    fade: .custom(start: sidebarScrolledOffTop, end: true,
+                                  startFade: metrics.paneTopFade, endFade: 32)
+                ) {
                     sidebarList(measuring: measuring)
                         // Room for the last category to scroll clear of the
                         // bottom taper.
@@ -2076,10 +2081,6 @@ struct InlineSettingsView: View {
                             if off != sidebarScrolledOffTop { sidebarScrolledOffTop = off }
                         }
                 }
-                .scrollIndicators(.never)
-                // The pane's tapers: the top one only once the list is scrolled.
-                .scrollEdgeFade(top: sidebarScrolledOffTop, bottom: true,
-                                topFade: metrics.paneTopFade, bottomFade: 32)
             }
             if license.showsSettingsEntry {
                 sidebarLicenseItem(measuring: measuring)
@@ -2568,10 +2569,9 @@ struct InlineSettingsView: View {
 
         return Group {
             if inWindow && totalRows > 12 {
-                ScrollView(.vertical) {
+                NotchScrollView(.vertical) {
                     listContent
                 }
-                .scrollIndicators(.never)
                 .frame(height: 340)
             } else {
                 listContent
@@ -4021,7 +4021,8 @@ struct InlineSettingsView: View {
         case .promptShortcut(let id):
             if let shortcut = promptShortcuts.first(where: { $0.id == id }) {
                 ConfirmationDialogOverlay(
-                    onDismiss: { closePromptShortcutEditor(id) }
+                    onDismiss: { closePromptShortcutEditor(id) },
+                    cornerRadius: 28
                 ) {
                     promptShortcutCard(shortcut)
                         .frame(width: 372)
@@ -8048,7 +8049,12 @@ struct InlineSettingsView: View {
                 // reference groups below it off the page. It also carries the
                 // library's leftovers, so an install with nothing saved yet is
                 // offered the same one-click adds instead of an empty row.
-                ScrollView(.horizontal) {
+                NotchScrollView(
+                    .horizontal,
+                    fade: .custom(start: promptShortcutRailScrolled, end: true,
+                                  startFade: Tokens.ScrollFade.horizontal,
+                                  endFade: Tokens.ScrollFade.horizontal)
+                ) {
                     HStack(spacing: 8) {
                         ForEach(promptShortcuts) { binding in
                             promptShortcutCardChip(binding)
@@ -8081,15 +8087,6 @@ struct InlineSettingsView: View {
                         }
                     }
                 }
-                .scrollIndicators(.never)
-                // Match the panel's other overflowing lists: content
-                // dissolves into BOTH boundaries instead of being sliced by
-                // the scroll viewport — a card leaving to the left thinned out
-                // the same way one arriving from the right does. The leading
-                // taper is gated on the rail actually being scrolled, so at
-                // rest the first card stays crisp against the section's edge.
-                .scrollEdgeFade(leading: promptShortcutRailScrolled, trailing: true,
-                                leadingFade: 24, trailingFade: 24)
                 .padding(.horizontal, -3)
             }
             .padding(.top, 10)
@@ -8222,7 +8219,7 @@ struct InlineSettingsView: View {
                 .settingsCaption(Tokens.text3)
                 .padding(.bottom, 8)
 
-            ScrollView {
+            NotchScrollView {
                 Text(template.prompt)
                     .font(.sf(Tokens.TypeSize.label))
                     .foregroundStyle(Tokens.text1)
@@ -8230,7 +8227,6 @@ struct InlineSettingsView: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .scrollIndicators(.never)
             .frame(height: 128)
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -8719,7 +8715,7 @@ struct InlineSettingsView: View {
 
     /// A prompt is usually a real instruction, so give it room for several lines
     /// instead of treating it like another compact setting.
-    private static let promptEditorHeight: CGFloat = 120
+    private static let promptEditorHeight: CGFloat = 92
 
     /// The header's add chip — smaller than a row's chips, and the height the
     /// title row reserves so the pane's top edge never shaves it.
@@ -8911,11 +8907,13 @@ struct InlineSettingsView: View {
         NotificationCenter.default.post(name: .promptShortcutsChanged, object: nil)
     }
 
-    /// The editor: the full-width prompt is the subject, with its three compact
-    /// settings arranged as a plain-text toolbar on its bottom edge.
+    /// The editor: the full-width prompt above a grouped settings card for its
+    /// shortcut chord, model override (defaulting to the main model), and long-press
+    /// menu visibility.
     private func promptShortcutCard(_ binding: PromptShortcut) -> some View {
         let target = EditableShortcut.prompt(binding.id)
         let forceClick = promptForceTouchBinding(for: binding.id)
+        let forceOCR = promptForceOCRBinding(for: binding.id)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 // Read-only: the name is the AI's, not a field. As a TextField the
@@ -8941,77 +8939,125 @@ struct InlineSettingsView: View {
                 .buttonStyle(ShortcutChipStyle())
                 .accessibilityLabel(L("detached.close"))
             }
-            .padding(.bottom, 14)
+            .padding(.bottom, 12)
+
+            ZStack(alignment: .topLeading) {
+                if binding.prompt.isEmpty {
+                    Text(L("shortcuts.promptAction.placeholder"))
+                        .font(.sf(Tokens.TypeSize.label))
+                        .foregroundStyle(Tokens.placeholder)
+                        .lineLimit(1)
+                        .padding(.top, 1)
+                        .allowsHitTesting(false)
+                }
+                TextField("", text: promptBinding(for: binding.id), axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(4, reservesSpace: true)
+                    .font(.sf(Tokens.TypeSize.label))
+                    .foregroundStyle(Tokens.text1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: Self.promptEditorHeight, alignment: .topLeading)
+            .recessedSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous), lit: false)
 
             VStack(alignment: .leading, spacing: 0) {
-                ZStack(alignment: .topLeading) {
-                    if binding.prompt.isEmpty {
-                        Text(L("shortcuts.promptAction.placeholder"))
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 12) {
+                        Text(L("general.shortcut"))
                             .font(.sf(Tokens.TypeSize.label))
-                            .foregroundStyle(Tokens.placeholder)
+                            .foregroundStyle(Tokens.text2)
                             .lineLimit(1)
-                            .padding(.top, 1)
-                            .allowsHitTesting(false)
-                    }
-                    TextField("", text: promptBinding(for: binding.id), axis: .vertical)
-                        .textFieldStyle(.plain)
-                        .lineLimit(4, reservesSpace: true)
-                        .font(.sf(Tokens.TypeSize.label))
-                        .foregroundStyle(Tokens.text1)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity,
-                       alignment: .topLeading)
-
-                HStack(spacing: 16) {
-                    Button {
-                        shortcutHints[target] = nil
-                        recordingShortcut = recordingShortcut == target ? nil : target
-                    } label: {
-                        Text(recordingShortcut == target
-                             ? L("general.shortcut.recording")
-                             : (binding.shortcut?.displayString
-                                ?? L("shortcuts.promptAction.set")))
-                            .font(.sf(Tokens.TypeSize.meta))
-                            .foregroundStyle(recordingShortcut == target
-                                ? Tokens.text1 : Tokens.text3)
-                    }
-                    .buttonStyle(.plain).exemptsDoubleClickPin()
-                    .notchTooltip(L("general.shortcut"))
-
-                    promptModelPicker(for: binding.id)
-
-                    Spacer(minLength: 8)
-
-                    if ForceClickFeature.isEnabled {
-                        Toggle(isOn: forceClick) {
-                            Text(L("shortcuts.promptAction.forceTouch"))
-                                .font(.sf(Tokens.TypeSize.meta))
-                                .foregroundStyle(Tokens.text2)
-                                .lineLimit(1)
+                        Spacer(minLength: 12)
+                        Button {
+                            shortcutHints[target] = nil
+                            recordingShortcut = recordingShortcut == target ? nil : target
+                        } label: {
+                            Text(recordingShortcut == target
+                                 ? L("general.shortcut.recording")
+                                 : (binding.shortcut?.displayString
+                                    ?? L("shortcuts.promptAction.set")))
+                                .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                                .foregroundStyle(recordingShortcut == target
+                                    ? Tokens.text1
+                                    : (binding.shortcut != nil ? Tokens.text2 : Tokens.text3))
+                                .padding(.horizontal, 10)
+                                .frame(minWidth: 48, minHeight: 24)
                         }
+                        .buttonStyle(ShortcutChipStyle(active: recordingShortcut == target))
+                    }
+
+                    if let hint = shortcutHints[target] {
+                        Text(hint)
+                            .font(.sf(Tokens.TypeSize.meta))
+                            .foregroundStyle(Tokens.text3)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+                cardDivider
+                    .padding(.horizontal, 12)
+
+                HStack(spacing: 12) {
+                    Text(L("shortcuts.promptAction.model"))
+                        .font(.sf(Tokens.TypeSize.label))
+                        .foregroundStyle(Tokens.text2)
+                        .lineLimit(1)
+                    Spacer(minLength: 12)
+                    promptModelPicker(for: binding.id)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+                cardDivider
+                    .padding(.horizontal, 12)
+
+                HStack(spacing: 12) {
+                    Text(L("shortcuts.promptAction.forceOCR"))
+                        .font(.sf(Tokens.TypeSize.label))
+                        .foregroundStyle(Tokens.text2)
+                        .lineLimit(1)
+                    Spacer(minLength: 12)
+                    Toggle("", isOn: forceOCR)
+                        .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.mini)
                         .tint(Tokens.switchTint)
-                        .fixedSize()
-                    }
                 }
-                .frame(height: 30)
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 9)
-            .padding(.bottom, 4)
-            .frame(maxWidth: .infinity)
-            .frame(height: Self.promptEditorHeight, alignment: .topLeading)
-            .recessedSurface(in: RoundedRectangle.control, lit: false)
-            .padding(.bottom, 6)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
 
-            if let hint = shortcutHints[target] {
-                Text(hint)
-                    .font(.sf(Tokens.TypeSize.meta))
-                    .foregroundStyle(Tokens.text3)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.top, 8)
+                if ForceClickFeature.isEnabled {
+                    cardDivider
+                        .padding(.horizontal, 12)
+
+                    HStack(spacing: 12) {
+                        Text(L("shortcuts.promptAction.forceTouch"))
+                            .font(.sf(Tokens.TypeSize.label))
+                            .foregroundStyle(Tokens.text2)
+                            .lineLimit(1)
+                        Spacer(minLength: 12)
+                        Toggle("", isOn: forceClick)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .tint(Tokens.switchTint)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                }
             }
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Tokens.ink.opacity(0.04))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Tokens.ink.opacity(0.07), lineWidth: 0.5)
+            )
+            .padding(.top, 10)
 
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
@@ -9029,7 +9075,7 @@ struct InlineSettingsView: View {
                 }
                 .keyboardShortcut(.defaultAction)
             }
-            .padding(.top, 12)
+            .padding(.top, 14)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
@@ -9057,28 +9103,34 @@ struct InlineSettingsView: View {
         )
     }
 
-    /// Prompt Shortcuts use the full cross-provider menu, but its closed state is
-    /// deliberately just the model name inside the prompt's bottom toolbar.
+    /// Prompt Shortcuts default to following the main model (`pin == nil`), and
+    /// open the cross-provider menu with "Default model" at the top so the user
+    /// can either follow the main thread or pin a specific model.
     private func promptModelPicker(for id: UUID) -> some View {
         let selection = promptModelBinding(for: id)
         let pin = selection.wrappedValue
+        let mainPin = PromptShortcut.currentModelPin
+        let mainModelName = ModelRatings.prettyName(for: mainPin.model, provider: mainPin.provider)
+        let title = pin.map { ModelRatings.prettyName(for: $0.model, provider: $0.provider) }
+            ?? L("shortcuts.promptAction.model.default")
         return Button {
             promptModelPickerOpen = true
         } label: {
-            Text(ModelRatings.prettyName(for: pin.model, provider: pin.provider))
-                .font(.sf(Tokens.TypeSize.meta))
-                .foregroundStyle(Tokens.text3)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            PromptModelChipFace(title: title, isDefault: pin == nil)
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .notchTooltip(L("shortcuts.promptAction.model"))
+        .frame(maxWidth: 210, alignment: .trailing)
         .modelMenu(isPresented: $promptModelPickerOpen,
                    models: promptModelPickerOpen
-                       ? catalog.rows(selected: pin.provider).filter { $0.hasKey } : [],
-                   selectedProvider: pin.provider,
-                   selectedID: pin.model,
+                       ? catalog.rows(selected: pin?.provider ?? APIKeyStore.selectedProvider).filter { $0.hasKey } : [],
+                   selectedProvider: pin?.provider,
+                   selectedID: pin?.model,
+                   defaultOption: ModelMenuDefaultOption(
+                       title: L("shortcuts.promptAction.model.default"),
+                       subtitle: mainModelName,
+                       isSelected: pin == nil,
+                       onSelect: { selection.wrappedValue = nil }
+                   ),
                    onSelect: { provider, modelID in
                        selection.wrappedValue = ModelPin(provider: provider, model: modelID)
                    },
@@ -9088,6 +9140,34 @@ struct InlineSettingsView: View {
                 Task { await catalog.loadAll() }
             }
             model.isModelPickerOpen = modelPickerOpen || promptModelPickerOpen
+        }
+    }
+
+    private struct PromptModelChipFace: View {
+        let title: String
+        let isDefault: Bool
+        @State private var hovering = false
+
+        private var shape: Capsule { Capsule(style: .continuous) }
+
+        var body: some View {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                    .foregroundStyle(isDefault ? Tokens.text2 : Tokens.text1)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(icon: "chevron.up.chevron.down")
+                    .font(.sf(Tokens.TypeSize.badge, weight: .regular))
+                    .foregroundStyle(Tokens.text3)
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 8)
+            .frame(height: 24)
+            .recessedSurface(in: shape, lit: hovering)
+            .contentShape(shape)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         }
     }
 
@@ -9108,13 +9188,28 @@ struct InlineSettingsView: View {
         )
     }
 
-    /// The row's pinned backend. Every selection is a concrete provider/model
-    /// pair; changing the app-wide default cannot rewrite it.
-    private func promptModelBinding(for id: UUID) -> Binding<ModelPin> {
+    /// Whether hotkey invocation skips selected-text capture and always opens
+    /// interactive area screenshot OCR.
+    private func promptForceOCRBinding(for id: UUID) -> Binding<Bool> {
+        Binding(
+            get: {
+                promptShortcuts.first(where: { $0.id == id })?.alwaysUseOCR ?? false
+            },
+            set: { value in
+                guard let index = promptShortcuts.firstIndex(where: { $0.id == id }) else { return }
+                promptShortcuts[index].forceOCR = value
+                PromptShortcutStore.save(promptShortcuts)
+                NotificationCenter.default.post(name: .promptShortcutsChanged, object: nil)
+            }
+        )
+    }
+
+    /// The row's optional pinned backend. `nil` follows the app's current main
+    /// model; setting a value pins the action to that provider/model pair.
+    private func promptModelBinding(for id: UUID) -> Binding<ModelPin?> {
         Binding(
             get: {
                 promptShortcuts.first(where: { $0.id == id })?.pin
-                    ?? PromptShortcut.currentModelPin
             },
             set: { value in
                 guard let index = promptShortcuts.firstIndex(where: { $0.id == id }) else { return }
@@ -11784,8 +11879,7 @@ private struct GlassMenuCard: View {
     var body: some View {
         Group {
             if items.count > Self.maxRows {
-                ScrollView { rows }
-                    .scrollIndicators(.never)
+                NotchScrollView { rows }
                     .frame(height: CGFloat(Self.maxRows) * MenuCard.rowStride)
             } else {
                 rows

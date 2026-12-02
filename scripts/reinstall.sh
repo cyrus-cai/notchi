@@ -45,6 +45,9 @@ fi
 echo "$$" > "$LOCK/pid"
 trap 'rm -rf "$LOCK"' EXIT
 
+# --- UI invariants ---------------------------------------------------------
+./scripts/check-scrollview.sh
+
 # --- build -----------------------------------------------------------------
 # The Google connectors' client secret stays out of the repository.
 GOOGLE_SECRET_FILE=".claude/google-client-secret"

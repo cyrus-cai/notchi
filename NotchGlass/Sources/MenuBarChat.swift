@@ -227,6 +227,20 @@ struct MenuBarChat: View {
             )
             .transaction(stillWhileClosed)
         }
+        // Keep the existing pin + sidebar cluster in its exact top-right slot
+        // above the open side drawer, so there is no separate × button.
+        .overlay(alignment: .topLeading) {
+            if !turns.isEmpty, !(model.threadSearchOpen && !showsCopies) {
+                HStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                    MenuBarHeaderChipsHost(sidePage: model.sidePage, forOpenSidePage: true) {
+                        headerChips
+                    }
+                }
+                .frame(width: NotchMetrics.chatWidth * Self.bubbleWidthFraction)
+                .padding(.top, 10)
+            }
+        }
         .opacity(revealed ? 1 : 0)
         .background(CardFoldAnchor(fold: fold))
         .padding(.top, NotchMetrics.chatTopGap)
@@ -384,7 +398,7 @@ struct MenuBarChat: View {
                 },
             ]) + [
                 .init(id: "sidebar",
-                      engaged: model.sidePage.isOpen,
+                      engaged: false,
                       tooltip: L("copyThread.tab"),
                       action: {
                           withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
@@ -396,7 +410,7 @@ struct MenuBarChat: View {
                               }
                           }
                       }) {
-                    SidebarGlyph(open: model.sidePage.isOpen, size: 12.5)
+                    SidebarGlyph(open: false, size: 12.5)
                 },
             ], glass: false, bareChip: false, restsBright: true)
             .modifier(MenuCardWindow(
@@ -489,7 +503,7 @@ struct MenuBarChat: View {
                 Spacer(minLength: 0)
             }
         } else {
-            ScrollView {
+            NotchScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     ForEach(Array(subTurns.enumerated()), id: \.element.id) { index, turn in
                         ChatRow(turn: turn, model: model,
@@ -505,7 +519,6 @@ struct MenuBarChat: View {
                 }
                 .padding(.bottom, 12)
             }
-            .scrollIndicators(.never)
             // The gaps between bubbles take the wheel, as in `messages`.
             .background(Color.black.opacity(0.001))
         }
@@ -560,7 +573,7 @@ struct MenuBarChat: View {
 
     private func messages(_ turns: [NotchModel.Turn]) -> some View {
         ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
+            ScrollView(.vertical, showsIndicators: false) { // raw-scrollview: PulledHeight owns the unified fadeMask for this pulled container
               VStack(spacing: 0) {
                 Color.clear.frame(height: 0).id(Self.topID)
                 // Not lazy. Only `mountBatch` messages are mounted, so all of
@@ -894,7 +907,7 @@ struct MenuBarChat: View {
         let picks = model.quotedPicks
         if !picks.isEmpty {
             ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
+                NotchScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(Array(picks.enumerated()), id: \.element.id) { index, pick in
                             QuotedShortcutCard(title: pick.displayName,
@@ -908,7 +921,6 @@ struct MenuBarChat: View {
                     .padding(.vertical, 8)
                     .padding(.horizontal, 4)
                 }
-                .scrollIndicators(.never)
                 .onChange(of: model.quotedPickIndex) { _, index in
                     guard picks.indices.contains(index) else { return }
                     withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(picks[index].id) }
@@ -1090,8 +1102,6 @@ private struct ChatRow: View, Equatable {
                 onChooseOption: { questionID, option in
                     model.chooseUserOption(option, questionID: questionID)
                 },
-                onReplaceOriginal: editable && model.replaceTargets[turn.id] != nil
-                    ? { model.replaceOriginal(turnID: turn.id) } : nil,
                 onContinue: onScreen && turn.interrupted && isLast && !streamingNow
                     ? { model.continueAnswer(turnID: turn.id) } : nil,
                 question: question,
@@ -2067,17 +2077,21 @@ private struct QuotedShortcutCard: View {
     }
 }
 
-/// Fades `headerChips` out when the side page is open without making `MenuBarChat`
-/// observe `SidePageStore`.
+/// Hands `headerChips` off between the messages layer (closed) and the overlay
+/// above `MenuBarSidePageOverlay` (open) without making `MenuBarChat` observe
+/// `SidePageStore`.
 private struct MenuBarHeaderChipsHost<Content: View>: View {
     @ObservedObject var sidePage: NotchModel.SidePageStore
+    var forOpenSidePage: Bool = false
     @ViewBuilder var content: () -> Content
+
+    private var isShown: Bool { forOpenSidePage ? sidePage.isOpen : !sidePage.isOpen }
 
     var body: some View {
         content()
-            .opacity(sidePage.isOpen ? 0 : 1)
-            .allowsHitTesting(!sidePage.isOpen)
-            .animation(.easeOut(duration: 0.16), value: sidePage.isOpen)
+            .opacity(isShown ? 1 : 0)
+            .allowsHitTesting(isShown)
+            .animation(nil, value: sidePage.isOpen)
     }
 }
 
@@ -2092,41 +2106,80 @@ private struct MenuBarSidePageOverlay: View {
     let copies: () -> AnyView
     let subThread: (UUID) -> AnyView
 
+    @State private var mounted = false
+    @State private var presented = false
+    @State private var unmountGeneration = 0
+
+    private static let openSpring = Animation.spring(response: 0.38, dampingFraction: 0.90)
+    private static let closeSpring = Animation.spring(response: 0.34, dampingFraction: 0.92)
+
     private var shown: Bool { sidePage.isOpen && !disabled }
 
     var body: some View {
         GeometryReader { geo in
-            if shown {
+            if mounted {
+                let drawerWidth = geo.size.width * 0.90
+                let drawerHeight = max(geo.size.height, 260)
                 ZStack(alignment: .trailing) {
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                                sidePage.isOpen = false
-                            }
+                            sidePage.isOpen = false
                         }
                     RoutinesPanel(
                         tab: sidePage.tab,
                         model: model,
                         sidePage: sidePage,
                         onClose: {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                                sidePage.isOpen = false
-                            }
+                            sidePage.isOpen = false
                         },
                         copies: copies,
                         subThread: subThread,
                         onCard: true
                     )
-                    .frame(width: geo.size.width * 0.90, height: max(geo.size.height, 260))
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                    .frame(width: drawerWidth, height: drawerHeight)
+                    .offset(x: presented ? 0 : drawerWidth + SidePageChrome.edgeFade)
+                    .opacity(presented ? 1 : 0)
                 }
-                .frame(width: geo.size.width, height: max(geo.size.height, 260))
+                .frame(width: geo.size.width, height: drawerHeight)
             }
         }
         .frame(width: width)
         .clipped()
         .allowsHitTesting(shown)
-        .animation(.spring(response: 0.30, dampingFraction: 0.88), value: shown)
+        .onAppear {
+            if shown {
+                mounted = true
+                presented = true
+            }
+        }
+        .onChange(of: shown) { _, open in
+            unmountGeneration += 1
+            let gen = unmountGeneration
+            if open {
+                if !mounted {
+                    var quiet = Transaction()
+                    quiet.disablesAnimations = true
+                    withTransaction(quiet) {
+                        mounted = true
+                        presented = false
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard unmountGeneration == gen, shown else { return }
+                    withAnimation(Self.openSpring) {
+                        presented = true
+                    }
+                }
+            } else {
+                withAnimation(Self.closeSpring) {
+                    presented = false
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) {
+                    guard unmountGeneration == gen, !shown else { return }
+                    mounted = false
+                }
+            }
+        }
     }
 }

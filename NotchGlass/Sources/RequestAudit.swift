@@ -106,6 +106,9 @@ final class RequestAudit: @unchecked Sendable {
         private let transport: Transport
         private let surface: String?
         private let started = Date()
+        /// The task thread whose record this request's token counts go to
+        /// (`ThreadTrajectory`), when it was sent for a harness turn there.
+        private let trajectoryThread: UUID? = ThreadTrajectory.current
 
         private let lock = NSLock()
         private var firstTokenAt: Int?
@@ -228,6 +231,12 @@ final class RequestAudit: @unchecked Sendable {
                                                  : (sentRequest?.url?.host ?? host) == RequestAudit.notchiHost),
                                        request: sentRequest,
                                        payload: sent)
+            if let trajectoryThread, transport != .tool, transport != .jev, outcome == .ok {
+                ThreadTrajectory.shared.record(.init(
+                    kind: "usage", at: started.addingTimeInterval(Double(elapsed) / 1000),
+                    model: model, provider: provider, inputTokens: inTokens,
+                    outputTokens: outTokens, milliseconds: elapsed), thread: trajectoryThread)
+            }
         }
     }
 

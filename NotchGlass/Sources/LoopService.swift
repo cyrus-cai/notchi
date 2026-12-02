@@ -17,6 +17,9 @@ enum LoopInterval {
     static let defaultMinutes = 60
     /// What an agent writes at the end of a report to end its own loop.
     static let doneMarker = "[loop:done]"
+    /// What a loop round writes when there is nothing worth reporting and the
+    /// user asked to stay quiet unless something matches.
+    static let silentMarker = "[loop:silent]"
     private static let lastKey = "loop.lastIntervalMinutes"
 
     /// The interval `/loop` last picked, so the next arming lands on it.
@@ -57,17 +60,23 @@ enum LoopInterval {
             + " Only if the message above names a condition for stopping and that condition is now met,"
             + " end your reply with \(doneMarker); the app then pauses the loop and asks the user."
             + " Finding nothing new is not a reason to stop."
+            + " If the user asked to stay quiet when there is nothing new or no match, and this round has nothing to report,"
+            + " reply with only \(silentMarker) so the app skips sending a message and keeps watching."
             + pageText + ")"
     }
 
-    /// A loop round's answer as shown while it streams: the done marker
-    /// removed, including the part of it that has already arrived.
+    /// A loop round's answer as shown while it streams: the done/silent markers
+    /// removed, including the part of them that has already arrived.
     static func hidingDoneMarker(_ text: String) -> String {
-        var out = text.replacingOccurrences(of: doneMarker, with: "")
-        for n in stride(from: doneMarker.count - 1, through: 1, by: -1)
-            where out.hasSuffix(doneMarker.prefix(n)) {
-            out.removeLast(n)
-            break
+        var out = text
+            .replacingOccurrences(of: doneMarker, with: "")
+            .replacingOccurrences(of: silentMarker, with: "")
+        for marker in [doneMarker, silentMarker] {
+            for n in stride(from: marker.count - 1, through: 1, by: -1)
+                where out.hasSuffix(marker.prefix(n)) {
+                out.removeLast(n)
+                break
+            }
         }
         return out
     }
@@ -253,7 +262,7 @@ final class ChatLoopManager: ObservableObject {
         let id: UUID
         /// The thread its rounds answer in — also its Recent row's id.
         var threadID: UUID
-        let prompt: String
+        var prompt: String
         var intervalMinutes: Int
         var startedAt: Date
         /// Loop rounds started so far.
@@ -711,6 +720,15 @@ final class ChatLoopManager: ObservableObject {
         persist()
         LoopLog.write("interval \(LoopLog.short(id)) every=\(minutes)m")
         if loops[i].isWaiting { schedule(id) }
+    }
+
+    /// Change what a loop's rounds run. The loop keeps its id, thread, count
+    /// and schedule, and so its thread's grant (`TaskGrantStore`).
+    func setPrompt(_ id: UUID, prompt: String) {
+        guard let i = loops.firstIndex(where: { $0.id == id }), loops[i].active else { return }
+        loops[i].prompt = prompt
+        persist()
+        LoopLog.write("prompt \(LoopLog.short(id)) chars=\(prompt.count)")
     }
 
     private func end(_ id: UUID, failed: Bool, reason: LoopEndReason) {

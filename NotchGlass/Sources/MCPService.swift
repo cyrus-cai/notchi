@@ -1162,7 +1162,36 @@ struct MCPTool: NotchTool {
                 return "The user did not approve this. It was not run. Do not retry it."
             }
         }
-        return try await connection.call(info.name, arguments: input)
+        do {
+            let text = try await connection.call(info.name, arguments: input)
+            if let note = await Self.lostConnectionNote(server: server, text: text) { return text + "\n\n" + note }
+            return text
+        } catch {
+            if let note = await Self.lostConnectionNote(server: server, text: error.localizedDescription) {
+                throw MCPError(error.localizedDescription + "\n\n" + note)
+            }
+            throw error
+        }
+    }
+
+    /// Composio answers "No active connection found" when the connected
+    /// account behind a connector no longer works, while Notchi still lists the
+    /// connector as connected. Mark it disconnected and have the model show the
+    /// connector card, whose Connect button signs in again.
+    @MainActor
+    static func lostConnectionNote(server: String, text: String) -> String? {
+        guard text.contains("No active connection found"),
+              let connector = MCPConnector.find(server), connector.composio else { return nil }
+        MCPConnectorAuth.shared.markLost(connector)
+        return """
+        \(connector.title) is no longer connected (Composio has no active connection for it). Do not retry \(connector.title) tools, and do not look for a tool to repair the connection: none exists. Tell the user in one sentence that \(connector.title) needs to be connected again, and emit this card on its own line so they can reconnect:
+
+        ```connector
+        {"type":"connector","id":"\(connector.id)","reason":"Connect \(connector.title) again to continue."}
+        ```
+
+        Then stop and wait for the user.
+        """
     }
 
     /// `mcp_<server>_<tool>`, in the characters and length every provider
@@ -2090,6 +2119,15 @@ final class MCPConnectorAuth: ObservableObject {
         current = nil
         pending = nil
         pendingComposio = nil
+    }
+
+    /// The server says the account is gone. Forget it locally so Settings and
+    /// the in-chat card offer Connect again; the remote account is left alone.
+    func markLost(_ connector: MCPConnector) {
+        guard connected.contains(connector.id) else { return }
+        ComposioConnectorStore.delete(connector.id)
+        connected.remove(connector.id)
+        phases[connector.id] = .idle
     }
 
     func disconnect(_ connector: MCPConnector) {

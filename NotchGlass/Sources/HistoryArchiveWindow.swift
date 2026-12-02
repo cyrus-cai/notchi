@@ -349,7 +349,7 @@ private struct HistoryArchiveView: View {
     }
 
     private func list(items: [NotchModel.HistoryItem]) -> some View {
-        ScrollView {
+        NotchScrollView(fade: .custom(start: true, end: true, startFade: 32, endFade: 64)) {
             LazyVStack(spacing: 4) {
                 ForEach(items) { item in
                     HistoryArchiveRow(
@@ -370,12 +370,6 @@ private struct HistoryArchiveView: View {
             .padding(.top, 32)
             .padding(.bottom, 64)
         }
-        // The shared dissolve (`scrollEdgeFade`) where rows scroll past the window's
-        // edges, instead of a hard cut. A shorter feather under the filter bar than
-        // the panel default at the bottom — the top only has to swallow a row on its
-        // way out. The viewport fills the window, so a short list just tapers empty
-        // space.
-        .scrollEdgeFade(top: true, bottom: true, topFade: 32, bottomFade: 64)
     }
 
     private var emptyList: some View {
@@ -539,7 +533,7 @@ private struct HistoryDetailView: View {
     }
 
     private var transcript: some View {
-        ScrollView {
+        NotchScrollView(fade: .custom(start: true, end: true, startFade: 32, endFade: 64)) {
             // Lazy, like the master list beside it: a long agent thread is dozens
             // of bubbles and only a few fit the pane, so selecting a row shouldn't
             // pay to build and lay out the ones below the fold. Nothing here pins
@@ -557,11 +551,6 @@ private struct HistoryDetailView: View {
             .padding(.top, 32)
             .padding(.bottom, 64)
         }
-        // The shared dissolve (`scrollEdgeFade`) where bubbles scroll past the pane's
-        // edges, instead of a hard cut — a shorter feather under the title bar than
-        // the panel default at the bottom. The viewport fills the pane, so a short
-        // transcript just tapers empty space.
-        .scrollEdgeFade(top: true, bottom: true, topFade: 32, bottomFade: 64)
     }
 
     private var capture: some View {

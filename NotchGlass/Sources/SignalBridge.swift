@@ -907,8 +907,25 @@ final class SignalBridge: ObservableObject {
     // MARK: - Sending Messages
 
     @discardableResult
+    private func sendStyled(_ styled: SignalStyledText, attachments: [String] = [],
+                            quoteTimestamp: Int64? = nil,
+                            linkPreview: SignalLinkPreview? = nil,
+                            allowGroupRecreate: Bool = true) async -> Int64? {
+        await sendNoteToSelf(
+            styled.text,
+            attachments: attachments,
+            quoteTimestamp: quoteTimestamp,
+            textStyles: styled.rpcStyles,
+            linkPreview: linkPreview,
+            allowGroupRecreate: allowGroupRecreate
+        )
+    }
+
+    @discardableResult
     private func sendNoteToSelf(_ text: String, attachments: [String] = [],
                                 quoteTimestamp: Int64? = nil,
+                                textStyles: [String] = [],
+                                linkPreview: SignalLinkPreview? = nil,
                                 allowGroupRecreate: Bool = true) async -> Int64? {
         guard let account else { return nil }
         var params: [String: Any] = ["account": account, "message": text]
@@ -925,6 +942,18 @@ final class SignalBridge: ObservableObject {
             params["quoteTimestamp"] = quoteTimestamp
             params["quoteAuthor"] = account
         }
+        let hadRichParams: Bool
+        if !textStyles.isEmpty {
+            params["textStyle"] = textStyles
+        }
+        if let preview = linkPreview, !preview.url.isEmpty, text.contains(preview.url) {
+            params["previewUrl"] = preview.url
+            params["previewTitle"] = preview.title.isEmpty ? preview.url : preview.title
+            if let desc = preview.description, !desc.isEmpty {
+                params["previewDescription"] = desc
+            }
+        }
+        hadRichParams = params["textStyle"] != nil || params["previewUrl"] != nil
 
         var response = await rpc("send", params)
         // If sending to the Notchi group failed because the group itself is gone
@@ -946,6 +975,14 @@ final class SignalBridge: ObservableObject {
             supportsNoteToSelf = false
             params.removeValue(forKey: "noteToSelf")
             params["recipient"] = [account]
+            response = await rpc("send", params)
+        }
+        if response["error"] != nil, hadRichParams {
+            // Fall back to plain text if signal-cli rejects textStyle or previewUrl.
+            params.removeValue(forKey: "textStyle")
+            params.removeValue(forKey: "previewUrl")
+            params.removeValue(forKey: "previewTitle")
+            params.removeValue(forKey: "previewDescription")
             response = await rpc("send", params)
         }
         if let result = response["result"] as? [String: Any],
@@ -1261,6 +1298,8 @@ final class SignalBridge: ObservableObject {
         var sawLive = false
         var askedQuestions: Set<UUID> = []
         var ticks = 0
+        // The answer's opening sentence, once sent on its own (`Turn.lead`).
+        var sentLead: String? = nil
         while true {
             try? await Task.sleep(nanoseconds: 200_000_000)
             ticks += 1
@@ -1276,6 +1315,14 @@ final class SignalBridge: ObservableObject {
                 askedQuestions.insert(question.id)
                 await askPendingQuestion(question)
             }
+            if sentLead == nil, let lead = live.first(where: { $0.id == answerID })?.lead {
+                sentLead = lead
+                let line = lead.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !line.isEmpty,
+                   let ts = await sendStyled(SignalFormat.render(line), quoteTimestamp: replyTo) {
+                    remember(timestamp: ts, thread: thread)
+                }
+            }
             if ticks % 20 == 0 {
                 Task { [weak self] in await self?.sendTyping() }
             }
@@ -1284,7 +1331,8 @@ final class SignalBridge: ObservableObject {
 
         let turn = model.history.first(where: { $0.id == thread })?.conversation
             .first(where: { $0.id == answerID })
-        let whole = turn?.text ?? ""
+        var whole = turn?.text ?? ""
+        if let sentLead, whole.hasPrefix(sentLead) { whole.removeFirst(sentLead.count) }
         let (withoutVisuals, charts) = TelegramBridge.renderVisuals(whole)
         let (shownText, photos) = TelegramBridge.localImages(withoutVisuals)
         let pictures = photos + charts
@@ -1307,7 +1355,8 @@ final class SignalBridge: ObservableObject {
         }
 
         let head = turn.map(Self.captureHeader(of:)) ?? ""
-        var tail = ""
+        let sources = turn?.sources ?? []
+        let sourcesStyled = SignalFormat.sources(sources)
         var hints: [String] = []
         if let turn {
             if turn.isError {
@@ -1323,42 +1372,84 @@ final class SignalBridge: ObservableObject {
                 hints.append("/undo")
             }
         }
+        var tailStyled = SignalStyledText()
+        if !sourcesStyled.isEmpty {
+            tailStyled.append(sourcesStyled)
+        }
         if !hints.isEmpty {
-            let line = hints.joined(separator: "  ·  ")
-            tail = tail.isEmpty ? line : (tail + "\n\n" + line)
+            if !tailStyled.isEmpty { tailStyled.append("\n\n") }
+            for (idx, hint) in hints.enumerated() {
+                if idx > 0 { tailStyled.append("  ·  ") }
+                tailStyled.append(hint, styles: ["MONOSPACE"])
+            }
         }
 
         let parts = body.isEmpty ? [] : TelegramBridge.split(body)
         if parts.isEmpty {
-            if let ts = await sendNoteToSelf(head, attachments: pictures.map(\.path), quoteTimestamp: replyTo) {
+            var message = SignalStyledText()
+            if !head.isEmpty { message.append(head, styles: ["ITALIC"]) }
+            if !tailStyled.isEmpty {
+                if !message.isEmpty { message.append("\n\n") }
+                message.append(tailStyled)
+            }
+            let preview = SignalFormat.resolveLinkPreview(in: message, sources: sources)
+            if let ts = await sendStyled(message, attachments: pictures.map(\.path),
+                                         quoteTimestamp: replyTo, linkPreview: preview) {
                 remember(timestamp: ts, thread: thread)
             }
             return
         }
 
+        var sentPreview = false
         for (index, part) in parts.enumerated() {
-            var text = part
-            if index == 0, !head.isEmpty { text = head + "\n\n" + text }
-            if index == parts.count - 1, !tail.isEmpty { text += "\n\n" + tail }
+            var message = SignalStyledText()
+            if index == 0, !head.isEmpty {
+                message.append(head, styles: ["ITALIC"])
+                message.append("\n\n")
+            }
+            message.append(SignalFormat.render(part))
+            if index == parts.count - 1, !tailStyled.isEmpty {
+                message.append("\n\n")
+                message.append(tailStyled)
+            }
             let atts = (index == parts.count - 1) ? pictures.map(\.path) : []
-            if let ts = await sendNoteToSelf(text, attachments: atts,
-                                             quoteTimestamp: index == 0 ? replyTo : nil) {
+            let preview: SignalLinkPreview? = sentPreview ? nil : SignalFormat.resolveLinkPreview(in: message, sources: sources)
+            if preview != nil { sentPreview = true }
+            if let ts = await sendStyled(message, attachments: atts,
+                                         quoteTimestamp: index == 0 ? replyTo : nil,
+                                         linkPreview: preview) {
                 remember(timestamp: ts, thread: thread)
             }
         }
     }
 
     private func askPendingQuestion(_ question: NotchModel.PendingUserQuestion) async {
+        // A secret is typed on the Mac's card, never into a chat app.
+        if !question.secureFields.isEmpty {
+            var message = SignalStyledText()
+            message.append(L("credential.enterOnMac"))
+            _ = await sendStyled(message)
+            return
+        }
         activeQuestion = (id: question.id, options: question.options)
-        let lines = question.options.enumerated().map { "\($0.offset + 1). \($0.element)" }
-        let msg = lines.isEmpty
-            ? question.question
-            : "\(question.question)\n\n" + lines.joined(separator: "\n")
-        _ = await sendNoteToSelf(msg)
+        var message = SignalStyledText()
+        message.append(question.question, styles: ["BOLD"])
+        if !question.options.isEmpty {
+            message.append("\n\n")
+            for (idx, option) in question.options.enumerated() {
+                if idx > 0 { message.append("\n") }
+                message.append("\(idx + 1).", styles: ["MONOSPACE"])
+                message.append(" \(option)")
+            }
+        }
+        _ = await sendStyled(message)
     }
 
-    /// Mirrors a loop round or Mac-side continuation on a Signal thread back to Signal.
-    func mirror(threadID: UUID, question: String, answer: String) {
+    /// One line of the main thread, sent to Signal with the question it answers
+    /// quoted above it. Called only by `NotchModel.syncChannels`. A line that
+    /// later leaves the main thread stays in Signal: Signal shows a deleted
+    /// message as "deleted this message", so retracting it adds a line.
+    func mirror(threadID: UUID, question: String, answer: String, turnID: UUID) {
         guard case .connected = state else { return }
         guard model?.channelAccepts(threadID) ?? true else { return }
         let (withoutVisuals, charts) = TelegramBridge.renderVisuals(answer)
@@ -1377,16 +1468,25 @@ final class SignalBridge: ObservableObject {
             let rewritten = body.isEmpty ? "" : await PagesService.shared.rewriteWithAccessKeys(in: body)
             let parts = rewritten.isEmpty ? [] : TelegramBridge.split(rewritten)
             if parts.isEmpty {
-                let prefix = asked.isEmpty ? "" : "› \(asked)"
-                if let ts = await self.sendNoteToSelf(prefix, attachments: pictures.map(\.path)) {
+                var message = SignalStyledText()
+                if !asked.isEmpty { message.append("› \(asked)", styles: ["ITALIC"]) }
+                if let ts = await self.sendStyled(message, attachments: pictures.map(\.path)) {
                     self.remember(timestamp: ts, thread: threadID)
                 }
                 return
             }
+            var sentPreview = false
             for (index, part) in parts.enumerated() {
-                let text = (index == 0 && !asked.isEmpty) ? "› \(asked)\n\n\(part)" : part
+                var message = SignalStyledText()
+                if index == 0, !asked.isEmpty {
+                    message.append("› \(asked)", styles: ["ITALIC"])
+                    message.append("\n\n")
+                }
+                message.append(SignalFormat.render(part))
                 let atts = (index == parts.count - 1) ? pictures.map(\.path) : []
-                if let ts = await self.sendNoteToSelf(text, attachments: atts) {
+                let preview: SignalLinkPreview? = sentPreview ? nil : SignalFormat.resolveLinkPreview(in: message)
+                if preview != nil { sentPreview = true }
+                if let ts = await self.sendStyled(message, attachments: atts, linkPreview: preview) {
                     self.remember(timestamp: ts, thread: threadID)
                 }
             }
@@ -1413,14 +1513,19 @@ final class SignalBridge: ObservableObject {
         }
         let quoted = shown.isEmpty ? "" : shown.split(separator: "\n", omittingEmptySubsequences: false)
             .map { "› " + $0 }.joined(separator: "\n")
-        let body = quoted.isEmpty ? L("telegram.forwarded") : quoted + "\n" + L("telegram.forwarded")
+        var body = SignalStyledText()
+        if !quoted.isEmpty {
+            body.append(quoted, styles: ["ITALIC"])
+            body.append("\n")
+        }
+        body.append(L("telegram.forwarded"), styles: ["ITALIC"])
 
         let previous = chains["main"]
         chains["main"] = Task { [weak self] in
             await previous?.value
             guard let self else { return }
             defer { for file in files { try? FileManager.default.removeItem(at: file) } }
-            if let ts = await self.sendNoteToSelf(body, attachments: files.map(\.path)) {
+            if let ts = await self.sendStyled(body, attachments: files.map(\.path)) {
                 self.remember(timestamp: ts, thread: threadID)
             }
         }
@@ -1639,8 +1744,15 @@ final class SignalBridge: ObservableObject {
             }
         }
         pendingMode = .pickAction(ids: actions.map(\.id), input: input)
-        let list = actions.enumerated().map { "\($0.offset + 1). \($0.element.displayName)" }.joined(separator: "\n")
-        _ = await sendNoteToSelf("\(L("telegram.command.actions"))\n\n\(list)", quoteTimestamp: replyTo)
+        var message = SignalStyledText()
+        message.append(L("telegram.command.actions"), styles: ["BOLD"])
+        message.append("\n\n")
+        for (idx, action) in actions.enumerated() {
+            if idx > 0 { message.append("\n") }
+            message.append("\(idx + 1).", styles: ["MONOSPACE"])
+            message.append(" \(action.displayName)")
+        }
+        _ = await sendStyled(message, quoteTimestamp: replyTo)
     }
 
     // MARK: - Agent (/code)
@@ -1661,8 +1773,15 @@ final class SignalBridge: ObservableObject {
             return
         }
         pendingMode = .pickFolder(task: task, folders: folders)
-        let list = folders.enumerated().map { "\($0.offset + 1). \($0.element.lastPathComponent)" }.joined(separator: "\n")
-        _ = await sendNoteToSelf("\(L("agent.folder.choose"))\n\n\(list)", quoteTimestamp: replyTo)
+        var message = SignalStyledText()
+        message.append(L("agent.folder.choose"), styles: ["BOLD"])
+        message.append("\n\n")
+        for (idx, folder) in folders.enumerated() {
+            if idx > 0 { message.append("\n") }
+            message.append("\(idx + 1).", styles: ["MONOSPACE"])
+            message.append(" \(folder.lastPathComponent)")
+        }
+        _ = await sendStyled(message, quoteTimestamp: replyTo)
     }
 
     private func startAgent(task: String, folder: URL, replyTo: Int64) async {
@@ -1686,7 +1805,9 @@ final class SignalBridge: ObservableObject {
     }
 
     private func followAgent(taskID: UUID, header: String, replyTo: Int64) async {
-        if let ts = await sendNoteToSelf(header, quoteTimestamp: replyTo) {
+        var headerStyled = SignalStyledText()
+        headerStyled.append(header, styles: ["ITALIC"])
+        if let ts = await sendStyled(headerStyled, quoteTimestamp: replyTo) {
             agentReports[ts] = taskID
         }
         var ticks = 0
@@ -1729,9 +1850,15 @@ final class SignalBridge: ObservableObject {
             }
             return
         }
+        var sentPreview = false
         for (index, part) in parts.enumerated() {
+            let styled = SignalFormat.render(part)
             let atts = (index == parts.count - 1) ? pictures.map(\.path) : []
-            if let ts = await sendNoteToSelf(part, attachments: atts, quoteTimestamp: index == 0 ? replyTo : nil) {
+            let preview: SignalLinkPreview? = sentPreview ? nil : SignalFormat.resolveLinkPreview(in: styled)
+            if preview != nil { sentPreview = true }
+            if let ts = await sendStyled(styled, attachments: atts,
+                                         quoteTimestamp: index == 0 ? replyTo : nil,
+                                         linkPreview: preview) {
                 agentReports[ts] = taskID
             }
         }
@@ -1756,11 +1883,16 @@ final class SignalBridge: ObservableObject {
             "\(ModelRatings.prettyName(for: entry.model, provider: entry.provider)) (\(entry.provider.displayName))"
         }
         if query.isEmpty {
-            let list = rows.enumerated().map { idx, r in
-                "\(idx + 1). \(label(r))"
-            }.joined(separator: "\n")
             let header = String(format: L("telegram.model.current"), label(first))
-            _ = await sendNoteToSelf("\(header)\n\(list)", quoteTimestamp: replyTo)
+            var message = SignalStyledText()
+            message.append(header, styles: ["BOLD"])
+            message.append("\n")
+            for (idx, r) in rows.enumerated() {
+                if idx > 0 { message.append("\n") }
+                message.append("\(idx + 1).", styles: ["MONOSPACE"])
+                message.append(" \(label(r))")
+            }
+            _ = await sendStyled(message, quoteTimestamp: replyTo)
             return
         }
         let lower = query.lowercased()
@@ -1865,5 +1997,341 @@ final class SignalBridge: ObservableObject {
             if assertion != 0 { IOPMAssertionRelease(assertion) }
             ProcessInfo.processInfo.endActivity(activity)
         }
+    }
+}
+
+// MARK: - Signal Text Styling & Link Preview
+
+struct SignalTextStyle {
+    let start: Int   // UTF-16 code units
+    let length: Int  // UTF-16 code units
+    let style: String // BOLD, ITALIC, MONOSPACE, STRIKETHROUGH, SPOILER
+
+    var rpcValue: String { "\(start):\(length):\(style)" }
+}
+
+struct SignalLinkPreview {
+    let url: String
+    let title: String
+    let description: String?
+}
+
+struct SignalStyledText {
+    var text: String = ""
+    var styles: [SignalTextStyle] = []
+    var firstLink: SignalLinkPreview? = nil
+
+    var isEmpty: Bool { text.isEmpty }
+    var rpcStyles: [String] { styles.map(\.rpcValue) }
+
+    mutating func append(_ raw: String, styles styleNames: [String] = []) {
+        guard !raw.isEmpty else { return }
+        let start = text.utf16.count
+        let length = raw.utf16.count
+        text += raw
+        guard length > 0 else { return }
+        for name in styleNames {
+            styles.append(SignalTextStyle(start: start, length: length, style: name))
+        }
+    }
+
+    mutating func append(_ other: SignalStyledText) {
+        guard !other.text.isEmpty else { return }
+        let offset = text.utf16.count
+        text += other.text
+        for s in other.styles {
+            styles.append(SignalTextStyle(start: s.start + offset, length: s.length, style: s.style))
+        }
+        if firstLink == nil { firstLink = other.firstLink }
+    }
+}
+
+/// Converts Markdown into plain text plus Signal `textStyle` UTF-16 ranges
+/// (`BOLD`, `ITALIC`, `MONOSPACE`, `STRIKETHROUGH`, `SPOILER`) and extracts
+/// link preview metadata.
+enum SignalFormat {
+    static func render(_ markdown: String) -> SignalStyledText {
+        var out = SignalStyledText()
+        let lines = markdown.components(separatedBy: "\n")
+        var inCode = false
+        var codeLines: [String] = []
+        var needsNewline = false
+
+        func emitLineSeparator() {
+            if needsNewline { out.append("\n") }
+            needsNewline = true
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCode {
+                    emitLineSeparator()
+                    out.append(codeLines.joined(separator: "\n"), styles: ["MONOSPACE"])
+                    codeLines = []
+                }
+                inCode.toggle()
+                continue
+            }
+            if inCode {
+                codeLines.append(line)
+                continue
+            }
+
+            emitLineSeparator()
+
+            if isHorizontalRule(trimmed) {
+                out.append("────────")
+                continue
+            }
+
+            if let headingRange = line.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
+                let content = String(line[headingRange.upperBound...])
+                appendInline(content, baseStyles: ["BOLD"], into: &out)
+                continue
+            }
+
+            if let quoteRange = line.range(of: #"^>\s?"#, options: .regularExpression) {
+                let content = String(line[quoteRange.upperBound...])
+                out.append("│ ")
+                appendInline(content, baseStyles: ["ITALIC"], into: &out)
+                continue
+            }
+
+            if let listRange = line.range(of: #"^(\s*)[-*]\s+"#, options: .regularExpression) {
+                let prefix = String(line[line.startIndex..<listRange.upperBound])
+                let indent = prefix.prefix(while: { $0 == " " || $0 == "\t" })
+                let content = String(line[listRange.upperBound...])
+                out.append("\(indent)• ")
+                appendInline(content, baseStyles: [], into: &out)
+                continue
+            }
+
+            appendInline(line, baseStyles: [], into: &out)
+        }
+
+        if inCode, !codeLines.isEmpty {
+            emitLineSeparator()
+            out.append(codeLines.joined(separator: "\n"), styles: ["MONOSPACE"])
+        }
+
+        return out
+    }
+
+    static func sources(_ sources: [WebSource]) -> SignalStyledText {
+        var seen = Set<String>()
+        let picked = sources.filter { seen.insert($0.host).inserted }.prefix(10)
+        guard !picked.isEmpty else { return SignalStyledText() }
+
+        var out = SignalStyledText()
+        out.append(L("telegram.sources"), styles: ["BOLD"])
+        for source in picked {
+            out.append("\n• ")
+            let title = source.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty && title != source.url {
+                out.append(title)
+                out.append(" — ")
+            }
+            out.append(source.url)
+        }
+        return out
+    }
+
+    /// Picks the best link preview whose URL appears verbatim in `styled.text`
+    /// (required by Signal clients so the preview card is not dropped).
+    static func resolveLinkPreview(in styled: SignalStyledText,
+                                   sources: [WebSource] = []) -> SignalLinkPreview? {
+        for item in PagesService.pageURLs(in: styled.text) {
+            let urlString = item.url.absoluteString
+            if styled.text.contains(urlString) {
+                let title = PagesService.cachedTitle(forSlug: item.slug) ?? item.slug
+                return SignalLinkPreview(url: urlString, title: title, description: "Notchi Page")
+            }
+        }
+        if let link = styled.firstLink, styled.text.contains(link.url) {
+            return link
+        }
+        for source in sources {
+            let title = source.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty, styled.text.contains(source.url) {
+                return SignalLinkPreview(url: source.url, title: title, description: source.host)
+            }
+        }
+        return nil
+    }
+
+    private static func isHorizontalRule(_ trimmed: String) -> Bool {
+        guard trimmed.count >= 3 else { return false }
+        let stripped = trimmed.filter { $0 != " " && $0 != "\t" }
+        guard stripped.count >= 3, let first = stripped.first,
+              first == "-" || first == "*" || first == "_" else { return false }
+        return stripped.allSatisfy { $0 == first }
+    }
+
+    private static func mergedStyles(_ base: [String], adding extra: [String]) -> [String] {
+        var result = base
+        for style in extra where !result.contains(style) {
+            result.append(style)
+        }
+        return result
+    }
+
+    private static func appendInline(_ input: String, baseStyles: [String], into out: inout SignalStyledText) {
+        var idx = input.startIndex
+        var plainStart = idx
+
+        func flushPlain(upTo end: String.Index) {
+            if plainStart < end {
+                out.append(String(input[plainStart..<end]), styles: baseStyles)
+            }
+        }
+
+        while idx < input.endIndex {
+            let ch = input[idx]
+
+            // Inline code: `...`
+            if ch == "`" {
+                let afterOpen = input.index(after: idx)
+                if let close = input[afterOpen...].firstIndex(of: "`"), close > afterOpen {
+                    flushPlain(upTo: idx)
+                    out.append(String(input[afterOpen..<close]),
+                               styles: mergedStyles(baseStyles, adding: ["MONOSPACE"]))
+                    idx = input.index(after: close)
+                    plainStart = idx
+                    continue
+                }
+            }
+
+            // Markdown link: [label](https://...)
+            if ch == "[", let match = parseMarkdownLink(in: input, from: idx) {
+                flushPlain(upTo: idx)
+                let label = match.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                if label.isEmpty || label == match.url {
+                    out.append(match.url, styles: baseStyles)
+                } else {
+                    appendInline(label, baseStyles: mergedStyles(baseStyles, adding: ["BOLD"]), into: &out)
+                    out.append(" (\(match.url))", styles: baseStyles)
+                    if out.firstLink == nil {
+                        out.firstLink = SignalLinkPreview(
+                            url: match.url,
+                            title: label,
+                            description: URL(string: match.url)?.host
+                        )
+                    }
+                }
+                idx = match.endIndex
+                plainStart = idx
+                continue
+            }
+
+            // Bold + italic: ***...***
+            if input[idx...].hasPrefix("***"),
+               let (inner, after) = delimitedSpan(in: input, from: idx, delimiter: "***") {
+                flushPlain(upTo: idx)
+                appendInline(inner, baseStyles: mergedStyles(baseStyles, adding: ["BOLD", "ITALIC"]), into: &out)
+                idx = after
+                plainStart = idx
+                continue
+            }
+
+            // Bold: **...**
+            if input[idx...].hasPrefix("**"),
+               let (inner, after) = delimitedSpan(in: input, from: idx, delimiter: "**") {
+                flushPlain(upTo: idx)
+                appendInline(inner, baseStyles: mergedStyles(baseStyles, adding: ["BOLD"]), into: &out)
+                idx = after
+                plainStart = idx
+                continue
+            }
+
+            // Strikethrough: ~~...~~
+            if input[idx...].hasPrefix("~~"),
+               let (inner, after) = delimitedSpan(in: input, from: idx, delimiter: "~~") {
+                flushPlain(upTo: idx)
+                appendInline(inner, baseStyles: mergedStyles(baseStyles, adding: ["STRIKETHROUGH"]), into: &out)
+                idx = after
+                plainStart = idx
+                continue
+            }
+
+            // Spoiler: ||...||
+            if input[idx...].hasPrefix("||"),
+               let (inner, after) = delimitedSpan(in: input, from: idx, delimiter: "||") {
+                flushPlain(upTo: idx)
+                appendInline(inner, baseStyles: mergedStyles(baseStyles, adding: ["SPOILER"]), into: &out)
+                idx = after
+                plainStart = idx
+                continue
+            }
+
+            // Italic: *...* (avoid mid-word asterisks and spaced list markers)
+            if ch == "*", !input[idx...].hasPrefix("**") {
+                let prevIsWord: Bool = idx > input.startIndex && {
+                    let prev = input[input.index(before: idx)]
+                    return prev.isLetter || prev.isNumber || prev == "*"
+                }()
+                let afterOpen = input.index(after: idx)
+                if !prevIsWord, afterOpen < input.endIndex, !input[afterOpen].isWhitespace,
+                   let close = findSingleAsteriskClose(in: input, from: afterOpen) {
+                    flushPlain(upTo: idx)
+                    let inner = String(input[afterOpen..<close])
+                    appendInline(inner, baseStyles: mergedStyles(baseStyles, adding: ["ITALIC"]), into: &out)
+                    idx = input.index(after: close)
+                    plainStart = idx
+                    continue
+                }
+            }
+
+            idx = input.index(after: idx)
+        }
+
+        flushPlain(upTo: input.endIndex)
+    }
+
+    private static func delimitedSpan(in input: String, from start: String.Index,
+                                      delimiter: String) -> (String, String.Index)? {
+        let contentStart = input.index(start, offsetBy: delimiter.count)
+        guard contentStart < input.endIndex else { return nil }
+        guard let closeRange = input.range(of: delimiter, range: contentStart..<input.endIndex),
+              closeRange.lowerBound > contentStart else { return nil }
+        let inner = String(input[contentStart..<closeRange.lowerBound])
+        if inner.trimmingCharacters(in: .whitespaces).isEmpty { return nil }
+        return (inner, closeRange.upperBound)
+    }
+
+    private static func findSingleAsteriskClose(in input: String, from start: String.Index) -> String.Index? {
+        var cur = start
+        while cur < input.endIndex {
+            if input[cur] == "*" {
+                let next = input.index(after: cur)
+                let isDouble = next < input.endIndex && input[next] == "*"
+                let prev = input[input.index(before: cur)]
+                let nextIsWord = next < input.endIndex && (input[next].isLetter || input[next].isNumber)
+                if !isDouble && !prev.isWhitespace && !nextIsWord && cur > start {
+                    return cur
+                }
+                if isDouble {
+                    cur = input.index(after: next)
+                    continue
+                }
+            }
+            cur = input.index(after: cur)
+        }
+        return nil
+    }
+
+    private static func parseMarkdownLink(in input: String, from start: String.Index)
+        -> (label: String, url: String, endIndex: String.Index)? {
+        let labelStart = input.index(after: start)
+        guard let closeBracket = input[labelStart...].firstIndex(of: "]") else { return nil }
+        let afterBracket = input.index(after: closeBracket)
+        guard afterBracket < input.endIndex, input[afterBracket] == "(" else { return nil }
+        let urlStart = input.index(after: afterBracket)
+        guard let closeParen = input[urlStart...].firstIndex(of: ")") else { return nil }
+        let url = String(input[urlStart..<closeParen])
+        guard (url.hasPrefix("https://") || url.hasPrefix("http://")),
+              !url.contains(where: { $0.isWhitespace }) else { return nil }
+        let label = String(input[labelStart..<closeBracket])
+        return (label, url, input.index(after: closeParen))
     }
 }

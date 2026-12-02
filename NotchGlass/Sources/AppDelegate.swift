@@ -495,7 +495,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await Announcements.shared.refreshIfDue()
                 model.maybeShowAnnouncement()
                 if NoNoAccount.shared.hasToken {
-                    await ModelCatalogStore.shared.loadNono()
+                    async let catalog: Void = ModelCatalogStore.shared.loadNono()
+                    async let pages: Void = PagesService.shared.refreshList()
+                    _ = await (catalog, pages)
                     break
                 }
             }
@@ -505,6 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.installThreadPullMonitor()
         // The user's own Telegram bot, when one is set up (`TelegramBridge`).
         TelegramBridge.shared.model = model
+        EgressGate.onSend = { [weak model] thread, line in model?.postEgressLine(threadID: thread, line: line) }
         TelegramBridge.shared.start()
         // Signal channel via local `signal-cli`, when linked (`SignalBridge`).
         SignalBridge.shared.model = model
@@ -642,11 +645,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // An open for a reply leaves the keyboard with the app
                     // the user is in.
                     let takesKey = !self.openWithoutKey
-                    // Read the outside selection HERE, on the synchronous open
-                    // edge — before the activation below makes Notchi's own
-                    // prompt the focused element and the app that owned the
-                    // selection stops being frontmost.
-                    if takesKey { self.carryInOutsideSelection() }
                     // This fires synchronously inside the hover handler ($open
                     // publishes on willSet) — BEFORE SwiftUI commits the open
                     // animation's first frame. The key-window dance does
@@ -844,14 +842,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // NOTCH_DEMO_MAIN_OPEN=1 opens the main thread the way ↓ on the
             // empty prompt does, so the whole conversation can be shot.
             // Screenshot aid only.
-            // NOTCH_DEMO_NO_SELECTION=1 drops whatever text happened to be
-            // selected in the front app when the panel opened, so its badge
-            // doesn't land in the shot.
-            if env["NOTCH_DEMO_NO_SELECTION"] == "1" || env["NOTCH_DEMO_MAIN_OPEN"] == "1" {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                    self?.model.dropSelectionContext()
-                }
-            }
             // NOTCH_DEMO_HOLD=1 keeps the panel open when the pointer is away
             // from it (the same hold Telegram setup uses), so a pose can be shot
             // while someone else is using the Mac.
@@ -861,6 +851,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if env["NOTCH_DEMO_MAIN_OPEN"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                     _ = self?.model.openMainThreadFromKey()
+                }
+            }
+            // NOTCH_ASK=<line> sends one real question from the idle prompt, as
+            // if typed, so a script can start a round without taking the mouse.
+            if let line = env["NOTCH_ASK"], !line.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    guard let self else { return }
+                    self.model.text = line
+                    self.model.submit()
                 }
             }
             // NOTCH_DEMO_SHELL=<command> poses an answer running that command
@@ -1714,6 +1713,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
 
+        if binding.alwaysUseOCR {
+            fallbackToOCR()
+            return
+        }
+
         captureSelectedText(
             retryWebTree: false,
             noSelection: { _, _ in fallbackToOCR() },
@@ -1885,27 +1889,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSWorkspace.shared.open(url)
             case .noSelection:
                 noSelection(triggerPoint, sourceApplication)
-            }
-        }
-    }
-
-    /// Bring whatever the user had highlighted in the app they came from into the
-    /// idle prompt as context, so "translate this" needs no ⌘C first. Unlike the
-    /// chord paths above this is unasked-for — it runs on every open — so it takes
-    /// the ambient read: no permission prompt, no browser accessibility wake-up,
-    /// and nothing at all unless the panel is sitting on a plain idle prompt (the
-    /// model re-checks that when the answer lands, since the user may have started
-    /// typing, opened settings or walked off during the read).
-    ///
-    /// Must be called on the synchronous open edge: a beat later Notchi is the
-    /// frontmost app and there is no "app they came from" left to ask.
-    private func carryInOutsideSelection() {
-        guard model.acceptsSelectionContext else { return }
-        let front = NSWorkspace.shared.frontmostApplication
-        SelectedTextCapture.ambient(front: front) { [weak self] selected in
-            guard let self, let selected else { return }
-            withAnimation(.easeOut(duration: Tokens.hoverFade)) {
-                self.model.attachSelectionContext(selected, from: front)
             }
         }
     }

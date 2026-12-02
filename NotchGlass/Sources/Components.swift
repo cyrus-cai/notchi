@@ -3295,7 +3295,10 @@ private struct ReadingSourceList: View {
     var body: some View {
         let height = Self.viewportHeight(count: sources.count, font: font)
         ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
+            NotchScrollView(
+                .vertical,
+                fade: .custom(start: scrolledFromTop > 0.5, end: hiddenBelow > 0.5, fade: Self.fade)
+            ) {
                 // No trailing anchor view: one added 3pt past the last row, so a
                 // list of four or fewer could still be dragged by that much.
                 VStack(alignment: .leading, spacing: Self.rowSpacing) {
@@ -3314,8 +3317,6 @@ private struct ReadingSourceList: View {
             }
             .coordinateSpace(name: Self.space)
             .scrollBounceBehavior(.basedOnSize)
-            .scrollEdgeFade(top: scrolledFromTop > 0.5, bottom: hiddenBelow > 0.5,
-                            topFade: Self.fade, bottomFade: Self.fade)
             .frame(height: height)
             // Only fires on growth AFTER the first layout, which is exactly the
             // case worth chasing: a later round adding addresses. A batch that is
@@ -4403,7 +4404,7 @@ enum ChatBubbleChrome {
     static let verticalPad: CGFloat = 8
     /// ~half a single-line bubble — `UserQuestionBubble`'s pill.
     static let pillRadius: CGFloat = 16.5
-    static let cardRadius: CGFloat = Tokens.Radius.menu
+    static let cardRadius: CGFloat = glassCardRadius
     /// Cards at or under this height are a pill. Searching / a one-line answer
     /// land here; a wrapped reply goes over and uses `cardRadius`.
     static let pillHeight: CGFloat = 44
@@ -4775,6 +4776,8 @@ struct UserQuestionCard: View {
     /// On the desktop (`MenuBarChat`) there is no panel glass under the card,
     /// so it wears the bubbles' smoked glass instead of the airy panel recipe.
     @Environment(\.chatBubbleGlass) private var onDesktop
+    /// What the user types into a credential card's hidden fields.
+    @State private var secrets: [String: String] = [:]
 
     /// `manage_app_settings` hands its confirmation over as one string: the
     /// question on the first line, then one `Label → value` summary per changed
@@ -4801,6 +4804,21 @@ struct UserQuestionCard: View {
                 ForEach(changes, id: \.self) { changeRow($0) }
             }
 
+            // A credential card: one hidden field per name, the settings
+            // page's own input. The affirmative option stages what was typed.
+            if !question.secureFields.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(question.secureFields, id: \.self) { field in
+                        SettingsTextField(
+                            placeholder: field,
+                            text: Binding(get: { secrets[field] ?? "" },
+                                          set: { secrets[field] = $0 }),
+                            secure: true)
+                    }
+                }
+                .frame(maxWidth: 300)
+            }
+
             if question.inlineOptions {
                 // Cancel / Confirm as a pair of glass capsules, the dialog's own
                 // two-button row. The tool always puts the affirmative last, so
@@ -4812,7 +4830,12 @@ struct UserQuestionCard: View {
                             title: option,
                             kind: index == question.options.count - 1 ? .neutral : .quiet,
                             font: font
-                        ) { choose(option) }
+                        ) {
+                            if !question.secureFields.isEmpty, index == question.options.count - 1 {
+                                CredentialVault.stage(question.id, values: secrets)
+                            }
+                            choose(option)
+                        }
                     }
                 }
             } else {
@@ -7070,7 +7093,7 @@ private struct MarkdownTableView: View {
     var body: some View {
         Group {
             if scrolls {
-                ScrollView(.horizontal, showsIndicators: false) { grid }
+                NotchScrollView(.horizontal) { grid }
             } else {
                 grid
             }
@@ -8563,13 +8586,16 @@ struct ThinkingFoldRow: View {
                 if expanded {
                     ViewThatFits(in: .vertical) {
                         expandedBody
-                        ScrollView(.vertical, showsIndicators: true) {
+                        NotchScrollView(
+                            .vertical,
+                            showsIndicators: true,
+                            fade: .custom(start: true, end: true, fade: Self.expandedFade)
+                        ) {
                             expandedBody
                                 // Room for each taper, so the first / last
                                 // line sits at full strength at either end.
                                 .padding(.vertical, Self.expandedFade / 2)
                         }
-                        .scrollEdgeFade(top: true, bottom: true, fade: Self.expandedFade)
                         .frame(height: Self.expandedMaxHeight)
                     }
                     .frame(maxHeight: Self.expandedMaxHeight, alignment: .top)

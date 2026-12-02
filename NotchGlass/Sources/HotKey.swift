@@ -1369,6 +1369,9 @@ struct PromptShortcut: Codable, Equatable, Identifiable {
     /// (`CompactShortcutPromptView.quickPicks`). That box holds four rows at
     /// most, so actions are opt-in: `nil` means hidden until explicitly enabled.
     var showsInForceTouch: Bool?
+    /// Skip selected-text capture and always trigger interactive screenshot OCR
+    /// when invoked via hotkey. Optional for zero-migration `Codable` decoding.
+    var forceOCR: Bool?
     /// Pins this shortcut to one backend — a translation chord can stay on a cheap
     /// fast model at one provider while the notch's default answers everything
     /// else. Stored as two optionals (`Provider.rawValue` + model id) so an older
@@ -1393,9 +1396,8 @@ struct PromptShortcut: Codable, Equatable, Identifiable {
         return RemoteModelManifest.templateCategory(forPrompt: prompt)
     }
 
-    /// Snapshot the app's current backend into a concrete shortcut pin. Prompt
-    /// shortcuts are saved actions, so their model must not drift when the app's
-    /// default provider or model changes later.
+    /// Snapshot the app's current backend. Used to display what "Default model"
+    /// resolves to when a shortcut has no explicit pin.
     static var currentModelPin: ModelPin {
         let provider = APIKeyStore.selectedProvider
         let model = APIKeyStore.effectiveModel(for: provider) ?? provider.defaultModel
@@ -1405,7 +1407,8 @@ struct PromptShortcut: Codable, Equatable, Identifiable {
     init(id: UUID = UUID(), shortcut: ShortcutChord? = nil, prompt: String = "",
          name: String? = nil, opensBesidePointer: Bool? = true,
          showsInForceTouch: Bool? = nil,
-         pin: ModelPin? = PromptShortcut.currentModelPin,
+         forceOCR: Bool? = nil,
+         pin: ModelPin? = nil,
          paletteKey: String? = nil) {
         self.id = id
         self.shortcut = shortcut
@@ -1413,6 +1416,7 @@ struct PromptShortcut: Codable, Equatable, Identifiable {
         self.name = name
         self.opensBesidePointer = opensBesidePointer
         self.showsInForceTouch = showsInForceTouch
+        self.forceOCR = forceOCR
         self.providerID = pin?.provider.rawValue
         self.model = pin?.model
         self.paletteKey = paletteKey
@@ -1463,6 +1467,9 @@ struct PromptShortcut: Codable, Equatable, Identifiable {
     /// Shown in the force click box only when explicitly enabled.
     var appearsInForceTouch: Bool { showsInForceTouch == true }
 
+    /// Always capture via interactive area screenshot OCR when triggered by hotkey.
+    var alwaysUseOCR: Bool { forceOCR == true }
+
     var canRunFromHotKey: Bool { isReady }
 }
 
@@ -1486,20 +1493,7 @@ enum PromptShortcutStore {
         guard let data = UserDefaults.standard.data(forKey: key),
               let shortcuts = try? JSONDecoder().decode([PromptShortcut].self, from: data)
         else { return [] }
-
-        // Rows saved before model pinning (and rows that used the former
-        // "Default model" option) have no complete provider/model pair. Freeze
-        // the default that is in effect on first load after this update so they
-        // stop changing with the app-wide setting from then on.
-        let fallback = PromptShortcut.currentModelPin
-        var migrated = shortcuts
-        var changed = false
-        for index in migrated.indices where migrated[index].pin == nil {
-            migrated[index].pin = fallback
-            changed = true
-        }
-        if changed { save(migrated) }
-        return migrated
+        return shortcuts
     }
 
     static func save(_ shortcuts: [PromptShortcut]) {
@@ -1548,7 +1542,7 @@ enum SelectedTextShortcutStore {
 /// Try those representations first. The asynchronous, user-invoked read adds one
 /// final compatibility edge: while the source app still owns focus, briefly send
 /// Command-C, read the copied string, then restore the user's previous pasteboard.
-/// The synchronous and ambient reads remain Accessibility-only.
+/// The synchronous read remains Accessibility-only.
 enum SelectedTextCapture {
     enum CaptureResult {
         case text(String)
@@ -1908,52 +1902,6 @@ enum SelectedTextCapture {
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return true
-    }
-
-    /// The **ambient** read, for the panel opening on its own rather than on a
-    /// chord aimed at a selection. Same bounded lookup, three deliberate
-    /// differences — because this one runs on *every* open, unasked:
-    ///
-    ///   · **Never prompts.** Accessibility not granted → nothing happens, quietly.
-    ///     Summoning the notch is not the moment to demand a privacy permission.
-    ///   · **Never wakes a browser's tree.** No `AXManualAccessibility`, no retry
-    ///     ladder: `current(completion:)` turns Chromium's web-content tree on to
-    ///     make a shortcut reliable, which is a cost worth paying for a gesture the
-    ///     user aimed. Paying it on every summon would tax their browser forever
-    ///     for a convenience they may never use. One pass, whatever is already there.
-    ///   · **Reads the app, not the system.** By the time this answers, the panel
-    ///     has activated and the system-wide focused element is Notchi's own prompt
-    ///     field — so the lookup starts from `front`'s application element instead.
-    ///     Off the main thread, so a wedged app's AX timeouts can't stall the open.
-    ///
-    /// `completion` always lands on the main queue; `nil` means "nothing to carry".
-    static func ambient(front: NSRunningApplication?,
-                        completion: @escaping (String?) -> Void) {
-        guard let front,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              AXIsProcessTrusted()
-        else { return completion(nil) }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let selected = selection(ownedBy: front)
-            DispatchQueue.main.async { completion(selected) }
-        }
-    }
-
-    /// One app's selection, read without consulting the system-wide focused
-    /// element (see `ambient`). Its focused node first, then the same bounded
-    /// sweep of its focused window that covers a browser whose focus sits on the
-    /// window itself.
-    private static func selection(ownedBy app: NSRunningApplication) -> String? {
-        let application = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(application, 0.25)
-        if let focused = axElement(attribute(kAXFocusedUIElementAttribute, of: application)) {
-            switch selectionWalkingUp(from: focused) {
-            case .found(let selected): return selected
-            case .secure: return nil
-            case .none: break
-            }
-        }
-        return selectionInFocusedWindow(of: app)
     }
 
     private enum Walk {

@@ -739,6 +739,11 @@ final class TelegramBridge: ObservableObject {
         if let quoted = Self.quotedText(of: message) {
             question = NotchModel.replyEnvelope(line: question, quote: quoted)
         }
+        // Forwarded posts from a Telegram channel carry its handle so the model
+        // can read or watch that channel passively via `telegram_channel`.
+        if let forwardNote = Self.forwardedChannelContext(of: messages) {
+            question = question.isEmpty ? forwardNote : "\(forwardNote)\n\n\(question)"
+        }
         if let action {
             question = Self.actionQuestion(action, input: question)
         }
@@ -790,6 +795,41 @@ final class TelegramBridge: ObservableObject {
         else { return nil }
         let limit = NotchModel.replyQuoteLimit
         return body.count > limit ? String(body.prefix(limit)) + "…" : body
+    }
+
+    /// Extracts source channel metadata when the user forwards a post from a
+    /// Telegram channel into this private bot chat (`forward_origin` in Bot API
+    /// 7+, with fallback to legacy `forward_from_chat`).
+    private static func forwardedChannelContext(of messages: [[String: Any]]) -> String? {
+        var seen = Set<String>()
+        var notes: [String] = []
+        for msg in messages {
+            var chat: [String: Any]?
+            var postID: Int?
+            if let origin = msg["forward_origin"] as? [String: Any],
+               (origin["type"] as? String) == "channel" {
+                chat = origin["chat"] as? [String: Any]
+                postID = (origin["message_id"] as? NSNumber)?.intValue
+            } else if let legacy = msg["forward_from_chat"] as? [String: Any],
+                      (legacy["type"] as? String) == "channel" {
+                chat = legacy
+                postID = (msg["forward_from_message_id"] as? NSNumber)?.intValue
+            }
+            guard let chat else { continue }
+            let title = (chat["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let username = (chat["username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let key = username.isEmpty ? "private:\(title)" : "public:\(username.lowercased())"
+            guard seen.insert(key).inserted else { continue }
+            if !username.isEmpty {
+                let link = postID.map { "https://t.me/\(username)/\($0)" } ?? "https://t.me/\(username)"
+                let label = title.isEmpty ? "@\(username)" : "\(title) (@\(username))"
+                notes.append("[Forwarded from public Telegram channel: \(label), \(link)]")
+            } else {
+                let label = title.isEmpty ? "unnamed channel" : title
+                notes.append("[Forwarded from private Telegram channel: \(label) — no public username, cannot read history passively]")
+            }
+        }
+        return notes.isEmpty ? nil : notes.joined(separator: "\n")
     }
 
     // MARK: - Reactions
@@ -883,6 +923,7 @@ final class TelegramBridge: ObservableObject {
         var base = 0
         var handledTags: Set<Int> = []
         var firstSegment = true
+        var leadSent = false
         while true {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             ticks += 1
@@ -900,6 +941,25 @@ final class TelegramBridge: ObservableObject {
             if let question = answer.pendingQuestion, !askedQuestions.contains(question.id) {
                 askedQuestions.insert(question.id)
                 await ask(question, chatID: chatID)
+            }
+            // The sentence the answer opened with ("好，我去查一下…") goes out
+            // now, on its own; the result follows as the next message.
+            // A lead that does not start the text is the harness's activity
+            // line (`AgentHarness`, second tool batch): sent the same way, and
+            // the answer still starts at 0.
+            if !leadSent, base == 0, firstSegment, let lead = answer.lead {
+                leadSent = true
+                let opensText = answer.text.hasPrefix(lead)
+                let line = lead.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !line.isEmpty {
+                    _ = await deliver(body: line, head: Self.head(of: answer), tail: "",
+                                      sentID: nil, replyTo: replyTo, chatID: chatID, thread: thread)
+                }
+                if opensText {
+                    base = lead.count
+                    firstSegment = false
+                }
+                continue
             }
             let unread = model.unreadSteerTags(threadID: thread)
             let read = Set(steered[thread]?.keys.map { $0 } ?? []).subtracting(unread).subtracting(handledTags)
@@ -940,23 +1000,9 @@ final class TelegramBridge: ObservableObject {
         let pictures = photos + charts
         let rawBody = shownText.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = rawBody.isEmpty ? "" : await PagesService.shared.rewriteWithAccessKeys(in: rawBody)
-        defer {
-            // After the text, so the picture lands under the line asking about it.
-            if !pictures.isEmpty {
-                Task { [weak self, replyTo] in
-                    for picture in pictures {
-                        let result = await self?.sendPhoto(picture, chatID: chatID,
-                                                           replyTo: body.isEmpty ? replyTo : nil)
-                        if let self, let result, let id = Self.messageID(result) {
-                            self.remember(messageID: id, chatID: chatID, thread: thread)
-                        }
-                    }
-                    for chart in charts { try? FileManager.default.removeItem(at: chart) }
-                }
-            }
-        }
         let wasStopped = stoppedThreads.remove(thread) != nil
         guard !body.isEmpty || !pictures.isEmpty else {
+            for chart in charts { try? FileManager.default.removeItem(at: chart) }
             if wasStopped { return }
             // The answer before a follow-up already went out; nothing came after it.
             if !firstSegment {
@@ -972,8 +1018,32 @@ final class TelegramBridge: ObservableObject {
         }
         let head = firstSegment && turn != nil ? Self.head(of: turn!) : ("", "")
         let tail = Self.sourcesHTML(turn?.sources ?? [])
-        let lastID = await deliver(body: body, head: head, tail: tail, sentID: sentID,
+        var lastID = await deliver(body: body, head: head, tail: tail, sentID: sentID,
                                    replyTo: replyTo, chatID: chatID, thread: thread)
+        if !pictures.isEmpty {
+            if body.isEmpty {
+                for (idx, picture) in pictures.enumerated() {
+                    let result = await sendPhoto(picture, chatID: chatID,
+                                                 replyTo: idx == 0 ? replyTo : nil)
+                    if let id = Self.messageID(result) {
+                        remember(messageID: id, chatID: chatID, thread: thread)
+                        lastID = id
+                    }
+                }
+                for chart in charts { try? FileManager.default.removeItem(at: chart) }
+            } else {
+                // After the text, so the picture lands under the line asking about it.
+                Task { [weak self] in
+                    for picture in pictures {
+                        let result = await self?.sendPhoto(picture, chatID: chatID, replyTo: nil)
+                        if let self, let result, let id = Self.messageID(result) {
+                            self.remember(messageID: id, chatID: chatID, thread: thread)
+                        }
+                    }
+                    for chart in charts { try? FileManager.default.removeItem(at: chart) }
+                }
+            }
+        }
         if let turn, let lastID, !wasStopped {
             offerButtons(after: turn, thread: thread, chatID: chatID, messageID: lastID)
         }
@@ -1036,10 +1106,12 @@ final class TelegramBridge: ObservableObject {
         return lastID
     }
 
-    /// A round asked in Notchi itself (the panel, a window, a loop), sent to
-    /// the owner's chat as the question quoted above the answer. The chat then
-    /// continues that thread, and replying to the message does too.
-    func mirror(threadID: UUID, question: String, answer: String) {
+    /// One line of the main thread, sent to the owner's chat with the question
+    /// it answers quoted above it. Called only by `NotchModel.syncChannels`,
+    /// which keeps the chat a copy of the main thread: the messages are
+    /// recorded against `turnID`, so `retract` can take them back when the line
+    /// leaves the main thread.
+    func mirror(threadID: UUID, question: String, answer: String, turnID: UUID) {
         guard case .connected = state, let owner else { return }
         guard model?.channelAccepts(threadID) ?? true else { return }
         let (withoutVisuals, charts) = Self.renderVisuals(answer)
@@ -1081,13 +1153,87 @@ final class TelegramBridge: ObservableObject {
                     }
                     result = await self.call("sendMessage", fallback)
                 }
-                if let id = Self.messageID(result) { self.remember(messageID: id, chatID: owner, thread: threadID) }
+                if let id = Self.messageID(result) {
+                    self.remember(messageID: id, chatID: owner, thread: threadID)
+                    self.rememberLine(turnID, chatID: owner, messageID: id)
+                }
             }
             for picture in pictures {
                 let result = await self.sendPhoto(picture, chatID: owner, silent: true)
-                if let id = Self.messageID(result) { self.remember(messageID: id, chatID: owner, thread: threadID) }
+                if let id = Self.messageID(result) {
+                    self.remember(messageID: id, chatID: owner, thread: threadID)
+                    self.rememberLine(turnID, chatID: owner, messageID: id)
+                }
             }
             for chart in charts { try? FileManager.default.removeItem(at: chart) }
+        }
+    }
+
+    /// The messages sent for each main-thread line, "chat:message" by turn id.
+    private static let lineMessagesKey = "telegram.lineMessages"
+
+    private func rememberLine(_ turnID: UUID, chatID: Int64, messageID: Int) {
+        var all = UserDefaults.standard.dictionary(forKey: Self.lineMessagesKey) as? [String: [String]] ?? [:]
+        all[turnID.uuidString, default: []].append("\(chatID):\(messageID)")
+        if all.count > 600 { for key in all.keys.sorted().prefix(all.count - 600) { all[key] = nil } }
+        UserDefaults.standard.set(all, forKey: Self.lineMessagesKey)
+    }
+
+    /// Delete the messages a main-thread line was sent as: the line left the
+    /// main thread (a loop's newer report replaced it, or the round moved to
+    /// a sub-thread).
+    func retract(turnID: UUID) {
+        var all = UserDefaults.standard.dictionary(forKey: Self.lineMessagesKey) as? [String: [String]] ?? [:]
+        guard let refs = all.removeValue(forKey: turnID.uuidString), case .connected = state, let owner else { return }
+        UserDefaults.standard.set(all, forKey: Self.lineMessagesKey)
+        let previous = chains["\(owner)"]
+        chains["\(owner)"] = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            for ref in refs {
+                let parts = ref.split(separator: ":")
+                guard parts.count == 2, let chat = Int64(parts[0]), let message = Int(parts[1]) else { continue }
+                await self.call("deleteMessage", ["chat_id": chat, "message_id": message])
+            }
+        }
+    }
+
+    /// The status message of each running background task, by task id.
+    private var taskStatusMessages: [UUID: Int] = [:]
+
+    /// A running task's newest sentence about its work, in the owner's chat:
+    /// one silent message per task, edited each time the sentence changes.
+    /// `text` nil deletes it; the task's report follows as its own message.
+    func taskStatus(task: UUID, threadID: UUID, text: String?) {
+        guard case .connected = state, let owner else { return }
+        guard model?.channelAccepts(threadID) ?? true else { return }
+        let previous = chains["\(owner)"]
+        chains["\(owner)"] = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            let existing = self.taskStatusMessages[task]
+            guard let text else {
+                if let existing {
+                    self.taskStatusMessages[task] = nil
+                    await self.call("deleteMessage", ["chat_id": owner, "message_id": existing])
+                }
+                return
+            }
+            let body = String(text.prefix(3500))
+            if let existing {
+                let result = await self.call("editMessageText", ["chat_id": owner, "message_id": existing,
+                                                                 "text": body])
+                // "message is not modified" is a success; any other failure
+                // (the user deleted it) sends a new one.
+                let description = result["description"] as? String ?? ""
+                if result["ok"] as? Bool == true || description.contains("not modified") { return }
+            }
+            let result = await self.call("sendMessage", ["chat_id": owner, "text": body,
+                                                         "disable_notification": true])
+            if let id = Self.messageID(result) {
+                self.taskStatusMessages[task] = id
+                self.remember(messageID: id, chatID: owner, thread: threadID)
+            }
         }
     }
 
@@ -1136,12 +1282,26 @@ final class TelegramBridge: ObservableObject {
     }
 
     private func ask(_ question: NotchModel.PendingUserQuestion, chatID: Int64) async {
+        // A secret is typed on the Mac's card, never into a chat app.
+        if !question.secureFields.isEmpty {
+            await call("sendMessage", ["chat_id": chatID, "text": L("credential.enterOnMac")])
+            return
+        }
         questionOptions[question.id] = question.options
         let buttons = question.options.enumerated().map { index, option in
             [["text": option, "callback_data": "\(question.id.uuidString)|\(index)"]]
         }
-        await call("sendMessage", ["chat_id": chatID, "text": question.question,
-                                   "reply_markup": ["inline_keyboard": buttons]])
+        let result = await call("sendMessage", [
+            "chat_id": chatID,
+            "text": TelegramFormat.html(question.question),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+            "reply_markup": ["inline_keyboard": buttons],
+        ])
+        if result["ok"] as? Bool != true {
+            await call("sendMessage", ["chat_id": chatID, "text": question.question,
+                                       "reply_markup": ["inline_keyboard": buttons]])
+        }
     }
 
     /// The models the menu bar's Model menu lists: the serving one, then the
@@ -1617,30 +1777,119 @@ final class TelegramBridge: ObservableObject {
 }
 
 /// Markdown as the models write it, to the HTML subset Telegram accepts:
-/// fenced and inline code, bold, italic, links, and headings as bold lines.
+/// fenced and inline code (with language classes), blockquotes, tables,
+/// headings, horizontal rules, lists, bold, italic, strikethrough, spoilers,
+/// and links.
 enum TelegramFormat {
     static func html(_ markdown: String) -> String {
+        let lines = markdown.components(separatedBy: "\n")
         var out: [String] = []
         var inCode = false
+        var codeLang = ""
         var code: [String] = []
-        for line in markdown.components(separatedBy: "\n") {
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+        var quote: [String] = []
+
+        func flushQuote() {
+            guard !quote.isEmpty else { return }
+            out.append("<blockquote>" + quote.joined(separator: "\n") + "</blockquote>")
+            quote = []
+        }
+
+        func formatCode(_ lines: [String], language: String) -> String {
+            let body = escape(lines.joined(separator: "\n"))
+            if !language.isEmpty {
+                return "<pre><code class=\"language-\(escape(language))\">\(body)</code></pre>"
+            }
+            return "<pre>\(body)</pre>"
+        }
+
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                flushQuote()
                 if inCode {
-                    out.append("<pre>" + escape(code.joined(separator: "\n")) + "</pre>")
+                    out.append(formatCode(code, language: codeLang))
                     code = []
+                    codeLang = ""
+                } else {
+                    let rawLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    let safeLang = rawLang.prefix(while: { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "+" || $0 == "#" })
+                    codeLang = String(safeLang)
                 }
                 inCode.toggle()
+                i += 1
                 continue
             }
-            if inCode { code.append(line); continue }
+            if inCode {
+                code.append(line)
+                i += 1
+                continue
+            }
+
+            if let quoteRange = line.range(of: #"^>\s?"#, options: .regularExpression) {
+                quote.append(inline(String(line[quoteRange.upperBound...])))
+                i += 1
+                continue
+            }
+            flushQuote()
+
+            // Markdown table: header row with `|` followed by separator row `|---|---|`.
+            if i + 1 < lines.count, isTableRow(trimmed), isTableSeparator(lines[i + 1].trimmingCharacters(in: .whitespaces)) {
+                var tableLines = [line, lines[i + 1]]
+                i += 2
+                while i < lines.count, isTableRow(lines[i].trimmingCharacters(in: .whitespaces)) {
+                    tableLines.append(lines[i])
+                    i += 1
+                }
+                out.append("<pre>" + escape(tableLines.joined(separator: "\n")) + "</pre>")
+                continue
+            }
+
+            if isHorizontalRule(trimmed) {
+                out.append("────────")
+                i += 1
+                continue
+            }
+
             if let heading = line.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
                 out.append("<b>" + inline(String(line[heading.upperBound...])) + "</b>")
+                i += 1
                 continue
             }
+
+            if let listRange = line.range(of: #"^(\s*)[-*]\s+"#, options: .regularExpression) {
+                let prefix = String(line[line.startIndex..<listRange.upperBound])
+                let indent = prefix.prefix(while: { $0 == " " || $0 == "\t" })
+                out.append("\(indent)• " + inline(String(line[listRange.upperBound...])))
+                i += 1
+                continue
+            }
+
             out.append(inline(line))
+            i += 1
         }
-        if inCode { out.append("<pre>" + escape(code.joined(separator: "\n")) + "</pre>") }
+        flushQuote()
+        if inCode { out.append(formatCode(code, language: codeLang)) }
         return out.joined(separator: "\n")
+    }
+
+    private static func isHorizontalRule(_ trimmed: String) -> Bool {
+        guard trimmed.count >= 3 else { return false }
+        let stripped = trimmed.filter { $0 != " " && $0 != "\t" }
+        guard stripped.count >= 3, let first = stripped.first,
+              first == "-" || first == "*" || first == "_" else { return false }
+        return stripped.allSatisfy { $0 == first }
+    }
+
+    private static func isTableRow(_ trimmed: String) -> Bool {
+        trimmed.contains("|") && trimmed.count >= 3
+    }
+
+    private static func isTableSeparator(_ trimmed: String) -> Bool {
+        guard trimmed.contains("|"), trimmed.contains("-") else { return false }
+        return trimmed.allSatisfy { $0 == "|" || $0 == "-" || $0 == ":" || $0 == " " || $0 == "\t" }
     }
 
     private static func inline(_ line: String) -> String {
@@ -1661,7 +1910,10 @@ enum TelegramFormat {
         var s = text
         s = s.replacingOccurrences(of: #"\[([^\]]+)\]\((https?://[^)\s]+)\)"#,
                                    with: "<a href=\"$2\">$1</a>", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\*\*\*(.+?)\*\*\*"#, with: "<b><i>$1</i></b>", options: .regularExpression)
         s = s.replacingOccurrences(of: #"\*\*(.+?)\*\*"#, with: "<b>$1</b>", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"~~(.+?)~~"#, with: "<s>$1</s>", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\|\|(.+?)\|\|"#, with: "<tg-spoiler>$1</tg-spoiler>", options: .regularExpression)
         s = s.replacingOccurrences(of: #"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])"#,
                                    with: "<i>$1</i>", options: .regularExpression)
         return s

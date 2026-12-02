@@ -3639,7 +3639,13 @@ private struct CompactShortcutPromptView: View {
                             let itemWidth = max(1,
                                 (proxy.size.width - spacing * visibleGaps) / visibleSlots)
 
-                            ScrollView(.horizontal) {
+                            NotchScrollView(
+                                .horizontal,
+                                fade: .custom(start: true,
+                                              end: true,
+                                              startFade: Self.pickLeadingFade,
+                                              endFade: Self.pickTrailingFade)
+                            ) {
                                 LazyHStack(spacing: spacing) {
                                     ForEach(visiblePicks) { pick in
                                         // No accessory: the shortcut that opened this
@@ -3663,19 +3669,6 @@ private struct CompactShortcutPromptView: View {
                                 // settings page's shortcut rail uses).
                                 .padding(.trailing, Self.pickTrailingFade)
                             }
-                            .scrollIndicators(.never)
-                            // The rail dissolves into both boundaries rather than
-                            // being sliced by the viewport — the panel's shared
-                            // overflow language (`scrollEdgeFade`), the same one the
-                            // History drawer below and the settings page's shortcut
-                            // rail already speak.
-                            // Leading taper is kept short: at rest the first chip sits
-                            // flush at 0, so anything longer would visibly thin its
-                            // own corner instead of only softening what scrolls past.
-                            .scrollEdgeFade(leading: true,
-                                            trailing: true,
-                                            leadingFade: Self.pickLeadingFade,
-                                            trailingFade: Self.pickTrailingFade)
                         }
                         .frame(height: Self.picksHeight(visiblePicks.count))
 
@@ -3784,7 +3777,12 @@ private struct CompactShortcutPromptView: View {
                     // Sit in the same slot a first row would, below the runway.
                     .padding(.top, Self.historyTopRunway)
             } else {
-                ScrollView {
+                NotchScrollView(
+                    fade: .custom(start: true,
+                                  end: Self.historyOverflows(historyItems.count),
+                                  startFade: Self.historyTopRunway,
+                                  endFade: 10)
+                ) {
                     // Lazy, like the main flow's Recent: the ledger holds every
                     // Force Touch conversation but only ~6 rows fit the drawer.
                     // Eager rows were built for the whole ledger on every layout
@@ -3804,7 +3802,6 @@ private struct CompactShortcutPromptView: View {
                         }
                     }
                 }
-                .scrollIndicators(.never)
                 // The runway is a SAFE-AREA INSET, not `.padding(.top)` — the
                 // main flow's hard-won distinction (see `historyList(immersive:)`
                 // in NotchBody): padding is content, and a LazyVStack settling its
@@ -3816,13 +3813,6 @@ private struct CompactShortcutPromptView: View {
                 .safeAreaInset(edge: .top, spacing: 0) {
                     Color.clear.frame(height: Self.historyTopRunway)
                 }
-                // Both edges taper, as they do in the panel: the top dissolves
-                // rows sliding up under the input, the bottom rows sliding down
-                // behind the settings chip.
-                .scrollEdgeFade(top: true,
-                                bottom: Self.historyOverflows(historyItems.count),
-                                topFade: Self.historyTopRunway,
-                                bottomFade: 10)
                 // …and frost them on the way, so a row passing under "Type
                 // anything…" reads as pushed back behind the field rather than
                 // crossing its glyphs. Band shorter than the runway, so no
@@ -4515,7 +4505,11 @@ struct DetachedThreadView: View {
             // dissolves behind the box instead of hard-cutting above it.
             ZStack(alignment: .bottom) {
                 ScrollViewReader { proxy in
-                    ScrollView {
+                    NotchScrollView(
+                        showsIndicators: !compactShortcut,
+                        fade: .custom(start: true, end: true,
+                                      startFade: topFade, endFade: bottomFade)
+                    ) {
                         // Two stacks: the thread keeps its own 14pt rhythm, and the
                         // runway + anchor ride a 0-spaced stack under it so SwiftUI
                         // doesn't insert spacing on both sides of the runway.
@@ -4561,14 +4555,9 @@ struct DetachedThreadView: View {
                         // (see `scrollTopInset`).
                         .padding(.top, scrollTopInset)
                     }
-                    // The compact card never shows a scroll bar, including under
-                    // the system's "always show scroll bars" setting.
-                    .scrollIndicators(compactShortcut ? .never : .automatic)
                     // Sticky affordances inside the thread (a code block's copy
                     // button) park below the top fade band, not in it.
                     .environment(\.stickyScrollTopInset, topFade)
-                    .scrollEdgeFade(top: true, bottom: true,
-                                    topFade: topFade, bottomFade: bottomFade)
                     // ONE merged pass, not the two stacked modifiers — see
                     // `ProgressiveEdgeBlur`: stacking them rebuilds the whole thread
                     // four times over on mount.
@@ -5214,7 +5203,11 @@ struct DetachedAgentTaskView: View {
             // on a hard cut above a sibling row.
             ZStack(alignment: .bottom) {
                 ScrollViewReader { proxy in
-                    ScrollView {
+                    NotchScrollView(
+                        fade: .custom(start: true, end: true,
+                                      startFade: ThreadScroll.runway,
+                                      endFade: Self.followUpRunway)
+                    ) {
                         // The panel detail page's own record body, shared verbatim
                         // (`AgentRecordBody`): every settled round's prompt, trail
                         // and report, then the round in flight, so a multi-round run
@@ -5254,13 +5247,6 @@ struct DetachedAgentTaskView: View {
                     // Sticky affordances inside the record (a code block's copy
                     // button) park below the top fade band, not in it.
                     .environment(\.stickyScrollTopInset, ThreadScroll.runway)
-                    // Each taper is exactly its own runway — the bottom one reaches
-                    // across the floating box, so text frosts and fades away behind
-                    // it while the resting tail above stays at full strength. The
-                    // frost band is kept 4pt shorter, so it clears the resting row.
-                    .scrollEdgeFade(top: true, bottom: true,
-                                    topFade: ThreadScroll.runway,
-                                    bottomFade: Self.followUpRunway)
                     .progressiveEdgeBlur(top: ThreadScroll.band,
                                          bottom: max(Self.followUpRunway - 4, 0),
                                          topRadius: ThreadScroll.blurRadius)

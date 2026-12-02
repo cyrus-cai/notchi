@@ -92,7 +92,22 @@ final class PagesService: ObservableObject {
     private nonisolated static let titleLock = NSLock()
     private nonisolated(unsafe) static var titles: [String: String] = [:]
 
-    private init() {}
+    private static let cacheKey = "notchi.pages.cache.v1"
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.cacheKey),
+           let cached = try? JSONDecoder().decode([PageSummary].self, from: data) {
+            pages = cached
+            for page in cached {
+                Self.rememberTitle(page.title, forSlug: page.slug)
+            }
+        }
+    }
+
+    private func persistCache() {
+        guard let data = try? JSONEncoder().encode(pages) else { return }
+        UserDefaults.standard.set(data, forKey: Self.cacheKey)
+    }
 
     nonisolated static func cachedTitle(forSlug slug: String) -> String? {
         titleLock.lock()
@@ -201,6 +216,7 @@ final class PagesService: ObservableObject {
                 createdAt: createdAt ?? old.createdAt,
                 updatedAt: updatedAt
             )
+            persistCache()
         } else if let title {
             pages.insert(
                 PageSummary(
@@ -213,6 +229,7 @@ final class PagesService: ObservableObject {
                 ),
                 at: 0
             )
+            persistCache()
         }
     }
 
@@ -269,7 +286,10 @@ final class PagesService: ObservableObject {
     func list() async throws -> [PageSummary] {
         let data = try await request("/pages", method: "GET")
         let response = try JSONDecoder().decode(ListResponse.self, from: data)
-        pages = response.pages
+        if pages != response.pages {
+            pages = response.pages
+            persistCache()
+        }
         for page in response.pages {
             Self.rememberTitle(page.title, forSlug: page.slug)
         }
@@ -298,6 +318,7 @@ final class PagesService: ObservableObject {
             pages[i] = PageSummary(slug: old.slug, url: old.url, title: old.title,
                                    visibility: updated.visibility,
                                    createdAt: old.createdAt, updatedAt: old.updatedAt)
+            persistCache()
         }
     }
 
@@ -305,6 +326,7 @@ final class PagesService: ObservableObject {
         _ = try await request("/pages/\(slug)", method: "DELETE")
         pages.removeAll { $0.slug == slug }
         accessURLs.removeValue(forKey: slug)
+        persistCache()
     }
 
     func mintTicket(slug: String) async throws -> URL {

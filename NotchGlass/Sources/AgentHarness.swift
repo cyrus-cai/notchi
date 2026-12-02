@@ -564,14 +564,15 @@ struct ToolRegistry: Sendable {
         // The tool's run is part of the turn's processing flow, so it lands on
         // Settings → Audit's chart beside the model calls that asked for it.
         let audit = RequestAudit.shared.beginTool(call.name)
-        audit.input(call.input)
+        let input = LeakedParameters.split(call.input)
+        audit.input(input)
         do {
             if let sourced = tool as? SourcedTool {
-                let (text, sources) = try await sourced.runSourced(call.input)
+                let (text, sources) = try await sourced.runSourced(input)
                 out.result = text
                 out.sources = sources
             } else {
-                out.result = try await tool.execute(call.input)
+                out.result = try await tool.execute(input)
             }
             audit.finish(.ok)
         } catch let failure as SearchServiceError {
@@ -742,6 +743,13 @@ struct AgentHarness {
     /// same turn id. No other provider sends it.
     var requestContext: NoNoRequestContext?
 
+    /// The background task thread whose steps this run records
+    /// (`ThreadTrajectory`), for `export_thread`. Nil records nothing.
+    var trajectoryThread: UUID?
+    /// The user's own parts of `system` (saved memories, custom
+    /// instructions), cut from the record when it is exported.
+    var trajectoryPrivate: [String] = []
+
     /// Asked after each tool round with that round's finished calls. `true` ends
     /// the run there, without another model turn. The Ask round uses it to stop
     /// once a line has been filed as a note, so the notch shows the saved cue
@@ -753,6 +761,12 @@ struct AgentHarness {
     /// sees it in its next request. Text that arrives after the last tool round
     /// is left for the caller to answer in a follow-up round.
     var pendingInput: (@MainActor () -> [String])?
+
+    /// Facts the model reads after each tool round, added to the last tool
+    /// result: for a background task, the time, how long since it last told
+    /// the user anything, and whether the user asked about it. Facts, not
+    /// rules: the model decides what to do with them.
+    var roundNote: (@MainActor ([ToolInvocation]) -> String?)?
 
     /// Minimum on-screen time for the tool-activity line, so a fast tool (clipboard
     /// and time return in milliseconds) still shows a full, readable cue instead of
@@ -798,6 +812,14 @@ struct AgentHarness {
     /// Take back the last `n` characters already passed to `onText`: the
     /// reply the claim check replaced (`unbackedClaimNote`).
     typealias RetractSink = @MainActor (Int) -> Void
+    /// The one sentence the model wrote before its first tool call, saying what
+    /// it is about to do ("好，我去查一下 voco 明洞的价格。"). It stays in the
+    /// answer instead of being taken back, and the caller sends it to the user
+    /// at once, before the work. Passed exactly as it went to `onText`.
+    typealias LeadSink = @MainActor (String) -> Void
+    /// Longest opening sentence kept as a lead. Longer pre-tool text is a plan
+    /// or a draft, not an acknowledgement, and is taken back as before.
+    static let maxLeadLength = 120
 
     /// Run the loop to completion. `onText` receives answer chunks; `onActivity`
     /// receives tool-progress labels; `onSources` receives any web sources a search
@@ -819,9 +841,24 @@ struct AgentHarness {
              onReasoning: ReasoningSink? = nil,
              onLinks: LinksSink? = nil,
              onTools: ToolsSink? = nil,
-             onRetract: RetractSink? = nil) async throws {
+             onRetract: RetractSink? = nil,
+             onLead: LeadSink? = nil) async throws {
         var convo = messages
+        // Set once the first tool turn's opening sentence was kept as the lead.
+        var leadKept = false
         var iteration = 0
+        // The record of a task's steps (`ThreadTrajectory`): the system prompt
+        // and question now, then each turn's output, each tool round's results
+        // and each note the harness adds.
+        var recordedCount = convo.count
+        var recordedReasoning = 0
+        if let thread = trajectoryThread {
+            ThreadTrajectory.shared.record(.init(kind: "system", at: Date(), text: system,
+                                                 privateSpans: trajectoryPrivate), thread: thread)
+            if let last = convo.last, case .text(let role, let text) = last.kind, role == "user" {
+                ThreadTrajectory.shared.record(.init(kind: "user", at: Date(), text: text), thread: thread)
+            }
+        }
         // True once the model has run at least one tool round. It changes what the
         // *gap* should say: before any tool the wait is plain "thinking" (the load
         // view's dots); after a tool round, the gap is the model reading what it
@@ -971,12 +1008,25 @@ struct AgentHarness {
             var markupFilter = ToolMarkupFilter()
             var lastReasoningStatus: String? = nil
             var lastReasoningStatusAt = Date.distantPast
+            var turnModel: String? = nil
 
+            if let thread = trajectoryThread {
+                for message in convo[min(recordedCount, convo.count)...] {
+                    if case .text(let role, let text) = message.kind, role == "user" {
+                        ThreadTrajectory.shared.record(.init(kind: "user", at: Date(), text: text,
+                                                             injected: true), thread: thread)
+                    }
+                }
+                recordedCount = convo.count
+            }
+            let trajectoryThread = self.trajectoryThread
             let turnEvents = await NoNoRequestContext.$current.withValue(requestContext) {
-                service.streamTurn(system: system,
-                                   messages: convo,
-                                   tools: toolsThisTurn,
-                                   requiredTool: requiredTool)
+                ThreadTrajectory.$current.withValue(trajectoryThread) {
+                    service.streamTurn(system: system,
+                                       messages: convo,
+                                       tools: toolsThisTurn,
+                                       requiredTool: requiredTool)
+                }
             }
             do {
                 for try await event in turnEvents {
@@ -1034,6 +1084,7 @@ struct AgentHarness {
                     shownThisTurn += visible.count
                     onText(visible)
                 case .model(let ran):
+                    turnModel = ran
                     // Report the concrete model once for the whole answer — the
                     // first turn that names it wins (a multi-tool answer keeps the
                     // model it started on).
@@ -1052,6 +1103,13 @@ struct AgentHarness {
                     // read_page, refined with the page's host) when the assembled
                     // calls execute below — same helpers, so the words agree.
                     if !holding, onRetract != nil {
+                        if shownThisTurn > 0,
+                           let lead = Self.lead(spoken: spokenText, shown: shownThisTurn,
+                                                kept: leadKept, didTool: didTool, sink: onLead) {
+                            leadKept = true
+                            shownThisTurn = 0
+                            onLead?(lead)
+                        }
                         if shownThisTurn > 0 {
                             onRetract?(shownThisTurn)
                             if spokenText.count >= shownThisTurn { spokenText.removeLast(shownThisTurn) }
@@ -1120,6 +1178,18 @@ struct AgentHarness {
                 }
             }
 
+            if let thread = trajectoryThread {
+                let reasoning = reasoningAcc.count > recordedReasoning
+                    ? String(reasoningAcc.dropFirst(recordedReasoning)) : ""
+                recordedReasoning = reasoningAcc.count
+                ThreadTrajectory.shared.record(.init(
+                    kind: "agent", at: Date(), text: assistantText,
+                    reasoning: reasoning.isEmpty ? nil : reasoning, model: turnModel,
+                    calls: pendingCalls.map {
+                        .init(id: $0.id, name: $0.name, arguments: ThreadTrajectory.arguments($0.input))
+                    }), thread: thread)
+            }
+
             // Whether the provider stopped because it hit the token limit (OpenAI
             // `"length"` / Anthropic `"max_tokens"`) rather than finishing cleanly.
             // Two very different failure modes ride this flag, handled below.
@@ -1146,6 +1216,13 @@ struct AgentHarness {
             // Only a turn with no tool calls is the answer. A call recovered
             // from leaked markup raised no `toolCallStarted`, so its turn's text
             // is taken back here.
+            if !pendingCalls.isEmpty, !holding, shownThisTurn > 0, onRetract != nil,
+               let lead = Self.lead(spoken: spokenText, shown: shownThisTurn,
+                                    kept: leadKept, didTool: didTool, sink: onLead) {
+                leadKept = true
+                shownThisTurn = 0
+                onLead?(lead)
+            }
             if !pendingCalls.isEmpty, !holding, shownThisTurn > 0, let onRetract {
                 onRetract(shownThisTurn)
                 if spokenText.count >= shownThisTurn { spokenText.removeLast(shownThisTurn) }
@@ -1294,6 +1371,14 @@ struct AgentHarness {
             // completes a full appear → settle → disappear cycle. The fade in/out
             // itself is the view's `.transition(.opacity)` (see `turnView`).
             let shownAt = Date()
+            // A second batch of tools and still no opening sentence: Telegram
+            // and Signal have shown nothing yet. They get the activity line as
+            // the opening message. It is not part of the answer text; the
+            // panel already shows the same line live.
+            if didTool, !leadKept, !holding, let onLead {
+                leadKept = true
+                onLead(activityLabel(for: pendingCalls, isRepeatRound: true))
+            }
             onActivity(activityLabel(for: pendingCalls, isRepeatRound: didTool),
                        Self.orbState(for: pendingCalls, isRepeatRound: didTool))
             // Under the turn's context, so each tool run's record names the
@@ -1446,6 +1531,17 @@ struct AgentHarness {
                 }
             }
 
+            if let roundNote, !resultsToSend.isEmpty, let note = roundNote(completed) {
+                resultsToSend[resultsToSend.count - 1].result += note
+            }
+
+            if let thread = trajectoryThread {
+                ThreadTrajectory.shared.record(.init(
+                    kind: "results", at: Date(),
+                    results: resultsToSend.map {
+                        .init(callID: $0.id, name: $0.name, text: $0.result, isError: $0.isError)
+                    }), thread: thread)
+            }
             convo.append(AgentMessage(kind: .assistantToolCalls(text: assistantText,
                                                                 calls: pendingCalls)))
             convo.append(AgentMessage(kind: .toolResults(resultsToSend)))
@@ -1764,6 +1860,18 @@ struct AgentHarness {
         return q
     }
 
+    /// The text this turn showed, when it qualifies as the answer's lead: the
+    /// first tool turn of the answer, a caller that takes a lead, and one short
+    /// line. Nil means the text is a pre-tool step and is taken back.
+    static func lead(spoken: String, shown: Int, kept: Bool, didTool: Bool,
+                     sink: LeadSink?) -> String? {
+        guard sink != nil, !kept, !didTool, shown > 0, spoken.count >= shown else { return nil }
+        let text = String(spoken.suffix(shown))
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty, line.count <= maxLeadLength, !line.contains("\n") else { return nil }
+        return text
+    }
+
     /// A short, human-readable progress label for the running calls, e.g.
     /// "Searching the web…". `isRepeatRound` is true on a second-or-later tool
     /// round, where a search reads as "digging deeper" rather than a fresh start.
@@ -1850,6 +1958,7 @@ struct AgentHarness {
             case LoadToolsTool.toolName: return L("agent.activity.working")
             case ClipboardHistoryTool.toolName: return L("agent.activity.clipboardHistory")
             case WeatherTool.toolName: return L("agent.activity.weather")
+            case TelegramChannelTool.toolName: return L("agent.activity.telegramChannel")
             case WiFiStatusTool.toolName: return L("agent.activity.wifi")
             case RecentSongsTool.toolName: return L("agent.activity.music")
             case ReadFileTool.toolName, NotchiSourceTool.toolName: return L("agent.activity.readFile")
@@ -2061,6 +2170,54 @@ struct ToolMarkupFilter {
     /// registry can't run is never guessed into existence.
     func recoveredCalls(isKnownTool: (String) -> Bool) -> [(name: String, input: [String: Any])] {
         LeakedToolCall.parse(captured, isKnownTool: isKnownTool)
+    }
+}
+
+/// Parameters a provider left inside another parameter's string as DSML
+/// markup. On 2026-12-01 a DeepSeek call to cloud_machine arrived with
+/// action = `shell">` + `<｜｜DSML｜｜ parameter name="command" string="true">cd …`
+/// and no `command`; the tool read the action as invalid and ran page_state.
+/// Each marker's text becomes its own parameter, unless the call already has
+/// a non-empty value for that name, and the value that held them keeps only
+/// the text before the first marker.
+enum LeakedParameters {
+    private static let marker = try? NSRegularExpression(
+        pattern: #"<[|\x{FF5C}]+[^>]*?parameter\s+name="([^"]+)"([^>]*)>"#)
+    private static let closing = try? NSRegularExpression(pattern: #"</?[|\x{FF5C}]"#)
+
+    static func split(_ input: [String: Any]) -> [String: Any] {
+        guard let marker else { return input }
+        var out = input
+        for (key, value) in input {
+            guard let text = value as? String, text.contains("parameter") else { continue }
+            let ns = text as NSString
+            let matches = marker.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            guard let first = matches.first else { continue }
+            var head = ns.substring(to: first.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+            while head.hasSuffix(">") || head.hasSuffix("\"") { head.removeLast() }
+            out[key] = head
+            for (index, match) in matches.enumerated() {
+                let name = ns.substring(with: match.range(at: 1))
+                let attributes = ns.substring(with: match.range(at: 2))
+                let start = match.range.location + match.range.length
+                let end = index + 1 < matches.count ? matches[index + 1].range.location : ns.length
+                var raw = ns.substring(with: NSRange(location: start, length: end - start))
+                if let close = closing?.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)) {
+                    raw = (raw as NSString).substring(to: close.range.location)
+                }
+                raw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let existing = out[name] as? String, !existing.isEmpty { continue }
+                if out[name] != nil, !(out[name] is String) { continue }
+                // `string="false"` marks a JSON value (a number, a bool).
+                if attributes.contains("string=\"false\""),
+                   let parsed = try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: [.fragmentsAllowed]) {
+                    out[name] = parsed
+                } else {
+                    out[name] = raw
+                }
+            }
+        }
+        return out
     }
 }
 

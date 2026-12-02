@@ -1163,7 +1163,7 @@ struct CreateEventTool: NotchTool {
 /// `AppSettingsRequest`.
 struct LoopRequest: Sendable {
     enum Action: String, Sendable {
-        case list, start, stop, delete
+        case list, start, stop, delete, update
         case setInterval = "set_interval"
     }
 
@@ -1179,6 +1179,9 @@ struct LoopRequest: Sendable {
     var endsOn: Date? = nil
     /// Rounds skip Saturday and Sunday. `start` only.
     var weekdaysOnly = false
+    /// What the loop's rounds may send from this Mac. `start`, and `update`,
+    /// which adds to what the loop already has.
+    var allow: [EgressKind] = []
 }
 
 /// Start, list, stop or re-time an Ask loop from the chat — the same loop a
@@ -1204,21 +1207,23 @@ struct ManageLoopTool: NotchTool {
     runs now. \
     A plain alert at a set time, with no work to do, is a reminder instead. \
     action=list returns the user's loops with \
-    ids; stop, delete and set_interval take loop_id from list. delete removes a loop, \
-    stopped or not. A thread can hold several loops; starting one never stops \
-    or replaces another.
+    ids, prompts and what each may send; stop, delete, set_interval and update take \
+    loop_id from list. delete removes a loop, stopped or not. To change what a running \
+    loop does or what it may send, use update on that loop, not delete and start: update \
+    keeps its thread, its rounds and its allow list. A thread can hold several loops; \
+    starting one never stops or replaces another.
     """
     let schema: [String: Any] = [
         "type": "object",
         "properties": [
             "action": [
                 "type": "string",
-                "enum": ["list", "start", "stop", "delete", "set_interval"],
-                "description": "List loops, start one, stop one, delete one (stopped or not), or change one's interval.",
+                "enum": ["list", "start", "stop", "delete", "set_interval", "update"],
+                "description": "List loops, start one, stop one, delete one (stopped or not), change one's interval, or update a running one's prompt or allow list.",
             ],
             "prompt": [
                 "type": "string",
-                "description": "start only: the instruction each round runs, in the user's language. Self-contained — a round sees this and the previous round, not this conversation.",
+                "description": "start / update: the instruction each round runs, in the user's language. Self-contained — a round sees this and the previous round, not this conversation. On update it replaces the old prompt in full.",
             ],
             "interval_minutes": [
                 "type": "integer",
@@ -1228,7 +1233,7 @@ struct ManageLoopTool: NotchTool {
             ],
             "loop_id": [
                 "type": "string",
-                "description": "stop / delete / set_interval: the id from action=list.",
+                "description": "stop / delete / set_interval / update: the id from action=list.",
             ],
             "first_run_at": [
                 "type": "string",
@@ -1242,6 +1247,14 @@ struct ManageLoopTool: NotchTool {
                 "type": "boolean",
                 "description": "start only: skip Saturdays and Sundays (\"weekdays at 6pm\", \"工作日每天\").",
             ],
+            "allow": [
+                "type": "array",
+                "items": ["type": "string", "enum": EgressKind.allCases.map(\.rawValue)],
+                "description": "start / update: what the rounds may send from this Mac, only what the user's request needs: "
+                    + EgressKind.allCases.map(\.summary).joined(separator: "; ")
+                    + ". Leave it out when the rounds send nothing. Anything not listed is refused. "
+                    + "On update it adds to what the loop already has.",
+            ],
         ],
         "required": ["action"],
     ]
@@ -1251,7 +1264,7 @@ struct ManageLoopTool: NotchTool {
     func execute(_ input: [String: Any]) async throws -> String {
         guard let raw = input["action"] as? String,
               let action = LoopRequest.Action(rawValue: raw) else {
-            return "Error: action must be list, start, stop, delete, or set_interval."
+            return "Error: action must be list, start, stop, delete, set_interval, or update."
         }
         let prompt = (input["prompt"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1269,9 +1282,15 @@ struct ManageLoopTool: NotchTool {
             guard let minutes, LoopInterval.typedRange.contains(minutes) else {
                 return "Error: interval_minutes must be 1 to 1440."
             }
-        case .stop, .delete, .setInterval:
+        case .stop, .delete, .setInterval, .update:
             guard let loopID, !loopID.isEmpty else {
                 return "Error: give loop_id from action=list."
+            }
+            if action == .update {
+                let hasAllow = !((input["allow"] as? [String]) ?? []).isEmpty
+                guard prompt?.isEmpty == false || hasAllow else {
+                    return "Error: action=update needs a new prompt, allow, or both."
+                }
             }
             if action == .setInterval {
                 guard let minutes, LoopInterval.typedRange.contains(minutes) else {
@@ -1304,7 +1323,10 @@ struct ManageLoopTool: NotchTool {
                                              minutes: minutes,
                                              loopID: loopID?.isEmpty == false ? loopID : nil,
                                              firstRunAt: firstRunAt, endsOn: endsOn,
-                                             weekdaysOnly: action == .start && (input["weekdays_only"] as? Bool) == true))
+                                             weekdaysOnly: action == .start && (input["weekdays_only"] as? Bool) == true,
+                                             allow: action == .start || action == .update
+                                                ? (input["allow"] as? [String] ?? []).compactMap(EgressKind.init(rawValue:))
+                                                : []))
     }
 
     /// Local wall-clock `YYYY-MM-DDTHH:MM` (or with a space), or a full ISO
@@ -2803,13 +2825,19 @@ enum ShellRisk {
         default: break
         }
         let separators = CharacterSet(charactersIn: ";|&\n(){}`")
-        for segment in command.components(separatedBy: separators) {
+        // A heredoc body is input to the command before it, not shell. Python's
+        // `int(dd)` in one read as `dd` and asked to run a calendar import
+        // (2026-12-02).
+        for segment in withoutHeredocBodies(command).components(separatedBy: separators) {
             let raw = segment.split(whereSeparator: { $0 == " " || $0 == "\t" })
             let words = raw.map(word)
             guard let at = commandIndex(in: words) else { continue }
             let name = words[at]
             let rest = words[(at + 1)...]
-            if fileErasers.contains(name) { return true }
+            // `dd` erases only what its `of=` names; without one it copies to stdout.
+            if fileErasers.contains(name), name != "dd" || raw[(at + 1)...].contains(where: { $0.hasPrefix("of=") }) {
+                return true
+            }
             if installsSoftware(name: name, rest: rest, segment: segment) { return true }
             if name == "diskutil", rest.contains(where: { $0.hasPrefix("erase") || $0 == "partitiondisk" }) {
                 return true
@@ -2836,6 +2864,30 @@ enum ShellRisk {
             }
         }
         return false
+    }
+
+    /// The command with each heredoc body (`<<EOF` … `EOF`, `<<-'X'` … `X`)
+    /// removed; the line that opens it stays.
+    static func withoutHeredocBodies(_ command: String) -> String {
+        guard command.contains("<<"),
+              let opener = try? NSRegularExpression(pattern: #"(?<!<)<<(?!<)(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2"#)
+        else { return command }
+        var out: [Substring] = []
+        var pending: [(word: String, tabs: Bool)] = []
+        for line in command.split(separator: "\n", omittingEmptySubsequences: false) {
+            if let open = pending.first {
+                let text = open.tabs ? String(line.drop(while: { $0 == "\t" })) : String(line)
+                if text == open.word { pending.removeFirst() }
+                continue
+            }
+            out.append(line)
+            let s = String(line)
+            for m in opener.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
+                guard let w = Range(m.range(at: 3), in: s), let dash = Range(m.range(at: 1), in: s) else { continue }
+                pending.append((String(s[w]), !s[dash].isEmpty))
+            }
+        }
+        return out.joined(separator: "\n")
     }
 
     /// True when the command reads the passwords the user saved on this Mac:
@@ -3200,8 +3252,9 @@ struct StartTaskTool: NotchTool {
     quick answer, small talk, or one or two tool calls: do those yourself. \
     The task does not see this conversation: put everything it needs in \
     `brief` (the goal, the facts and constraints the user gave, file paths, \
-    what a finished result looks like). To continue an earlier task with new \
-    work, pass its id as `task_id`. After calling it, tell the user in one \
+    what a finished result looks like). The task can send nothing from this Mac \
+    unless `allow` names it: list only what the user's request needs. To continue an \
+    earlier task with new work, pass its id as `task_id`. After calling it, tell the user in one \
     short line that it is running. When the task ends, its report reaches you \
     and the user; do not wait for it and do not repeat its work.
     """
@@ -3220,18 +3273,27 @@ struct StartTaskTool: NotchTool {
                 "type": "string",
                 "description": "Optional. The id of an earlier task to continue, from the task list.",
             ],
+            "allow": [
+                "type": "array",
+                "items": ["type": "string", "enum": EgressKind.allCases.map(\.rawValue)],
+                "description": "What the task may send from this Mac, only what the user's request needs: "
+                    + EgressKind.allCases.map(\.summary).joined(separator: "; ")
+                    + ". Leave it out when the task sends nothing. Anything not listed is refused while the task runs.",
+            ],
         ],
         "required": ["title", "brief"],
     ]
 
-    let start: @Sendable (_ title: String, _ brief: String, _ taskID: String?) async throws -> String
+    let start: @Sendable (_ title: String, _ brief: String, _ taskID: String?,
+                          _ allow: [EgressKind]) async throws -> String
 
     func execute(_ input: [String: Any]) async throws -> String {
         let title = (input["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let brief = (input["brief"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let id = (input["task_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !brief.isEmpty else { throw TaskToolError(message: "brief is required") }
-        return try await start(String(title.prefix(40)), brief, id?.isEmpty == true ? nil : id)
+        let allow = (input["allow"] as? [String] ?? []).compactMap(EgressKind.init(rawValue:))
+        return try await start(String(title.prefix(40)), brief, id?.isEmpty == true ? nil : id, allow)
     }
 }
 
@@ -3314,6 +3376,244 @@ struct ReadTaskTool: NotchTool {
         let id = (input["task_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { throw TaskToolError(message: "task_id is required") }
         return try await read(id)
+    }
+}
+
+/// A background task's own voice in the user's main conversation, used on
+/// its judgment, before its final report.
+struct TellUserTool: NotchTool {
+    static let toolName = "tell_user"
+    let name = toolName
+    let description = """
+    Sends the user a message in their main conversation now, while you keep \
+    working. You decide when, the way a capable employee decides what their \
+    boss wants to hear before the work is done: something that cannot be \
+    undone or that went outside (submitted, sent, paid, published, an account \
+    made), a result they asked for, a change of plan, a problem or a long wait \
+    they should know about, a decision only they can make, or where things \
+    stand when they have heard nothing for a long time on work they care \
+    about. Not routine steps. Write it to the user, in their language, short: \
+    the fact first, with exact numbers, ids and links.
+    """
+    let schema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "message": ["type": "string", "description": "The message, complete on its own."],
+            "interrupt": [
+                "type": "boolean",
+                "description": "true when the user should look now (a decision only they can make, "
+                    + "something gone wrong they must act on): it also shows a notification. "
+                    + "false otherwise.",
+            ],
+        ],
+        "required": ["message"],
+    ]
+
+    let tell: @Sendable (_ message: String, _ interrupt: Bool) async throws -> String
+
+    func execute(_ input: [String: Any]) async throws -> String {
+        let message = (input["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty else { throw TaskToolError(message: "message is required") }
+        return try await tell(message, input["interrupt"] as? Bool ?? false)
+    }
+}
+
+/// A decision only the user can make, sent as its own message right after the
+/// answer, so it is not lost at the end of a long reply. Unlike `ask_user`, the
+/// round does not wait for it.
+struct QuestionAfterAnswerTool: NotchTool {
+    static let toolName = "question_after_answer"
+    let name = toolName
+    let description = """
+    Puts a question to the user as its own message, sent right after your \
+    answer; you do not wait for the reply. Use it for a decision that is the \
+    user's to make and that the next step depends on: which option, whether \
+    to submit, send, register or pay, which account. (To stop and wait for a \
+    pick before going on, use ask_user.) At most 2 questions, each answerable \
+    in a few words. Do not repeat the questions in your answer.
+    """
+    let schema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "questions": [
+                "type": "array",
+                "items": ["type": "string"],
+                "description": "1 or 2 questions, each complete on its own, in the user's language.",
+            ],
+        ],
+        "required": ["questions"],
+    ]
+
+    let ask: @Sendable (_ questions: [String]) async -> String
+
+    func execute(_ input: [String: Any]) async throws -> String {
+        let questions = (input["questions"] as? [String] ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !questions.isEmpty else { throw TaskToolError(message: "questions is required") }
+        guard questions.count <= 2 else { throw TaskToolError(message: "Ask at most 2 questions.") }
+        return await ask(questions)
+    }
+}
+
+// MARK: - Credentials
+
+/// Passwords and keys the user typed into a credential card, or that a task
+/// made for a new account. Kept in UserDefaults (not the keychain: the app is
+/// self-signed, and the keychain asks for the password after every update).
+/// The model only ever holds a reference, `{{cred:REF.FIELD}}`; `cloud_machine`
+/// swaps it for the value on this Mac, so the value never enters the
+/// conversation, the trajectory or a chat app.
+enum CredentialVault {
+    private static let key = "credentialVault.v1"
+
+    /// What the card's fields hold when the user taps save, by question id.
+    @MainActor private static var staged: [UUID: [String: String]] = [:]
+
+    @MainActor static func stage(_ questionID: UUID, values: [String: String]) {
+        staged[questionID] = values
+    }
+
+    @MainActor static func takeStaged(_ questionID: UUID) -> [String: String]? {
+        staged.removeValue(forKey: questionID)
+    }
+
+    private static func all() -> [String: [String: Any]] {
+        UserDefaults.standard.dictionary(forKey: key) as? [String: [String: Any]] ?? [:]
+    }
+
+    /// Saves `values` for `site` and returns the reference.
+    static func save(site: String, values: [String: String]) -> String {
+        var store = all()
+        var ref = String(UUID().uuidString.lowercased().prefix(8))
+        while store[ref] != nil { ref = String(UUID().uuidString.lowercased().prefix(8)) }
+        store[ref] = ["site": site, "savedAt": Date().timeIntervalSince1970, "values": values]
+        UserDefaults.standard.set(store, forKey: key)
+        return ref
+    }
+
+    static func value(ref: String, field: String) -> String? {
+        (all()[ref]?["values"] as? [String: String])?[field]
+    }
+
+    static func token(ref: String, field: String) -> String { "{{cred:\(ref).\(field)}}" }
+
+    /// The tool result that hands the model a saved entry.
+    static func usage(ref: String, site: String, fields: [String]) -> String {
+        "Saved for \(site). The values are not shown to you. In cloud_machine arguments write "
+            + fields.sorted().map { "\(token(ref: ref, field: $0)) for \($0)" }.joined(separator: ", ")
+            + "; it is replaced with the value on this Mac. Never write the values in a reply. "
+            + "To give one to the user, use credentials action=copy with ref \(ref)."
+    }
+
+    private static let pattern = try! NSRegularExpression(pattern: #"\{\{cred:([0-9a-f]{8})\.([^}]+)\}\}"#)
+
+    /// `input` with every reference replaced by its value, and the values used.
+    static func substitute(_ input: [String: Any]) -> (input: [String: Any], used: [String: String]) {
+        var used: [String: String] = [:]
+        func swap(_ text: String) -> String {
+            let ns = text as NSString
+            var out = text
+            for match in pattern.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let ref = ns.substring(with: match.range(at: 1))
+                let field = ns.substring(with: match.range(at: 2))
+                guard let value = value(ref: ref, field: field),
+                      let range = Range(match.range, in: out) else { continue }
+                used[token(ref: ref, field: field)] = value
+                out.replaceSubrange(range, with: value)
+            }
+            return out
+        }
+        func walk(_ any: Any) -> Any {
+            if let text = any as? String { return text.contains("{{cred:") ? swap(text) : text }
+            if let list = any as? [Any] { return list.map(walk) }
+            if let dict = any as? [String: Any] { return dict.mapValues(walk) }
+            return any
+        }
+        let out = input.mapValues(walk)
+        return (out, used)
+    }
+
+    /// `text` with each value used replaced by its reference again.
+    static func mask(_ text: String, values used: [String: String]) -> String {
+        used.reduce(text) { out, pair in
+            pair.value.isEmpty ? out : out.replacingOccurrences(of: pair.value, with: pair.key)
+        }
+    }
+}
+
+/// Asks the user for a login on a card in the panel, saves what a task made,
+/// or copies a saved value to the clipboard. The model never sees a value.
+struct CredentialsTool: NotchTool {
+    static let toolName = "credentials"
+    let name = toolName
+    let description = """
+    Handles passwords, API keys and other secrets without them entering the \
+    chat. action=request: the user types the fields into a card on this Mac \
+    (use it whenever you need a login or key from the user; never ask for one \
+    in a message). action=save: store a secret you made, such as the password \
+    of an account you created. action=copy: put one saved value on the \
+    clipboard for the user. request and save return references like \
+    {{cred:ab12cd34.password}}; write them in cloud_machine arguments and \
+    they are replaced with the value on this Mac.
+    """
+    let schema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "action": ["type": "string", "enum": ["request", "save", "copy"]],
+            "site": ["type": "string", "description": "request, save: the site or service, e.g. \"github.com\"."],
+            "fields": [
+                "type": "array", "items": ["type": "string"],
+                "description": "request: the field names to ask for, e.g. [\"email\", \"password\"].",
+            ],
+            "values": [
+                "type": "object",
+                "description": "save: field name to value, e.g. {\"email\": \"…\", \"password\": \"…\"}.",
+            ],
+            "ref": ["type": "string", "description": "copy: the reference id, e.g. \"ab12cd34\"."],
+            "field": ["type": "string", "description": "copy: the field to copy."],
+        ],
+        "required": ["action"],
+    ]
+
+    let request: @Sendable (_ site: String, _ fields: [String]) async throws -> String
+
+    func execute(_ input: [String: Any]) async throws -> String {
+        let site = (input["site"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        switch input["action"] as? String {
+        case "request":
+            let fields = (input["fields"] as? [String] ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !$0.contains("}") && !$0.contains(".") }
+            guard !site.isEmpty, !fields.isEmpty else {
+                throw TaskToolError(message: "request needs site and fields (names without dots).")
+            }
+            return try await request(site, Array(NSOrderedSet(array: fields)) as? [String] ?? fields)
+        case "save":
+            var values: [String: String] = [:]
+            for (k, v) in input["values"] as? [String: Any] ?? [:] {
+                let name = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty, !name.contains("."), !name.contains("}") { values[name] = "\(v)" }
+            }
+            guard !site.isEmpty, !values.isEmpty else {
+                throw TaskToolError(message: "save needs site and values (field names without dots).")
+            }
+            let ref = CredentialVault.save(site: site, values: values)
+            return CredentialVault.usage(ref: ref, site: site, fields: Array(values.keys))
+        case "copy":
+            let ref = (input["ref"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let field = (input["field"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let value = CredentialVault.value(ref: ref, field: field) else {
+                throw TaskToolError(message: "No saved value for ref \(ref), field \(field).")
+            }
+            await MainActor.run {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(value, forType: .string)
+            }
+            return "Copied \(field) to the clipboard. Tell the user it is there; do not write it out."
+        default:
+            throw TaskToolError(message: "action must be request, save or copy.")
+        }
     }
 }
 

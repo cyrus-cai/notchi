@@ -579,9 +579,10 @@ struct LinkCardView: View {
                     Image(nsImage: still)
                         .resizable()
                         .aspectRatio(still.size, contentMode: .fit)
-                        .frame(maxWidth: still.size.width)
                         .clipShape(RoundedRectangle(cornerRadius: radius,
                                                     style: .continuous))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: still.size.width, alignment: .leading)
                 }
                 .buttonStyle(PlatePressStyle())
                 .modifier(BubbleHoverTimestamp(date: timestamp))
@@ -589,7 +590,8 @@ struct LinkCardView: View {
             } else if let knownSize {
                 Color.clear
                     .aspectRatio(knownSize, contentMode: .fit)
-                    .frame(maxWidth: knownSize.width)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: knownSize.width, alignment: .leading)
             }
         }
         .task(id: "\(large)\u{1e}\(url.absoluteString)\u{1e}\(title ?? "")") {

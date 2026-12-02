@@ -43,6 +43,15 @@ struct PickerModel: Identifiable {
 /// The menu is a snapshot taken when it opens: a live-model refresh that lands while
 /// it's up shows on the next open, which is how every other menu on the system
 /// behaves.
+/// An optional leading item in `modelMenu` that resets to following the app's
+/// default (main) model instead of pinning a specific provider/model pair.
+struct ModelMenuDefaultOption {
+    let title: String
+    let subtitle: String?
+    let isSelected: Bool
+    let onSelect: () -> Void
+}
+
 extension View {
     /// Pop the model menu from this view's bottom edge when `isPresented` turns true.
     ///
@@ -51,18 +60,22 @@ extension View {
     ///     the menu is that provider's models flat — no provider level at all.
     ///   - centered: hang the menu centred under the anchor (the panel body) rather
     ///     than from its left edge (a chip).
+    ///   - defaultOption: optional leading item (e.g. "Default model") that clears
+    ///     any explicit pin and follows the main model.
     func modelMenu(isPresented: Binding<Bool>,
                    models: [PickerModel],
-                   selectedProvider: Provider,
-                   selectedID: String,
+                   selectedProvider: Provider?,
+                   selectedID: String?,
                    lockedProvider: Provider? = nil,
                    centered: Bool = false,
+                   defaultOption: ModelMenuDefaultOption? = nil,
                    onSelect: @escaping (Provider, String) -> Void,
                    onConfigure: @escaping (PickerModel) -> Void) -> some View {
         background(
             ModelMenuPresenter(isPresented: isPresented, models: models,
                                selectedProvider: selectedProvider, selectedID: selectedID,
                                lockedProvider: lockedProvider, centered: centered,
+                               defaultOption: defaultOption,
                                onSelect: onSelect, onConfigure: onConfigure)
         )
     }
@@ -74,10 +87,11 @@ extension View {
 private struct ModelMenuPresenter: NSViewRepresentable {
     @Binding var isPresented: Bool
     let models: [PickerModel]
-    let selectedProvider: Provider
-    let selectedID: String
+    let selectedProvider: Provider?
+    let selectedID: String?
     let lockedProvider: Provider?
     let centered: Bool
+    let defaultOption: ModelMenuDefaultOption?
     let onSelect: (Provider, String) -> Void
     let onConfigure: (PickerModel) -> Void
 
@@ -172,6 +186,23 @@ private struct ModelMenuPresenter: NSViewRepresentable {
         private func buildMenu() -> NSMenu {
             let menu = newMenu()
             let models = parent.models
+            if let def = parent.defaultOption {
+                let item = NSMenuItem(title: def.title, action: #selector(pickDefault(_:)),
+                                      keyEquivalent: "")
+                item.target = self
+                item.state = def.isSelected ? .on : .off
+                if let subtitle = def.subtitle, !subtitle.isEmpty {
+                    if #available(macOS 14.4, *) {
+                        item.subtitle = subtitle
+                    } else {
+                        item.title = "\(def.title)  ·  \(subtitle)"
+                    }
+                }
+                menu.addItem(item)
+                if !models.isEmpty {
+                    menu.addItem(.separator())
+                }
+            }
             // Locked to one provider: its models, flat. A single-item provider level
             // would be a step that leads nowhere.
             if let locked = parent.lockedProvider {
@@ -502,6 +533,10 @@ private struct ModelMenuPresenter: NSViewRepresentable {
         private final class Box: NSObject {
             let model: PickerModel
             init(_ model: PickerModel) { self.model = model }
+        }
+
+        @objc private func pickDefault(_ sender: NSMenuItem) {
+            parent.defaultOption?.onSelect()
         }
 
         @objc private func pick(_ sender: NSMenuItem) {
@@ -2887,7 +2922,11 @@ struct AskRecentModelPickerView: View {
         VStack(alignment: .leading, spacing: 0) {
             searchRow
             ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
+                NotchScrollView(
+                    fade: .custom(start: overflowing && scrolledOffTop,
+                                  end: overflowing && scrolledOffBottom,
+                                  fade: Self.edgeFade)
+                ) {
                     // Lazy: a BYOK catalog is hundreds of rows, and only the
                     // window's ten are on screen.
                     LazyVStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
@@ -2913,11 +2952,6 @@ struct AskRecentModelPickerView: View {
                         updateEdgeFades()
                     }
                 }
-                // The shared dissolve at both overflow edges instead of a hard cut,
-                // gated on actual overflow so a short list is never dimmed.
-                .scrollEdgeFade(top: overflowing && scrolledOffTop,
-                                bottom: overflowing && scrolledOffBottom,
-                                fade: Self.edgeFade)
                 .frame(height: listHeight)
                 .background(ModelDetailAnchorProbe(anchor: listAnchor))
                 // Open on the model in effect — it can sit below the fold, and a
@@ -3246,7 +3280,11 @@ private struct AskModelSubmenuCard: View {
         let overflowing = rows.count > Self.listRows
         VStack(alignment: .leading, spacing: 0) {
             ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
+                NotchScrollView(
+                    fade: .custom(start: overflowing && scrolledOffTop,
+                                  end: overflowing && scrolledOffBottom,
+                                  fade: 18)
+                ) {
                     LazyVStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
                         ForEach(rows, id: \.self) { r in row(r).id(r) }
                     }
@@ -3257,9 +3295,6 @@ private struct AskModelSubmenuCard: View {
                         if bottom != scrolledOffBottom { scrolledOffBottom = bottom }
                     }
                 }
-                .scrollEdgeFade(top: overflowing && scrolledOffTop,
-                                bottom: overflowing && scrolledOffBottom,
-                                fade: 18)
                 .frame(height: listHeight)
                 .onAppear {
                     if rows.contains(selected) { proxy.scrollTo(selected, anchor: .center) }
@@ -3856,7 +3891,11 @@ struct AgentModelPickerView: View {
             ModelSearchRow(query: query)
             hairline
             ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
+                NotchScrollView(
+                    fade: .custom(start: scrolledOffTop,
+                                  end: scrolledOffBottom,
+                                  fade: Self.edgeFade)
+                ) {
                     VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
                         // Only the armed engine's models — the other engine is one
                         // tap away in the engine switch below, so the rows stay
@@ -3904,11 +3943,6 @@ struct AgentModelPickerView: View {
                         if bottom != scrolledOffBottom { scrolledOffBottom = bottom }
                     }
                 }
-                // The shared dissolve (`scrollEdgeFade`) at both overflow edges instead
-                // of a hard cut. Gated on actual overflow — a short engine list sizes
-                // to content, and fading it would dim real rows.
-                .scrollEdgeFade(top: scrolledOffTop, bottom: scrolledOffBottom,
-                                fade: Self.edgeFade)
                 .frame(height: listHeight)
                 .background(ModelDetailAnchorProbe(anchor: listAnchor))
                 // The height is the one thing here that must NOT animate. A flip

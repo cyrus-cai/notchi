@@ -49,6 +49,7 @@
 		A1000A09 /* LocalFilesTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A0A /* LocalFilesTools.swift */; };
 		A1000A0B /* ClipboardHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A0C /* ClipboardHistory.swift */; };
 		A1000AF1 /* WeatherTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000AF2 /* WeatherTools.swift */; };
+		A1000F54 /* TelegramChannelTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000F55 /* TelegramChannelTools.swift */; };
 		A1000C51 /* NotchiSourceTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000C52 /* NotchiSourceTool.swift */; };
 		A1000A0D /* MailService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A0E /* MailService.swift */; };
 		A1000EE0 /* OCRService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000EE1 /* OCRService.swift */; };
@@ -79,6 +80,8 @@
 		A1000342 /* TokenMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000343 /* TokenMeter.swift */; };
 		A1000EA0 /* AuditPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000EA1 /* AuditPane.swift */; };
 		A1000EA2 /* RequestAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000EA3 /* RequestAudit.swift */; };
+		A1000F52 /* ThreadTrajectory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000F53 /* ThreadTrajectory.swift */; };
+		A1000F50 /* TaskGrant.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000F51 /* TaskGrant.swift */; };
 		A1CE0001 /* CloudMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1CE0002 /* CloudMachine.swift */; };
 		A1CE0003 /* CardToast.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1CE0004 /* CardToast.swift */; };
 		A1CE0007 /* ApprovalPopup.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1CE0008 /* ApprovalPopup.swift */; };
@@ -123,6 +126,7 @@
 		A1000A0A /* LocalFilesTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalFilesTools.swift; sourceTree = "<group>"; };
 		A1000A0C /* ClipboardHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardHistory.swift; sourceTree = "<group>"; };
 		A1000AF2 /* WeatherTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WeatherTools.swift; sourceTree = "<group>"; };
+		A1000F55 /* TelegramChannelTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramChannelTools.swift; sourceTree = "<group>"; };
 		A1000C52 /* NotchiSourceTool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchiSourceTool.swift; sourceTree = "<group>"; };
 		A1000A0E /* MailService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailService.swift; sourceTree = "<group>"; };
 		A1000EE1 /* OCRService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OCRService.swift; sourceTree = "<group>"; };
@@ -153,6 +157,8 @@
 		A1000343 /* TokenMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TokenMeter.swift; sourceTree = "<group>"; };
 		A1000EA1 /* AuditPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditPane.swift; sourceTree = "<group>"; };
 		A1000EA3 /* RequestAudit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RequestAudit.swift; sourceTree = "<group>"; };
+		A1000F53 /* ThreadTrajectory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadTrajectory.swift; sourceTree = "<group>"; };
+		A1000F51 /* TaskGrant.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskGrant.swift; sourceTree = "<group>"; };
 		A1CE0002 /* CloudMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudMachine.swift; sourceTree = "<group>"; };
 		A1CE0004 /* CardToast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CardToast.swift; sourceTree = "<group>"; };
 		A1CE0008 /* ApprovalPopup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalPopup.swift; sourceTree = "<group>"; };
@@ -252,6 +258,7 @@
 				A1000A0A /* LocalFilesTools.swift */,
 				A1000A0C /* ClipboardHistory.swift */,
 				A1000AF2 /* WeatherTools.swift */,
+				A1000F55 /* TelegramChannelTools.swift */,
 				A1000C52 /* NotchiSourceTool.swift */,
 				A1000A0E /* MailService.swift */,
 				A1000EE1 /* OCRService.swift */,
@@ -281,6 +288,8 @@
 				A1000343 /* TokenMeter.swift */,
 				A1000EA1 /* AuditPane.swift */,
 				A1000EA3 /* RequestAudit.swift */,
+				A1000F53 /* ThreadTrajectory.swift */,
+				A1000F51 /* TaskGrant.swift */,
 				A1CE0002 /* CloudMachine.swift */,
 				A1CE0004 /* CardToast.swift */,
 				A1CE0008 /* ApprovalPopup.swift */,
@@ -438,6 +447,7 @@
 				A1000A09 /* LocalFilesTools.swift in Sources */,
 				A1000A0B /* ClipboardHistory.swift in Sources */,
 				A1000AF1 /* WeatherTools.swift in Sources */,
+				A1000F54 /* TelegramChannelTools.swift in Sources */,
 				A1000C51 /* NotchiSourceTool.swift in Sources */,
 				A1000A0D /* MailService.swift in Sources */,
 				A1000EE0 /* OCRService.swift in Sources */,
@@ -467,6 +477,8 @@
 				A1000342 /* TokenMeter.swift in Sources */,
 				A1000EA0 /* AuditPane.swift in Sources */,
 				A1000EA2 /* RequestAudit.swift in Sources */,
+				A1000F52 /* ThreadTrajectory.swift in Sources */,
+				A1000F50 /* TaskGrant.swift in Sources */,
 				A1CE0001 /* CloudMachine.swift in Sources */,
 				A1CE0003 /* CardToast.swift in Sources */,
 				A1CE0007 /* ApprovalPopup.swift in Sources */,
@@ -581,7 +593,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.51;
+				MARKETING_VERSION = 0.9.52;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -604,7 +616,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.51;
+				MARKETING_VERSION = 0.9.52;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;

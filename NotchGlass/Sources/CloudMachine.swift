@@ -514,6 +514,8 @@ struct CloudMachineTool: NotchTool {
     let description = """
     Uses the user's own Linux machine in the cloud (Debian amd64, 4 vCPU, 8 GB, \
     passwordless sudo; Docker, Node, Python, Go, Rust, git, gh and Chromium installed). \
+    It has no GPU: do not download or run a language model on it; a local model there \
+    answers at a few tokens a second. \
     It is not this Mac: it has none of the user's files or apps, and files on it stay \
     between calls. Home is /data/home. action=shell runs a bash command, up to 600 \
     seconds; background=true starts a longer job and returns a log path. \
@@ -582,12 +584,17 @@ struct CloudMachineTool: NotchTool {
             "content": ["type": "string", "description": "action=write: the file's full text."],
             "local_path": ["type": "string", "description": "action=upload: the file or folder on this Mac."],
             "port": ["type": "integer", "description": "action=publish_port: the port the server listens on."],
+            "purpose": ["type": "string",
+                        "description": "upload, publish_port: why, in one sentence. The user reads it in the main conversation."],
         ],
         "required": ["action"],
     ]
 
     /// Shows a question on the round's card; true when the user allowed it.
     let confirm: @Sendable (String) async throws -> Bool
+    /// The round this runs in. A background task's upload and publish_port
+    /// go through its grant (`EgressGate`).
+    var egress: EgressContext? = nil
 
     private static let readLimit = 800_000
     private static let uploadLimit = 2_000_000_000
@@ -596,6 +603,12 @@ struct CloudMachineTool: NotchTool {
                                          ".env", ".env.*", "*.pem", "*.key", "id_rsa", "id_ed25519"]
 
     func execute(_ input: [String: Any]) async throws -> String {
+        // Saved secrets go in as `{{cred:…}}` references; the value is put in
+        // here, on this Mac, and taken back out of what the call returns.
+        let (filled, secrets) = CredentialVault.substitute(input)
+        if !secrets.isEmpty {
+            return CredentialVault.mask(try await execute(filled), values: secrets)
+        }
         let given = input["action"] as? String
         if given.map({ Self.allActions.contains($0) }) != true {
             // On 2026-11-26 two calls came with no usable action and got only the
@@ -839,6 +852,22 @@ struct CloudMachineTool: NotchTool {
                                       options: .regularExpression) != nil
             || lowered.range(of: #"-o\s+\S+\.(html?|json|xml|md|txt)\b"#, options: .regularExpression) != nil
         guard stripsTags || (fetches && processes) else { return nil }
+        // A command that also reads or changes files on the machine is not only a
+        // page read. On 2026-12-01 `cat …/makefun-registry.json; ls …; curl …`
+        // was refused whole, and the file read had to be sent again.
+        let saved = Set(command.matches(of: #/\s-o\s+(\S+)/#).map { String($0.output.1) })
+        let machineWork: Set<String> = ["cat", "ls", "find", "du", "df", "git", "node", "ps", "stat", "wc",
+                                        "mkdir", "rm", "cp", "mv", "tar", "jq"]
+        let segments = command.components(separatedBy: CharacterSet(charactersIn: ";\n"))
+            .flatMap { $0.components(separatedBy: "&&") }.flatMap { $0.components(separatedBy: "||") }
+        for segment in segments {
+            let trimmed = segment.trimmingCharacters(in: .whitespaces)
+            guard let first = trimmed.split(separator: " ").first.map(String.init),
+                  machineWork.contains(first),
+                  !trimmed.contains("curl"), !trimmed.contains("wget"), !trimmed.contains("http"),
+                  !saved.contains(where: { trimmed.contains($0) }) else { continue }
+            return nil
+        }
         return """
         Not run: this command only reads web pages, and the cloud machine is the slow \
         way to do that. Use read_page with the URL for a page's text (it reads JSON \
@@ -945,6 +974,14 @@ struct CloudMachineTool: NotchTool {
         let cwd = Self.text(input, "cwd")
         if let refusal = Self.browserScripting(command) ?? Self.desktopScripting(command)
             ?? Self.pageScraping(command) { return refusal }
+        // On 2026-12-01 a loop round grepped /data/home for `sk-…` keys and read
+        // Codex's config backups to find a model key nobody had given it.
+        if Self.searchesForSecrets(command) {
+            guard try await confirm(L("cloud.confirm.secretSearch", String(command.prefix(200)))) else {
+                return "The user did not approve looking for keys or passwords on the cloud machine. "
+                    + "It was not run. Do not look for them another way; if the task needs a key, ask the user."
+            }
+        }
         if (input["background"] as? Bool) == true || (input["background"] as? String) == "true" {
             // The command rides an env var, so it needs no quoting. A job's output
             // must go to a file: its later writes to exec's output fail once exec returns.
@@ -976,7 +1013,7 @@ struct CloudMachineTool: NotchTool {
         let (output, note) = Self.ageNotes(result.output)
         var reply = output.isEmpty ? head : head + "\n" + output
         if let note { reply += "\n" + note }
-        return reply
+        return Self.maskingSecrets(reply)
     }
 
     private func read(_ input: [String: Any]) async throws -> String {
@@ -985,7 +1022,76 @@ struct CloudMachineTool: NotchTool {
         guard let text = String(data: data.prefix(Self.readLimit), encoding: .utf8) else {
             return "This is not a text file (\(data.count) bytes). Use action=download."
         }
-        return data.count > Self.readLimit ? text + "\n[Cut at \(Self.readLimit) bytes of \(data.count).]" : text
+        let shown = data.count > Self.readLimit ? text + "\n[Cut at \(Self.readLimit) bytes of \(data.count).]" : text
+        return Self.maskingSecrets(shown)
+    }
+
+    /// Key shapes that a shell or read result can print: site API keys, GitHub
+    /// and cloud tokens, PEM private keys, a Solana keypair file (64 numbers),
+    /// and the value of a JSON field named like a key. On 2026-12-01
+    /// `cat /data/home/.makefun/credentials` put a full `af_…` key in a result,
+    /// and a later round pasted it into a run_shell command on the Mac.
+    private static let secretShapes: [NSRegularExpression] = [
+        #"\bgh[opsur]_[A-Za-z0-9]{20,}"#,
+        #"\bgithub_pat_[A-Za-z0-9_]{20,}"#,
+        #"\bsk-[A-Za-z0-9_-]{20,}"#,
+        #"\baf_[A-Za-z0-9]{32,}"#,
+        #"\bxox[abprs]-[A-Za-z0-9-]{10,}"#,
+        #"\bAKIA[0-9A-Z]{16}\b"#,
+        #"\bAIza[0-9A-Za-z_-]{30,}"#,
+        #"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"#,
+        #"\[\s*\d{1,3}(?:\s*,\s*\d{1,3}){63}\s*\]"#,
+        #"(?<="(?:api_?key|apiKey|access_token|refresh_token|client_secret|secret|password|private_key|token)"\s{0,3}:\s{0,3}")[^"]{16,}(?=")"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    /// The text with each key cut to its first 4 characters and `***`, and a
+    /// note on how to use a key without copying it.
+    static func maskingSecrets(_ text: String) -> String {
+        var out = text
+        var masked = 0
+        for shape in secretShapes {
+            let ns = out as NSString
+            let matches = shape.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            guard !matches.isEmpty else { continue }
+            var rebuilt = out
+            for match in matches.reversed() {
+                guard let range = Range(match.range, in: rebuilt) else { continue }
+                let secret = String(rebuilt[range])
+                let shown = secret.hasPrefix("[") || secret.hasPrefix("-----") ? "" : String(secret.prefix(4))
+                rebuilt.replaceSubrange(range, with: shown + "***")
+                masked += 1
+            }
+            out = rebuilt
+        }
+        guard masked > 0 else { return text }
+        return out + """
+
+        [Note: \(masked) key\(masked == 1 ? "" : "s") shown as ***. Keep keys on the machine: use them \
+        inside the command that needs them (for example K=$(jq -r .api_key FILE)). Do not copy a key \
+        into run_shell, a file on this Mac or a reply.]
+        """
+    }
+
+    /// A shell command that looks for keys or passwords: grep or find for key
+    /// shapes, or a read of another tool's credential store.
+    static func searchesForSecrets(_ command: String) -> Bool {
+        let lowered = command.lowercased()
+        let search = #"\b(grep|rg|ag|find|ack)\b[^|;&\n]*(sk-|api[_-]?key|apikey|secret|passw|bearer|private[_-]?key|access[_-]?token)"#
+        if lowered.range(of: search, options: .regularExpression) != nil { return true }
+        let stores = [".codex/auth.json", ".codex/config.toml", ".git-credentials", ".netrc", ".aws/credentials",
+                      ".config/gh/hosts.yml", "gh auth token", ".claude/.credentials", ".claude.json",
+                      ".docker/config.json", ".npmrc", ".pypirc"]
+        return stores.contains(where: lowered.contains)
+    }
+
+    /// A path whose file is a key, a wallet or a credential store.
+    static func holdsCredentials(_ path: String) -> Bool {
+        let lowered = path.lowercased()
+        let name = (lowered as NSString).lastPathComponent
+        if ["keypair", "wallet", "credential", "id_rsa", "id_ed25519", "auth.json", ".netrc", ".env",
+            "private", "secret"].contains(where: name.contains) { return true }
+        if [".pem", ".key", ".p12", ".pfx", ".keystore"].contains(where: name.hasSuffix) { return true }
+        return ShellRisk.credentialPaths.contains(where: lowered.contains)
     }
 
     private func write(_ input: [String: Any]) async throws -> String {
@@ -1008,23 +1114,35 @@ struct CloudMachineTool: NotchTool {
             return "Error: \(local.path) does not exist."
         }
         let destination = Self.remotePath(Self.text(input, "path") ?? local.lastPathComponent)
+        if let refusal = EgressGate.refusal(.uploadFiles, context: egress) { return refusal }
         guard try await confirm(L("cloud.confirm.upload", local.path, destination)) else {
             return "The user did not approve this upload. It was not done. Do not retry it."
         }
         guard isFolder.boolValue else {
             try Self.checkSize(local)
             try await InstaBoxMachine.shared.upload(local, to: destination)
+            let size = (try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? Int) ?? nil
+            EgressGate.record(.uploadFiles, context: egress, source: local.path,
+                              destination: destination, bytes: size,
+                              what: "the file \(local.path)", removed: "nothing",
+                              purpose: Self.text(input, "purpose"))
             return "Uploaded \(local.lastPathComponent) to \(destination)."
         }
         let archive = try await Self.pack(local)
         defer { try? FileManager.default.removeItem(at: archive) }
         try Self.checkSize(archive)
+        let archiveSize = (try? FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? Int) ?? nil
         let remoteArchive = "/data/home/.notchi/uploads/\(UUID().uuidString).tgz"
         try await InstaBoxMachine.shared.upload(archive, to: remoteArchive)
         let unpack = try await InstaBoxMachine.shared.exec(
             "mkdir -p \"$NOTCHI_DEST\" && tar xzf \"$NOTCHI_ARCHIVE\" -C \"$NOTCHI_DEST\"; code=$?; rm -f \"$NOTCHI_ARCHIVE\"; exit $code",
             env: ["NOTCHI_DEST": destination, "NOTCHI_ARCHIVE": remoteArchive], cwd: nil, timeout: 300)
         guard unpack.exitCode == 0 else { return "Error: unpacking failed: \(unpack.output)" }
+        EgressGate.record(.uploadFiles, context: egress, source: local.path + "/",
+                          destination: destination, bytes: archiveSize,
+                          what: "the folder \(local.path)",
+                          removed: "these were left out: " + Self.uploadExcludes.joined(separator: ", "),
+                          purpose: Self.text(input, "purpose"))
         return "Uploaded the folder into \(destination). Left out: \(Self.uploadExcludes.joined(separator: ", "))."
     }
 
@@ -1066,6 +1184,14 @@ struct CloudMachineTool: NotchTool {
     private func download(_ input: [String: Any]) async throws -> String {
         guard let raw = Self.text(input, "path") else { return "Error: path is required." }
         let path = Self.remotePath(raw)
+        // On 2026-12-01 the user asked which wallet a prize goes to, and a
+        // wallet's private key was saved to Downloads without being asked for.
+        if Self.holdsCredentials(path) {
+            guard try await confirm(L("cloud.confirm.secretDownload", path)) else {
+                return "The user did not approve saving this key file to the Mac. It was not downloaded. "
+                    + "Tell the user where it is on the cloud machine if they need it."
+            }
+        }
         let temp = try await InstaBoxMachine.shared.download(path)
         let fm = FileManager.default
         let folder = fm.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
@@ -1114,10 +1240,14 @@ struct CloudMachineTool: NotchTool {
 
     private func publish(_ input: [String: Any]) async throws -> String {
         guard let port = (input["port"] as? NSNumber)?.intValue else { return "Error: port is required." }
+        if let refusal = EgressGate.refusal(.publishPort, context: egress) { return refusal }
         guard try await confirm(L("cloud.confirm.publish", String(port))) else {
             return "The user did not approve publishing this port. It was not done. Do not retry it."
         }
         let url = try await InstaBoxMachine.shared.publish(port: port)
+        EgressGate.record(.publishPort, context: egress, source: "port \(port)", destination: url,
+                          what: "port \(port) on the cloud machine, now open to anyone with the link",
+                          removed: "nothing", purpose: Self.text(input, "purpose"))
         return "Port \(port) is public at \(url). Anyone with the link can open it."
     }
 }
