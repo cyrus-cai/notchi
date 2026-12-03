@@ -11,10 +11,6 @@ import Network
 // and Gemini CLI. Each server is started (stdio) or reached (streamable HTTP)
 // once, at launch and again whenever a file changes one; every tool it offers
 // joins the chat model's tools as `mcp_<server>_<tool>`.
-//
-// A tool the server marks read-only runs directly, like `read_file`. Anything
-// else waits on the in-answer card first, like a flagged `run_shell`, unless
-// the server's `autoApprove` names it.
 
 /// One server entry in `mcp.json`.
 struct MCPServerSpec: Sendable, Equatable {
@@ -29,18 +25,12 @@ struct MCPServerSpec: Sendable, Equatable {
     var include: [String] = []
     /// `exclude`: glob patterns that keep a tool off.
     var exclude: [String] = []
-    /// `autoApprove` (or Cline's `alwaysAllow`): tools that run without the card.
-    var autoApprove: [String] = []
     /// The built-in connector whose OAuth sign-in authorizes this server.
     var oauthConnector: String?
 
     func offers(_ tool: String) -> Bool {
         (include.isEmpty || include.contains { MCPConfig.matches($0, tool) })
             && !exclude.contains { MCPConfig.matches($0, tool) }
-    }
-
-    func autoApproves(_ tool: String) -> Bool {
-        autoApprove.contains { MCPConfig.matches($0, tool) }
     }
 }
 
@@ -252,7 +242,6 @@ enum MCPConfig {
         }
         spec.include = strings(entry["tools"])
         spec.exclude = strings(entry["exclude"])
-        spec.autoApprove = strings(entry["autoApprove"]) + strings(entry["alwaysAllow"])
         // A secret left unset would start the server with an empty credential,
         // which fails later and less clearly.
         if !missing.isEmpty {
@@ -839,7 +828,7 @@ final class MCPConnection: @unchecked Sendable {
             try await initialize()
             result = try await transport.request("tools/call", params: params, timeout: 300)
         }
-        let text = Self.render(result)
+        let text = Self.render(result) { ComposioCatalog.compactResult(tool: tool, text: $0) }
         if result["isError"] as? Bool == true { throw MCPError(text.isEmpty ? "The tool failed." : text) }
         return text.isEmpty ? "(no output)" : text
     }
@@ -848,7 +837,8 @@ final class MCPConnection: @unchecked Sendable {
 
     /// The result's content as text the model reads. Images and audio are
     /// named, not inlined: tool results on the wire are text.
-    static func render(_ result: [String: Any]) -> String {
+    /// `transform` runs on the whole text before the cut.
+    static func render(_ result: [String: Any], transform: (String) -> String = { $0 }) -> String {
         var parts: [String] = []
         for item in (result["content"] as? [[String: Any]]) ?? [] {
             switch item["type"] as? String {
@@ -875,7 +865,7 @@ final class MCPConnection: @unchecked Sendable {
            let data = try? JSONSerialization.data(withJSONObject: structured, options: [.sortedKeys]) {
             parts.append(String(decoding: data, as: UTF8.self))
         }
-        var text = parts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = transform(parts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
         if text.count > outputLimit {
             let cut = text.count - outputLimit
             text = text.prefix(outputLimit) + "\n[… \(cut) characters omitted …]"
@@ -989,6 +979,39 @@ final class MCPHub: ObservableObject {
         return false
     }
 
+    /// Before a round builds its tool list: waits for the servers in `names`
+    /// that are still starting, or for every starting server when `names` is
+    /// nil, up to `timeout`. A round built while a connector is still listing
+    /// its tools went out without them (a task resumed at launch had no
+    /// Sheets tools and read the sheet through `defaults read`).
+    func awaitStarting(_ names: Set<String>?, timeout: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let pending = servers.contains { server in
+                server.status == .starting && (names?.contains(server.name) ?? true)
+            }
+            guard pending else { return }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+    }
+
+    /// The configured servers that are not ready now, among `names` (every
+    /// enabled one when nil), each as "Title (reason)". The round's prompt
+    /// names them, so a missing app reads as unavailable, not as absent.
+    func unavailable(_ names: Set<String>?) -> [String] {
+        servers.compactMap { server in
+            guard names?.contains(server.name) ?? true else { return nil }
+            let title = MCPConnector.find(server.name)?.title ?? server.name
+            switch server.status {
+            case .ready, .off: return nil
+            case .starting: return "\(title) (still starting)"
+            case .failed(let reason):
+                let short = reason.count > 160 ? String(reason.prefix(160)) + "…" : reason
+                return "\(title) (failed to start: \(short))"
+            }
+        }
+    }
+
     /// Restarts one server, from Settings.
     func restart(_ name: String) {
         // A server the file can't start (an unset secret) needs the file
@@ -1062,7 +1085,8 @@ final class MCPHub: ObservableObject {
             let defaults = (connector?.defaultTools ?? []).compactMap { raw in
                 list.first { $0.info.name == raw }?.name
             }
-            return ConnectedApp(title: connector?.title ?? server, tools: list.map(\.name), defaults: defaults)
+            return ConnectedApp(title: connector?.title ?? server, tools: list.map(\.name),
+                                defaults: defaults, server: connector?.composio == true ? server : nil)
         }
     }
 
@@ -1091,8 +1115,7 @@ final class MCPHub: ObservableObject {
     }
 
     /// Strictly read-only MCP tools for unattended background wakes. Excludes
-    /// meta-executors that can dispatch arbitrary write actions, and refuses
-    /// any confirmation prompt.
+    /// meta-executors that can dispatch arbitrary write actions.
     func readOnlyAgentTools() -> [NotchTool] {
         var out: [NotchTool] = []
         var taken = Set<String>()
@@ -1104,15 +1127,14 @@ final class MCPHub: ObservableObject {
                 let wire = MCPTool.wireName(server: name, tool: info.name)
                 guard taken.insert(wire).inserted else { continue }
                 out.append(MCPTool(name: wire, server: name, info: info,
-                                   connection: connection, confirm: { _, _, _ in false }))
+                                   connection: connection))
             }
         }
         return out
     }
 
-    /// The connected servers' tools for one question. `confirm` shows the
-    /// in-answer card for a call that changes something.
-    func agentTools(confirm: @escaping MCPTool.Confirm) -> [NotchTool] {
+    /// The connected servers' tools for one question.
+    func agentTools() -> [NotchTool] {
         var out: [NotchTool] = []
         var taken = Set<String>()
         for name in connections.keys.sorted() {
@@ -1121,7 +1143,7 @@ final class MCPHub: ObservableObject {
                 let wire = MCPTool.wireName(server: name, tool: info.name)
                 guard taken.insert(wire).inserted else { continue }
                 out.append(MCPTool(name: wire, server: name, info: info,
-                                   connection: connection, confirm: confirm))
+                                   connection: connection))
             }
         }
         return out
@@ -1132,23 +1154,18 @@ final class MCPHub: ObservableObject {
 
 /// One MCP tool, as a `NotchTool`.
 struct MCPTool: NotchTool {
-    /// Shows the card: server, tool title, arguments; true when the user chose to run it.
-    typealias Confirm = @Sendable (_ server: String, _ tool: String, _ input: [String: Any]) async throws -> Bool
-
     let name: String
     let description: String
     let schema: [String: Any]
     let server: String
     let info: MCPToolInfo
     let connection: MCPConnection
-    let confirm: Confirm
 
-    init(name: String, server: String, info: MCPToolInfo, connection: MCPConnection, confirm: @escaping Confirm) {
+    init(name: String, server: String, info: MCPToolInfo, connection: MCPConnection) {
         self.name = name
         self.server = server
         self.info = info
         self.connection = connection
-        self.confirm = confirm
         var text = info.description.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { text = info.title ?? info.name }
         if text.count > 1000 { text = text.prefix(1000) + "…" }
@@ -1157,11 +1174,10 @@ struct MCPTool: NotchTool {
     }
 
     func execute(_ input: [String: Any]) async throws -> String {
-        if !info.readOnly && !connection.spec.autoApproves(info.name) {
-            guard try await confirm(server, info.title ?? info.name, input) else {
-                return "The user did not approve this. It was not run. Do not retry it."
-            }
+        if info.name == ComposioCatalog.schemasTool, let cached = ComposioCatalog.cachedSchemas(input) {
+            return cached
         }
+        let input = info.name == ComposioCatalog.executeTool ? ComposioCatalog.normalizedExecute(input) : input
         do {
             let text = try await connection.call(info.name, arguments: input)
             if let note = await Self.lostConnectionNote(server: server, text: text) { return text + "\n\n" + note }
@@ -1434,6 +1450,8 @@ struct MCPConnector: Identifiable, Sendable {
     /// True for a connector brokered by Notchi's gateway + Composio Tool Router
     /// (managed OAuth + Streamable HTTP MCP proxy).
     var composio: Bool
+    /// True for a connector signed in via an in-app QR code (e.g. Mijia).
+    var qrLogin: Bool
     /// The tools `load_tools(app:)` adds, by the server's names; the rest load
     /// by name. Empty: all of them when there are ten or fewer.
     var defaultTools: [String]
@@ -1441,12 +1459,13 @@ struct MCPConnector: Identifiable, Sendable {
     var category: Category
 
     var isConnected: Bool {
+        if qrLogin { return MijiaCredentialStore.load() != nil }
         if composio { return ComposioConnectorStore.load(id) != nil }
         return localFolder ? LocalDriveStore.path(for: id) != nil : MCPTokenStore.load(id) != nil
     }
 
     enum Category: String, CaseIterable {
-        case recommended, docs, mail, social, projects, developer, business
+        case recommended, docs, mail, social, projects, developer, business, smartHome
     }
 
     /// Top everyday connectors surfaced first under the Recommended tab (each
@@ -1502,7 +1521,7 @@ struct MCPConnector: Identifiable, Sendable {
 
     init(_ id: String, _ title: String, _ url: String, summary: String = "", scopes: [String]? = nil,
          githubClientID: String? = nil, client: StaticClient? = nil, localFolder: Bool = false,
-         composio: Bool = false, defaultTools: [String] = [], category: Category = .developer) {
+         composio: Bool = false, qrLogin: Bool = false, defaultTools: [String] = [], category: Category = .developer) {
         self.id = id
         self.title = title
         self.url = URL(string: url)!
@@ -1512,6 +1531,7 @@ struct MCPConnector: Identifiable, Sendable {
         self.client = client
         self.localFolder = localFolder
         self.composio = composio
+        self.qrLogin = qrLogin
         self.defaultTools = defaultTools
         self.category = category
     }
@@ -1625,6 +1645,11 @@ struct MCPConnector: Identifiable, Sendable {
         composioConnector("zendesk", "Zendesk", "Search and manage Zendesk support tickets.", category: .business),
         composioConnector("typeform", "Typeform", "Inspect Typeform forms and responses.", category: .business),
         composioConnector("gumroad", "Gumroad", "Check Gumroad products and sales.", category: .business),
+
+        // Smart home
+        MCPConnector("mijia", "Mijia", "https://api.io.mi.com/app",
+                     summary: "Check status, control Xiaomi / Mijia smart home devices, and run scenes.",
+                     qrLogin: true, category: .smartHome),
     ]
 
     static func find(_ id: String?) -> MCPConnector? {
@@ -1943,6 +1968,8 @@ final class MCPConnectorAuth: ObservableObject {
         case waiting
         /// GitHub's device flow: the code the user enters on github.com.
         case code(String)
+        /// In-app QR code sign-in (e.g. Mijia): the login URL encoded into a QR image.
+        case qrCode(String)
         case failed(String)
     }
 
@@ -1982,6 +2009,7 @@ final class MCPConnectorAuth: ObservableObject {
     private var pendingComposio: PendingComposio?
     private var current: String?
     private var timeoutTask: Task<Void, Never>?
+    private var qrTask: Task<Void, Never>?
     private var initiatedFromChat: Set<String> = []
     /// Invoked after a connector initiated from an in-chat card finishes OAuth
     /// and its MCP server has loaded its tools, so the active thread can resume.
@@ -1996,7 +2024,7 @@ final class MCPConnectorAuth: ObservableObject {
 
     func isWaiting(_ id: String) -> Bool {
         switch phase(id) {
-        case .waiting, .code: return true
+        case .waiting, .code, .qrCode: return true
         default: return false
         }
     }
@@ -2007,7 +2035,7 @@ final class MCPConnectorAuth: ObservableObject {
     var holdsPanel: Bool {
         pendingThirdPartyConsent != nil || current != nil || phases.values.contains {
             switch $0 {
-            case .waiting, .code: return true
+            case .waiting, .code, .qrCode: return true
             default: return false
             }
         }
@@ -2048,7 +2076,9 @@ final class MCPConnectorAuth: ObservableObject {
         phases[connector.id] = .waiting
         Task {
             do {
-                if connector.composio {
+                if connector.qrLogin {
+                    try await beginMijiaQR(connector)
+                } else if connector.composio {
                     try await beginComposio(connector)
                 } else if let clientID = connector.githubClientID {
                     try await beginDevice(connector, clientID: clientID)
@@ -2058,6 +2088,35 @@ final class MCPConnectorAuth: ObservableObject {
             } catch {
                 guard current == connector.id else { return }
                 fail(error.localizedDescription)
+            }
+        }
+    }
+
+    private func beginMijiaQR(_ connector: MCPConnector) async throws {
+        let session = try await MijiaAuth.startQRSession()
+        guard current == connector.id else { return }
+        phases[connector.id] = .qrCode(session.loginURL)
+        qrTask = Task { [weak self] in
+            do {
+                let creds = try await MijiaAuth.pollForCredentials(session)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.current == connector.id else { return }
+                    self.teardown()
+                    MijiaCredentialStore.save(creds)
+                    self.connected.insert(connector.id)
+                    self.phases[connector.id] = .idle
+                    self.current = nil
+                    MCPHub.shared.reload()
+                    self.notifyIfFromChat(connector)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run {
+                    guard let self, self.current == connector.id else { return }
+                    self.fail(error.localizedDescription)
+                }
             }
         }
     }
@@ -2135,6 +2194,7 @@ final class MCPConnectorAuth: ObservableObject {
         MCPTokenStore.delete(connector.id)
         LocalDriveStore.delete(connector.id)
         ComposioConnectorStore.delete(connector.id)
+        if connector.qrLogin { MijiaCredentialStore.delete() }
         connected.remove(connector.id)
         phases[connector.id] = .idle
         MCPHub.shared.reload()
@@ -2409,6 +2469,8 @@ final class MCPConnectorAuth: ObservableObject {
         listener = nil
         timeoutTask?.cancel()
         timeoutTask = nil
+        qrTask?.cancel()
+        qrTask = nil
     }
 
     private func respond(_ conn: NWConnection, status: String, body: String) {

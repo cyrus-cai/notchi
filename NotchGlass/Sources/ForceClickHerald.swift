@@ -92,14 +92,9 @@ final class ForceClickHerald {
         c.drawPressure(eased, at: pointer)
     }
 
-    /// Open the composer in its pressure phase, unless something says this press
-    /// must not draw one.
+    /// Open the composer in its pressure phase.
     private static func begin(model: NotchModel, at pointer: NSPoint)
         -> DetachedSessionWindowController? {
-        // A shortcut configured to answer in the notch is not opening anything at
-        // the pointer, so there is nothing here for a press to grow into. Drawing
-        // the capsule anyway would mean building a window purely to throw it away.
-        guard SelectedTextShortcutStore.current.opensInPointerWindow else { return nil }
         return DetachedSessionWindowController.beginPressureComposer(
             shortcutID: SelectedTextShortcutStore.actionID, model: model, at: pointer)
     }

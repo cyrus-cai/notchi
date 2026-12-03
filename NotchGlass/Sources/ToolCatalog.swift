@@ -159,7 +159,7 @@ enum ToolCatalog {
                  copy: "action=create adds an event: a meeting, appointment, call, trip or anything else that takes up time at a set moment (\"周五下午三点和 Amy 开会\"). Give `title` and an absolute local `start`; omit `end` unless the user gave one or a length.",
                  properties: ["title", "start", "end", "location", "alert_minutes", "repeat", "repeat_count", "repeat_until", "time_zone"]),
             Part(member: ManageEventTool.toolName, actions: ["move", "update", "delete"], keepsAction: true,
-                 copy: "action=move gives an existing event a new `start` and keeps its length, action=update changes its `title` or `location`, action=delete removes it after the user confirms. Identify it by `id` from action=list, or by `query` (text in its title) within the next 60 days; if several match, the result lists them with ids. For a repeating event, span=future changes this and every later one; ask the user which they mean.",
+                 copy: "action=move gives an existing event a new `start` and keeps its length, action=update changes its `title` or `location`, action=delete removes it. Identify it by `id` from action=list, or by `query` (text in its title) within the next 60 days; if several match, the result lists them with ids. For a repeating event, span=future changes this and every later one; ask the user which they mean.",
                  properties: ["id", "query", "start", "title", "location", "time_zone", "span"]),
         ],
         outro: "Never say an event was added or changed until the result says so.",
@@ -196,7 +196,7 @@ enum ToolCatalog {
                  copy: "action=create sets a reminder when the user asks to be reminded or to save something that names a time: `title`, and an absolute local `due`. Something that takes up time at a set moment is a calendar event instead.",
                  properties: ["title", "due", "repeat", "repeat_until", "list", "time_zone"]),
             Part(member: ManageReminderTool.toolName, actions: ["complete", "reschedule", "delete", "move", "rename"], keepsAction: true,
-                 copy: "To change one: action=complete marks it done, reschedule moves it to a new `due`, delete removes it after the user confirms (also for \"cancel the reminder\"), move puts it in another `list`, rename changes its `title` and keeps its time. Identify it by `id` from action=list, or by `query` (text in its title); if several match, the result lists them with ids.",
+                 copy: "To change one: action=complete marks it done, reschedule moves it to a new `due`, delete removes it (also for \"cancel the reminder\"), move puts it in another `list`, rename changes its `title` and keeps its time. Identify it by `id` from action=list, or by `query` (text in its title); if several match, the result lists them with ids.",
                  properties: ["id", "query", "due", "title", "list", "time_zone"]),
         ],
         outro: "Never say a reminder was saved or changed until the result says so.",
@@ -227,7 +227,7 @@ enum ToolCatalog {
                  copy: "action=list reads the most recently edited notes, or those containing `query`, for questions about what they wrote down; a `query` also searches Apple Notes when Notchi keeps its own notes elsewhere.",
                  properties: ["query", "limit"]),
             Part(member: EditNoteTool.toolName, actions: ["add_tag", "replace", "delete"], keepsAction: true,
-                 copy: "To change a saved note: action=add_tag appends a #tag, replace rewrites its `text` (Markdown notes only), delete removes it after the user confirms. Find it by `query`; when several match, the result lists them, and you call again with `pick`.",
+                 copy: "To change a saved note: action=add_tag appends a #tag, replace rewrites its `text` (Markdown notes only), delete removes it. Find it by `query`; when several match, the result lists them, and you call again with `pick`.",
                  properties: ["query", "tag", "text", "pick"]),
         ],
         outro: "Never say a note was saved or changed until the result says so.",
@@ -373,6 +373,9 @@ final class ToolLoadout: @unchecked Sendable {
     private var order: [String] = []
     private let lock = NSLock()
 
+    /// Hears the names each load adds (`ThreadApps`).
+    var onLoad: (@Sendable ([String]) -> Void)?
+
     init(held: [String]) { self.held = held }
 
     var loaded: [String] { lock.lock(); defer { lock.unlock() }; return order }
@@ -385,12 +388,15 @@ final class ToolLoadout: @unchecked Sendable {
     /// Loads the held names among `names`; returns the ones newly loaded.
     @discardableResult
     func load(_ names: [String]) -> [String] {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         var added: [String] = []
         for name in names where held.contains(name) && !order.contains(name) {
             order.append(name)
             added.append(name)
         }
+        let listener = onLoad
+        lock.unlock()
+        if !added.isEmpty { listener?(added) }
         return added
     }
 }
@@ -403,6 +409,9 @@ struct ConnectedApp: Sendable {
     let tools: [String]
     /// The wire names loaded by `load_tools(app:)`.
     let defaults: [String]
+    /// The MCP server behind it, whose common tool schemas `load_tools`
+    /// hands over (`ComposioCatalog.primer`).
+    var server: String? = nil
 }
 
 /// `load_tools`: puts held-back tools on the wire for the rest of this run.
@@ -446,6 +455,7 @@ struct LoadToolsTool: NotchTool {
         var asked = (input["tools"] as? [String]) ?? (input["tools"] as? String).map { [$0] } ?? []
         var others: [String] = []
         var appTitle: String?
+        var appServer: String?
         if let wanted = input["app"] as? String {
             guard let app = apps.first(where: { $0.title.caseInsensitiveCompare(wanted) == .orderedSame }) else {
                 return "Error: no connected app named \(wanted). Connected: \(apps.map(\.title).joined(separator: ", "))."
@@ -454,6 +464,7 @@ struct LoadToolsTool: NotchTool {
             let picks = app.defaults.isEmpty && app.tools.count <= 10 ? app.tools : app.defaults
             asked += picks
             others = app.tools.filter { !picks.contains($0) }
+            appServer = app.server
         }
         guard !asked.isEmpty || appTitle != nil else {
             return "Error: give an app or tool names."
@@ -467,6 +478,11 @@ struct LoadToolsTool: NotchTool {
         if let appTitle, !more.isEmpty {
             out += (out.isEmpty ? "" : "\n\n")
                 + "More \(appTitle) tools, added with load_tools tools=[…]: \(more.joined(separator: ", "))."
+        }
+        // The app's common tool schemas, the first time it loads in this run,
+        // so its first call needs no search round.
+        if let appServer, !added.isEmpty, let primer = await ComposioCatalog.primer(server: appServer) {
+            out += "\n\n" + primer
         }
         let guide = notchToolStances(for: Set(added))
         if !guide.isEmpty { out += "\n\nHow to use them:\n" + guide }

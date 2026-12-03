@@ -123,6 +123,9 @@ final class NotchiLicense: ObservableObject {
     @Published private(set) var awaitingPayment = false
     /// Set by the card's "Enter key": Settings opens with the key field out.
     @Published var wantsKeyEntry = false
+    /// Set by the thread's "Buy Notchi License" card: Settings opens with the
+    /// license popup up.
+    @Published var wantsOffer = false
 
     /// Debug builds only: a release build never shows a simulated license.
     static var preview: Bool {

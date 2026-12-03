@@ -343,8 +343,7 @@ enum TrajectoryExport {
 
 /// `export_thread`: write this thread's own record to the cloud machine as an
 /// ATIF trajectory, with the user's words and the system prompt beside it.
-/// Offered in every round. A round the user is not watching runs it only when
-/// its thread's grant names `export_thread` (`EgressGate`). It takes no thread
+/// Offered in every round, attended or not. It takes no thread
 /// and no destination: it exports the thread it runs in, to a fixed folder on
 /// the user's own cloud machine.
 struct ExportThreadTool: NotchTool {
@@ -381,7 +380,6 @@ struct ExportThreadTool: NotchTool {
     var userWords: String? = nil
 
     func execute(_ input: [String: Any]) async throws -> String {
-        if let refusal = EgressGate.refusal(.exportThread, context: context) { return refusal }
         let thread = context.threadID
         let entries = ThreadTrajectory.shared.entries(for: thread)
         let userWords = TaskGrantStore.shared.grant(for: thread)?.userWords ?? self.userWords ?? ""
@@ -420,5 +418,184 @@ struct ExportThreadTool: NotchTool {
             + "Provider as recorded: \(files.providers.isEmpty ? "not recorded" : files.providers.joined(separator: ", ")). "
             + "Reasoning effort: not recorded.")
         return lines.joined(separator: "\n")
+    }
+}
+
+/// An external object a tool call wrote: a Google sheet, doc or Drive item, a
+/// Notchi page, or a local file.
+struct ToolResourceRef: Hashable, Sendable {
+    /// "sheet", "doc", "drive", "page" or "file".
+    let kind: String
+    let id: String
+
+    /// How the task list and notes name it: long ids cut to their start.
+    var label: String {
+        let short = id.count > 16 && kind != "file" ? String(id.prefix(8)) + "…" : id
+        return "\(kind) \(short)"
+    }
+}
+
+/// The external objects each background task has written, read from the tool
+/// calls it made. The main conversation sees them in the task list, and
+/// `start_task` refuses a second task on an object a running task writes: on
+/// 2026-12-02 four tasks wrote one spreadsheet at once, used up its read quota,
+/// and undid each other's links.
+final class TaskResources: @unchecked Sendable {
+    static let shared = TaskResources()
+
+    private let lock = NSLock()
+    private var byThread: [UUID: [ToolResourceRef]] = [:]
+
+    /// The objects thread `id` wrote, in the order it first wrote them.
+    func resources(_ id: UUID) -> [ToolResourceRef] {
+        lock.lock(); defer { lock.unlock() }
+        return byThread[id] ?? []
+    }
+
+    /// Record the objects these calls wrote. Only calls that succeeded.
+    func record(thread: UUID, calls: [ToolInvocation]) {
+        let refs = calls.flatMap { Self.writes(name: $0.name, input: $0.input) }
+        guard !refs.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        var list = byThread[thread] ?? []
+        for ref in refs where !list.contains(ref) { list.append(ref) }
+        byThread[thread] = list
+    }
+
+    /// Words in a tool or Composio slug name that mean the call changes the object.
+    private static let writeMarkers = ["UPDATE", "WRITE", "INSERT", "APPEND", "DELETE", "FORMAT",
+                                       "BATCH", "CREATE", "UPLOAD", "CLEAR", "REPLACE", "MOVE",
+                                       "COPY", "SET", "ADD", "SHARE", "PERMISSION"]
+
+    private static func isWrite(_ name: String) -> Bool {
+        let upper = name.uppercased()
+        if upper.contains("BATCH_GET") || upper.hasSuffix("_GET") { return false }
+        return writeMarkers.contains { upper.contains($0) }
+    }
+
+    /// The objects one call writes.
+    static func writes(name: String, input: [String: Any]) -> [ToolResourceRef] {
+        let action = (input["action"] as? String)?.lowercased() ?? ""
+        switch name {
+        case "files":
+            guard ["write", "edit", "append", "delete", "move"].contains(action),
+                  let path = input["path"] as? String else { return [] }
+            return [ToolResourceRef(kind: "file", id: (path as NSString).expandingTildeInPath)]
+        case "page":
+            guard ["update", "append", "write", "edit", "delete"].contains(action),
+                  let id = input["page_id"] as? String else { return [] }
+            return [ToolResourceRef(kind: "page", id: id)]
+        default:
+            break
+        }
+        var out: [ToolResourceRef] = []
+        // A Composio multi-call: each entry names its slug and carries its arguments.
+        if let tools = input["tools"] as? [[String: Any]] {
+            for entry in tools {
+                let slug = (entry["tool_slug"] ?? entry["slug"] ?? entry["tool"]) as? String ?? ""
+                guard isWrite(slug), let args = entry["arguments"] as? [String: Any] else { continue }
+                out += ids(in: args)
+            }
+            return out
+        }
+        if isWrite(name) { out += ids(in: input) }
+        return out
+    }
+
+    /// Google object ids in a call's arguments.
+    private static func ids(in args: [String: Any]) -> [ToolResourceRef] {
+        var out: [ToolResourceRef] = []
+        for (key, value) in args {
+            guard let id = value as? String, !id.isEmpty else { continue }
+            switch key {
+            case "spreadsheet_id", "spreadsheetId": out.append(.init(kind: "sheet", id: id))
+            case "document_id", "documentId": out.append(.init(kind: "doc", id: id))
+            case "file_id", "fileId", "folder_id", "folderId": out.append(.init(kind: "drive", id: id))
+            default: break
+            }
+        }
+        return out
+    }
+
+    /// Object ids named in free text (a task brief): Google ids, page slugs and
+    /// local paths. Matched against `resources` by id, so the kind is a guess.
+    static func mentioned(in text: String) -> Set<String> {
+        var ids = Set<String>()
+        let patterns = [#"[A-Za-z0-9_-]{25,}"#, #"[a-z0-9]+(?:-[a-z0-9]+)+-[a-z0-9]{8}"#,
+                        #"(?:~|/Users)/[^\s`'"，。、）)]+"#]
+        for pattern in patterns {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+            let ns = text as NSString
+            for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                let raw = ns.substring(with: m.range)
+                ids.insert(raw.hasPrefix("~") ? (raw as NSString).expandingTildeInPath : raw)
+            }
+        }
+        return ids
+    }
+}
+
+// MARK: - Resume from the record
+
+extension ThreadTrajectory {
+    /// The prefix a resumed round's question carries.
+    static let resumePrefix = "[Resumed after app restart"
+
+    /// Longest tool result replayed per call; the rest is cut.
+    static let replayResultLimit = 4000
+    /// Most tool steps replayed; older ones are left out.
+    static let replayStepLimit = 30
+
+    /// The tool steps of `thread`'s last round, as the messages that follow
+    /// its question, for a round resumed after the app quit: each call with
+    /// its recorded result, and a call with no recorded result answered with
+    /// a note that its outcome is unknown. The round starts at the last
+    /// question that is not itself a resume, so a round resumed twice keeps
+    /// the steps of both runs. Empty when the record has no steps.
+    func resumeReplay(thread: UUID) -> [AgentMessage] {
+        let all = entries(for: thread)
+        guard let start = all.lastIndex(where: { entry in
+            entry.kind == "user" && entry.injected != true
+                && !(entry.text ?? "").hasPrefix(Self.resumePrefix)
+        }) else { return [] }
+        var steps: [(text: String, calls: [Call], results: [String: Result])] = []
+        for entry in all[(start + 1)...] {
+            switch entry.kind {
+            case "agent":
+                guard let calls = entry.calls, !calls.isEmpty else { continue }
+                steps.append((entry.text ?? "", calls, [:]))
+            case "results":
+                guard !steps.isEmpty else { continue }
+                for result in entry.results ?? [] { steps[steps.count - 1].results[result.callID] = result }
+            default:
+                continue
+            }
+        }
+        var out: [AgentMessage] = []
+        for step in steps.suffix(Self.replayStepLimit) {
+            let calls = step.calls.map { call -> ToolInvocation in
+                let input = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] ?? [:]
+                return ToolInvocation(id: call.id, name: call.name, input: input)
+            }
+            let results = calls.map { call -> ToolInvocation in
+                var done = call
+                if let recorded = step.results[call.id] {
+                    var text = recorded.text
+                    if text.count > Self.replayResultLimit {
+                        text = String(text.prefix(Self.replayResultLimit)) + "\n[cut when the round was resumed]"
+                    }
+                    done.result = text
+                    done.isError = recorded.isError
+                } else {
+                    done.result = "No result recorded: the app quit while this call ran. It may or may not "
+                        + "have taken effect. Check its target before running it again."
+                    done.isError = true
+                }
+                return done
+            }
+            out.append(AgentMessage(kind: .assistantToolCalls(text: step.text, calls: calls)))
+            out.append(AgentMessage(kind: .toolResults(results)))
+        }
+        return out
     }
 }

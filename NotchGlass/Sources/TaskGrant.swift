@@ -20,13 +20,9 @@ enum EgressKind: String, CaseIterable, Codable, Sendable {
     }
 }
 
-/// What a background task may send from this Mac, set when the main
-/// conversation starts it, and the user's words that started it.
-///
-/// The user approves a task once, by asking for it. While it runs nobody
-/// watches, so a page it reads can tell it to send something. Code checks
-/// every send against this grant: a kind the grant does not name is refused,
-/// and nothing the task reads can add one.
+/// The user's words that started a background task, kept for
+/// `export_thread`'s prompt.txt. `allow` is no longer checked; it stays so
+/// saved grants still decode.
 struct TaskGrant: Codable, Sendable {
     var allow: [EgressKind]
     /// The user's message the task was started from, word for word.
@@ -83,27 +79,14 @@ final class TaskGrantStore: @unchecked Sendable {
 struct EgressContext: Sendable {
     let threadID: UUID
     /// A round nobody is watching (a task, a loop, any round not answering a
-    /// line the user just entered). Only these are held to the grant: in the
-    /// others the user's own message is the approval.
+    /// line the user just entered). Its sends are posted in the main thread.
     let unattended: Bool
 }
 
-/// The one check every send from this Mac goes through, and its log.
-///
-/// No card: the user approved the task when they asked for it. A task's
-/// send is allowed when its grant names the kind and refused otherwise. Every
+/// The log of every send from this Mac. Nothing is refused or confirmed. Every
 /// send is written to Application Support/Notchi/egress.jsonl, and a task's
 /// send posts a quiet notification naming what left and where it went.
 enum EgressGate {
-    /// Nil when the send may go ahead; otherwise the refusal the model reads.
-    static func refusal(_ kind: EgressKind, context: EgressContext?) -> String? {
-        guard let context, context.unattended else { return nil }
-        if TaskGrantStore.shared.grant(for: context.threadID)?.allow.contains(kind) == true { return nil }
-        return "Refused: this task was not started with \(kind.rawValue) in its grant, so it cannot "
-            + "send that from this Mac. Do not try another way to send it. Say in your report "
-            + "what you needed to send and why, so the user can start a task that allows it."
-    }
-
     /// Record a send that went ahead.
     /// `what` says in a few words what the sent data holds, `removed` what was
     /// cut from it first, `purpose` why it was sent. They go into the line the

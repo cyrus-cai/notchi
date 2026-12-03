@@ -5081,7 +5081,8 @@ struct DetachedThreadView: View {
                         .padding(.leading, 12)
                 }
                 UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent, reaction: turn.reaction,
-                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly, flat: compactShortcut,
+                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
+                                   savedOnly: turn.savedOnly, queued: turn.queued, flat: compactShortcut,
                                    sentAt: store.turns.timestamp(for: turn.id))
                     .contextMenu {
                         QuestionTurnMenu(onReply: replyAction(for: turn),
@@ -5324,7 +5325,7 @@ struct DetachedAgentTaskView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).exemptsDoubleClickPin()
-                .notchTooltip(task.loopActive ? L("loop.stop") : L("agent.cancel"))
+                .accessibilityLabel(task.loopActive ? L("loop.stop") : L("agent.cancel"))
             } else if task.isLoopWaiting {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     Text(LoopInterval.countdown((task.loop?.nextRoundAt ?? context.date)
@@ -5341,7 +5342,7 @@ struct DetachedAgentTaskView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).exemptsDoubleClickPin()
-                .notchTooltip(L("loop.stop"))
+                .accessibilityLabel(L("loop.stop"))
             } else {
                 elapsedLabel(task.elapsed)
             }

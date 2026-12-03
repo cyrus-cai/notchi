@@ -1209,7 +1209,6 @@ struct StopButton: View {
         .buttonStyle(PlatePressStyle())
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        .notchTooltip(help ?? L("result.stop"), edge: .top)
         .accessibilityLabel(help ?? L("result.stop"))
     }
 }
@@ -1717,10 +1716,10 @@ struct GlassIconButton: View {
     /// Glyph point size inside the capsule. The compact header corners pass a
     /// smaller value so the glass reads as a quiet mark rather than a full button.
     var glyphSize: CGFloat = Tokens.TypeSize.form
-    /// Whether the hover tooltip shows. Some of these chips are so familiar they
-    /// shouldn't cover the panel with a hint; the accessibility label stays either
-    /// way.
-    var showsTooltip: Bool = true
+    /// Whether the hover tooltip shows. Off by default — these icon chips are
+    /// self-evident and hover cards would only clutter the panel; the
+    /// accessibility label stays either way.
+    var showsTooltip: Bool = false
     var action: () -> Void
 
     @State private var hovering = false
@@ -1837,9 +1836,10 @@ struct GlassSegmentCluster: View {
     /// header at the top of its panel/window, so the tip drops DOWN by default —
     /// floating it up would run it off the top edge.
     var tipEdge: VerticalEdge = .bottom
-    /// Some compact surfaces already make every action self-evident and do not
-    /// want hover cards covering their content. Accessibility labels remain.
-    var showsTooltips = true
+    /// Off by default — header action clusters are self-evident and hover cards
+    /// would only clutter or clip at window edges. Accessibility labels remain;
+    /// opt in only when a glyph carries hidden status (e.g. cloud connection).
+    var showsTooltips = false
     /// Drop the glass pill and render the glyphs bare. For the panel's result
     /// header, where these chips are hover-only chrome: a slab of glass appearing
     /// and vanishing with the pointer reads as the panel twitching, while bare
@@ -3196,8 +3196,13 @@ struct WaitElapsedSuffix: View {
     /// How long the wait must run before the timer surfaces.
     private static let threshold: TimeInterval = 6
 
+    private static func formatted(_ seconds: Int) -> String {
+        if seconds < 60 { return "\(seconds)s" }
+        return "\(seconds / 60)m \(seconds % 60)s"
+    }
+
     private func label(_ seconds: Int) -> some View {
-        Text("\(seconds)s")
+        Text(Self.formatted(seconds))
             .sfFont(font - 2)
             .monospacedDigit()
             .foregroundStyle(Tokens.text4)
@@ -3214,6 +3219,26 @@ struct WaitElapsedSuffix: View {
                 if s >= Int(Self.threshold) { label(s) }
             }
         }
+    }
+}
+
+/// Quiet inline "Stop" escape hatch shown at the tail of a wait row only after
+/// >60s without forward progress (and never during an intentional `wait_job`).
+private struct StalledStopLink: View {
+    let font: CGFloat
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(L("result.stopShort"))
+                .sfFont(font, weight: .medium)
+                .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
+        }
+        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
+        .accessibilityLabel(L("result.stop"))
     }
 }
 
@@ -3356,6 +3381,15 @@ private struct ReadingSourceList: View {
 /// answer's own layout — so it can never push the answer around. The overlay also
 /// keeps a layer mounted across every fade, so there's no frame where the slot is
 /// momentarily empty (the "空白帧" between questions).
+/// A background-task link attached to the bottom of its assistant bubble
+/// (used in Menu Bar Chat so the link sits inside the glass bubble rather
+/// than floating over the desktop).
+struct AttachedTaskLink: Equatable, Identifiable {
+    let id: UUID
+    let target: UUID
+    let title: String
+}
+
 struct AssistantTurnView: View {
     @Environment(\.cardWidthFraction) private var cardWidthFraction
     @Environment(\.bubblesGone) private var bubblesGone
@@ -3452,6 +3486,18 @@ struct AssistantTurnView: View {
     /// card's full column — the same treatment its question already gets
     /// (`UserQuestionBubble.flat`).
     var flat: Bool = false
+    /// Background-task links attached to this message's bubble (Menu Bar Chat).
+    var attachedTaskLinks: [AttachedTaskLink] = []
+    var taskLinkRow: ((AttachedTaskLink) -> AnyView)? = nil
+    /// Timestamp of the last real forward progress (tool/source/token) on this
+    /// live answer, used to detect >60s stalls and surface a quiet Stop escape hatch.
+    var lastProgressAt: Date? = nil
+    /// True while `wait_job` is intentionally waiting on a background command;
+    /// suppresses the stalled-wait Stop affordance so normal waits aren't flagged.
+    var waitingOnBackgroundJob: Bool = false
+    /// Stops this specific stalled round; only surfaced when >60s elapse without
+    /// progress and not waiting on a background job.
+    var onStopStalled: (() -> Void)? = nil
     @ObservedObject private var pacer = BubblePacer.shared
 
     /// One opacity beat, shared by the wait-overlay fade so the handoff reads as
@@ -3666,10 +3712,9 @@ struct AssistantTurnView: View {
             : L("agent.activity.readingResultsCount", sources.count)
     }
 
-    /// The reading block is up from the first result onward — through the read,
-    /// through the answer, and on the settled turn. It is never handed off to
-    /// another view, which is what lets every state change inside it animate.
-    private var showsReadingBlock: Bool { !sources.isEmpty }
+    /// The reading block is up while the round is still reading results, then
+    /// disappears once the answer starts (no settled "Searched the web" label).
+    private var showsReadingBlock: Bool { !sources.isEmpty && streaming && !hasText }
 
     /// Open while the round is still reading, shut once it has spoken — unless the
     /// reader has taken the block over, in which case their call stands.
@@ -3705,6 +3750,8 @@ struct AssistantTurnView: View {
         return thinkingWord.isEmpty ? nil : thinkingWord
     }
 
+    private static let stallThreshold: TimeInterval = 60
+
     /// The one wait row — orb, crossfading line, elapsed suffix — shared by the
     /// pre-text overlay and the mid-answer activity row, so the two states render
     /// identically and hand off without a visual seam.
@@ -3717,18 +3764,38 @@ struct AssistantTurnView: View {
             // smaller suffix's baseline lands ~0.5pt above the word's — a whole
             // retina pixel of visible float right beside it. The orb rides the
             // same baseline, optically centred on the glyphs.
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                CrossfadeText(text: line, font: waitFont, color: Tokens.text2)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                // The elapsed suffix sits OUTSIDE the dissolving word (a sibling,
-                // fixed size) so the ticking seconds never ride the word-change
-                // transition, and a long activity line truncates while the timer
-                // stays visible. Its gap belongs to the label: as stack spacing it
-                // stayed reserved before the timer shows, widening the pill's
-                // right side by 8pt.
-                WaitElapsedSuffix(since: thinkingSince, font: waitFont, leadingGap: 8)
+            if let stop = onStopStalled, !waitingOnBackgroundJob,
+               let progressAnchor = lastProgressAt ?? thinkingSince {
+                TimelineView(.periodic(from: progressAnchor, by: 1)) { context in
+                    let stalled = context.date.timeIntervalSince(progressAnchor) >= Self.stallThreshold
+                    let shownLine = (stalled && (activity == nil || line == L("agent.activity.thinking")))
+                        ? L("agent.activity.stillThinking") : line
+                    waitLineContent(shownLine, stalledStop: stalled ? stop : nil)
+                }
+            } else {
+                waitLineContent(line, stalledStop: nil)
+            }
+        }
+    }
+
+    private func waitLineContent(_ line: String, stalledStop: (() -> Void)?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            CrossfadeText(text: line, font: waitFont, color: Tokens.text2)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            // The elapsed suffix sits OUTSIDE the dissolving word (a sibling,
+            // fixed size) so the ticking seconds never ride the word-change
+            // transition, and a long activity line truncates while the timer
+            // stays visible. Its gap belongs to the label: as stack spacing it
+            // stayed reserved before the timer shows, widening the pill's
+            // right side by 8pt.
+            WaitElapsedSuffix(since: thinkingSince, font: waitFont, leadingGap: 8)
+                .fixedSize()
+            if let stalledStop {
+                StalledStopLink(font: waitFont - 2, action: stalledStop)
+                    .padding(.leading, 10)
                     .fixedSize()
+                    .transition(.opacity)
             }
         }
     }
@@ -3880,11 +3947,6 @@ struct AssistantTurnView: View {
     /// follows it continuously.
     private static let blockMotion: TimeInterval = 0.26
 
-    /// Sub-thread tag on a main-thread report, in the same row as the other marks.
-    private var showsSubThreadMark: Bool {
-        subThreadTitle != nil && onOpenSubThread != nil && agentTrail.isEmpty && hasText
-    }
-
     /// "Used cloud machine", once the answer has text. An agent turn's work
     /// trail already lists each step, so it gets no second mention.
     private var showsCloudMark: Bool { usedCloudMachine && agentTrail.isEmpty && hasText }
@@ -3892,9 +3954,8 @@ struct AssistantTurnView: View {
     /// The folder line, under the same rule as `showsCloudMark`.
     private var showsFolderMark: Bool { !folders.isEmpty && agentTrail.isEmpty && hasText }
 
-    /// Either line is up: they sit beside "Searched the web", or in the
-    /// capture row when there is no search.
-    private var showsMarks: Bool { showsSubThreadMark || showsCloudMark || showsFolderMark }
+    /// Either line is up: they sit in the capture row above the answer.
+    private var showsMarks: Bool { showsCloudMark || showsFolderMark }
 
     /// Captures of one kind share a tag, which opens the first.
     @ViewBuilder
@@ -3907,12 +3968,9 @@ struct AssistantTurnView: View {
         }
     }
 
-    /// Sub-thread tag, "Used cloud machine", and the folder line.
+    /// "Used cloud machine" and the folder line.
     @ViewBuilder
     private var marks: some View {
-        if let subThreadTitle, let onOpenSubThread, showsSubThreadMark {
-            SubThreadMark(title: subThreadTitle, font: waitFont, action: onOpenSubThread)
-        }
         if showsCloudMark {
             CloudMachineMark(font: waitFont)
         }
@@ -3921,19 +3979,34 @@ struct AssistantTurnView: View {
         }
     }
 
+    private var hasTaskLinks: Bool { !attachedTaskLinks.isEmpty && taskLinkRow != nil }
+    private var showsLeadTaskLinks: Bool { hasTaskLinks && !linkLayout.hasMore }
+
     /// Whether the card has anything to hold. An `ask_user` card on its own is
     /// already a card; an empty answer card around nothing would be a blank box.
     private var cardHasContent: Bool {
         hasLeadText || showWait || showsReadingBlock || !captures.isEmpty
             || !agentTrail.isEmpty || (showActivityRow && !linkLayout.hasMore)
+            || showsLeadTaskLinks
     }
 
     /// The first bubble holds only a table and nothing else (no trail, wait,
     /// captures or reading block): the table's own box is the bubble.
     private var leadIsTableOnly: Bool {
         hasLeadText && !showWait && !showsReadingBlock && agentTrail.isEmpty
-            && captures.isEmpty && !showsMarks && !showActivityRow
+            && captures.isEmpty && !showsMarks && !showActivityRow && !showsLeadTaskLinks
             && MarkdownParser.isTableOnly(linkLayout.lead)
+    }
+
+    @ViewBuilder
+    private var taskLinksFooter: some View {
+        if let taskLinkRow, !attachedTaskLinks.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(attachedTaskLinks) { link in
+                    taskLinkRow(link)
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -3941,6 +4014,13 @@ struct AssistantTurnView: View {
         let landed = turnID.map { pacer.shown($0, total: layout.rest.count, streaming: streaming) }
             ?? layout.rest.count
         let typing = turnID.map { pacer.typing($0) } ?? false
+        let restItems = Self.keyed(Array(layout.rest.prefix(landed).dropFirst(max(0, bubblesGone - 1))))
+        let allRestLanded = layout.hasMore && landed >= layout.rest.count && !typing
+        let lastRestID = restItems.last?.id
+        let lastRestIsText: Bool = {
+            if case .text = restItems.last?.segment { return true }
+            return false
+        }()
         VStack(alignment: .leading,
                spacing: pendingQuestion != nil && !hasText ? 0 : 6) {
             // An answer that opens with a card has no first bubble unless the
@@ -3962,8 +4042,7 @@ struct AssistantTurnView: View {
             // its own bubble. They land one at a time (`BubblePacer`).
             // Keyed by page, not position: a card kept at a position another
             // page moved into would show the other page until its own is drawn.
-            ForEach(Self.keyed(Array(layout.rest.prefix(landed).dropFirst(max(0, bubblesGone - 1)))),
-                    id: \.id) { item in
+            ForEach(restItems, id: \.id) { item in
                 switch item.segment {
                 case .link(let url, let label):
                     let title = cardTitle(url, label: label)
@@ -3980,14 +4059,25 @@ struct AssistantTurnView: View {
                         }
                         .transition(Self.landing)
                 case .text(let body):
+                    let attachHere = hasTaskLinks && allRestLanded && item.id == lastRestID
                     AnswerCard(idealAtLeast: FractionWidthLayout.minimumLineWidth(body, fontSize: cardFont),
-                               bare: MarkdownParser.isTableOnly(body),
+                               bare: MarkdownParser.isTableOnly(body) && !attachHere,
                                flat: flat,
                                timestamp: streaming ? nil : sentAt) {
-                        MarkdownBlocks(source: body, baseFont: cardFont, color: color,
-                                       onInAppCopy: onInAppCopy)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                        if attachHere {
+                            VStack(alignment: .leading, spacing: 10) {
+                                MarkdownBlocks(source: body, baseFont: cardFont, color: color,
+                                               onInAppCopy: onInAppCopy)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                taskLinksFooter
+                            }
+                        } else {
+                            MarkdownBlocks(source: body, baseFont: cardFont, color: color,
+                                           onInAppCopy: onInAppCopy)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
                     }
                     .contextMenu { answerTurnMenu }
                     .transition(Self.landing)
@@ -4000,6 +4090,12 @@ struct AssistantTurnView: View {
                     .transition(Self.landing)
                 }
             }
+            if hasTaskLinks && allRestLanded && !lastRestIsText {
+                AnswerCard(flat: flat) {
+                    taskLinksFooter
+                }
+                .transition(Self.landing)
+            }
             // The next bubble is on its way.
             if typing {
                 typingBubble
@@ -4011,7 +4107,7 @@ struct AssistantTurnView: View {
             // (or the wait times out). Only while streaming — a settled turn can't
             // be waiting on anyone.
             if streaming, let pendingQuestion {
-                UserQuestionCard(question: pendingQuestion, font: cardFont) { option in
+                UserQuestionCard(question: pendingQuestion, font: cardFont, flat: flat) { option in
                     onChooseOption?(pendingQuestion.id, option)
                 }
                 .padding(.top, hasText ? 2 : 0)
@@ -4253,6 +4349,11 @@ struct AssistantTurnView: View {
                     .padding(.top, 6)
                     .allowsHitTesting(false)
                     .transition(.opacity)
+            }
+
+            if showsLeadTaskLinks {
+                taskLinksFooter
+                    .padding(.top, hasLeadText || showActivityRow ? 4 : 0)
             }
         }
     }
@@ -4758,32 +4859,26 @@ struct FractionWidthLayout: Layout {
     }
 }
 
-/// The `ask_user` question card: the model paused mid-answer to ask one
-/// multiple-choice question, and the round is suspended until the user picks (or
+/// The `ask_user` question and every confirmation (`awaitUserChoice`): the
+/// model paused mid-answer and the round is suspended until the user picks (or
 /// walks away and the wait times out).
 ///
-/// It wears the same clothes as the `ClearHistoryConfirm` dialog — Liquid Glass
-/// slab, bold question over muted detail, full-width capsule actions — but stays
-/// **embedded in the answer's flow** rather than floating over a scrim: this is a
-/// step in the reply, not a modal demanding the whole island.
+/// Drawn as a message in the conversation: the question in an answer bubble,
+/// the choices under it as reply lines, the same line `result.continue` uses.
 struct UserQuestionCard: View {
     let question: NotchModel.PendingUserQuestion
-    /// The answer card's text size, so the card reads at the same size as the
-    /// reply it sits in.
+    /// The answer card's text size, so the question reads at the same size as
+    /// the reply it sits in.
     var font: CGFloat = Tokens.TypeSize.stepDown(Tokens.TypeSize.reading)
+    /// The pointer-side window's unboxed answers (`AnswerCard.flat`).
+    var flat: Bool = false
     /// Called with the option's text when the user picks it.
     var choose: (String) -> Void
-    /// On the desktop (`MenuBarChat`) there is no panel glass under the card,
-    /// so it wears the bubbles' smoked glass instead of the airy panel recipe.
-    @Environment(\.chatBubbleGlass) private var onDesktop
     /// What the user types into a credential card's hidden fields.
     @State private var secrets: [String: String] = [:]
 
-    /// `manage_app_settings` hands its confirmation over as one string: the
-    /// question on the first line, then one `Label → value` summary per changed
-    /// setting. Kept as a single blob it ran as one paragraph that overflowed the
-    /// card and collided with the buttons; split, the question can carry a title's
-    /// weight and each change gets its own row.
+    /// The question on the first line, then any detail lines (a command, the
+    /// settings that will change), each its own paragraph.
     private var lines: [String] {
         question.question
             .split(separator: "\n", omittingEmptySubsequences: true)
@@ -4791,145 +4886,58 @@ struct UserQuestionCard: View {
             .filter { !$0.isEmpty }
     }
 
-    private var title: String { lines.first ?? question.question }
-    private var changes: [String] { Array(lines.dropFirst()) }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(title)
-                    .sfFont(font, weight: .medium)
-                    .foregroundStyle(Tokens.text2)
-                    .fixedSize(horizontal: false, vertical: true)
-                ForEach(changes, id: \.self) { changeRow($0) }
-            }
-
-            // A credential card: one hidden field per name, the settings
-            // page's own input. The affirmative option stages what was typed.
-            if !question.secureFields.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(question.secureFields, id: \.self) { field in
-                        SettingsTextField(
-                            placeholder: field,
-                            text: Binding(get: { secrets[field] ?? "" },
-                                          set: { secrets[field] = $0 }),
-                            secure: true)
+        VStack(alignment: .leading, spacing: 8) {
+            AnswerCard(flat: flat) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .sfFont(font)
+                            .foregroundStyle(Tokens.text1)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                }
-                .frame(maxWidth: 300)
-            }
-
-            if question.inlineOptions {
-                // Cancel / Confirm as a pair of glass capsules, the dialog's own
-                // two-button row. The tool always puts the affirmative last, so
-                // the tail option carries the material and the rest stay quiet —
-                // two peer capsules would read as two equal choices.
-                HStack(spacing: 10) {
-                    ForEach(Array(question.options.enumerated()), id: \.element) { index, option in
-                        ConfirmDialogButton(
-                            title: option,
-                            kind: index == question.options.count - 1 ? .neutral : .quiet,
-                            font: font
-                        ) {
-                            if !question.secureFields.isEmpty, index == question.options.count - 1 {
-                                CredentialVault.stage(question.id, values: secrets)
+                    // A credential card: one hidden field per name, the
+                    // settings page's own input. The last option stages what
+                    // was typed.
+                    if !question.secureFields.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(question.secureFields, id: \.self) { field in
+                                SettingsTextField(
+                                    placeholder: field,
+                                    text: Binding(get: { secrets[field] ?? "" },
+                                                  set: { secrets[field] = $0 }),
+                                    secure: true)
                             }
-                            choose(option)
                         }
+                        .frame(maxWidth: 300)
+                        .padding(.top, 4)
                     }
                 }
-            } else {
-                VStack(alignment: .leading, spacing: 5) {
-                    optionRows()
+            }
+            if question.inlineOptions {
+                HStack(spacing: 16) {
+                    ForEach(Array(question.options.enumerated()), id: \.element) { index, option in
+                        AnswerLineButton(title: option, font: font) { pick(option, at: index) }
+                    }
                 }
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 18)
-        // A confirmation is a small decision, so it stops well short of the
-        // column — but it still needs a *definite* ceiling, or its detail lines
-        // propose a width wider than the panel and get clipped. Longer clarifying
-        // questions keep the full-column layout so their option labels can wrap.
-        .frame(maxWidth: question.inlineOptions ? 340 : .infinity,
-               alignment: .leading)
-        .background {
-            if onDesktop {
-                Color.clear.smokedGlass(radius: Tokens.Radius.menu)
+                .padding(.leading, flat ? 0 : ChatBubbleChrome.horizontalPad)
             } else {
-                glass
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(question.options.enumerated()), id: \.element) { index, option in
+                        AnswerLineButton(title: option, font: font) { pick(option, at: index) }
+                    }
+                }
+                .padding(.leading, flat ? 0 : ChatBubbleChrome.horizontalPad)
             }
         }
     }
 
-    /// One pending change, already written as a whole sentence upstream ("Dock
-    /// icon will change to Hidden") — so it renders as plain body text, the thing
-    /// actually being asked about, set at the answer's text size.
-    private func changeRow(_ line: String) -> some View {
-        Text(line)
-            .sfFont(font)
-            .foregroundStyle(Tokens.text1)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    /// The card's material — the confirmation dialog's Liquid Glass recipe
-    /// (`nativeGlass` refraction, top-down sheen, specular rim), run airy: it
-    /// floats on the panel's own glass rather than over arbitrary windows, so it
-    /// needs no occluding veil and no drop shadow to sit apart.
-    private var glass: some View {
-        let shape = RoundedRectangle.menu
-        return ZStack {
-            shape.fill(.clear)
-                .nativeGlass(in: shape, tintOpacity: 0.14)
-                .overlay(shape.fill(Color.white.opacity(0.04)))
-            shape
-                .fill(LinearGradient(colors: [.white.opacity(0.10), .clear],
-                                     startPoint: .top, endPoint: .center))
-                .blendMode(.plusLighter)
-            shape.strokeBorder(
-                LinearGradient(colors: [.white.opacity(0.28), .white.opacity(0.06)],
-                               startPoint: .top, endPoint: .bottom),
-                lineWidth: 0.75)
+    private func pick(_ option: String, at index: Int) {
+        if !question.secureFields.isEmpty, index == question.options.count - 1 {
+            CredentialVault.stage(question.id, values: secrets)
         }
-        .compositingGroup()
-    }
-
-    /// Options are de-duplicated by the tool before they get here, so the string
-    /// itself is a safe `ForEach` id.
-    @ViewBuilder
-    private func optionRows() -> some View {
-        ForEach(question.options, id: \.self) { option in
-            UserQuestionOptionRow(title: option, font: font) { choose(option) }
-        }
-    }
-}
-
-/// One tappable option row on the question card. Full-width and left-aligned so
-/// the whole line is the target; brightens on hover like the other quiet controls.
-private struct UserQuestionOptionRow: View {
-    var title: String
-    var font: CGFloat
-    var action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .sfFont(font)
-                .foregroundStyle(hovering ? Tokens.text1 : Tokens.text2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle.control
-                        .fill(Tokens.ink.opacity(hovering ? 0.13 : 0.07))
-                )
-                .contentShape(RoundedRectangle.control)
-        }
-        .buttonStyle(.plain).exemptsDoubleClickPin()
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
+        choose(option)
     }
 }
 

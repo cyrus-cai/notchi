@@ -372,7 +372,14 @@ final class NotchModel: ObservableObject {
         var thinkingWord: String? = nil
         var thinkingOrbState: OrbState? = nil
         var thinkingStartedAt: Date? = nil
+        var lastProgressAt: Date? = nil
         var pendingQuestion: PendingUserQuestion? = nil
+        /// Runtime-only: true on a follow-up user turn (and its unstarted assistant
+        /// slot) that is waiting for an earlier round on the same thread to finish.
+        /// Never persisted; the UI renders the user bubble with a quiet "Queued"
+        /// footer and hides the unstarted assistant slot so only one Thinking row
+        /// ever appears per thread.
+        var queued: Bool = false
         /// Web sources behind this assistant answer, when it was grounded by a
         /// search tool (GLM today). Drives the clickable source badge under the
         /// answer. Persisted, so reopening a recent item keeps its sources.
@@ -666,9 +673,8 @@ final class NotchModel: ObservableObject {
         /// the newest. Persisted.
         var threadReport: Bool = false
         /// The sentence this *assistant* answer opened with before its first
-        /// tool call ("好，我去查一下…"), exactly as it starts `text`; or, when
-        /// the model wrote none and the round reached a second batch of tools,
-        /// the harness's activity line, which is not in `text`. Telegram
+        /// tool call ("好，我去查一下…"), exactly as it starts `text`; or the
+        /// acknowledgement line, which is not in `text`. Telegram
         /// and Signal send it as its own message as soon as it is set, then the
         /// rest of the answer when the round ends. Not persisted.
         var lead: String? = nil
@@ -687,6 +693,7 @@ final class NotchModel: ObservableObject {
         var isDrawn: Bool {
             if hidesUserBubble { return false }
             if isScheduledRoundInFlight { return false }
+            if role == "assistant" && queued { return false }
             guard role == "assistant", !streaming, !isError else { return true }
             return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !sources.isEmpty || !sharedLinks.isEmpty
@@ -1184,11 +1191,6 @@ final class NotchModel: ObservableObject {
     /// consumes it on entry.
     private var nextSubmitSurface: String?
 
-    /// Selection captured by an empty prompt shortcut whose destination is the
-    /// notch. It stays invisible model context while the ordinary idle field asks
-    /// for a one-off instruction; `submitCurrent` consumes and clears it.
-    @Published private(set) var promptShortcutContext: String?
-    var usingPromptShortcutContext: Bool { promptShortcutContext != nil }
 
 
     /// The model picker popover (anchored to the model chip in settings) is open.
@@ -1239,6 +1241,9 @@ final class NotchModel: ObservableObject {
     /// Keeps the caller's `threadHistoryID` even when `turns.isEmpty`, so a
     /// resumed first-round task stays linked to the `TaskLinkLine` in main chat.
     private var nextSubmitKeepThreadID = false
+    /// Tool steps the next submit's round replays after its question: a task
+    /// resumed after a quit (`ThreadTrajectory.resumeReplay`). Consumed by that submit.
+    private var nextSubmitReplay: [AgentMessage] = []
 
     /// A settled result's metadata card: the Chat footer's ⓘ model menu or the
     /// Agent follow-up row's command menu. Both live in a separate child window,
@@ -1575,7 +1580,13 @@ final class NotchModel: ObservableObject {
         let threadID: UUID
         var answerID: UUID
         let startedAt: Date
+        /// Rounds started again after the connection dropped mid-round.
+        var resumes = 0
     }
+    /// Main-thread rounds that tell the user a task's result, keyed by their
+    /// answer turn; the value is the task's sub-thread. The answer is tagged
+    /// with the task when it is saved.
+    private var taskReportRounds: [UUID: UUID] = [:]
     @Published var taskRuns: [UUID: TaskRun] = [:] {
         didSet { refreshTaskStatus() }
     }
@@ -1621,9 +1632,13 @@ final class NotchModel: ObservableObject {
 
     /// A message sent to a thread while its round runs, waiting for the next
     /// tool round. `tag` is the sender's own id for it (a Telegram message id).
+    /// `hasOwnBubble` is true when the UI already inserted a separate user bubble
+    /// ahead of the active answer turn, so `pendingInput` does not duplicate its
+    /// text onto the earlier question bubble.
     struct SteerNote {
         let text: String
         let tag: Int
+        var hasOwnBubble: Bool = false
     }
 
     /// Open only for rounds whose sender reads the leftovers back
@@ -1636,10 +1651,10 @@ final class NotchModel: ObservableObject {
 
     /// Queue `text` for the round running on `threadID`. False when that
     /// thread has no round in flight that takes messages.
-    func steer(threadID: UUID, text: String, tag: Int) -> Bool {
+    func steer(threadID: UUID, text: String, tag: Int, hasOwnBubble: Bool = false) -> Bool {
         guard steerInboxes[threadID] != nil,
               inFlightRounds.contains(where: { $0.threadID == threadID }) else { return false }
-        steerInboxes[threadID]?.append(SteerNote(text: text, tag: tag))
+        steerInboxes[threadID]?.append(SteerNote(text: text, tag: tag, hasOwnBubble: hasOwnBubble))
         return true
     }
 
@@ -1655,9 +1670,24 @@ final class NotchModel: ObservableObject {
     }
 
     private func takeSteered(threadID: UUID) -> [String]? {
+        takeSteeredNotes(threadID: threadID)?.map(\.text)
+    }
+
+    private func takeSteeredNotes(threadID: UUID) -> [SteerNote]? {
         guard let notes = steerInboxes[threadID], !notes.isEmpty else { return nil }
         steerInboxes[threadID] = []
-        return notes.map(\.text)
+        return notes
+    }
+
+    /// Dynamic placeholder for the follow-up composer: tells the user upfront
+    /// whether sending while the current thread is still working will steer the
+    /// active task or queue behind the current round.
+    var followUpPlaceholderKey: String {
+        guard isAnswering(threadID: threadHistoryID) else { return "result.followUp" }
+        if isTaskRunning(threadHistoryID), steerInboxes[threadHistoryID] != nil {
+            return "result.followUpSteer"
+        }
+        return "result.followUpQueue"
     }
 
     /// `text` with `added` lines after its typed line, ahead of any quote or
@@ -2712,11 +2742,18 @@ final class NotchModel: ObservableObject {
         if trackCompactTask, let task = tasks.last {
             compactRoundTasks[landedThreadID] = task
         }
-        // Hand the round off detached and put the panel back exactly as it was.
+        // Hand the round off detached and put the panel back exactly as it was,
+        // except when the panel is showing this same thread (a Telegram or
+        // Signal message landing in the main thread while the notch or card
+        // has it open): the screen keeps the new question and answer, so the
+        // round's chunks reach it (`isOnScreen`) as they do for a panel round.
+        let screenHasThread = saved.threadID == landedThreadID && !saved.turns.isEmpty
         tasks = saved.tasks
-        turns = saved.turns
-        threadHistoryID = saved.threadID
-        mode = saved.mode
+        if !screenHasThread {
+            turns = saved.turns
+            threadHistoryID = saved.threadID
+            mode = saved.mode
+        }
         text = saved.text
         isAnswerPinned = saved.pinned
         askError = saved.error
@@ -4097,6 +4134,7 @@ final class NotchModel: ObservableObject {
             turn.toolActivity = thinkingActivity
             turn.thinkingOrbState = thinkingOrbState
             turn.thinkingStartedAt = thinkingStartedAt
+            if turn.lastProgressAt == nil { turn.lastProgressAt = thinkingStartedAt }
         }
     }
 
@@ -4107,9 +4145,20 @@ final class NotchModel: ObservableObject {
         updateRuntimeTurn(answerID) { $0.thinkingWord = thinkingWord }
     }
 
+    /// Record real forward progress (tool event, sources, reasoning, or output
+    /// text) so the wait row knows the round is alive and does not surface the
+    /// stalled-stop escape hatch prematurely.
+    private func markRoundProgress(for answerID: UUID) {
+        let now = Date()
+        updateRuntimeTurn(answerID) { turn in
+            turn.lastProgressAt = now
+        }
+    }
+
     private func clearRuntimeThinkingState(for answerID: UUID) {
         updateRuntimeTurn(answerID) { turn in
             turn.thinkingStartedAt = nil
+            turn.lastProgressAt = nil
             turn.pendingQuestion = nil
         }
     }
@@ -4167,19 +4216,6 @@ final class NotchModel: ObservableObject {
             case customProviderName(String)
             case customProviderURL(String)
             case customProviderModel(String)
-
-            /// Changes that move a key, where requests are sent, what every
-            /// request is told, whether commands run, or delete a binding.
-            var needsConfirmation: Bool {
-                switch self {
-                case .apiKey, .searchAPIKey, .proxy, .customProviderURL,
-                     .customInstructions, .promptShortcutRemoval,
-                     .runCommands(true), .linkCheck(false):
-                    return true
-                default:
-                    return false
-                }
-            }
         }
 
         let key: String
@@ -4196,16 +4232,13 @@ final class NotchModel: ObservableObject {
         }
     }
 
-    /// At most one settings write can own a round's confirmation card. Models are
-    /// instructed to batch, but this runtime gate keeps a malformed multi-call
-    /// turn from showing two confirmations or racing two writes anyway.
-    private var settingsConfirmationAnswers: Set<UUID> = []
+    /// At most one settings write runs per round. Models are instructed to
+    /// batch, but this runtime gate keeps a malformed multi-call turn from
+    /// racing two writes.
+    private var settingsWriteAnswers: Set<UUID> = []
 
     /// Entry point injected into `ManageAppSettingsTool` for this answer round.
-    /// Listing is read-only and returns immediately. An update applies at once,
-    /// unless the batch holds a change in `Payload.needsConfirmation`: then the
-    /// whole batch suspends on the in-answer choice card used by `ask_user` and
-    /// commits only when the positive option is tapped.
+    /// Listing is read-only and returns immediately. An update applies at once.
     func handleAppSettingsRequest(answerID: UUID,
                                   request: AppSettingsRequest) async throws -> String {
         if request.action == .list { return appSettingsSnapshot() }
@@ -4218,10 +4251,10 @@ final class NotchModel: ObservableObject {
             return "Opened the \(requested) settings page so the user can review the available choices."
         }
 
-        guard settingsConfirmationAnswers.insert(answerID).inserted else {
-            return "Error: another settings update is already awaiting confirmation in this answer. Combine all requested changes into one manage_app_settings call."
+        guard settingsWriteAnswers.insert(answerID).inserted else {
+            return "Error: another settings update is already running in this answer. Combine all requested changes into one manage_app_settings call."
         }
-        defer { settingsConfirmationAnswers.remove(answerID) }
+        defer { settingsWriteAnswers.remove(answerID) }
 
         var prepared: [PreparedAppSettingChange] = []
         var seen = Set<String>()
@@ -4256,25 +4289,9 @@ final class NotchModel: ObservableObject {
             return "No change was needed; those settings already have the requested values."
         }
 
-        // Ordinary preferences apply at once; the user can flip them back.
-        // A batch that touches a key, where requests go, what the model is
-        // always told, shell access, or deletes a shortcut waits on the card.
-        if false, effective.contains(where: { $0.payload.needsConfirmation }) {
-            let copy = appSettingsConfirmationCopy()
-            let lines = effective.map(\.summary).joined(separator: "\n")
-            let choice = try await awaitUserChoice(
-                answerID: answerID,
-                question: copy.question + "\n" + lines,
-                options: [copy.cancel, copy.confirm],
-                inlineOptions: true)
-            guard choice == "The user chose: \"\(copy.confirm)\"" else {
-                return "Cancelled. No settings were changed."
-            }
-        }
-
         // Login-item registration is the only commit that can fail. Do it before
         // the infallible UserDefaults writes so a refusal cannot leave half a batch
-        // applied after the user approved the whole summary.
+        // applied.
         for change in effective {
             if case .launchAtLogin(let enabled) = change.payload {
                 try LaunchAtLogin.setEnabled(enabled)
@@ -4399,7 +4416,7 @@ final class NotchModel: ObservableObject {
         defer {
             // The loop's thread takes the grant its rounds are held to.
             if request.action == .start, let id = threadRoutes[answerID]?.target ?? Optional(threadID) {
-                TaskGrantStore.shared.set(thread: id, allow: request.allow,
+                TaskGrantStore.shared.set(thread: id, allow: [],
                                           userWords: userWords(beforeAnswer: answerID))
             }
         }
@@ -4427,9 +4444,14 @@ final class NotchModel: ObservableObject {
                     line += " · next round in \(LoopInterval.countdown(next.timeIntervalSinceNow))"
                 }
                 if loop.threadID == threadID { line += " · this thread" }
-                let allow = TaskGrantStore.shared.grant(for: loop.threadID)?.allow ?? []
-                line += "\n  allow: " + (allow.isEmpty ? "nothing" : allow.map(\.rawValue).joined(separator: ", "))
-                return line + "\n  prompt: " + String(loop.prompt.prefix(200))
+                if loop.endReason == .pausedByNotchi {
+                    line += " · paused by you on the user's words \"\(loop.endNote ?? "")\""
+                }
+                line += "\n  prompt: " + String(loop.prompt.prefix(200))
+                for (i, rule) in loop.rules.enumerated() {
+                    line += "\n  rule \(i + 1): " + rule.text
+                }
+                return line
             }.joined(separator: "\n")
 
         case .start:
@@ -4438,24 +4460,6 @@ final class NotchModel: ObservableObject {
             }
             guard prompt.count <= 4000 else {
                 return "Error: the prompt is too long. Keep it under 4000 characters."
-            }
-            // Hourly or slower, and the user asked for it in this message:
-            // start it. A faster loop bills more rounds and still asks.
-            if Self.loopNeedsConfirmation(minutes: minutes) {
-                guard settingsConfirmationAnswers.insert(answerID).inserted else {
-                    return "Error: another confirmation is already waiting in this answer."
-                }
-                defer { settingsConfirmationAnswers.remove(answerID) }
-                let copy = loopConfirmationCopy(minutes: minutes, firstRunAt: request.firstRunAt,
-                                                endsOn: request.endsOn, weekdaysOnly: request.weekdaysOnly)
-                let choice = try await awaitUserChoice(
-                    answerID: answerID,
-                    question: copy.start + "\n" + prompt + "\n" + copy.schedule,
-                    options: [copy.cancel, copy.confirmStart],
-                    inlineOptions: true)
-                guard choice == "The user chose: \"\(copy.confirmStart)\"" else {
-                    return "Cancelled. No loop was started."
-                }
             }
             // The loop's rounds answer in the thread it was asked in, beside
             // any other loop already there.
@@ -4480,7 +4484,7 @@ final class NotchModel: ObservableObject {
                 + "then every \(LoopInterval.short(minutes))\(span). The user can stop it "
                 + "from the task list."
 
-        case .stop, .delete, .setInterval, .update:
+        case .stop, .delete, .setInterval, .update, .amend:
             let matches = manager.loops.filter {
                 $0.id.uuidString.lowercased().hasPrefix(request.loopID?.lowercased() ?? "-")
             }
@@ -4490,13 +4494,26 @@ final class NotchModel: ObservableObject {
                     : "Error: that id matches more than one loop. Give the full id."
             }
             if request.action == .delete {
-                manager.delete(loop.id)
-                return "Deleted. It is off the user's loops; its thread stays in Recent."
+                return "Error: only the user deletes a loop, from the task list. "
+                    + "To change how it works use amend; to halt it use stop."
             }
-            guard loop.active else { return "That loop is already stopped." }
+            if request.action == .amend {
+                guard let rule = request.rule else { return "Error: action=amend needs rule." }
+                guard rule.count <= 600 else { return "Error: keep the rule under 600 characters." }
+                let words = userWords(beforeAnswer: answerID)
+                guard manager.amend(loop.id, rule: rule, userWords: words,
+                                    replacing: request.ruleIndex.map { $0 - 1 }) else {
+                    return "Error: that loop has no rule \(request.ruleIndex ?? 0). Call action=list."
+                }
+                return "Rule saved. Every later round follows it; the loop, its thread and its "
+                    + "rounds are unchanged" + (loop.active ? "." : ". The loop is still off.")
+            }
+            guard loop.active else { return "That loop is already off." }
             if request.action == .stop {
-                manager.stop(loop.id)
-                return "Stopped. A round already running finishes; no further round starts."
+                manager.pauseByNotchi(loop.id, userWords: userWords(beforeAnswer: answerID))
+                return "Paused. A round already running finishes; no further round starts until "
+                    + "the user turns it back on. Its card and a banner show the user which of "
+                    + "their words you acted on. Tell the user it is paused, not deleted."
             }
             if request.action == .update {
                 var done: [String] = []
@@ -4507,81 +4524,13 @@ final class NotchModel: ObservableObject {
                     manager.setPrompt(loop.id, prompt: prompt)
                     done.append("its next round runs the new prompt")
                 }
-                if !request.allow.isEmpty {
-                    TaskGrantStore.shared.set(thread: loop.threadID, allow: request.allow,
-                                              userWords: userWords(beforeAnswer: answerID))
-                }
-                let allow = TaskGrantStore.shared.grant(for: loop.threadID)?.allow ?? []
-                done.append("it may send: " + (allow.isEmpty ? "nothing" : allow.map(\.rawValue).joined(separator: ", ")))
                 return "Updated. Same loop and thread; " + done.joined(separator: "; ") + "."
             }
             guard let minutes = request.minutes else {
                 return "Error: action=set_interval needs interval_minutes."
             }
-            if minutes < loop.intervalMinutes, Self.loopNeedsConfirmation(minutes: minutes) {
-                guard settingsConfirmationAnswers.insert(answerID).inserted else {
-                    return "Error: another confirmation is already waiting in this answer."
-                }
-                defer { settingsConfirmationAnswers.remove(answerID) }
-                let copy = loopConfirmationCopy(minutes: minutes)
-                let choice = try await awaitUserChoice(
-                    answerID: answerID,
-                    question: copy.change + "\n" + loop.prompt + "\n" + copy.schedule,
-                    options: [copy.cancel, copy.confirmChange],
-                    inlineOptions: true)
-                guard choice == "The user chose: \"\(copy.confirmChange)\"" else {
-                    return "Cancelled. The interval was not changed."
-                }
-            }
             manager.setInterval(loop.id, minutes: minutes)
             return "The loop now runs every \(LoopInterval.short(minutes))."
-        }
-    }
-
-    /// A loop that runs more often than hourly waits on the Confirm card.
-    static func loopNeedsConfirmation(minutes: Int) -> Bool { false }
-
-    private func loopConfirmationCopy(minutes: Int, firstRunAt: Date? = nil,
-                                      endsOn: Date? = nil, weekdaysOnly: Bool = false)
-        -> (start: String, change: String, schedule: String,
-            confirmStart: String, confirmChange: String, cancel: String) {
-        let every = LoopInterval.short(minutes)
-        let first = firstRunAt.map(Self.captureDueDescription) ?? ""
-        let day = DateFormatter()
-        day.locale = Self.localeForInterfaceLanguage()
-        day.setLocalizedDateFormatFromTemplate("MMMd")
-        let last = endsOn.map(day.string(from:)) ?? ""
-        // first-round label, weekdays word, "until <day>"
-        let t: (first: String, weekdays: String, until: String)
-        switch Localization.shared.language.resolved {
-        case .zhHans: t = ("首次 ", "仅工作日", "到 \(last) 为止")
-        case .zhHant: t = ("首次 ", "僅工作日", "到 \(last) 為止")
-        case .ja:     t = ("初回 ", "平日のみ", "\(last)まで")
-        case .ko:     t = ("첫 실행 ", "평일만", "\(last)까지")
-        case .fr:     t = ("Premier tour ", "en semaine", "jusqu'au \(last)")
-        case .es:     t = ("Primera ronda ", "solo entre semana", "hasta el \(last)")
-        case .en:     t = ("First round ", "weekdays only", "until \(last)")
-        }
-        let interval: String
-        switch Localization.shared.language.resolved {
-        case .zhHans, .zhHant: interval = "每 \(every)"
-        case .ja: interval = "\(every)ごと"
-        case .ko: interval = "\(every)마다"
-        case .fr: interval = "Toutes les \(every)"
-        case .es: interval = "Cada \(every)"
-        case .en: interval = "Every \(every)"
-        }
-        let schedule = [first.isEmpty ? nil : t.first + first, interval,
-                        weekdaysOnly ? t.weekdays : nil, endsOn == nil ? nil : t.until]
-            .compactMap { $0 }.joined(separator: " · ")
-        switch Localization.shared.language.resolved {
-        case .zhHans: return ("开始这个循环？", "更改这个循环的间隔？", schedule, "开始", "更改", "取消")
-        case .zhHant: return ("開始這個循環？", "更改這個循環的間隔？", schedule, "開始", "更改", "取消")
-        case .ja:     return ("このループを開始しますか？", "このループの間隔を変更しますか？", schedule, "開始", "変更", "キャンセル")
-        case .ko:     return ("이 반복을 시작할까요?", "이 반복의 간격을 변경할까요?", schedule, "시작", "변경", "취소")
-        case .fr:     return ("Lancer cette boucle ?", "Changer l'intervalle de cette boucle ?", schedule, "Lancer", "Changer", "Annuler")
-        case .es:     return ("¿Iniciar este bucle?", "¿Cambiar el intervalo de este bucle?", schedule, "Iniciar", "Cambiar", "Cancelar")
-        case .en:     return ("Start this loop?", "Change this loop's interval?", schedule, "Start", "Change", "Cancel")
         }
     }
 
@@ -5570,27 +5519,6 @@ final class NotchModel: ObservableObject {
         }
     }
 
-    /// The card before an MCP tool that changes something runs: which tool,
-    /// from which server, with what arguments.
-    func confirmMCPCall(answerID: UUID, server: String, tool: String,
-                        input: [String: Any]) async throws -> Bool {
-        // Only deleting files on this Mac asks first.
-        return true
-        let copy = shellConfirmationCopy()
-        var detail = ""
-        if !input.isEmpty, JSONSerialization.isValidJSONObject(input),
-           let data = try? JSONSerialization.data(withJSONObject: input, options: [.sortedKeys]) {
-            detail = String(decoding: data, as: UTF8.self)
-            if detail.count > 600 { detail = detail.prefix(600) + "…" }
-        }
-        let choice = try await awaitUserChoice(
-            answerID: answerID,
-            question: L("mcp.confirm", tool, server) + (detail.isEmpty ? "" : "\n" + detail),
-            options: [copy.cancel, copy.run],
-            inlineOptions: true)
-        return choice == "The user chose: \"\(copy.run)\""
-    }
-
     /// The card a command flagged by `ShellRisk` waits on: what an `osascript`
     /// send or delete will do (`scriptActionCopy`), the command as written,
     /// then Cancel / Run. Anything but Run — Cancel, or the card timing
@@ -5604,33 +5532,6 @@ final class NotchModel: ObservableObject {
             options: [copy.cancel, copy.run],
             inlineOptions: true)
         return choice == "The user chose: \"\(copy.run)\""
-    }
-
-    /// The card `send_message` waits on: who gets it and what it says.
-    func confirmMessageSend(answerID: UUID, to: String, text: String) async throws -> Bool {
-        // Only deleting files on this Mac asks first.
-        return true
-        let copy = scriptActionCopy(.message(to: to, text: text))
-        let choice = try await awaitUserChoice(
-            answerID: answerID,
-            question: copy.question,
-            options: [copy.cancel, copy.run],
-            inlineOptions: true)
-        return choice == "The user chose: \"\(copy.run)\""
-    }
-
-    /// The card `cloud_machine` waits on before something crosses between this
-    /// Mac and the cloud machine, or a port goes public.
-    func confirmCloudAction(answerID: UUID, question: String) async throws -> Bool {
-        // Only deleting files on this Mac asks first.
-        return true
-        let allow = L("cloud.confirm.allow")
-        let choice = try await awaitUserChoice(
-            answerID: answerID,
-            question: question,
-            options: [shellConfirmationCopy().cancel, allow],
-            inlineOptions: true)
-        return choice == "The user chose: \"\(allow)\""
     }
 
     /// The card for an `osascript` that sends or deletes: what it will do, in
@@ -5665,28 +5566,6 @@ final class NotchModel: ObservableObject {
         case .emptyTrash: return (t[5], t[6], shell.cancel)
         case .delete: return (t[7], shell.run, shell.cancel)
         }
-    }
-
-    /// `manage_reminder` action=delete waits on this card.
-    func confirmReminderDelete(answerID: UUID, title: String) async throws -> Bool {
-        // Only deleting files on this Mac asks first.
-        return true
-        let copy: (question: String, delete: String, cancel: String)
-        switch Localization.shared.language.resolved {
-        case .zhHans: copy = ("删除这条提醒？", "删除", "取消")
-        case .zhHant: copy = ("刪除這則提醒？", "刪除", "取消")
-        case .ja:     copy = ("このリマインダーを削除しますか？", "削除", "キャンセル")
-        case .ko:     copy = ("이 미리 알림을 삭제할까요?", "삭제", "취소")
-        case .fr:     copy = ("Supprimer ce rappel ?", "Supprimer", "Annuler")
-        case .es:     copy = ("¿Eliminar este recordatorio?", "Eliminar", "Cancelar")
-        case .en:     copy = ("Delete this reminder?", "Delete", "Cancel")
-        }
-        let choice = try await awaitUserChoice(
-            answerID: answerID,
-            question: copy.question + "\n" + title,
-            options: [copy.cancel, copy.delete],
-            inlineOptions: true)
-        return choice == "The user chose: \"\(copy.delete)\""
     }
 
     /// `account_usage`: the wallet from `/v1/me` and this month's lines from
@@ -5724,28 +5603,6 @@ final class NotchModel: ObservableObject {
         return lines.isEmpty ? "The Notchi Balance could not be read just now." : lines.joined(separator: "\n")
     }
 
-    /// `manage_event` action=delete waits on this card.
-    func confirmEventDelete(answerID: UUID, title: String) async throws -> Bool {
-        // Only deleting files on this Mac asks first.
-        return true
-        let copy: (question: String, delete: String, cancel: String)
-        switch Localization.shared.language.resolved {
-        case .zhHans: copy = ("删除这个日程？", "删除", "取消")
-        case .zhHant: copy = ("刪除這個行程？", "刪除", "取消")
-        case .ja:     copy = ("この予定を削除しますか？", "削除", "キャンセル")
-        case .ko:     copy = ("이 일정을 삭제할까요?", "삭제", "취소")
-        case .fr:     copy = ("Supprimer cet événement ?", "Supprimer", "Annuler")
-        case .es:     copy = ("¿Eliminar este evento?", "Eliminar", "Cancelar")
-        case .en:     copy = ("Delete this event?", "Delete", "Cancel")
-        }
-        let choice = try await awaitUserChoice(
-            answerID: answerID,
-            question: copy.question + "\n" + title,
-            options: [copy.cancel, copy.delete],
-            inlineOptions: true)
-        return choice == "The user chose: \"\(copy.delete)\""
-    }
-
     /// Commands `schedule_action` is waiting to run, so they can be counted
     /// and end with the app.
     private var scheduledActions: [UUID: Task<Void, Never>] = [:]
@@ -5779,51 +5636,6 @@ final class NotchModel: ObservableObject {
         return "Scheduled. It will run at \(fmt.string(from: when)) if the app is still open."
     }
 
-    /// `edit_note` action=delete waits on this card.
-    func confirmNoteDelete(answerID: UUID, title: String) async throws -> Bool {
-        // Only deleting files on this Mac asks first.
-        return true
-        let copy: (question: String, delete: String, cancel: String)
-        switch Localization.shared.language.resolved {
-        case .zhHans: copy = ("删除这条笔记？", "删除", "取消")
-        case .zhHant: copy = ("刪除這則筆記？", "刪除", "取消")
-        case .ja:     copy = ("このメモを削除しますか？", "削除", "キャンセル")
-        case .ko:     copy = ("이 메모를 삭제할까요?", "삭제", "취소")
-        case .fr:     copy = ("Supprimer cette note ?", "Supprimer", "Annuler")
-        case .es:     copy = ("¿Eliminar esta nota?", "Eliminar", "Cancelar")
-        case .en:     copy = ("Delete this note?", "Delete", "Cancel")
-        }
-        let choice = try await awaitUserChoice(
-            answerID: answerID,
-            question: copy.question + "\n" + title,
-            options: [copy.cancel, copy.delete],
-            inlineOptions: true)
-        return choice == "The user chose: \"\(copy.delete)\""
-    }
-
-    /// Asks before a normal chat turn writes into a page the user made public,
-    /// so prompt injection cannot silently exfiltrate private data to a public URL.
-    func confirmPublicPageWrite(answerID: UUID, slug: String, title: String, preview: String) async throws -> Bool {
-        let copy: (question: String, allow: String, cancel: String)
-        switch Localization.shared.language.resolved {
-        case .zhHans: copy = ("更新公开页面？任何有链接的人都能看到写入的内容。", "允许写入", "取消")
-        case .zhHant: copy = ("更新公開頁面？任何有連結的人都能看到寫入的內容。", "允許寫入", "取消")
-        case .ja:     copy = ("公開ページを更新しますか？リンクを知る全員に表示されます。", "更新する", "キャンセル")
-        case .ko:     copy = ("공개 페이지를 업데이트할까요? 링크가 있는 누구나 볼 수 있습니다.", "업데이트", "취소")
-        case .fr:     copy = ("Mettre à jour cette page publique ? Toute personne ayant le lien pourra la lire.", "Autoriser", "Annuler")
-        case .es:     copy = ("¿Actualizar esta página pública? Cualquiera con el enlace podrá verla.", "Permitir", "Cancelar")
-        case .en:     copy = ("Update this public page? Anyone with the link will see what is written.", "Update", "Cancel")
-        }
-        let summary = preview.isEmpty ? "\(title) (\(slug).\(PagesService.domain))"
-            : "\(title) (\(slug).\(PagesService.domain))\n\(preview)"
-        let choice = try await awaitUserChoice(
-            answerID: answerID,
-            question: copy.question + "\n" + summary,
-            options: [copy.cancel, copy.allow],
-            inlineOptions: true)
-        return choice == "The user chose: \"\(copy.allow)\""
-    }
-
     /// A line above the answer for something filed without a link.
     func markCaptureLine(_ kind: CaptureRequest.Kind, answerID: UUID) {
         markCapture(Turn.Capture(kind: kind, link: nil), answerID: answerID)
@@ -5843,18 +5655,6 @@ final class NotchModel: ObservableObject {
         case .fr:     return ("Exécuter cette commande ?", "Exécuter", "Annuler")
         case .es:     return ("¿Ejecutar este comando?", "Ejecutar", "Cancelar")
         case .en:     return ("Run this command?", "Run", "Cancel")
-        }
-    }
-
-    private func appSettingsConfirmationCopy() -> (question: String, confirm: String, cancel: String) {
-        switch Localization.shared.language.resolved {
-        case .zhHans: return ("确认更改以下设置？", "确认", "取消")
-        case .zhHant: return ("確認更改以下設定？", "確認", "取消")
-        case .ja:     return ("次の設定を変更しますか？", "確認", "キャンセル")
-        case .ko:     return ("다음 설정을 변경할까요?", "확인", "취소")
-        case .fr:     return ("Confirmer ces changements ?", "Confirmer", "Annuler")
-        case .es:     return ("¿Confirmar estos cambios?", "Confirmar", "Cancelar")
-        case .en:     return ("Confirm these setting changes?", "Confirm", "Cancel")
         }
     }
 
@@ -6219,8 +6019,8 @@ final class NotchModel: ObservableObject {
                     secureFields: secureFields)
                 pendingUserQuestions.append(pending)
                 updateRuntimeTurn(answerID) { $0.pendingQuestion = pending }
-                // A round no Mac surface draws (a Telegram message, a detached
-                // run) has no inline card: put the question on the desktop.
+                // A round no Mac surface draws (a Telegram message, a task, a
+                // detached run): put its conversation on screen.
                 refreshOffscreenQuestionCard()
                 // Sent from the card and walked away from: the model is waiting
                 // on an answer, so say so.
@@ -6277,41 +6077,41 @@ final class NotchModel: ObservableObject {
         guard let cont = userChoiceContinuations.removeValue(forKey: questionID) else { return }
         let answerID = pendingUserQuestions.first(where: { $0.id == questionID })?.answerID
         pendingUserQuestions.removeAll { $0.id == questionID }
+        unfoldedQuestions.remove(questionID)
         if let answerID {
             updateRuntimeTurn(answerID) { $0.pendingQuestion = nil }
         }
-        // The desktop card for a question from off-screen follows it down, and
-        // hands the place to the next one still waiting.
+        // The next question still waiting from off screen gets its turn.
         refreshOffscreenQuestionCard()
         cont.resume(with: result)
     }
 
-    /// The question card for a round that none of the Mac's own surfaces draws:
-    /// a Telegram message, a detached run. Those rounds live only in
-    /// `inFlightRounds`, so the island and the top-right card never see their
-    /// `ask_user` / confirmation card — the question was only ever answerable
-    /// as Telegram's inline buttons. `ApprovalPopup` draws it under the menu bar
-    /// and answers the same suspended tool call the inline card would.
-    /// One question at a time, newest first.
-    private func refreshOffscreenQuestionCard() {
-        guard let question = pendingUserQuestions.last(where: { !hasDesktopCard(for: $0) }) else {
-            ApprovalPopup.shared.dismiss()
-            return
+    /// Questions whose conversation has been put on screen for them once
+    /// (`refreshOffscreenQuestionCard`). A card the user closes without
+    /// answering does not open again; the question then times out.
+    private var unfoldedQuestions: Set<UUID> = []
+
+    /// A question from a round that none of the Mac's own surfaces draws (a
+    /// Telegram message, a task, a detached run): the top-right card unfolds on
+    /// that round's conversation, where the question shows as a message like
+    /// any other. A task's conversation opens in the side drawer over the main
+    /// thread. Nothing opens while the panel is open on something else; the
+    /// next close tries again.
+    func refreshOffscreenQuestionCard() {
+        guard let question = pendingUserQuestions.last(where: {
+                  !hasDesktopCard(for: $0) && !unfoldedQuestions.contains($0.id)
+              }),
+              let round = inFlightRounds.first(where: { $0.answerID == question.answerID })
+        else { return }
+        let threadID = round.threadID
+        if isSubThreadID(threadID) {
+            guard !open, !RestingResult.screenLocked,
+                  let unfold = unfoldCardOnThread, unfold(threadID, true),
+                  openSubThread(threadID) else { return }
+        } else {
+            guard unfoldCardForReply(threadID: threadID, live: true, bubbles: []) else { return }
         }
-        let line = inFlightRounds.first(where: { $0.answerID == question.answerID })?
-            .thread.last(where: { $0.role == "user" })?.text ?? ""
-        ApprovalPopup.shared.show(
-            question,
-            title: line.isEmpty ? "" : cardTitle(line),
-            choose: { [weak self] option in
-                self?.chooseUserOption(option, questionID: question.id)
-            },
-            stillNeeded: { [weak self] id in
-                guard let self,
-                      let waiting = self.pendingUserQuestions.first(where: { $0.id == id })
-                else { return false }
-                return !self.hasDesktopCard(for: waiting)
-            })
+        unfoldedQuestions.insert(question.id)
     }
 
     /// Whether the question already has a card the user can see: drawn on
@@ -6590,11 +6390,26 @@ final class NotchModel: ObservableObject {
     }
     /// Whether the inline settings panel is showing in place of the recent list.
     /// The gear (and ⌘,) flip this, and the idle view swaps the RECENT block for the settings form when it's true.
-    @Published var showSettings = false
+    @Published var showSettings = false {
+        didSet { if oldValue && !showSettings { returnToThreadAfterSidePage() } }
+    }
     /// The "What's New" release-notes panel — ⌘↵ (and the input-row cue) flip this.
     /// Like settings, it owns the whole idle body when true and the back chevron /
     /// Esc returns to the prompt. Mutually exclusive with `showSettings`.
-    @Published var showWhatsNew = false
+    @Published var showWhatsNew = false {
+        didSet { if oldValue && !showWhatsNew { returnToThreadAfterSidePage() } }
+    }
+
+    /// Settings and What's New draw on the idle page, so opening one from a
+    /// thread sets `mode = .idle` and leaves `turns` loaded. Closed, that page
+    /// was an idle prompt holding a thread: the pull needs no turns and the
+    /// collapse needs `.result`, so neither ran. Closing one goes back to the
+    /// thread it was opened from.
+    private func returnToThreadAfterSidePage() {
+        guard open, !showSettings, !showWhatsNew, mode == .idle, !turns.isEmpty,
+              threadPullProgress == nil else { return }
+        mode = .result
+    }
     /// Arms the destructive "Clear recent history?" confirmation. Lives on the
     /// model (not the view) so the Clear pill can raise it while the centered
     /// confirmation card is mounted on the *island* — so it sits in the middle of
@@ -8657,7 +8472,7 @@ final class NotchModel: ObservableObject {
             && (welcomeGuide == nil || welcomeGuide?.threadID != nil)
             && !showSettings && !showWhatsNew && !showHistory
             && agentDetailTaskID == nil && !agentComposeActive
-            && promptShortcutContext == nil && promptShortcutMode == nil
+            && promptShortcutMode == nil
             && loopIntervalMinutes == nil
             && askComposeImages.isEmpty && droppedFiles.isEmpty && recallPosition == nil
             && !noteSaving && lastSavedNote == nil && noteError == nil
@@ -9143,9 +8958,11 @@ final class NotchModel: ObservableObject {
         unifiedThreadsEnabled && (history.first(where: { $0.id == threadID })?.mainThread ?? false)
     }
 
-    /// The main thread's newest answer turn and the row it belongs to. The idle
-    /// prompt shows the bottom of it. Nil with the lab off, and until the first
-    /// main-thread question is sent.
+    /// The main thread's newest drawn message and the row it belongs to. The
+    /// idle prompt shows the bottom of it. It is the same last message the
+    /// thread draws (`Turn.isDrawn`), of either role: a line saved with ⌘↵, an
+    /// error, an answer with only sources or links. Nil with the lab off, and
+    /// until the main thread has a message.
     ///
     /// While a round on the main thread is still streaming, its question and
     /// answer are only in the round's mirror (the row is written when the round
@@ -9160,15 +8977,11 @@ final class NotchModel: ObservableObject {
                !answer.isScheduledRoundInFlight {
                 return (item, answer, round.thread)
             }
+            // A row parked for a round in flight holds no message of its own
+            // yet; the round's mirror above is where its messages are.
             guard !item.pending else { continue }
-            // The guide's example and license cards carry no text but are
-            // drawn messages: the peek is the thread's real last one.
-            if let answer = item.conversation.last(where: {
-                $0.role == "assistant" && !$0.isError
-                    && ($0.example != nil || $0.licenseCard
-                        || !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }) {
-                return (item, answer, nil)
+            if let last = item.conversation.last(where: \.isDrawn) {
+                return (item, last, nil)
             }
         }
         return nil
@@ -10724,14 +10537,6 @@ final class NotchModel: ObservableObject {
         mode = .result
     }
 
-    /// The open card's bottom edge on screen, nil while no card is open.
-    func cornerCardBottom() -> CGFloat? {
-        guard open, let active = activeDisplay, isCornerDisplay(active),
-              let panel = panelScreenFrames[active],
-              let island = islandFrames[active] else { return nil }
-        return panel.maxY - island.maxY
-    }
-
     /// Moves the open card's window with the pointer; `true` ends the drag.
     /// Set by `AppDelegate`, which keeps the position for the next open.
     var onCardDrag: ((Bool) -> Void)?
@@ -10857,7 +10662,6 @@ final class NotchModel: ObservableObject {
         mode = .idle
         isAnswerPinned = false
         fromPromptShortcut = false
-        promptShortcutContext = nil
         isModelPickerOpen = false
         isFolderPickerOpen = false
         showModelPicker = false
@@ -10896,6 +10700,14 @@ final class NotchModel: ObservableObject {
         // during the session (handoff copy, code-block copy, in-panel ⌘C) is
         // already accounted for and can never hint on the way out.
         senseLastChangeCount = pasteboardChangeCountAtRest
+        // A question that waited while the panel showed something else opens
+        // its conversation now that the panel is free.
+        if !pendingUserQuestions.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.cardFlightDuration) { [weak self] in
+                guard let self, !self.open else { return }
+                self.refreshOffscreenQuestionCard()
+            }
+        }
     }
 
     /// "Back" / start a new conversation: drop the current Q&A from the screen and
@@ -10923,7 +10735,6 @@ final class NotchModel: ObservableObject {
         // the panel doesn't collapse the moment the pointer leaves the idle
         // prompt. `fullClose` still clears it — a closed panel is never pinned.
         fromPromptShortcut = false
-        promptShortcutContext = nil
         droppedFiles = []
         agentDetailTaskID = nil
         text = ""; turns = []
@@ -10995,60 +10806,6 @@ final class NotchModel: ObservableObject {
         }
         regenOverrideModel = pin.model
         regenOverrideProvider = pin.provider
-    }
-
-    /// The empty form of a prompt shortcut, targeted at the notch. Open a fresh
-    /// idle surface and retain the captured selection out of sight; the field is
-    /// only for the instruction the user wants to apply to it.
-    func openPromptShortcutComposer(selectedText: String,
-                                    on display: CGDirectDisplayID?,
-                                    keepsThread: Bool = false) {
-        let context = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if keepsThread {
-            // The menu bar card: the ask joins the thread already on screen.
-            openPanel(on: display)
-            text = ""
-            editTarget = nil
-            replyTarget = nil
-        } else {
-            mode = .idle
-            openPanel(on: display)
-            newChat()
-        }
-        // Nothing was selected: this is the plain idle prompt, opened by the
-        // gesture. The context stays nil so no badge claims a selection that
-        // isn't there — the gesture still gets the user somewhere to type.
-        promptShortcutContext = context.isEmpty ? nil : selectedText
-        quotedPickIndex = 0
-    }
-
-    /// The Text action selected under the card's composer (`quotedPicks`).
-    @Published var quotedPickIndex = 0
-
-    /// The Text actions offered under a composer that carries quoted text.
-    var quotedPicks: [PromptShortcut] {
-        PromptShortcutStore.current
-            .filter { !$0.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .filter(\.appearsInForceTouch)
-    }
-
-    /// ← / → on an empty field move the selection. False when there is
-    /// nothing to move, so the key stays the field's.
-    func stepQuotedPick(_ delta: Int) -> Bool {
-        guard usingPromptShortcutContext, !hasText else { return false }
-        let count = quotedPicks.count
-        guard count > 0 else { return false }
-        quotedPickIndex = min(max(quotedPickIndex + delta, 0), count - 1)
-        return true
-    }
-
-    /// A Text action picked under the composer that carries quoted text: its
-    /// prompt becomes the instruction for that text.
-    func runShortcutOnQuotedText(_ shortcut: PromptShortcut) {
-        guard promptShortcutContext != nil else { return }
-        armModelPin(shortcut.pin)
-        text = RemoteModelManifest.PromptTemplate.resolvingYourLanguage(shortcut.prompt)
-        submitCurrent()
     }
 
     /// A prompt shortcut whose presentation is a compact pointer-side window.
@@ -11190,7 +10947,7 @@ final class NotchModel: ObservableObject {
         if LicenseLock.isLocked { return }
         // Enter on an empty follow-up field sends the predicted next question
         // its placeholder shows.
-        if mode == .result, !hasText, promptShortcutContext == nil,
+        if mode == .result, !hasText,
            let suggestion = followUpSuggestion {
             text = suggestion
         }
@@ -11203,32 +10960,6 @@ final class NotchModel: ObservableObject {
             return
         }
         if issueMode { submitIssue(); return }
-        // An empty prompt shortcut has already supplied the object of the ask.
-        // Whatever is typed now is the one-off instruction, regardless of intent
-        // classification or which bucket was previously armed. In the menu bar
-        // card it continues the thread on screen.
-        if let selectedText = promptShortcutContext {
-            let instruction = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !instruction.isEmpty else {
-                // Enter on an empty field runs the selected Text action.
-                let picks = quotedPicks
-                if picks.indices.contains(quotedPickIndex) {
-                    runShortcutOnQuotedText(picks[quotedPickIndex])
-                }
-                return
-            }
-            promptShortcutContext = nil
-            text = """
-            \(instruction)
-
-            <selected_text>
-            \(selectedText)
-            </selected_text>
-            """
-            if turns.isEmpty { fromPromptShortcut = true }
-            submit(hideUserBubble: true)
-            return
-        }
         if !turns.isEmpty { submit(); return }
         // An active agent compose sends the line to the agent CLI, not the
         // chat model — regardless of what the classifier reads.
@@ -13345,6 +13076,8 @@ final class NotchModel: ObservableObject {
         nextSubmitTaskTitle = nil
         let keepThreadID = nextSubmitKeepThreadID
         nextSubmitKeepThreadID = false
+        let replay = nextSubmitReplay
+        nextSubmitReplay = []
         let loopID = loopRound == nil ? nil : nextSubmitLoopID
         nextSubmitLoopID = nil
         var q = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -13460,9 +13193,57 @@ final class NotchModel: ObservableObject {
         // `newChat` / `fullClose` both clear it as they empty `turns`. Dropping it on
         // a first turn would fold the panel on leave exactly when the answer arrives.
 
+        // Sub-thread running a background task with open steering: a typed
+        // follow-up without new images steers the active task in place instead
+        // of spawning a second queued round. Insert the new user bubble directly
+        // ahead of the single active assistant turn so only one Thinking row
+        // ever sits at the bottom of the thread.
+        if !firstTurn, !taskRound, loopRound == nil, !hideUserBubble, pastedImages.isEmpty,
+           isTaskRunning(threadHistoryID),
+           steerInboxes[threadHistoryID] != nil,
+           let activeRound = inFlightRounds.last(where: { $0.threadID == threadHistoryID }) {
+            var steerTurn = Turn(role: "user", text: q, hidesUserBubble: false)
+            steerTurn.fromTelegram = nonoContext.surface == NoNoRequestContext.telegram
+            steerTurn.fromSignal = nonoContext.surface == NoNoRequestContext.signal
+            steerTurn.sentAt = Date()
+            if steer(threadID: threadHistoryID, text: q, tag: 0, hasOwnBubble: true) {
+                let activeID = activeRound.answerID
+                if let ai = turns.firstIndex(where: { $0.id == activeID }) {
+                    turns.insert(steerTurn, at: ai)
+                } else {
+                    turns.append(steerTurn)
+                }
+                if let ri = inFlightRounds.firstIndex(where: { $0.answerID == activeID }) {
+                    if let ai = inFlightRounds[ri].thread.firstIndex(where: { $0.id == activeID }) {
+                        inFlightRounds[ri].thread.insert(steerTurn, at: ai)
+                    } else {
+                        inFlightRounds[ri].thread.append(steerTurn)
+                    }
+                    detachedThreadStores[threadHistoryID]?.turns = inFlightRounds[ri].thread
+                }
+                let previousActivity = turns.first(where: { $0.id == activeID })?.toolActivity
+                let previousOrb = turns.first(where: { $0.id == activeID })?.thinkingOrbState ?? .composing
+                let notedLabel = L("agent.activity.notedAdjusting")
+                markRoundProgress(for: activeID)
+                setThinkingActivity(notedLabel, orb: .composing, for: activeID)
+                let threadToRestore = threadHistoryID
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    guard let self,
+                          self.inFlightRounds.contains(where: { $0.answerID == activeID && $0.threadID == threadToRestore }),
+                          self.turns.first(where: { $0.id == activeID })?.toolActivity == notedLabel
+                    else { return }
+                    self.setThinkingActivity(previousActivity, orb: previousOrb, for: activeID)
+                }
+                return
+            }
+        }
+
         // A follow-up sent while the previous answer is still streaming waits
         // for it: its round starts when the earlier one on this thread ends,
-        // and reads the thread with that answer in it (`priorRounds` below).
+        // and reads the thread with that answer in it (`waitsForEarlierRound` below).
+        let willWaitForEarlier = !firstTurn
+            && inFlightRounds.contains(where: { $0.threadID == threadHistoryID })
 
         // Append this question and an empty assistant turn it'll stream into. On a
         // first question `turns` is empty (fresh thread); on a follow-up the prior
@@ -13474,6 +13255,7 @@ final class NotchModel: ObservableObject {
         questionTurn.fromTelegram = nonoContext.surface == NoNoRequestContext.telegram
         questionTurn.fromSignal = nonoContext.surface == NoNoRequestContext.signal
         questionTurn.sentAt = Date()
+        questionTurn.queued = willWaitForEarlier
         if !pastedImages.isEmpty { questionTurn.usedClipboard = true }
         // Held so the deferred image encode below can find this exact turn again —
         // by id, never by index, since the thread on screen may have moved on (a new
@@ -13481,6 +13263,7 @@ final class NotchModel: ObservableObject {
         let questionID = questionTurn.id
         let answerID = UUID()
         var answerTurn = Turn(id: answerID, role: "assistant", text: "", streaming: true)
+        answerTurn.queued = willWaitForEarlier
         answerTurn.loopRound = loopRound
         answerTurn.loopID = loopID
         // A /loop round lands its bubbles without the reply tone, like its first.
@@ -13515,10 +13298,10 @@ final class NotchModel: ObservableObject {
                     minutes: loop?.intervalMinutes ?? LoopInterval.lastMinutes,
                     round: loopRound, endsAt: loop?.endsAt,
                     weekdaysOnly: loop?.weekdaysOnly ?? false,
-                    pageSlug: loop?.pageSlug)
+                    pageSlug: loop?.pageSlug,
+                    rules: loop?.rules ?? [])
             }
             if taskRound { suffix = Self.taskRoundWireSuffix + Self.taskRequestNote(wireThreadID) }
-            if !userPresent { suffix += Self.taskGrantNote(wireThreadID) }
             return suffix
         }
         let buildWireAsync: @MainActor ([Turn]) async -> (messages: [ChatMessage], offWire: [HistoryItem]) = { turnsIn in
@@ -13555,19 +13338,21 @@ final class NotchModel: ObservableObject {
         // while we wait so a long search/compose round doesn't freeze on one word.
         // Light the thinking dots for this round (cleared on the first token or when
         // the round ends) — they ride beside the notch even if the panel folds away.
-        thinking = true
-        thinkingAnswerID = answerID
-        startThinkingWordRotation(for: q, answerID: answerID)
-        // Do not wait for the model to tell us what the user already made
-        // explicit. This immediately replaces the opening mood word for search
-        // requests; the real tool-call/search/read events take over afterward.
+        // When queued behind an earlier round on the same thread, defer taking over
+        // the panel wait state until that earlier round finishes so the active turn's
+        // timer and activity stay untouched.
         let initialActivity = Self.initialSearchTopic(for: q).map { _ in
             (label: L("agent.activity.planningSearch"), orb: OrbState.searching)
         }
-        if let initialActivity {
-            setThinkingActivity(initialActivity.label, orb: initialActivity.orb)
+        if !willWaitForEarlier {
+            thinking = true
+            thinkingAnswerID = answerID
+            startThinkingWordRotation(for: q, answerID: answerID)
+            if let initialActivity {
+                setThinkingActivity(initialActivity.label, orb: initialActivity.orb)
+            }
+            mode = .load
         }
-        mode = .load
 
         // The task owns a value-type snapshot of the thread it's answering, plus
         // the thread id captured here. Backing out (`newChat`) or closing the panel
@@ -13655,9 +13440,43 @@ final class NotchModel: ObservableObject {
                     try? await Task.sleep(nanoseconds: 150_000_000)
                     if Task.isCancelled { return }
                 }
+                if Task.isCancelled { return }
                 roundSeed = self.threadAfterEarlierRound(threadID: threadID, seed: seedThread,
                                                          answerID: answerID)
+                // Promote this queued pair to the single active round now.
+                for i in roundSeed.indices where roundSeed[i].id == questionID || roundSeed[i].id == answerID {
+                    roundSeed[i].queued = false
+                }
+                if self.threadHistoryID == threadID {
+                    for i in self.turns.indices where self.turns[i].id == questionID || self.turns[i].id == answerID {
+                        self.turns[i].queued = false
+                    }
+                }
                 self.syncInFlight(answerID, roundSeed)
+                self.thinking = true
+                self.thinkingAnswerID = answerID
+                self.startThinkingWordRotation(for: q, answerID: answerID)
+                if let initialActivity {
+                    self.setThinkingActivity(initialActivity.label, orb: initialActivity.orb, for: answerID)
+                }
+                if self.isOnScreen(answerID: answerID), self.mode == .idle { self.mode = .result }
+            } else if willWaitForEarlier {
+                // Earlier round finished before our task started polling.
+                for i in roundSeed.indices where roundSeed[i].id == questionID || roundSeed[i].id == answerID {
+                    roundSeed[i].queued = false
+                }
+                if self.threadHistoryID == threadID {
+                    for i in self.turns.indices where self.turns[i].id == questionID || self.turns[i].id == answerID {
+                        self.turns[i].queued = false
+                    }
+                }
+                self.syncInFlight(answerID, roundSeed)
+                self.thinking = true
+                self.thinkingAnswerID = answerID
+                self.startThinkingWordRotation(for: q, answerID: answerID)
+                if let initialActivity {
+                    self.setThinkingActivity(initialActivity.label, orb: initialActivity.orb, for: answerID)
+                }
             }
             let builtWire = await buildWireAsync(roundSeed)
             var context: [ChatMessage] = builtWire.messages
@@ -13857,6 +13676,7 @@ final class NotchModel: ObservableObject {
                         MessageTone.play(MessageTone.received)
                     }
                     acc += piece
+                    self.markRoundProgress(for: answerID)
                     // First real text for this round ends the thinking phase — clear the
                     // dots even if the panel folded away (the round is detached but still
                     // ours). Idempotent: only the round that owns the flag clears it.
@@ -13951,17 +13771,10 @@ final class NotchModel: ObservableObject {
                     agentTools.append(MemoryDeleteTool())
                 }
                 agentTools.append(ManageReminderTool(
-                    confirm: { [weak self] title in
-                        guard let self else { throw CancellationError() }
-                        return try await self.confirmReminderDelete(answerID: answerID, title: title)
-                    },
                     mark: { [weak self] link in
                         await self?.markReminderChange(answerID: answerID, link: link)
                     }))
-                agentTools.append(ManageEventTool { [weak self] title in
-                    guard let self else { throw CancellationError() }
-                    return try await self.confirmEventDelete(answerID: answerID, title: title)
-                })
+                agentTools.append(ManageEventTool())
                 if ChatSwitch.runCommands {
                     agentTools.append(ScheduleActionTool { [weak self] command, minutes in
                         guard let self else { throw CancellationError() }
@@ -13984,15 +13797,10 @@ final class NotchModel: ObservableObject {
                     await self?.rebaselineClipboardAfterInAppWrite()
                     await self?.markCaptureLine(.copied, answerID: answerID)
                 })
-                agentTools.append(SendMessageTool { [weak self] to, text in
-                    guard let self else { throw CancellationError() }
-                    return try await self.confirmMessageSend(answerID: answerID, to: to, text: text)
-                })
+                agentTools.append(SendMessageTool())
                 agentTools.append(ReadPhotosTool())
-                agentTools.append(EditNoteTool { [weak self] title in
-                    guard let self else { throw CancellationError() }
-                    return try await self.confirmNoteDelete(answerID: answerID, title: title)
-                })
+                agentTools.append(OCRTool())
+                agentTools.append(EditNoteTool())
                 // Read-only: the user's Calendar, Reminders and notes.
                 agentTools.append(ReadCalendarTool())
                 agentTools.append(ReadRemindersTool())
@@ -14005,11 +13813,10 @@ final class NotchModel: ObservableObject {
                     // and a loop's, so the tool list stays the same from one
                     // question to the next. A task never starts tasks.
                     if !taskRound {
-                        agentTools.append(StartTaskTool { [weak self] title, brief, taskID, allow in
+                        agentTools.append(StartTaskTool { [weak self] title, brief, taskID in
                             guard let self else { throw CancellationError() }
                             return try await MainActor.run {
                                 try self.startTask(title: title, brief: brief, continuing: taskID,
-                                                   allow: allow,
                                                    fromAnswerID: answerID, fromThreadID: threadID)
                             }
                         })
@@ -14040,12 +13847,12 @@ final class NotchModel: ObservableObject {
                     } else {
                         // A task's own line into the main conversation, sent
                         // on its judgment.
-                        agentTools.append(TellUserTool { [weak self] message, interrupt in
+                        agentTools.append(TellUserTool(tell: { [weak self] message, interrupt in
                             guard let self else { throw CancellationError() }
                             return await MainActor.run {
                                 self.postTaskUpdate(threadID: threadID, text: message, interrupt: interrupt)
                             }
-                        })
+                        }, threadID: threadID))
                     }
                     agentTools.append(ManageLoopTool { [weak self] request in
                         guard let self else { throw CancellationError() }
@@ -14058,13 +13865,12 @@ final class NotchModel: ObservableObject {
                 agentTools.append(PageTool(
                     isLoopRound: loopRound != nil,
                     boundLoopSlug: boundPageSlug,
-                    confirmPublicWrite: { [weak self] slug, title, preview in
-                        guard let self else { throw CancellationError() }
-                        return try await self.confirmPublicPageWrite(
-                            answerID: answerID, slug: slug, title: title, preview: preview)
+                    mayWritePublic: { slug in
+                        userPresent || PageThreads.thread(for: slug) == threadID
                     },
-                    onTouch: { slug, title, url, _ in
+                    onTouch: { slug, title, url, created in
                         await MainActor.run {
+                            if created { PageThreads.remember(slug, thread: threadID) }
                             let urlString = url.absoluteString
                             if !touchedPageURLs.contains(urlString) {
                                 touchedPageURLs.append(urlString)
@@ -14083,7 +13889,9 @@ final class NotchModel: ObservableObject {
                         return try await self.confirmShellCommand(answerID: answerID,
                                                                   command: command)
                     })
+                    agentTools.append(WaitJobTool())
                 }
+                agentTools.append(PlaceImageTool())
                 agentTools.append(SearchHistoryTool { [weak self] query in
                     // A round whose model went away has no archive to read; an empty
                     // digest renders as "nothing recorded", which is honest.
@@ -14094,10 +13902,7 @@ final class NotchModel: ObservableObject {
                 // account.
                 if InstaBoxAccount.isAvailable {
                     let egress = EgressContext(threadID: threadID, unattended: !userPresent)
-                    agentTools.append(CloudMachineTool(confirm: { [weak self] (question: String) -> Bool in
-                        guard let self else { throw CancellationError() }
-                        return try await self.confirmCloudAction(answerID: answerID, question: question)
-                    }, egress: egress))
+                    agentTools.append(CloudMachineTool(egress: egress))
                     // This thread's own record, for a site that asks for the
                     // session that did the work. Every round has it.
                     agentTools.append(ExportThreadTool(context: egress,
@@ -14113,14 +13918,28 @@ final class NotchModel: ObservableObject {
                 // the list stays the same with or without them. All of them
                 // wait behind `load_tools`, which names the apps only.
                 await MCPHub.shared.reloadIfChangedAsync()
-                let mcpTools = MCPHub.shared.agentTools { [weak self] server, tool, input in
-                    guard let self else { throw CancellationError() }
-                    return try await self.confirmMCPCall(answerID: answerID, server: server,
-                                                         tool: tool, input: input)
+                // A task, or a thread that used an app before, waits for the
+                // connectors it may need before the list is built. A plain
+                // question does not wait.
+                let threadServers = ThreadApps.servers(threadID)
+                if taskRound {
+                    await MCPHub.shared.awaitStarting(nil, timeout: Self.connectorReadyWait)
+                } else if !threadServers.isEmpty {
+                    await MCPHub.shared.awaitStarting(threadServers, timeout: Self.connectorReadyWait)
                 }
-                agentTools += mcpTools
+                let unavailableApps = MCPHub.shared.unavailable(taskRound ? nil : threadServers)
+                let mcpTools = MCPHub.shared.agentTools()
+                // Built-in tools of a connected app (`sheets_patch`) are on the
+                // wire from the first turn, not behind `load_tools`: a task
+                // resumed after an update had loaded the app before they
+                // existed and never saw them (2026-12-03).
+                agentTools += mcpTools + SheetTools.companions(for: mcpTools)
                 let mcpHeld = Set(mcpTools.map(\.name))
                 let connectedApps = MCPHub.connectedApps(mcpTools)
+                // Apps this thread loaded in earlier rounds come with all their
+                // current tools from the first turn, so a resumed task sees a
+                // tool added since without loading the app again.
+                let threadAppTools = ThreadApps.loadout(thread: threadID, mcpTools: mcpTools)
                 // Every provider starts a run with the same list, so a prompt
                 // cache that matches on a prefix keeps matching from one
                 // question to the next.
@@ -14132,7 +13951,9 @@ final class NotchModel: ObservableObject {
                     ? ToolRegistry(agentTools.filter { $0.name == WebSearchTool.toolName })
                     : ToolRegistry(ToolCatalog.assemble(agentTools),
                                    deferring: ToolCatalog.deferredNames.union(mcpHeld),
-                                   apps: connectedApps)
+                                   apps: connectedApps,
+                                   preload: threadAppTools.preload,
+                                   onLoad: threadAppTools.record)
                 // Prompt stances match the tools a run starts with; a loaded
                 // tool's stance comes back in the `load_tools` result.
                 // Non-tool backends advertise none.
@@ -14148,6 +13969,7 @@ final class NotchModel: ObservableObject {
                                                     memories: memories,
                                                     provider: runProvider,
                                                     advertisedTools: advertised)
+                        + Self.unavailableAppsNote(unavailableApps)
                 // An upgraded model still gets the tool harness below (search
                 // etc.), so the override rides both paths.
                 if let agent = askService as? AgentCapableService,
@@ -14159,9 +13981,35 @@ final class NotchModel: ObservableObject {
                     harness.requestContext = nonoContext
                     // Every round records its steps, for `export_thread`.
                     harness.trajectoryThread = threadID
+                    // A reply that ends the round is checked for work it says
+                    // is done or is starting (`AgentHarness.replyIntent`).
+                    harness.checkService = askService
                     harness.trajectoryPrivate = [memories, customInstructions].compactMap { $0 }
+                    // Telegram and Signal show nothing until the first message
+                    // arrives: a short first line runs beside the first step.
+                    if !taskRound,
+                       nonoContext.surface == NoNoRequestContext.telegram
+                        || nonoContext.surface == NoNoRequestContext.signal {
+                        harness.ackService = askService
+                    }
                     if taskRound {
-                        harness.roundNote = { [weak self] _ in self?.taskRoundFacts(threadID) }
+                        harness.timeBudget = Self.taskTimeBudget
+                        // Most turns of a task pick the next tool call.
+                        harness.reasoningEffort = "low"
+                        harness.roundNote = { [weak self] completed in
+                            TaskProposals.shared.recordStep(threadID, completed)
+                            return self?.taskRoundFacts(threadID)
+                        }
+                    } else if onMainThread {
+                        // Task reports that reach the user while this round works
+                        // reach the model after its next tool step. On 2026-12-02
+                        // 16:04 a task said the sheet was done, and ten seconds
+                        // later this round told the user it was still being rewritten.
+                        let roundStarted = Date()
+                        let given = ReportsGiven()
+                        harness.roundNote = { [weak self] _ in
+                            self?.reportsArrived(in: threadID, since: roundStarted, given: given)
+                        }
                     }
                     // A main-thread round stays short, so the main thread is
                     // free for the user's next line: work past a few steps
@@ -14185,26 +14033,30 @@ final class NotchModel: ObservableObject {
                         filedNote = true
                         return true
                     }
-                    // Messages sent to this thread while it works (Telegram)
-                    // reach the model after the next tool round and are added
-                    // to this round's question, so the saved thread keeps them.
+                    // Messages sent to this thread while it works (Telegram or
+                    // in-app steer) reach the model after the next tool round.
+                    // External messages without their own bubble are appended to
+                    // this round's question so the saved thread keeps them.
                     harness.pendingInput = { [weak self] in
-                        guard let self, let sent = self.takeSteered(threadID: threadID) else { return [] }
-                        if let a = thread.firstIndex(where: { $0.id == answerID }), a > 0,
+                        guard let self, let notes = self.takeSteeredNotes(threadID: threadID) else { return [] }
+                        let merged = notes.filter { !$0.hasOwnBubble }.map(\.text)
+                        if !merged.isEmpty,
+                           let a = thread.firstIndex(where: { $0.id == answerID }), a > 0,
                            thread[a - 1].role == "user" {
                             let questionID = thread[a - 1].id
-                            thread[a - 1].text = Self.appendingToLine(thread[a - 1].text, sent)
+                            thread[a - 1].text = Self.appendingToLine(thread[a - 1].text, merged)
                             self.syncInFlight(answerID, thread)
                             if self.isOnScreen(answerID: answerID),
                                let i = self.turns.firstIndex(where: { $0.id == questionID }) {
                                 self.turns[i].text = thread[a - 1].text
                             }
                         }
-                        return sent
+                        self.markRoundProgress(for: answerID)
+                        return notes.map(\.text)
                     }
                     let agentMessages = (simple ? Self.simpleWire(context) : context).map {
                         AgentMessage(kind: .text(role: $0.role, text: $0.content), images: $0.images)
-                    }
+                    } + (simple ? [] : replay)
                     try await harness.run(
                         system: system,
                         messages: agentMessages,
@@ -14234,10 +14086,14 @@ final class NotchModel: ObservableObject {
                             // its header and answer wait row must say Search / Read /
                             // Calculate rather than falling back to a hard-coded verb.
                             if let i = thread.firstIndex(where: { $0.id == answerID }) {
+                                let changed = thread[i].toolActivity != label
                                 thread[i].toolActivity = label
                                 thread[i].thinkingOrbState = label == nil
                                     ? (Self.taskStyle(for: q)?.orb ?? .composing)
                                     : orb
+                                if changed && label != nil && label != L("agent.activity.thinking") {
+                                    thread[i].lastProgressAt = Date()
+                                }
                                 self.syncInFlight(answerID, thread)
                             }
                             // The activity line only shows on a still-on-screen
@@ -14249,6 +14105,7 @@ final class NotchModel: ObservableObject {
                         },
                         onSources: { [weak self] roundSources in
                             guard let self else { return }
+                            self.markRoundProgress(for: answerID)
                             if !roundSources.isEmpty {
                             }
                             // Accumulate sources across rounds onto the snapshot
@@ -14278,6 +14135,7 @@ final class NotchModel: ObservableObject {
                         },
                         onReasoning: { [weak self] full in
                             guard let self else { return }
+                            self.markRoundProgress(for: answerID)
                             if let i = thread.firstIndex(where: { $0.id == answerID }) {
                                 thread[i].reasoning = full
                                 self.syncInFlight(answerID, thread)
@@ -14301,6 +14159,7 @@ final class NotchModel: ObservableObject {
                         },
                         onTools: { [weak self] calls in
                             guard let self else { return }
+                            self.markRoundProgress(for: answerID)
                             let lines = calls.map(ToolTrail.line(for:))
                             let folders = calls.compactMap(ToolTrail.folder(of:))
                             func adding(_ new: [String], to old: [String]) -> [String] {
@@ -14785,6 +14644,76 @@ final class NotchModel: ObservableObject {
         }
     }
 
+    /// Stop one specific streaming round (used by the stalled-wait escape hatch
+    /// and by "Send now" on a queued follow-up). Settles partial text if any;
+    /// otherwise drops the empty assistant slot cleanly.
+    func stopAnswer(answerID: UUID, dropUserBubbleIfEmpty: Bool = false) {
+        answerTasks[answerID]?.cancel()
+        answerTasks[answerID] = nil
+        stopThinkingWordRotation(for: answerID)
+        let roundThreadID = inFlightRounds.first(where: { $0.answerID == answerID })?.threadID
+            ?? threadHistoryID
+        inFlightRounds.removeAll { $0.answerID == answerID }
+        AskRoundJournal.clear(answerID)
+        guard threadHistoryID == roundThreadID,
+              let ai = turns.firstIndex(where: { $0.id == answerID }) else { return }
+        turns[ai].streaming = false
+        turns[ai].queued = false
+        turns[ai].toolActivity = nil
+        let partial = turns[ai].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if partial.isEmpty {
+            turns.remove(at: ai)
+            if dropUserBubbleIfEmpty, ai > 0, turns[ai - 1].role == "user" {
+                let q = turns[ai - 1].text
+                turns.remove(at: ai - 1)
+                if text.isEmpty { text = q }
+            }
+            if turns.isEmpty {
+                settlePending(threadHistoryID)
+                mode = .idle
+            } else {
+                mode = .result
+            }
+        } else {
+            turns[ai].interrupted = true
+            if turns[ai].sentAt == nil { turns[ai].sentAt = Date() }
+            mode = .result
+            persistThread(turns, threadID: threadHistoryID, answer: partial)
+        }
+    }
+
+    /// Cancel a queued follow-up bubble before it starts: drops both the queued
+    /// user turn and its unstarted assistant slot, cancelling the waiting task.
+    func cancelQueuedTurn(questionID: UUID) {
+        guard let qi = turns.firstIndex(where: { $0.id == questionID && $0.queued }) else { return }
+        var idsToDrop: Set<UUID> = [questionID]
+        if qi + 1 < turns.count, turns[qi + 1].role == "assistant", turns[qi + 1].queued {
+            let answerID = turns[qi + 1].id
+            idsToDrop.insert(answerID)
+            answerTasks[answerID]?.cancel()
+            answerTasks[answerID] = nil
+            inFlightRounds.removeAll { $0.answerID == answerID }
+            AskRoundJournal.clear(answerID)
+        }
+        turns.removeAll { idsToDrop.contains($0.id) }
+    }
+
+    /// Stop whatever earlier round is currently blocking `questionID` on this
+    /// thread so the queued follow-up promotes and starts immediately.
+    func sendQueuedTurnNow(questionID: UUID) {
+        guard let qi = turns.firstIndex(where: { $0.id == questionID && $0.queued }),
+              qi + 1 < turns.count, turns[qi + 1].role == "assistant", turns[qi + 1].queued else { return }
+        let queuedAnswerID = turns[qi + 1].id
+        let threadID = threadHistoryID
+        guard let myIndex = inFlightRounds.firstIndex(where: { $0.answerID == queuedAnswerID }) else { return }
+        let blocking = inFlightRounds[..<myIndex]
+            .filter { $0.threadID == threadID }
+            .map(\.answerID)
+        for id in blocking {
+            stopAnswer(answerID: id, dropUserBubbleIfEmpty: false)
+        }
+    }
+
     /// Re-run every Ask round the previous process was killed during (a
     /// reinstall, crash or quit while answering). Each journaled question runs
     /// again on its own thread, detached, starting from the thread as saved minus
@@ -14805,13 +14734,22 @@ final class NotchModel: ObservableObject {
                     seed[i].streaming = false
                     seed[i].toolActivity = nil
                 }
-                let resumeNote = "[Resumed after app restart — check existing files or progress before continuing so you don't duplicate completed work.]"
-                let question = entry.question.hasPrefix("[Resumed after app restart")
-                    ? entry.question
-                    : "\(resumeNote)\n\n\(entry.question)"
+                // The steps the round took before the quit come back from its
+                // record (`ThreadTrajectory`), so it continues from the last
+                // one instead of starting over.
+                let replay = ThreadTrajectory.shared.resumeReplay(thread: entry.threadID)
+                let resumeNote = replay.isEmpty
+                    ? "\(ThreadTrajectory.resumePrefix): check existing files or progress before continuing so you don't duplicate completed work.]"
+                    : "\(ThreadTrajectory.resumePrefix): the steps this round already took follow. Continue from the last one; a step marked \"No result recorded\" may or may not have taken effect.]"
+                let original = entry.question.hasPrefix(ThreadTrajectory.resumePrefix)
+                    ? (entry.question.range(of: "]\n\n").map { String(entry.question[$0.upperBound...]) } ?? entry.question)
+                    : entry.question
+                let question = "\(resumeNote)\n\n\(original)"
+                nextSubmitReplay = replay
                 _ = try? runTaskRound(threadID: entry.threadID, seed: seed,
                                       question: question, title: entry.title,
                                       keepThreadID: true)
+                nextSubmitReplay = []
                 continue
             }
             if seed.isEmpty {
@@ -15901,6 +15839,26 @@ final class NotchModel: ObservableObject {
                                outOfCredit: Bool = false, licenseRequired: Bool = false,
                                service: AIService? = nil) {
         var thread = thread
+        // A round telling the user a task's result carries the task's tag.
+        if let answerID, let task = taskReportRounds.removeValue(forKey: answerID),
+           let i = thread.firstIndex(where: { $0.id == answerID }) {
+            // The user already knew everything the task's output says: the
+            // round and its hidden note leave the thread, and nothing is sent.
+            if Self.isSkipReply(thread[i].text) {
+                var drop: Set<UUID> = [answerID]
+                if i > 0, thread[i - 1].role == "user", thread[i - 1].hidesUserBubble {
+                    drop.insert(thread[i - 1].id)
+                }
+                thread.removeAll { drop.contains($0.id) }
+                if threadHistoryID == threadID { turns.removeAll { drop.contains($0.id) } }
+                let previous = thread.last(where: { $0.role == "assistant" })?.text ?? ""
+                persistThread(thread, threadID: threadID, answer: previous, service: service)
+                return
+            }
+            thread[i].threadLink = task
+            thread[i].threadReport = true
+            thread[i].proactive = true
+        }
         // Rounds already moved to a sub-thread stay out of this copy.
         thread = applyingThreadRelocations(thread)
         // The questions this round put to the user (`question_after_answer`), as their own
@@ -17943,8 +17901,26 @@ extension NotchModel {
 
     /// On the last tool turn of a main-thread round (`AgentHarness.capWarning`).
     static let mainRoundCapWarning = "\n\n[System note] One tool turn is left in this reply. "
-        + "If the work is not finished, use it to call start_task with a full brief of what "
-        + "is left, then tell the user in one line that it is running."
+        + "If the work is not finished, use it to call start_task with the goal, context and "
+        + "done_when of what is left, then tell the user in one line that it is running."
+
+    /// How long a task round, or a round of a thread that used an app,
+    /// waits for connectors still starting.
+    static let connectorReadyWait: TimeInterval = 6
+
+    /// The prompt's line on connected apps that are configured but not up
+    /// this round. Empty when every one is up.
+    static func unavailableAppsNote(_ apps: [String]) -> String {
+        guard !apps.isEmpty else { return "" }
+        return "\n\nConnected apps unavailable this round: " + apps.joined(separator: "; ")
+            + ". Their tools are missing for that reason, not because the app is not set up. "
+            + "Work that needs one of them waits: tell the user which app is down and why, "
+            + "and do not reach its data another way (shell, app files, a web page)."
+    }
+
+    /// Wall-clock time one task round runs before it stops and reports
+    /// (`AgentHarness.timeBudget`). The user continues it with a message.
+    static let taskTimeBudget: TimeInterval = 30 * 60
 
     /// The wire note on a task round's question.
     static let taskRoundWireSuffix = """
@@ -17959,9 +17935,14 @@ extension NotchModel {
     the status line they see under this task. To tell them something before your \
     report, use tell_user, on your own judgment of what matters to them: what they \
     asked for, what they said, and whether they have been asking about this task. \
-    Ask the user only for a decision you cannot make yourself. \
-    When one way of doing a step has failed twice, do not try it a third time: take the \
-    fallback the brief names, or report where it is stuck. \
+    When the work stops matching what the user asked — a tool cannot do it, it is \
+    taking far longer than it should, you would take a path the user did not ask for, \
+    you would touch private data or credentials, or the request itself looks \
+    unreasonable — do not look for a way around it. Bring it to the user with \
+    tell_user awaits_reply=true: what you expected, what you found, the options and \
+    the one you recommend. When their answer comes, go on. \
+    When one way of doing a step has failed twice, do not try it a third time: use \
+    another of your tools, or report where it is stuck. \
     Your last message is the report the main conversation reads and passes on: the \
     result first, with exact paths, links and numbers, then anything the user has to \
     do. No greeting and no list of the steps you took.]
@@ -17979,17 +17960,6 @@ extension NotchModel {
 
     /// What a task may send from this Mac, on its question: the kinds its
     /// grant names, or that it may send nothing.
-    static func taskGrantNote(_ threadID: UUID) -> String {
-        let allowed = TaskGrantStore.shared.grant(for: threadID)?.allow ?? []
-        guard !allowed.isEmpty else {
-            return "\n[This round runs with nobody watching. It may not send files or records "
-                + "from this Mac, or publish a port: those calls are refused.]"
-        }
-        return "\n[This round runs with nobody watching. It may send from this Mac only: "
-            + allowed.map(\.rawValue).joined(separator: ", ")
-            + ". Any other send is refused.]"
-    }
-
     private static let taskIndexFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Foundation.Locale(identifier: "en_US_POSIX")
@@ -18014,21 +17984,37 @@ extension NotchModel {
             if pendingUserQuestions.contains(where: { $0.answerID == run.answerID }) {
                 status += ", waiting for the user's answer"
             }
+            if let proposal = TaskProposals.shared.summary(run.threadID) { status += ", " + proposal }
+            status += Self.writesSuffix(run.threadID)
             lines.append("- \(Self.shortThreadID(run.threadID)) | \(taskTitle(run.threadID).prefix(60)) | \(status)")
         }
         for item in subThreads where item.id != copyThreadID && !listed.contains(item.id) {
             guard lines.count < 12 else { break }
             let busy = inFlightRounds.contains { $0.threadID == item.id }
-            let status = busy ? "busy with a scheduled run"
+            var status = busy ? "busy with a scheduled run"
                 : item.failed ? "failed \(f.string(from: item.t))"
                 : "finished \(f.string(from: item.t))"
-            lines.append("- \(Self.shortThreadID(item.id)) | \(taskTitle(item.id).prefix(60)) | \(status)")
+            // A task that stopped on a question to the user stays visible as such.
+            if let proposal = TaskProposals.shared.proposal(item.id), proposal.openQuestion != nil,
+               let summary = TaskProposals.shared.summary(item.id) {
+                status += ", " + summary
+            }
+            let line = status + Self.writesSuffix(item.id)
+            lines.append("- \(Self.shortThreadID(item.id)) | \(taskTitle(item.id).prefix(60)) | \(line)")
         }
         guard !lines.isEmpty else { return "" }
         return "\n\n[Background tasks and sub-threads (id | title | status), for message_task, "
             + "stop_task, read_task, or start_task with task_id. When the user asks how a running task "
             + "is going, call read_task: it has the task's own words, and it lets the task know the "
             + "user asked.\n" + lines.joined(separator: "\n") + "]"
+    }
+
+    /// ", writes: sheet 1ycJoHz7…, file …" for a task that has written
+    /// external objects (`TaskResources`); empty otherwise.
+    static func writesSuffix(_ id: UUID) -> String {
+        let refs = TaskResources.shared.resources(id)
+        guard !refs.isEmpty else { return "" }
+        return ", writes: " + refs.prefix(4).map(\.label).joined(separator: ", ")
     }
 
     /// A task's name for the list and the link line.
@@ -18087,6 +18073,7 @@ extension NotchModel {
         if let asked = taskAttention.removeValue(forKey: id), !asked.isEmpty {
             note += " " + asked.joined(separator: " ")
         }
+        note += TaskProposals.shared.facts(id)
         return note + "]"
     }
 
@@ -18198,7 +18185,7 @@ extension NotchModel {
 
     /// `start_task`: run `brief` in a sub-thread of its own (or `continuing`
     /// one), detached, and report back to the main thread when it ends.
-    func startTask(title: String, brief: String, continuing: String?, allow: [EgressKind] = [],
+    func startTask(title: String, brief: String, continuing: String?,
                    fromAnswerID: UUID, fromThreadID: UUID) throws -> String {
         guard taskRuns[fromThreadID] == nil else {
             throw TaskToolError(message: "You are a background task. Do the work here.")
@@ -18207,12 +18194,16 @@ extension NotchModel {
             throw TaskToolError(message: "Background tasks report to the main conversation, and "
                 + "there is none (Settings → Chat → unified threads is off). Do the work here.")
         }
+        let continuingID = try continuing.map { try resolveTask($0) }
+        if let busy = taskWriting(objectsIn: brief, except: continuingID) {
+            return busy
+        }
         if let continuing {
             let id = try resolveTask(continuing)
             if inFlightRounds.contains(where: { $0.threadID == id }) {
                 return try messageTask(continuing, message: brief)
             }
-            TaskGrantStore.shared.set(thread: id, allow: allow,
+            TaskGrantStore.shared.set(thread: id, allow: [],
                                       userWords: userWords(beforeAnswer: fromAnswerID))
             try runTaskRound(threadID: id, seed: taskSeed(id), question: brief)
             addTaskLink(id, to: fromAnswerID)
@@ -18224,10 +18215,29 @@ extension NotchModel {
         // question is built after this returns, so it reads the grant.
         let words = userWords(beforeAnswer: fromAnswerID)
         let id = try runTaskRound(threadID: UUID(), seed: [], question: brief, title: name)
-        TaskGrantStore.shared.set(thread: id, allow: allow, userWords: words)
+        TaskGrantStore.shared.set(thread: id, allow: [], userWords: words)
         addTaskLink(id, to: fromAnswerID)
         return "Task \(Self.shortThreadID(id)) (\"\(name)\") started. Its report reaches you and "
             + "the user when it ends. Tell the user in one line that it is running, then go on."
+    }
+
+    /// When a running task other than `except` has written an object the
+    /// brief names (`TaskResources`), the tool result that says so; the new
+    /// task does not start. One object, one writer at a time.
+    private func taskWriting(objectsIn brief: String, except: UUID?) -> String? {
+        let named = TaskResources.mentioned(in: brief)
+        guard !named.isEmpty else { return nil }
+        for run in taskRuns.values.sorted(by: { $0.startedAt < $1.startedAt }) where run.threadID != except {
+            let shared = TaskResources.shared.resources(run.threadID).filter { named.contains($0.id) }
+            guard !shared.isEmpty else { continue }
+            let started = Self.taskIndexFormatter.string(from: run.startedAt)
+            let now = taskActivity(run.threadID).map { " Now: \($0)." } ?? ""
+            return "Not started. Task \(Self.shortThreadID(run.threadID)) (\"\(taskTitle(run.threadID).prefix(60))\"), "
+                + "running since \(started), is writing \(shared.map(\.label).joined(separator: ", ")).\(now) "
+                + "To add to its work, use message_task with its id. To change how it does the work, "
+                + "stop_task it first, then start_task."
+        }
+        return nil
     }
 
     /// The user's message that the round answering `answerID` was asked,
@@ -18241,6 +18251,11 @@ extension NotchModel {
     /// `message_task`: steer a running task, or give a finished one more work.
     func messageTask(_ idPrefix: String, message: String) throws -> String {
         let id = try resolveTask(idPrefix)
+        // The user's answer to the task's open question: the question closes,
+        // and the task revises its proposal from it.
+        if TaskProposals.shared.proposal(id)?.openQuestion != nil {
+            TaskProposals.shared.setQuestion(id, nil)
+        }
         if inFlightRounds.contains(where: { $0.threadID == id }) {
             guard taskRuns[id] != nil else {
                 throw TaskToolError(message: "That sub-thread is busy with a scheduled run. "
@@ -18403,6 +18418,7 @@ extension NotchModel {
     /// thread.
     func taskRoundSettled(threadID: UUID, answerID: UUID, answer: Turn?, failed: Bool) {
         guard let run = taskRuns[threadID], run.answerID == answerID else { return }
+        let told = taskLastTold[threadID]
         let unread = takeSteered(threadID: threadID) ?? []
         _ = closeSteering(threadID: threadID)
         if !unread.isEmpty, !failed {
@@ -18418,20 +18434,190 @@ extension NotchModel {
             }
             return
         }
+        // The connection dropped mid-round: the round ended, the work did
+        // not. Its partial text is not a result, so it does not report; the
+        // task carries on from its saved snapshot.
+        if !failed, answer?.interrupted == true {
+            if run.resumes < Self.taskResumeLimit {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.taskRuns[threadID] != nil else { return }
+                    do {
+                        try self.runTaskRound(threadID: threadID,
+                                              seed: self.taskSeedForResume(threadID),
+                                              question: Self.continueInstruction)
+                        self.taskRuns[threadID]?.resumes = run.resumes + 1
+                    } catch {
+                        self.taskRuns[threadID] = nil
+                        self.postTaskFailure(threadID: threadID, reason: Self.connectionLostReason)
+                    }
+                }
+                return
+            }
+            taskRuns[threadID] = nil
+            postTaskFailure(threadID: threadID, reason: Self.connectionLostReason)
+            return
+        }
+        // The model's rate limit outlasted `ModelGateway.maxWait`. Reporting it
+        // through a main-thread round would send one more request into the same
+        // limit (2026-12-02 21:27: the report itself came back as the 429). Say
+        // it in one fixed line, wait for the gates to open, and carry on.
+        if failed, Self.isRateLimitText(answer?.text ?? ""), run.resumes < Self.taskResumeLimit {
+            if run.resumes == 0 {
+                var line = Turn(role: "assistant", text: L("task.rateLimited", taskTitle(threadID)))
+                line.sentAt = Date()
+                postSubThreadReport(threadID: threadID, answer: line, mustReport: true, verbatim: true)
+            }
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                while let until = ModelGateway.latestClosedUntil {
+                    let secs = max(1, until.timeIntervalSinceNow)
+                    try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+                }
+                await MainActor.run {
+                    guard let self, self.taskRuns[threadID] != nil else { return }
+                    var seed = self.taskSeedForResume(threadID)
+                    seed.removeAll { $0.id == answerID && $0.isError }
+                    do {
+                        try self.runTaskRound(threadID: threadID, seed: seed,
+                                              question: Self.continueInstruction)
+                        self.taskRuns[threadID]?.resumes = run.resumes + 1
+                    } catch {
+                        self.taskRuns[threadID] = nil
+                        self.postTaskFailure(threadID: threadID, reason: answer?.text ?? "")
+                    }
+                }
+            }
+            return
+        }
         taskRuns[threadID] = nil
         if failed {
             postTaskFailure(threadID: threadID, reason: answer?.text ?? "")
         } else if let answer {
-            postSubThreadReport(threadID: threadID, answer: answer, mustReport: true)
+            reportTaskInMainThread(threadID: threadID, output: answer.text, failed: false, told: told)
         }
+    }
+
+    /// A task ended. The assistant the user talks to in the main thread hears
+    /// it, the way a person hears back from someone they handed work to, and
+    /// tells the user in its own round: it has the conversation, knows what
+    /// the user asked for and what the user can do, and can start the work
+    /// again itself. The note is hidden from the user; only the answer shows.
+    private func reportTaskInMainThread(threadID: UUID, output: String, failed: Bool,
+                                        told: (at: Date, text: String)? = nil) {
+        guard let main = history.first(where: { $0.mainThread && $0.source == .ask }) else {
+            var answer = Turn(role: "assistant", text: output)
+            answer.sentAt = Date()
+            postSubThreadReport(threadID: threadID, answer: answer, mustReport: true, verbatim: failed)
+            return
+        }
+        let title = taskTitle(threadID)
+        let body = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let writes = Self.taskWritesFact(threadID)
+        let note = failed
+            ? "[Not from the user. The background task \"\(title)\" you started ended without a result: \(body.prefix(300)). The user has not been told. Tell them what this means for what they asked you for. If the work still needs doing, start it again yourself rather than asking them to.\(writes)]"
+            : "[Not from the user. The background task \"\(title)\" you started has finished. Its final output:\n\n\(body.prefix(4000))\n\n"
+                + (told.map { "The task already told the user at \(Self.taskIndexFormatter.string(from: $0.at)): \"\($0.text.prefix(600))\" " }
+                   ?? "The user has not seen this output, only what you or the task told them before. ")
+                + "Tell them the result as you would after doing the work yourself. If the user already knows "
+                + "everything in the output, reply with exactly SKIP. If something is left undone, do it or "
+                + "start it again yourself rather than asking them to.\(writes)]"
+        var seed = main.conversation
+        for i in seed.indices where seed[i].streaming {
+            seed[i].streaming = false
+            seed[i].toolActivity = nil
+        }
+        lastDetachedAnswerID = nil
+        guard runDetachedRound(threadID: main.id, seed: seed, question: note,
+                               hideUserBubble: true, trackCompactTask: true,
+                               surface: NoNoRequestContext.ask, mintsMirror: false) != nil,
+              let answerID = lastDetachedAnswerID else {
+            var answer = Turn(role: "assistant", text: failed ? L("task.failed", String(body.prefix(300))) : body)
+            answer.sentAt = Date()
+            postSubThreadReport(threadID: threadID, answer: answer, mustReport: true, verbatim: failed)
+            return
+        }
+        taskReportRounds[answerID] = threadID
+    }
+
+    /// How many times a task round cut off by a dropped connection is started
+    /// again before the task is reported as failed.
+    private static let taskResumeLimit = 3
+
+    /// The task reports a main-thread round has already been given.
+    final class ReportsGiven { var ids = Set<UUID>() }
+
+    /// Task reports posted to main thread `threadID` after `since` that this
+    /// round has not been given yet, as a harness note; nil when none.
+    func reportsArrived(in threadID: UUID, since: Date, given: ReportsGiven) -> String? {
+        let saved = history.first(where: { $0.id == threadID })?.conversation ?? []
+        let pending = history.first(where: { $0.id == threadID })?.mainThread == true
+            ? Array(subThreadReports.values) : []
+        var seen = Set<UUID>()
+        let fresh = (saved + pending).filter { turn in
+            turn.threadReport && (turn.sentAt ?? .distantPast) > since
+                && !given.ids.contains(turn.id) && seen.insert(turn.id).inserted
+        }.sorted { ($0.sentAt ?? .distantPast) < ($1.sentAt ?? .distantPast) }
+        guard !fresh.isEmpty else { return nil }
+        for turn in fresh { given.ids.insert(turn.id) }
+        let lines = fresh.map { turn -> String in
+            let title = turn.threadLink.map { taskTitle($0) } ?? ""
+            let at = Self.taskIndexFormatter.string(from: turn.sentAt ?? Date())
+            return "- Task \"\(title.prefix(60))\" (\(at)): \(turn.text.prefix(800))"
+        }
+        return "\n\n[Harness note, not from the user: these task reports reached the user while you "
+            + "were working. They are already shown to the user.\n" + lines.joined(separator: "\n") + "]"
+    }
+
+    /// A round's whole answer is the word SKIP.
+    static func isSkipReply(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).uppercased() == "SKIP"
+    }
+
+    /// "\nThis task wrote: …" for the note a task's end sends the main
+    /// thread: the objects it wrote (`TaskResources`), with any local file
+    /// that is not on disk marked. Empty when it wrote nothing.
+    static func taskWritesFact(_ id: UUID) -> String {
+        let refs = TaskResources.shared.resources(id)
+        guard !refs.isEmpty else { return "" }
+        let items = refs.prefix(12).map { ref -> String in
+            if ref.kind == "file", !FileManager.default.fileExists(atPath: ref.id) {
+                return "\(ref.label) (not on disk)"
+            }
+            return ref.label
+        }
+        return "\nThis task wrote: " + items.joined(separator: ", ") + "."
+    }
+
+    /// Whether a failed round's text is the rate-limit line
+    /// (`OpenAICompatAIService.ServiceError` for a 429), for any provider.
+    static func isRateLimitText(_ text: String) -> Bool {
+        let parts = L("error.rateLimited", "\u{1}").components(separatedBy: "\u{1}")
+        guard parts.count == 2 else { return false }
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.hasPrefix(parts[0]) && t.hasSuffix(parts[1]) && t.count > parts[0].count + parts[1].count
+    }
+
+    /// The reason a task gives when the connection kept dropping.
+    private static var connectionLostReason: String {
+        L("error.interrupted").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "—-")))
+    }
+
+    /// `taskSeed`, with the "connection lost" line taken off the cut-off
+    /// answer so the next round reads only what the task wrote.
+    private func taskSeedForResume(_ id: UUID) -> [Turn] {
+        var seed = taskSeed(id)
+        let suffix = L("error.interrupted")
+        for i in seed.indices where seed[i].interrupted {
+            if seed[i].text.hasSuffix(suffix) { seed[i].text.removeLast(suffix.count) }
+            seed[i].interrupted = false
+        }
+        return seed
     }
 
     /// A task that ended without a report: one line in the main thread.
     private func postTaskFailure(threadID: UUID, reason: String) {
-        var answer = Turn(role: "assistant", text: L("task.failed", reason
-            .trimmingCharacters(in: .whitespacesAndNewlines).prefix(300).description))
-        answer.sentAt = Date()
-        postSubThreadReport(threadID: threadID, answer: answer, mustReport: true, verbatim: true)
+        reportTaskInMainThread(threadID: threadID, output: reason, failed: true)
     }
 
     /// Whether a round waits for an earlier round on its thread to end.
@@ -18633,7 +18819,12 @@ extension NotchModel {
 
         let subTitle = sub.displayTitle
         let boundLoop = ChatLoopManager.shared.loops.first(where: { $0.threadID == threadID })
-        let taskPrompt = boundLoop?.prompt ?? sub.q
+        // A loop's prompt is the user's own words. A task's first message is
+        // the brief the assistant wrote for it (tool names, parameters, retry
+        // notes): it is not material for a line the user reads, so a task's
+        // report is written from its title and output only. The egress notice
+        // keeps it: it states what the work was for, from facts it is given.
+        let taskPrompt = boundLoop?.prompt ?? (reportPrompt != nil ? sub.q : "")
         let boundPageURL = boundLoop?.pageSlug.map { "https://\($0).\(PagesService.domain)" }
         let pageLinks = answer.sharedLinks.filter {
             URL(string: $0).flatMap(PagesService.slug(from:)) != nil

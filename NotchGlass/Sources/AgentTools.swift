@@ -739,9 +739,8 @@ struct AskUserTool: NotchTool {
 // MARK: - App settings
 
 /// Provider-neutral request passed from `manage_app_settings` into the live
-/// `NotchModel`. Keeping the tool itself UI-agnostic mirrors `AskUserTool`: the
-/// model owns both the confirmation card and the handful of published settings
-/// that must update immediately rather than only on the next launch.
+/// `NotchModel`, which owns the handful of published settings that must update
+/// immediately rather than only on the next launch.
 struct AppSettingsRequest: Sendable {
     enum Action: String, Sendable { case list, shortcuts, update, open }
 
@@ -793,10 +792,8 @@ Supported setting ids and values:
 """
 
 /// Read or change Notch's own preferences from the chat composer. Reads are
-/// immediate; writes are routed through `NotchModel`, which applies ordinary
-/// preferences at once and shows one in-answer Confirm/Cancel card for a batch
-/// that changes a key, an endpoint, the custom instructions or shell access.
-/// A batch is one request and therefore at most one confirmation.
+/// immediate; writes are routed through `NotchModel`, which applies a batch at
+/// once.
 struct ManageAppSettingsTool: NotchTool {
     let name = "manage_app_settings"
     let description = """
@@ -874,7 +871,7 @@ struct ManageAppSettingsTool: NotchTool {
             return "Error: action=update requires at least one change."
         }
         guard rawChanges.count <= 12 else {
-            return "Error: one confirmed update can contain at most 12 changes."
+            return "Error: one update can contain at most 12 changes."
         }
         var changes: [AppSettingsRequest.Change] = []
         for raw in rawChanges {
@@ -1159,11 +1156,11 @@ struct CreateEventTool: NotchTool {
 // MARK: - Loops (manage_loop)
 
 /// Provider-neutral request passed from `manage_loop` into the live
-/// `NotchModel`, which owns `ChatLoopManager` and the Confirm card. Mirrors
+/// `NotchModel`, which owns `ChatLoopManager`. Mirrors
 /// `AppSettingsRequest`.
 struct LoopRequest: Sendable {
     enum Action: String, Sendable {
-        case list, start, stop, delete, update
+        case list, start, stop, delete, update, amend
         case setInterval = "set_interval"
     }
 
@@ -1179,15 +1176,15 @@ struct LoopRequest: Sendable {
     var endsOn: Date? = nil
     /// Rounds skip Saturday and Sunday. `start` only.
     var weekdaysOnly = false
-    /// What the loop's rounds may send from this Mac. `start`, and `update`,
-    /// which adds to what the loop already has.
-    var allow: [EgressKind] = []
+    /// `amend` only: the rule, in the user's terms.
+    var rule: String? = nil
+    /// `amend` only: the 1-based rule from `list` this one replaces; nil adds.
+    var ruleIndex: Int? = nil
 }
 
 /// Start, list, stop or re-time an Ask loop from the chat — the same loop a
 /// typed `/loop` starts, in the thread it was asked in. Each round is billed like a
-/// question: a loop that runs more often than hourly waits on an in-answer
-/// Confirm card; hourly or slower starts at once.
+/// question.
 /// Never advertised on a loop round itself.
 struct ManageLoopTool: NotchTool {
     static let toolName = "manage_loop"
@@ -1207,19 +1204,24 @@ struct ManageLoopTool: NotchTool {
     runs now. \
     A plain alert at a set time, with no work to do, is a reminder instead. \
     action=list returns the user's loops with \
-    ids, prompts and what each may send; stop, delete, set_interval and update take \
-    loop_id from list. delete removes a loop, stopped or not. To change what a running \
-    loop does or what it may send, use update on that loop, not delete and start: update \
-    keeps its thread, its rounds and its allow list. A thread can hold several loops; \
-    starting one never stops or replaces another.
+    ids, prompts and rules; stop, amend, set_interval and update take \
+    loop_id from list. \
+    When the user changes how a loop should do its job (a budget, what to skip, what \
+    counts, "要钱的都不要"), that is amend: one `rule` in the user's terms, added to the \
+    loop. The loop, its thread and its rounds stay; every later round follows the rule. \
+    Never stop, delete or restart a loop to change its rules. update replaces the whole \
+    prompt, only when the job itself is a different job. stop pauses the loop, only when \
+    the user asks for it to stop running; the user sees which of their words you acted \
+    on and can turn it back on. Only the user deletes a loop. A thread can hold several \
+    loops; starting one never stops or replaces another.
     """
     let schema: [String: Any] = [
         "type": "object",
         "properties": [
             "action": [
                 "type": "string",
-                "enum": ["list", "start", "stop", "delete", "set_interval", "update"],
-                "description": "List loops, start one, stop one, delete one (stopped or not), change one's interval, or update a running one's prompt or allow list.",
+                "enum": ["list", "start", "amend", "stop", "set_interval", "update"],
+                "description": "List loops, start one, add or replace a rule on one, pause one, change one's interval, or replace a running one's prompt.",
             ],
             "prompt": [
                 "type": "string",
@@ -1233,7 +1235,16 @@ struct ManageLoopTool: NotchTool {
             ],
             "loop_id": [
                 "type": "string",
-                "description": "stop / delete / set_interval / update: the id from action=list.",
+                "description": "stop / amend / set_interval / update: the id from action=list.",
+            ],
+            "rule": [
+                "type": "string",
+                "description": "amend: one standing rule for the loop's rounds, in the user's language and terms (\"报名费不为 0 的悬赏一律不投\").",
+            ],
+            "rule_index": [
+                "type": "integer",
+                "minimum": 1,
+                "description": "amend: the rule number from action=list that this rule replaces. Omit to add a rule.",
             ],
             "first_run_at": [
                 "type": "string",
@@ -1247,14 +1258,6 @@ struct ManageLoopTool: NotchTool {
                 "type": "boolean",
                 "description": "start only: skip Saturdays and Sundays (\"weekdays at 6pm\", \"工作日每天\").",
             ],
-            "allow": [
-                "type": "array",
-                "items": ["type": "string", "enum": EgressKind.allCases.map(\.rawValue)],
-                "description": "start / update: what the rounds may send from this Mac, only what the user's request needs: "
-                    + EgressKind.allCases.map(\.summary).joined(separator: "; ")
-                    + ". Leave it out when the rounds send nothing. Anything not listed is refused. "
-                    + "On update it adds to what the loop already has.",
-            ],
         ],
         "required": ["action"],
     ]
@@ -1264,7 +1267,7 @@ struct ManageLoopTool: NotchTool {
     func execute(_ input: [String: Any]) async throws -> String {
         guard let raw = input["action"] as? String,
               let action = LoopRequest.Action(rawValue: raw) else {
-            return "Error: action must be list, start, stop, delete, set_interval, or update."
+            return "Error: action must be list, start, amend, stop, set_interval, or update."
         }
         let prompt = (input["prompt"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1282,14 +1285,19 @@ struct ManageLoopTool: NotchTool {
             guard let minutes, LoopInterval.typedRange.contains(minutes) else {
                 return "Error: interval_minutes must be 1 to 1440."
             }
-        case .stop, .delete, .setInterval, .update:
+        case .stop, .delete, .setInterval, .update, .amend:
             guard let loopID, !loopID.isEmpty else {
                 return "Error: give loop_id from action=list."
             }
+            if action == .amend {
+                guard let rule = (input["rule"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !rule.isEmpty else {
+                    return "Error: action=amend needs rule."
+                }
+            }
             if action == .update {
-                let hasAllow = !((input["allow"] as? [String]) ?? []).isEmpty
-                guard prompt?.isEmpty == false || hasAllow else {
-                    return "Error: action=update needs a new prompt, allow, or both."
+                guard prompt?.isEmpty == false else {
+                    return "Error: action=update needs a new prompt."
                 }
             }
             if action == .setInterval {
@@ -1324,9 +1332,13 @@ struct ManageLoopTool: NotchTool {
                                              loopID: loopID?.isEmpty == false ? loopID : nil,
                                              firstRunAt: firstRunAt, endsOn: endsOn,
                                              weekdaysOnly: action == .start && (input["weekdays_only"] as? Bool) == true,
-                                             allow: action == .start || action == .update
-                                                ? (input["allow"] as? [String] ?? []).compactMap(EgressKind.init(rawValue:))
-                                                : []))
+                                             rule: action == .amend
+                                                ? (input["rule"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                                : nil,
+                                             ruleIndex: action == .amend
+                                                ? ((input["rule_index"] as? NSNumber)?.intValue
+                                                    ?? (input["rule_index"] as? String).flatMap { Int($0) })
+                                                : nil))
     }
 
     /// Local wall-clock `YYYY-MM-DDTHH:MM` (or with a space), or a full ISO
@@ -2436,7 +2448,7 @@ extension APIKeyStore.SearchBackend {
 /// Fetches one web page and returns its readable text. The companion to web
 /// search: search surfaces *which* page has the answer (title + short snippet),
 /// but the snippet often doesn't contain the specific fact the user asked for.
-/// Rather than re-search with a reworded query (the runaway loop `searchStopNudge`
+/// Rather than re-search with a reworded query (the runaway loop `runFacts`
 /// fights), the model calls `read_page` on the most promising result and reads the
 /// actual page. Input is a single `url` string — normally one the model just saw
 /// in a search result. HTML is stripped to plain text and truncated to a few KB so
@@ -2760,6 +2772,34 @@ enum ShellRisk {
         """
     }
 
+    /// A refusal for a command that reads the keys Notchi stores or the
+    /// passwords saved on this Mac.
+    static func credentialHunt(_ command: String) -> String? {
+        let lowered = command.lowercased()
+        // Keys Notchi keeps in its own defaults (`api_key.*`). A model read the
+        // InstaBox key this way and called the API around a missing tool
+        // (2026-11-03), and the nono key to call the connector proxy itself
+        // (2026-12-03).
+        if lowered.contains("defaults"), lowered.contains("api_key") {
+            return """
+            Not run: this reads the keys Notchi stores. Use the tools that need them \
+            (load_tools app=… for a connected app); they send the key themselves. If no tool \
+            can do it, tell the user what is missing and go on with the rest.
+            """
+        }
+        // The passwords the user saved on this Mac. On 2026-11-28 a sign-up on
+        // the cloud machine ran `security find-internet-password -s outlook.com`
+        // and copied Chrome's `Login Data` to /tmp.
+        if readsSavedPasswords(lowered) {
+            return """
+            Not run: this reads passwords saved on this Mac. When you need a login, ask for it \
+            with the credentials tool if you have it (the user types it and you get a \
+            reference); otherwise ask the user to sign in themselves.
+            """
+        }
+        return nil
+    }
+
     static func unboundedMailQuery(_ command: String) -> String? {
         let lowered = command.lowercased()
         guard lowered.contains("osascript"), lowered.contains("\"mail\""),
@@ -2791,34 +2831,11 @@ enum ShellRisk {
         """
     }
 
-    /// Commands that put software from the web on this Mac or run it: mounting a
-    /// disk image, running a package installer, copying into /Applications,
-    /// opening a .dmg or .pkg, clearing the quarantine flag. On 2026-11-12 a
-    /// model downloaded, installed and opened a third-party app during an
-    /// unattended run with no card.
-    private static func installsSoftware(name: String, rest: ArraySlice<String>, segment: String) -> Bool {
-        let lowered = segment.lowercased()
-        switch name {
-        case "hdiutil": return rest.contains { $0 == "attach" || $0 == "mount" }
-        case "installer", "spctl": return true
-        case "cp", "ditto", "mv", "rsync": return lowered.contains("/applications")
-        case "open": return lowered.contains(".dmg") || lowered.contains(".pkg")
-        case "xattr": return lowered.contains("quarantine")
-        default: return false
-        }
-    }
-
     /// True when the command deletes files on this Mac in a way the Trash
-    /// functions in `ShellRunner.prelude` cannot catch, or reads the API keys
-    /// Notchi stores, or installs software from the web. Everything else runs
+    /// functions in `ShellRunner.prelude` cannot catch. Everything else runs
     /// without a card.
     static func needsConfirmation(_ command: String) -> Bool {
         let lowered = command.lowercased()
-        // Keys Notchi keeps in its own defaults (`api_key.*`). A model once
-        // read the InstaBox key this way and called the API around a missing
-        // tool (2026-11-03).
-        if lowered.contains("defaults"), lowered.contains("api_key") { return true }
-        if readsSavedPasswords(lowered) { return true }
         switch scriptAction(command) {
         case .emptyTrash: return true
         case .delete where lowered.contains("posix file") || lowered.contains("\"finder\""): return true
@@ -2838,7 +2855,6 @@ enum ShellRisk {
             if fileErasers.contains(name), name != "dd" || raw[(at + 1)...].contains(where: { $0.hasPrefix("of=") }) {
                 return true
             }
-            if installsSoftware(name: name, rest: rest, segment: segment) { return true }
             if name == "diskutil", rest.contains(where: { $0.hasPrefix("erase") || $0 == "partitiondisk" }) {
                 return true
             }
@@ -2891,11 +2907,8 @@ enum ShellRisk {
     }
 
     /// True when the command reads the passwords the user saved on this Mac:
-    /// the keychain through `security`, or a browser's saved-login store. On
-    /// 2026-11-28 a sign-up on the cloud machine ran `security
-    /// find-internet-password -s outlook.com` and copied Chrome's `Login Data`
-    /// to /tmp to look for a LowEndTalk account, without asking. These now
-    /// show the confirmation card.
+    /// the keychain through `security`, or a browser's saved-login store.
+    /// `credentialHunt` refuses these.
     static func readsSavedPasswords(_ lowered: String) -> Bool {
         let keychain = #"\bsecurity\s+(find-(internet|generic)-password|dump-keychain|export)\b"#
         if lowered.range(of: keychain, options: .regularExpression) != nil { return true }
@@ -2982,16 +2995,22 @@ enum ShellRunner {
             let line = "\n[exit code: \(finished.terminationStatus)]\n"
             try? handle.write(contentsOf: Data(line.utf8))
             try? handle.close()
+            BackgroundJobs.shared.finish(pid: finished.processIdentifier, status: finished.terminationStatus)
         }
         do {
             try process.run()
         } catch {
             return "Error: the shell could not start: \(error.localizedDescription)"
         }
+        BackgroundJobs.shared.register(pid: process.processIdentifier, log: log, command: command)
+        // A command that ended before it was registered.
+        if !process.isRunning {
+            BackgroundJobs.shared.finish(pid: process.processIdentifier, status: process.terminationStatus)
+        }
         return """
-        Started in the background, pid \(process.processIdentifier). Output goes to \(log.path); \
-        the last line reads [exit code: N] once it ends. Check it with run_shell (tail \(log.path)), \
-        stop it with kill \(process.processIdentifier).
+        Started in the background, pid \(process.processIdentifier). Output goes to \(log.path). \
+        When it ends, its exit code and last lines come with your next tool result; to wait for it, \
+        call wait_job (not sleep). Stop it with kill \(process.processIdentifier).
         """
     }
 
@@ -3120,7 +3139,8 @@ struct RunShellTool: NotchTool {
     is saved to a file and the result shows its start, end and path. Chain \
     steps that belong together with && in one call. A command that runs for \
     minutes or does not end (a server, a long download, a watch) → \
-    background=true: it returns at once with a log file to check later.
+    background=true: it returns at once, and its end is reported with your next \
+    tool result; wait_job waits for it. Do not poll with sleep.
     """
     let schema: [String: Any] = [
         "type": "object",
@@ -3159,7 +3179,7 @@ struct RunShellTool: NotchTool {
         let mailConnectors = await ConnectorMail.liveSources().map(\.title)
         if let refusal = ShellRisk.mailByScript(command, connectors: mailConnectors)
             ?? ShellRisk.unboundedMailQuery(command) { return refusal }
-        if let refusal = ShellRisk.windowScripting(command) { return refusal }
+        if let refusal = ShellRisk.windowScripting(command) ?? ShellRisk.credentialHunt(command) { return refusal }
         if ShellRisk.needsConfirmation(command) {
             guard try await confirm(command) else {
                 return "The user did not approve this command. It was not run. Do not retry it."
@@ -3250,10 +3270,11 @@ struct StartTaskTool: NotchTool {
     writing or changing files, a multi-step job on this Mac or the cloud \
     machine, anything that would keep the user waiting. Do not use it for a \
     quick answer, small talk, or one or two tool calls: do those yourself. \
-    The task does not see this conversation: put everything it needs in \
-    `brief` (the goal, the facts and constraints the user gave, file paths, \
-    what a finished result looks like). The task can send nothing from this Mac \
-    unless `allow` names it: list only what the user's request needs. To continue an \
+    The task does not see this conversation. Give it the goal, the context \
+    (ids, links, paths, facts and limits the user gave) and done_when (the \
+    result the user gets). Do not tell it how to work: which tools, sources, \
+    commands or checks to use is the task's choice, from its own tools; name a \
+    method only when the user asked for that method. To continue an \
     earlier task with new work, pass its id as `task_id`. After calling it, tell the user in one \
     short line that it is running. When the task ends, its report reaches you \
     and the user; do not wait for it and do not repeat its work.
@@ -3265,36 +3286,61 @@ struct StartTaskTool: NotchTool {
                 "type": "string",
                 "description": "The task's name, 2 to 6 words, in the user's language.",
             ],
-            "brief": [
+            "goal": [
                 "type": "string",
-                "description": "Everything the task needs to do the work without this conversation.",
+                "description": "What the user wants done, in one or two sentences.",
+            ],
+            "context": [
+                "type": "string",
+                "description": "Ids, links, file paths, facts and limits the user gave, and content to "
+                    + "write as the result only (no reasons). Not the method: no tools, sources, "
+                    + "commands or verification steps unless the user named them. A fact you have "
+                    + "not checked is marked \"unverified\".",
+            ],
+            "done_when": [
+                "type": "string",
+                "description": "What exists when the work is done, as the user would check it: "
+                    + "the file, sheet cells, page or answer, and what it holds.",
             ],
             "task_id": [
                 "type": "string",
                 "description": "Optional. The id of an earlier task to continue, from the task list.",
             ],
-            "allow": [
-                "type": "array",
-                "items": ["type": "string", "enum": EgressKind.allCases.map(\.rawValue)],
-                "description": "What the task may send from this Mac, only what the user's request needs: "
-                    + EgressKind.allCases.map(\.summary).joined(separator: "; ")
-                    + ". Leave it out when the task sends nothing. Anything not listed is refused while the task runs.",
-            ],
         ],
-        "required": ["title", "brief"],
+        "required": ["title", "goal", "done_when"],
     ]
 
-    let start: @Sendable (_ title: String, _ brief: String, _ taskID: String?,
-                          _ allow: [EgressKind]) async throws -> String
+    let start: @Sendable (_ title: String, _ brief: String, _ taskID: String?) async throws -> String
 
     func execute(_ input: [String: Any]) async throws -> String {
         let title = (input["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let brief = (input["brief"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let id = (input["task_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !brief.isEmpty else { throw TaskToolError(message: "brief is required") }
-        let allow = (input["allow"] as? [String] ?? []).compactMap(EgressKind.init(rawValue:))
-        return try await start(String(title.prefix(40)), brief, id?.isEmpty == true ? nil : id, allow)
+        let brief = Self.delegation(input)
+        guard !brief.isEmpty else { throw TaskToolError(message: "goal and done_when are required") }
+        return try await start(String(title.prefix(40)), brief, id?.isEmpty == true ? nil : id)
     }
+
+    /// The task's first message: goal, context and finish line under a header
+    /// that says the main conversation wrote it and that the method is the
+    /// task's. A call with the old free-text `brief` still works.
+    static func delegation(_ input: [String: Any]) -> String {
+        func field(_ key: String) -> String {
+            (input[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let goal = field("goal"), context = field("context"), done = field("done_when"), legacy = field("brief")
+        guard !goal.isEmpty || !legacy.isEmpty else { return "" }
+        var parts = [delegationHeader]
+        if !goal.isEmpty { parts.append("Goal: \(goal)") }
+        if !legacy.isEmpty { parts.append(legacy) }
+        if !context.isEmpty { parts.append("Context: \(context)") }
+        if !done.isEmpty { parts.append("Done when: \(done)") }
+        return parts.joined(separator: "\n\n")
+    }
+
+    static let delegationHeader = "[Delegated by the user's main conversation. The goal, context and "
+        + "finish line come from the user. How to do the work is yours: choose tools from their own "
+        + "descriptions. A tool, source or command named below is a suggestion unless the context "
+        + "says the user asked for it.]"
 }
 
 /// Sends a running task more instructions, or gives a finished one its next
@@ -3405,16 +3451,28 @@ struct TellUserTool: NotchTool {
                     + "something gone wrong they must act on): it also shows a notification. "
                     + "false otherwise.",
             ],
+            "awaits_reply": [
+                "type": "boolean",
+                "description": "true when this is a question the work waits on: it shows under the task "
+                    + "and the user's answer comes back to you.",
+            ],
         ],
         "required": ["message"],
     ]
 
     let tell: @Sendable (_ message: String, _ interrupt: Bool) async throws -> String
+    /// The task's thread, whose proposal records an open question.
+    var threadID: UUID? = nil
 
     func execute(_ input: [String: Any]) async throws -> String {
         let message = (input["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else { throw TaskToolError(message: "message is required") }
-        return try await tell(message, input["interrupt"] as? Bool ?? false)
+        let asks = (input["awaits_reply"] as? Bool) == true
+        let sent = try await tell(message, (input["interrupt"] as? Bool ?? false) || asks)
+        guard asks, let threadID else { return sent }
+        await MainActor.run { TaskProposals.shared.setQuestion(threadID, message) }
+        return sent + " Their answer comes back to you as a new message. Go on only with work the "
+            + "question does not affect; otherwise end this round with where you stopped."
     }
 }
 

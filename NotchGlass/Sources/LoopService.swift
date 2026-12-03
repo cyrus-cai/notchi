@@ -39,7 +39,8 @@ enum LoopInterval {
     /// schedule: nothing, except report that a stop condition the user wrote
     /// has been met. Even then the loop only pauses (`LoopEndReason.doneSuggested`).
     static func wireSuffix(minutes: Int, round: Int?, endsAt: Date? = nil,
-                           weekdaysOnly: Bool = false, pageSlug: String? = nil) -> String {
+                           weekdaysOnly: Bool = false, pageSlug: String? = nil,
+                           rules: [LoopRule] = []) -> String {
         var schedule = "repeats every \(short(minutes))"
         if weekdaysOnly { schedule += " on weekdays" }
         if let endsAt {
@@ -63,6 +64,20 @@ enum LoopInterval {
             + " If the user asked to stay quiet when there is nothing new or no match, and this round has nothing to report,"
             + " reply with only \(silentMarker) so the app skips sending a message and keeps watching."
             + pageText + ")"
+            + rulesText(rules)
+    }
+
+    /// The standing rules the user set on a running loop, after its prompt.
+    /// Each is the user's own instruction as Notchi recorded it, with the words
+    /// it came from. A later rule wins over the prompt and over an earlier rule.
+    static func rulesText(_ rules: [LoopRule]) -> String {
+        guard !rules.isEmpty else { return "" }
+        let lines = rules.enumerated().map { i, rule in
+            "\(i + 1). \(rule.text)" + (rule.userWords.isEmpty ? "" : " (the user said: \"\(rule.userWords)\")")
+        }
+        return "\n\nRules the user set for this task since it started. Follow them every round."
+            + " Where one conflicts with the instruction above or with an earlier rule, the later rule wins:\n"
+            + lines.joined(separator: "\n")
     }
 
     /// A loop round's answer as shown while it streams: the done/silent markers
@@ -159,11 +174,25 @@ final class NetworkReachability: @unchecked Sendable {
     }
 }
 
+/// One standing rule on a chat loop: how the user wants the job done, set
+/// after it started ("要钱的都不要"). The loop keeps its id, thread and rounds;
+/// each round reads every rule (`LoopInterval.rulesText`).
+struct LoopRule: Codable, Equatable {
+    /// The rule as Notchi wrote it for the rounds.
+    var text: String
+    /// The user's message it came from.
+    var userWords: String
+    var addedAt: Date
+}
+
 /// Why a loop is no longer running. Shown in its ⌘ card and in the banner
 /// that announces it, so a loop never stops without saying why.
 enum LoopEndReason: String, Codable {
-    /// Stop in the ⌘ card, or a stop from a manage_loop request.
+    /// Stop in the ⌘ card.
     case stopped
+    /// Notchi turned it off from a manage_loop request. A pause, not an end:
+    /// the schedule is kept, and the card shows the user's words it acted on.
+    case pausedByNotchi
     /// The Routines switch.
     case paused
     /// A round wrote `LoopInterval.doneMarker`. The loop is paused, not ended:
@@ -189,6 +218,18 @@ struct LoopMenuInfo: Equatable, Identifiable {
     let nextRoundAt: Date?
     let active: Bool
     var endReason: LoopEndReason? = nil
+    /// The user's words a Notchi pause acted on.
+    var endNote: String? = nil
+
+    /// The end reason as the card shows it, with the user's words when Notchi
+    /// paused it.
+    var endText: String? {
+        guard let endReason else { return nil }
+        guard endReason == .pausedByNotchi, let endNote, !endNote.isEmpty else {
+            return endReason.cardText
+        }
+        return L("loop.reason.pausedByNotchi.words", String(endNote.prefix(80)))
+    }
 }
 
 // MARK: - Loop log
@@ -291,6 +332,10 @@ final class ChatLoopManager: ObservableObject {
         /// creates or updates a page.
         var pageSlug: String? = nil
         var pageTitle: String? = nil
+        /// Rules the user set after the loop started (`amend`).
+        var rules: [LoopRule] = []
+        /// The user's words behind a `pausedByNotchi`.
+        var endNote: String? = nil
 
         var isRunning: Bool { roundStartedAt != nil }
         var isWaiting: Bool { active && !isRunning }
@@ -299,7 +344,8 @@ final class ChatLoopManager: ObservableObject {
         var menuInfo: LoopMenuInfo {
             LoopMenuInfo(id: id, prompt: prompt, intervalMinutes: intervalMinutes,
                          rounds: rounds, nextRoundAt: nextRoundAt, active: active,
-                         endReason: active ? nil : endReason)
+                         endReason: active ? nil : endReason,
+                         endNote: active ? nil : endNote)
         }
     }
 
@@ -330,12 +376,15 @@ final class ChatLoopManager: ObservableObject {
         var endReason: LoopEndReason? = nil
         var pageSlug: String? = nil
         var pageTitle: String? = nil
+        var rules: [LoopRule]? = nil
+        var endNote: String? = nil
 
         init(id: UUID, threadID: UUID?, prompt: String, intervalMinutes: Int,
              startedAt: Date, rounds: Int, lastRoundDuration: TimeInterval,
              nextRoundAt: Date?, active: Bool?, failed: Bool?, dismissed: Bool?,
              endsAt: Date?, weekdaysOnly: Bool?, pausedSlot: Date?,
-             endReason: LoopEndReason?, pageSlug: String? = nil, pageTitle: String? = nil) {
+             endReason: LoopEndReason?, pageSlug: String? = nil, pageTitle: String? = nil,
+             rules: [LoopRule]? = nil, endNote: String? = nil) {
             self.id = id; self.threadID = threadID; self.prompt = prompt
             self.intervalMinutes = intervalMinutes; self.startedAt = startedAt
             self.rounds = rounds; self.lastRoundDuration = lastRoundDuration
@@ -343,12 +392,13 @@ final class ChatLoopManager: ObservableObject {
             self.dismissed = dismissed; self.endsAt = endsAt
             self.weekdaysOnly = weekdaysOnly; self.pausedSlot = pausedSlot
             self.endReason = endReason; self.pageSlug = pageSlug; self.pageTitle = pageTitle
+            self.rules = rules; self.endNote = endNote
         }
 
         enum CodingKeys: String, CodingKey {
             case id, threadID, prompt, intervalMinutes, startedAt, rounds, lastRoundDuration,
                  nextRoundAt, active, failed, dismissed, endsAt, weekdaysOnly, pausedSlot,
-                 endReason, pageSlug, pageTitle
+                 endReason, pageSlug, pageTitle, rules, endNote
         }
 
         init(from decoder: Decoder) throws {
@@ -371,6 +421,8 @@ final class ChatLoopManager: ObservableObject {
             endReason = try? c.decodeIfPresent(LoopEndReason.self, forKey: .endReason)
             pageSlug = try? c.decodeIfPresent(String.self, forKey: .pageSlug)
             pageTitle = try? c.decodeIfPresent(String.self, forKey: .pageTitle)
+            rules = try? c.decodeIfPresent([LoopRule].self, forKey: .rules)
+            endNote = try? c.decodeIfPresent(String.self, forKey: .endNote)
         }
     }
 
@@ -510,7 +562,9 @@ final class ChatLoopManager: ObservableObject {
                                   pausedSlot: active ? nil : record.pausedSlot,
                                   endReason: active ? nil : record.endReason,
                                   pageSlug: record.pageSlug,
-                                  pageTitle: record.pageTitle))
+                                  pageTitle: record.pageTitle,
+                                  rules: record.rules ?? [],
+                                  endNote: active ? nil : record.endNote))
         }
         LoopLog.write("load \(loops.count) loops, \(unreadable.count) unreadable")
     }
@@ -641,6 +695,7 @@ final class ChatLoopManager: ObservableObject {
         loops[i].dismissed = false
         loops[i].pausedSlot = nil
         loops[i].endReason = nil
+        loops[i].endNote = nil
         loops[i].startedAt = Date()
         persist()
         schedule(id, at: Date())
@@ -674,6 +729,7 @@ final class ChatLoopManager: ObservableObject {
         loops[i].dismissed = false
         loops[i].pausedSlot = nil
         loops[i].endReason = nil
+        loops[i].endNote = nil
         loops[i].startedAt = Date()
         schedule(id, at: next)
     }
@@ -723,12 +779,46 @@ final class ChatLoopManager: ObservableObject {
     }
 
     /// Change what a loop's rounds run. The loop keeps its id, thread, count
-    /// and schedule, and so its thread's grant (`TaskGrantStore`).
+    /// and schedule.
     func setPrompt(_ id: UUID, prompt: String) {
         guard let i = loops.firstIndex(where: { $0.id == id }), loops[i].active else { return }
         loops[i].prompt = prompt
         persist()
         LoopLog.write("prompt \(LoopLog.short(id)) chars=\(prompt.count)")
+    }
+
+    /// manage_loop's amend: add a standing rule, or replace rule `index`
+    /// (0-based). The loop keeps its id, thread, rounds and schedule. Works on
+    /// a paused loop too, so a rule can be set before it is turned back on.
+    @discardableResult
+    func amend(_ id: UUID, rule: String, userWords: String, replacing index: Int? = nil) -> Bool {
+        guard let i = loops.firstIndex(where: { $0.id == id }) else { return false }
+        let new = LoopRule(text: rule, userWords: userWords, addedAt: Date())
+        if let index {
+            guard loops[i].rules.indices.contains(index) else { return false }
+            loops[i].rules[index] = new
+        } else {
+            loops[i].rules.append(new)
+        }
+        persist()
+        LoopLog.write("amend \(LoopLog.short(id)) rule #\((index ?? loops[i].rules.count - 1) + 1) chars=\(rule.count)")
+        return true
+    }
+
+    /// manage_loop's stop. Notchi does not end a loop: it pauses it, keeps the
+    /// slot its next round was due in, and says on the card and in a banner
+    /// which words of the user's it acted on. The user's switch or Continue
+    /// turns it back on.
+    func pauseByNotchi(_ id: UUID, userWords: String,
+                       file: String = #fileID, line: Int = #line) {
+        guard let loop = loop(for: id), loop.active else { return }
+        pause(id, reason: .pausedByNotchi, file: file, line: line)
+        guard let i = loops.firstIndex(where: { $0.id == id }) else { return }
+        loops[i].endNote = userWords
+        persist()
+        LoopLog.write("pausedByNotchi \(LoopLog.short(id)) words=\"\(userWords.prefix(80))\"")
+        notify(loop, subtitle: L("notify.loop.pausedByNotchi", String(userWords.prefix(60))),
+               silent: false, answer: "")
     }
 
     private func end(_ id: UUID, failed: Bool, reason: LoopEndReason) {
@@ -779,7 +869,9 @@ final class ChatLoopManager: ObservableObject {
                    dismissed: loop.dismissed, endsAt: loop.endsAt,
                    weekdaysOnly: loop.weekdaysOnly, pausedSlot: loop.pausedSlot,
                    endReason: loop.active ? nil : loop.endReason,
-                   pageSlug: loop.pageSlug, pageTitle: loop.pageTitle)
+                   pageSlug: loop.pageSlug, pageTitle: loop.pageTitle,
+                   rules: loop.rules.isEmpty ? nil : loop.rules,
+                   endNote: loop.active ? nil : loop.endNote)
         }
         guard let encoded = try? JSONEncoder().encode(records) else {
             LoopLog.write("save failed: could not encode \(records.count) loops")
@@ -1118,7 +1210,6 @@ struct LoopScheduleChip: View {
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        .notchTooltip(L("loop.change"))
         .accessibilityLabel(L("loop.change"))
         .modifier(MenuCardWindow(
             open: open,

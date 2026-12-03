@@ -582,7 +582,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.openWithoutKey = false
             return self.model.open
         }
-        ApprovalPopup.shared.cardBottom = { [weak self] in self?.model.cornerCardBottom() }
         model.onCardFlight = { [weak self] flying in
             guard let self else { return }
             if flying {
@@ -1754,41 +1753,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if openLockedPromptIfLocked() { return }
-        let config = SelectedTextShortcutStore.current
         let open: (String, NSPoint, NSRunningApplication?) -> Void = {
             [weak self] selectedText, triggerPoint, sourceApplication in
             guard let self else { return }
-            if config.opensInPointerWindow {
-                DetachedSessionWindowController.presentCompactShortcutComposer(
-                    shortcutID: SelectedTextShortcutStore.actionID,
-                    selectedText: selectedText,
-                    model: self.model,
-                    near: triggerPoint,
-                    sourceApplication: sourceApplication,
-                    forceTouch: grownFromPressure)
-            } else {
-                // The composer is opening in the notch, nowhere near the pointer:
-                // only the pointer-side window inherits the cue's geometry and
-                // takes it off screen (`ForceClickHerald.handOff()`). Here the cue
-                // has to let go itself, or it stays standing where the press was.
-                ForceClickHerald.shared.abort()
-                // With the menu bar icon installed, the composer opens in its
-                // card instead of the notch.
-                if self.menuBar?.statusItemFrame != nil {
-                    self.openMenuBarCard { model in
-                        model.openPromptShortcutComposer(
-                            selectedText: selectedText,
-                            on: model.activeDisplay,
-                            keepsThread: true)
-                    }
-                    return
-                }
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                    self.model.openPromptShortcutComposer(
-                        selectedText: selectedText,
-                        on: self.displayForSummon())
-                }
-            }
+            DetachedSessionWindowController.presentCompactShortcutComposer(
+                shortcutID: SelectedTextShortcutStore.actionID,
+                selectedText: selectedText,
+                model: self.model,
+                near: triggerPoint,
+                sourceApplication: sourceApplication,
+                forceTouch: grownFromPressure)
         }
         // The cue is drawn before anyone knows whether there is a selection, so
         // the window waits for that stretch to settle and then takes its place.

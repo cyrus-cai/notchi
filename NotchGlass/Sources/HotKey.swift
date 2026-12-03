@@ -1506,30 +1506,10 @@ enum PromptShortcutStore {
     }
 }
 
-/// The fixed global action that opens a one-off instruction field with the
-/// current selection already attached. Unlike `PromptShortcut`, this has no
-/// prompt field by design: its identity never depends on leaving an editor blank.
-struct SelectedTextShortcut: Codable, Equatable {
-    var opensBesidePointer = false
-
-    var opensInPointerWindow: Bool { opensBesidePointer }
-}
-
+/// The fixed global action that opens the pointer-side window with the current
+/// selection attached.
 enum SelectedTextShortcutStore {
     static let actionID = UUID(uuidString: "7A6EA903-8EAE-4A72-BA61-184947183A9F")!
-    private static let key = "selectedTextShortcut"
-
-    static var current: SelectedTextShortcut {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let value = try? JSONDecoder().decode(SelectedTextShortcut.self, from: data)
-        else { return SelectedTextShortcut() }
-        return value
-    }
-
-    static func save(_ value: SelectedTextShortcut) {
-        guard let data = try? JSONEncoder().encode(value) else { return }
-        UserDefaults.standard.set(data, forKey: key)
-    }
 }
 
 /// Reads the selection owned by the app that is currently focused. This must run

@@ -264,13 +264,6 @@ struct ContentView: View {
             // everywhere else.
             if event.keyCode == 123, ImageLightboxCenter.shared.step(-1, in: event.window) { return true }
             if event.keyCode == 124, ImageLightboxCenter.shared.step(1, in: event.window) { return true }
-            // ← / → move the selected Text action under a composer that
-            // carries quoted text, while its field is empty.
-            if event.keyCode == 123 || event.keyCode == 124,
-               SummonHotKey.carbonModifiers(from: event.modifierFlags) == 0,
-               model.stepQuotedPick(event.keyCode == 123 ? -1 : 1) {
-                return true
-            }
             // Esc: if the recent list is open, fold just that back to the input
             // first (one step "out"); only a second Esc closes the whole panel.
             // Mid-request it closes too — the in-flight answer finishes in the
@@ -1127,6 +1120,7 @@ struct NotchIsland: View {
             .linkGateHost(active: isOpen, floating: true)
             .thirdPartyConsentHost(active: isOpen, floating: true, trailingInset: MenuBarChat.trailingSlack)
             .imageLightboxHost(floating: true)
+            .notchTooltipClipBox()
             .background(GeometryReader { proxy in
                 Color.clear
                     .onAppear { model.registerIslandFrame(proxy.frame(in: .global), for: metrics.displayID) }

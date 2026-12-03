@@ -1273,6 +1273,11 @@ struct ConnectorInviteCard: View {
                 .font(.sf(Tokens.TypeSize.meta))
                 .foregroundStyle(palette.muted)
                 .lineLimit(2)
+        case .qrCode:
+            Text(L("connector.mijia.scan"))
+                .font(.sf(Tokens.TypeSize.meta))
+                .foregroundStyle(palette.muted)
+                .lineLimit(2)
         case .waiting:
             Text(L("connector.waiting"))
                 .font(.sf(Tokens.TypeSize.meta))

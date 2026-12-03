@@ -314,6 +314,7 @@ struct NotchBody: View {
                     ComposeImagesAttachedLine(images: model.agentComposeImages) {
                         model.removeAgentComposeImage(at: $0)
                     }
+                    .padding(.leading, 4 + PromptField.textInset)
                     .padding(.bottom, 8)
                     .transition(moduleTransition)
                 }
@@ -321,6 +322,7 @@ struct NotchBody: View {
                 ComposeImagesAttachedLine(images: model.askComposeImages) {
                     model.removeAskComposeImage(at: $0)
                 }
+                .padding(.leading, 4 + PromptField.textInset)
                 .padding(.bottom, 8)
                 .transition(moduleTransition)
             }
@@ -331,9 +333,7 @@ struct NotchBody: View {
             }
             // On a settled answer the placeholder is the suggested next
             // question, as on the result page; Tab or Enter takes it.
-            inputRow(placeholder: model.usingPromptShortcutContext
-                        ? L("shortcuts.promptAction.window.placeholder")
-                        : model.agentComposeActive
+            inputRow(placeholder: model.agentComposeActive
                         || (model.mode == .idle && model.turns.isEmpty)
                         ? L(model.idlePlaceholderKey)
                         : (model.threadIsAgentRun ? nil : model.followUpSuggestion)
@@ -428,7 +428,6 @@ struct NotchBody: View {
                             forOpenSidePage: true
                         )
                         .padding(.trailing, NotchBody.resultSideInset)
-                        .arrowCursor()
                     }
             }
         }
@@ -799,14 +798,7 @@ struct NotchBody: View {
                         .padding(.bottom, 8)
                         .transition(moduleTransition)
                 }
-                if model.usingPromptShortcutContext {
-                    Text(L("shortcuts.promptAction.window.context"))
-                        .sfFont(Tokens.TypeSize.label, weight: .medium)
-                        .foregroundStyle(Tokens.text4)
-                        .lineLimit(1)
-                        .padding(.bottom, 8)
-                        .transition(moduleTransition)
-                } else if !model.agentComposeActive {
+                if !model.agentComposeActive {
                     if let recall = model.recallPosition {
                         recallCounterLine(recall)
                             .transition(moduleTransition)
@@ -896,7 +888,7 @@ struct NotchBody: View {
 
                 // The recent list expands below the prompt once the clock is tapped.
                 // (The immersive variant above handles the overflowing case.)
-                if !promptHidesRecent && recentHasContent && model.showHistory {
+                if recentHasContent && model.showHistory {
                     historySection
                         // An overflowing list carries a 12pt fade reserve of its
                         // own (`compactTopFade`), which takes the place of this gap.
@@ -975,7 +967,6 @@ struct NotchBody: View {
 
     private var showsMainThreadPeek: Bool {
         !model.agentComposeActive
-            && !model.usingPromptShortcutContext
             && model.promptShortcutMode == nil
             && model.loopIntervalMinutes == nil
             && model.askComposeImages.isEmpty
@@ -1248,9 +1239,7 @@ struct NotchBody: View {
     /// glyphs for the inline ghost to trail — see `idlePlaceholderKey`.
     private var idleInputRow: some View {
         inputRow(
-            placeholder: L(model.usingPromptShortcutContext
-                           ? "shortcuts.promptAction.window.placeholder"
-                           : model.idlePlaceholderKey),
+            placeholder: L(model.idlePlaceholderKey),
             followUp: false)
             .onChange(of: model.text) { _, _ in
                 // Editing the field clears a stale note-save error so the cue
@@ -1294,8 +1283,7 @@ struct NotchBody: View {
     /// clear that taller header — so the frosted immersive surface stays consistent
     /// whether or not a preview is present.
     private var useImmersiveHistory: Bool {
-        !promptHidesRecent
-            && model.showHistory
+        model.showHistory
             && noteFeedbackContent == nil
             && recentBucketsNeedImmersiveLayout
     }
@@ -1326,20 +1314,7 @@ struct NotchBody: View {
     /// immersive variant). The Ask|Agent bucket pill hides in this state — an
     /// expanded Recent view shouldn't also carry the compose-family switch.
     private var recentListShown: Bool {
-        !promptHidesRecent && recentHasContent && model.showHistory
-    }
-
-    /// Does the current prompt context displace the Recent list? Only the
-    /// Shortcuts-run prompt does: that window is one action's box, with no recall
-    /// surface behind it.
-    ///
-    /// Typed text doesn't displace it here; it folds it once, on the first
-    /// character of a line (`text.didSet` writes `showHistory = false` on the
-    /// empty → non-empty edge). That keeps the always-on Recent chevron (see
-    /// `bucketRow`) a live control with text in the box: reopening the list
-    /// mid-line holds, because later keystrokes don't fold it again.
-    private var promptHidesRecent: Bool {
-        model.usingPromptShortcutContext
+        recentHasContent && model.showHistory
     }
 
     // MARK: - Immersive history
@@ -1681,7 +1656,7 @@ struct NotchBody: View {
     /// to the manage bar, so the row can end up empty — and an empty row would still
     /// spend its 10pt top padding, padding out the immersive header for nothing.
     private var bucketRowHasContent: Bool {
-        !recentListShown && !model.usingPromptShortcutContext && !metrics.floating
+        !recentListShown && !metrics.floating
     }
 
     /// The idle prompt's Recent-list disclosure (and, once pinned, the tack) as a
@@ -1743,7 +1718,6 @@ struct NotchBody: View {
                                 icon: {
             PhosphorIcon(mark: PhosphorIcons.loop, size: 11)
         })
-            .notchTooltip(L("loop.chip.help"))
             .accessibilityLabel(L("loop.chip.help"))
             .fixedSize()
             .modifier(MenuCardWindow(
@@ -3010,7 +2984,6 @@ struct NotchBody: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
-        .notchTooltip(help, edge: .bottom)
         .accessibilityLabel(help)
     }
 
@@ -6242,6 +6215,10 @@ struct NotchBody: View {
         } else if turn.licenseCard {
             WelcomeLicenseCard(model: model)
         } else if turn.role == "user" {
+            let followsUser: Bool = {
+                guard let idx = index, idx > 0 else { return false }
+                return thread[..<idx].last(where: \.isDrawn)?.role == "user"
+            }()
             VStack(alignment: .leading, spacing: 5) {
                 // Permanent clipboard trace: when this question's message was enriched
                 // with what the user copied, a quiet line says so — sitting right above
@@ -6270,10 +6247,17 @@ struct NotchBody: View {
                 // left-aligns with the answer below. Regenerate lives on the
                 // answer's right-click menu.
                 UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent, reaction: turn.reaction,
-                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly,
+                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
+                                   savedOnly: turn.savedOnly,
+                                   queued: turn.queued,
+                                   onSendQueuedNow: turn.queued && showsContinue
+                                       ? { model.sendQueuedTurnNow(questionID: turn.id) } : nil,
+                                   onCancelQueued: turn.queued && showsContinue
+                                       ? { model.cancelQueuedTurn(questionID: turn.id) } : nil,
                                    sentAt: turnTime)
                     .contextMenu { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
             }
+            .padding(.top, followsUser ? -8 : 0)
         } else {
             // Assistant turn — streaming AND settled share ONE view tree, so the
             // moment the stream ends there's no structural swap to a different
@@ -6285,9 +6269,9 @@ struct NotchBody: View {
             // it, and `textSelection` just toggles on the unchanged tree.
             let isLastTurn = thread.last?.id == turn.id
             // The panel's wait state (timer, word, activity) is one value, reset by
-            // each new question, so it belongs to the newest streaming answer only.
-            // An older answer still streaming beside it shows its own values.
-            let ownsPanelWait = thread.last(where: { $0.role == "assistant" && $0.streaming })?.id == turn.id
+            // each new question, so it belongs to the active (non-queued) streaming
+            // answer only.
+            let ownsPanelWait = thread.last(where: { $0.role == "assistant" && $0.streaming && !$0.queued })?.id == turn.id
             let subReportTarget = turn.threadReport ? turn.threadLink : nil
             let subReportTitle = subReportTarget.flatMap { model.subThreadTitle(for: $0) }
             VStack(alignment: .leading, spacing: 14) {
@@ -6360,7 +6344,13 @@ struct NotchBody: View {
                     onOpenCapture: { model.openTurnCapture($0) },
                     onUndoCapture: { model.undoTurnCapture($0) },
                     turnID: turn.id,
-                    sentAt: turnTime
+                    sentAt: turnTime,
+                    lastProgressAt: turn.streaming
+                        ? (turn.lastProgressAt ?? turn.thinkingStartedAt ?? (ownsPanelWait ? model.thinkingStartedAt : nil))
+                        : nil,
+                    waitingOnBackgroundJob: turn.streaming && BackgroundJobs.shared.isWaiting,
+                    onStopStalled: turn.streaming && showsContinue
+                        ? { model.stopAnswer(answerID: turn.id) } : nil
                 )
               }
             }
@@ -7334,7 +7324,7 @@ struct NotchBody: View {
             } else if !model.threadIsAgentRun, let suggestion = model.followUpSuggestion {
                 Text(suggestion)
             } else {
-                Text(L(model.threadIsAgentRun ? "result.followUp.agent" : "result.followUp"))
+                Text(L(model.threadIsAgentRun ? "result.followUp.agent" : model.followUpPlaceholderKey))
             }
         }
     }
@@ -7487,7 +7477,7 @@ struct AgentRunMetadataMenu: View {
                               action: { onStopLoop(loop.id) })
         }
         if !loop.active, let reason = loop.endReason {
-            ResultMetadataRow(icon: PhosphorIcons.circleStop, title: reason.cardText)
+            ResultMetadataRow(icon: PhosphorIcons.circleStop, title: loop.endText ?? reason.cardText)
         }
         if !loop.active, let onContinueLoop {
             ResultMetadataRow(icon: PhosphorIcons.play, title: L("loop.continue"),
@@ -8026,12 +8016,14 @@ struct TaskLinkLine: View {
     @ObservedObject private var chatLoops = ChatLoopManager.shared
     let target: UUID
     let title: String
+    var inBubble: Bool = false
 
     var body: some View {
         let running = model.isTaskRunning(target)
         let active = running || chatLoops.hasActiveLoop(onThread: target)
         let incomplete = !active && model.isTaskIncomplete(target)
-        SubThreadLinkLine(title: title, running: running, active: active, incomplete: incomplete) {
+        SubThreadLinkLine(title: title, running: running, active: active, incomplete: incomplete,
+                          inBubble: inBubble) {
             withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
                 _ = model.openSubThread(target)
             }
@@ -8047,6 +8039,7 @@ struct SubThreadLinkLine: View {
     var running: Bool = false
     var active: Bool = false
     var incomplete: Bool = false
+    var inBubble: Bool = false
     let open: () -> Void
     @Environment(\.chatBubbleGlass) private var onDesktop
     @Environment(\.colorScheme) private var colorScheme
@@ -8109,8 +8102,8 @@ struct SubThreadLinkLine: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
-        .padding(.leading, 16)
-        .padding(.vertical, 2)
+        .padding(.leading, inBubble ? 0 : 16)
+        .padding(.vertical, inBubble ? 1 : 2)
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         .accessibilityLabel(title)
@@ -8604,7 +8597,7 @@ struct IdleTrailingCluster: View {
     /// at the same ink.
     private func segment<Glyph: View>(
         _ segment: Segment, action: @escaping () -> Void,
-        tooltip: String, showsTooltip: Bool = true, @ViewBuilder glyph: () -> Glyph
+        tooltip: String, showsTooltip: Bool = false, @ViewBuilder glyph: () -> Glyph
     ) -> some View {
         let hovering = hovered == segment
         return Button(action: action) {
@@ -8679,7 +8672,6 @@ struct AttachPlusChip: View {
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        .notchTooltip(L("attach.add"), shows: true)
         .accessibilityLabel(L("attach.add"))
     }
 }
@@ -8834,44 +8826,50 @@ struct ResultTrailingCluster: View {
     private var showsMoreMenu: Bool { detach != nil }
     private var isShown: Bool { forOpenSidePage ? sidePage.isOpen : !sidePage.isOpen }
 
+    @ViewBuilder
     var body: some View {
-        GlassSegmentCluster(segments: {
-            var segs: [GlassSegmentCluster.Segment] = []
-            segs.append(.init(engaged: pinned,
-                              tooltip: pinHelp(pinned: pinned),
-                              action: togglePin) {
-                PinStateGlyph(pinned: pinned, size: 12, weight: .light)
-            })
-            if let toggleSidebar {
-                segs.append(.init(id: "sidebar",
-                                  engaged: false,
-                                  tooltip: L("copyThread.tab"),
-                                  action: toggleSidebar) {
-                    SidebarGlyph(open: false, size: 12.5)
+        // The side-page overlay copy sits directly on top of the header copy.
+        // Keeping it mounted at opacity 0 (or with an outer `.arrowCursor()`
+        // `.onHover`) steals hover events from the header copy beneath it, so
+        // only mount the overlay copy while the side page is actually open.
+        if !forOpenSidePage || isShown {
+            GlassSegmentCluster(segments: {
+                var segs: [GlassSegmentCluster.Segment] = []
+                segs.append(.init(engaged: pinned,
+                                  tooltip: pinHelp(pinned: pinned),
+                                  action: togglePin) {
+                    PinStateGlyph(pinned: pinned, size: 12, weight: .light)
                 })
-            }
-            if showsMoreMenu {
-                var more = GlassSegmentCluster.Segment(id: "more",
-                                  engaged: moreOpen,
-                                  tooltip: L("recent.manage"),
-                                  action: { moreOpen.toggle() }) {
-                    Image(icon: "ellipsis")
-                        .sfFont(15, weight: .bold)
+                if let toggleSidebar {
+                    segs.append(.init(id: "sidebar",
+                                      engaged: false,
+                                      tooltip: L("copyThread.tab"),
+                                      action: toggleSidebar) {
+                        SidebarGlyph(open: false, size: 12.5)
+                    })
                 }
-                more.showsTooltip = false
-                segs.append(more)
-            }
-            return segs
-        }(), showsTooltips: !moreOpen)
-        .opacity(isShown ? 1 : 0)
-        .allowsHitTesting(isShown)
-        .animation(nil, value: sidePage.isOpen)
-        .modifier(MenuCardWindow(
-            open: moreOpen,
-            lowerTrailing: true,
-            onDismiss: { _ in moreOpen = false },
-            card: { AnyView(moreMenu) }
-        ))
+                if showsMoreMenu {
+                    segs.append(.init(id: "more",
+                                      engaged: moreOpen,
+                                      tooltip: L("recent.manage"),
+                                      action: { moreOpen.toggle() }) {
+                        Image(icon: "ellipsis")
+                            .sfFont(15, weight: .bold)
+                    })
+                }
+                return segs
+            }())
+            .arrowCursor()
+            .opacity(isShown ? 1 : 0)
+            .allowsHitTesting(isShown)
+            .animation(nil, value: sidePage.isOpen)
+            .modifier(MenuCardWindow(
+                open: moreOpen,
+                lowerTrailing: true,
+                onDismiss: { _ in moreOpen = false },
+                card: { AnyView(moreMenu) }
+            ))
+        }
     }
 
     private var moreMenu: some View {
@@ -8984,12 +8982,19 @@ struct UserQuestionBubble: View {
     /// Sent with ⌘↵ (`Turn.savedOnly`): a line under the text says it got
     /// no reply and stays in the context.
     var savedOnly: Bool = false
+    /// Waiting behind an earlier streaming round on the same thread (`Turn.queued`):
+    /// rendered inside the bubble (matching `savedOnly` so desktop `MenuBarChat`
+    /// never floats bare text), with quiet hover actions to send now or cancel.
+    var queued: Bool = false
+    var onSendQueuedNow: (() -> Void)? = nil
+    var onCancelQueued: (() -> Void)? = nil
     /// The quick-summon card: the question runs the card's full width as plain
     /// text, with no fill, border or glass behind it.
     var flat: Bool = false
     /// When this turn was sent (`Turn.sentAt`), shown quietly on hover.
     var sentAt: Date? = nil
     @State private var hoveringForwarded = false
+    @State private var hoveringBubble = false
 
     /// Set one step under `baseFont`, the same step the answer card takes.
     private var bubbleFont: CGFloat { Tokens.TypeSize.stepDown(baseFont) }
@@ -9167,103 +9172,113 @@ struct UserQuestionBubble: View {
 
     private static let reactionOverhang: CGFloat = 9
 
-    private var bubble: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // Expanded: the full text can be tall, so it scrolls WITHIN a capped
-            // frame instead of pushing the bubble (and the whole result view) past
-            // any height. Collapsed: the plain clamped text, no scroll container.
-            if expanded {
-                NotchScrollView(
-                    .vertical,
-                    fade: .custom(start: expandedOverflows, end: expandedOverflows,
-                                  startFade: 16, endFade: 28)
-                ) {
-                    questionText
-                        // Breathing room each fade falls across, so the first / last
-                        // line can rest outside its taper at full strength at either
-                        // end (the shared fade discipline — never dim resting text).
-                        .padding(.top, expandedOverflows ? 16 : 0)
-                        .padding(.bottom, expandedOverflows ? 28 : 0)
-                }
-                .frame(maxHeight: expandedMaxHeight)
-            } else if !text.isEmpty {
-                // A ⌘↵ message can be pictures alone: no empty line above its note.
-                questionText
-            }
-
-            // Only shown when the collapsed text is actually cut off. A quiet grey
-            // toggle in the same `text4` as the timestamps — never shouts.
-            if isTruncated {
-                Button {
-                    withAnimation(.easeOut(duration: Tokens.hoverFade)) { expanded.toggle() }
-                } label: {
-                    Text(expanded ? L("bubble.showLess") : L("bubble.showMore"))
-                        .sfFont(Tokens.TypeSize.meta, weight: .medium)
-                        .tracking(0.2)
-                        .foregroundStyle(Tokens.text4)
-                }
-                .buttonStyle(.plain).exemptsDoubleClickPin()
-            }
-
-            if savedOnly {
-                Text(L("bubble.savedOnly"))
-                    .sfFont(max(Tokens.TypeSize.meta, baseFont - 2))
-                    .foregroundStyle(Tokens.text3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if fromSignal {
-                Button {
+    @ViewBuilder
+    private var channelIcon: some View {
+        if fromTelegram || fromSignal {
+            let label = L(fromTelegram ? "telegram.forwarded" : "signal.forwarded")
+            Button {
+                if fromTelegram {
+                    if let url = TelegramBridge.shared.botChatURL { NSWorkspace.shared.open(url) }
+                } else if fromSignal {
                     if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "org.whispersystems.signal-desktop") {
                         NSWorkspace.shared.openApplication(at: app, configuration: .init())
                     } else if let url = URL(string: "sgnl://") {
                         NSWorkspace.shared.open(url)
                     }
-                } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 3) {
-                        Text(L("signal.forwarded"))
-                            .sfFont(max(Tokens.TypeSize.meta, bubbleFont - 2))
-                            .lineLimit(1)
-                        if hoveringForwarded {
-                            Image(icon: "arrow.up.right")
-                                .sfFont(Tokens.TypeSize.badge, weight: .semibold)
-                                .frame(width: 9, height: 9)
-                                .centeredOnTextGlyphs(fontSize: max(Tokens.TypeSize.meta, bubbleFont - 2))
-                        }
-                    }
-                    .foregroundStyle(hoveringForwarded ? Tokens.text2 : Tokens.text3)
-                    .processTag(hovered: hoveringForwarded)
                 }
-                .buttonStyle(.plain).exemptsDoubleClickPin()
-                .onHover { hoveringForwarded = $0 }
-                .animation(.easeOut(duration: Tokens.hoverFade), value: hoveringForwarded)
+            } label: {
+                PhosphorIcon(mark: fromTelegram ? PhosphorIcons.paperPlane : PhosphorIcons.messageCircle, size: 13)
+                    .foregroundStyle(hoveringForwarded ? Tokens.text2 : Tokens.text3)
+                    .centeredOnTextGlyphs(fontSize: bubbleFont)
             }
+            .buttonStyle(.plain).exemptsDoubleClickPin()
+            .onHover { hoveringForwarded = $0 }
+            .animation(.easeOut(duration: Tokens.hoverFade), value: hoveringForwarded)
+            .notchTooltip(label, edge: .top, delay: 0.15)
+            .accessibilityLabel(label)
+        }
+    }
 
-            if fromTelegram {
-                Button {
-                    if let url = TelegramBridge.shared.botChatURL { NSWorkspace.shared.open(url) }
-                } label: {
-                    // Drawn like an answer's capture line (`CaptureLineLink`).
-                    HStack(alignment: .firstTextBaseline, spacing: 3) {
-                        Text(L("telegram.forwarded"))
-                            .sfFont(max(Tokens.TypeSize.meta, bubbleFont - 2))
-                            .lineLimit(1)
-                        // Only under the cursor: at rest every tag looks the same.
-                        if hoveringForwarded {
-                            Image(icon: "arrow.up.right")
-                                .sfFont(Tokens.TypeSize.badge, weight: .semibold)
-                                .frame(width: 9, height: 9)
-                                .centeredOnTextGlyphs(fontSize: max(Tokens.TypeSize.meta, bubbleFont - 2))
+    private var bubble: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            channelIcon
+            VStack(alignment: .leading, spacing: 6) {
+                // Expanded: the full text can be tall, so it scrolls WITHIN a capped
+                // frame instead of pushing the bubble (and the whole result view) past
+                // any height. Collapsed: the plain clamped text, no scroll container.
+                if expanded {
+                    NotchScrollView(
+                        .vertical,
+                        fade: .custom(start: expandedOverflows, end: expandedOverflows,
+                                      startFade: 16, endFade: 28)
+                    ) {
+                        questionText
+                            // Breathing room each fade falls across, so the first / last
+                            // line can rest outside its taper at full strength at either
+                            // end (the shared fade discipline — never dim resting text).
+                            .padding(.top, expandedOverflows ? 16 : 0)
+                            .padding(.bottom, expandedOverflows ? 28 : 0)
+                    }
+                    .frame(maxHeight: expandedMaxHeight)
+                } else if !text.isEmpty {
+                    // A ⌘↵ message can be pictures alone: no empty line above its note.
+                    questionText
+                }
+
+                // Only shown when the collapsed text is actually cut off. A quiet grey
+                // toggle in the same `text4` as the timestamps — never shouts.
+                if isTruncated {
+                    Button {
+                        withAnimation(.easeOut(duration: Tokens.hoverFade)) { expanded.toggle() }
+                    } label: {
+                        Text(expanded ? L("bubble.showLess") : L("bubble.showMore"))
+                            .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                            .tracking(0.2)
+                            .foregroundStyle(Tokens.text4)
+                    }
+                    .buttonStyle(.plain).exemptsDoubleClickPin()
+                }
+
+                if savedOnly {
+                    Text(L("bubble.savedOnly"))
+                        .sfFont(max(Tokens.TypeSize.meta, baseFont - 2))
+                        .foregroundStyle(Tokens.text3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if queued {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(L("bubble.queued"))
+                            .sfFont(max(Tokens.TypeSize.meta, baseFont - 2))
+                            .foregroundStyle(Tokens.text3)
+                        if hoveringBubble {
+                            if let onSendQueuedNow {
+                                Button(action: onSendQueuedNow) {
+                                    Text(L("bubble.sendNow"))
+                                        .sfFont(max(Tokens.TypeSize.meta, baseFont - 2), weight: .medium)
+                                        .foregroundStyle(Tokens.text2)
+                                }
+                                .buttonStyle(.plain).exemptsDoubleClickPin()
+                                .accessibilityLabel(L("bubble.sendNow"))
+                            }
+                            if let onCancelQueued {
+                                Button(action: onCancelQueued) {
+                                    Image(icon: "xmark")
+                                        .sfFont(max(9, baseFont - 4), weight: .semibold)
+                                        .foregroundStyle(Tokens.text3)
+                                }
+                                .buttonStyle(.plain).exemptsDoubleClickPin()
+                                .accessibilityLabel(L("bubble.cancelQueued"))
+                            }
                         }
                     }
-                    .foregroundStyle(hoveringForwarded ? Tokens.text2 : Tokens.text3)
-                    .processTag(hovered: hoveringForwarded)
+                    .transition(.opacity)
                 }
-                .buttonStyle(.plain).exemptsDoubleClickPin()
-                .onHover { hoveringForwarded = $0 }
-                .animation(.easeOut(duration: Tokens.hoverFade), value: hoveringForwarded)
             }
         }
+        .opacity(queued ? (hoveringBubble ? 0.92 : 0.78) : 1)
+        .onHover { hoveringBubble = $0 }
+        .animation(.easeOut(duration: Tokens.hoverFade), value: hoveringBubble)
         .padding(.horizontal, flat ? 0 : (glass ? ChatBubbleChrome.glassHorizontalPad : ChatBubbleChrome.horizontalPad))
         .padding(.vertical, flat ? 0 : (glass ? ChatBubbleChrome.glassVerticalPad : ChatBubbleChrome.verticalPad))
         .modifier(GlassBubbleSurface(on: glass && !flat, pill: radius == pillRadius,
@@ -10851,6 +10866,7 @@ struct WelcomeLicenseCard: View {
         let shape = RoundedRectangle(cornerRadius: ChatBubbleChrome.cardRadius, style: .continuous)
         FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
             Button {
+                license.wantsOffer = true
                 model.settingsSection = InlineSettingsView.Section.model.rawValue
                 model.openSettings()
             } label: {
@@ -11420,6 +11436,8 @@ struct RoutinesPanel: View {
             if let subID = sidePage.activeSubThreadID {
                 subThreadHead(model.subThreadTitle(for: subID) ?? L("copyThread.tab"),
                               routine: ScheduledRoutine.on(thread: subID))
+                // A task's proposal, above its conversation, updating live.
+                TaskProposalList(target: subID)
                 subThread(subID)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } else {
@@ -11751,7 +11769,7 @@ struct RoutinesPanel: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Copy link")
+            .accessibilityLabel("Copy link")
 
             Button {
                 if let url = page.pageURL { PagesService.shared.open(url) }
@@ -11763,7 +11781,7 @@ struct RoutinesPanel: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Open in browser")
+            .accessibilityLabel("Open in browser")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -11933,7 +11951,7 @@ struct SidePageCloseButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
-        .help(L("detached.close"))
+        .accessibilityLabel(L("detached.close"))
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.15), value: hovering)
     }

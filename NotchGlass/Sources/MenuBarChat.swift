@@ -207,10 +207,6 @@ struct MenuBarChat: View {
                 composer
                     .transition(.opacity)
             }
-            if model.usingPromptShortcutContext, showsComposer {
-                quotedShortcutCards
-                    .transition(.opacity)
-            }
         }
         .frame(width: NotchMetrics.chatWidth)
         // Unified right-side translucent overlay covering BOTH messages and
@@ -503,18 +499,25 @@ struct MenuBarChat: View {
                 Spacer(minLength: 0)
             }
         } else {
+            let grouped = Self.groupTaskLinks(in: subTurns[...])
+            let byID = Dictionary(subTurns.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            let index = Dictionary(subTurns.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { _, b in b })
             NotchScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(Array(subTurns.enumerated()), id: \.element.id) { index, turn in
-                        ChatRow(turn: turn, model: model,
-                                isLast: index == subTurns.count - 1,
-                                question: subTurns.question(at: index),
-                                recentCards: subTurns.recentCards(at: index),
-                                timestamp: subTurns.timestamp(at: index),
-                                onScreen: false,
-                                live: nil, streamingNow: false, askFailed: false,
-                                editable: false, quotable: false)
-                            .equatable()
+                    ForEach(grouped.ids, id: \.self) { id in
+                        if let turn = byID[id], let i = index[id] {
+                            ChatRow(turn: turn, model: model,
+                                    isLast: i == subTurns.count - 1,
+                                    question: subTurns.question(at: i),
+                                    recentCards: subTurns.recentCards(at: i),
+                                    timestamp: subTurns.timestamp(at: i),
+                                    onScreen: false,
+                                    live: nil, streamingNow: false, askFailed: false,
+                                    editable: false, quotable: false,
+                                    attachedTaskLinks: grouped.attached[id] ?? [],
+                                    tightTop: grouped.tightTop.contains(id))
+                                .equatable()
+                        }
                     }
                 }
                 .padding(.bottom, 12)
@@ -590,7 +593,8 @@ struct MenuBarChat: View {
                                        uniquingKeysWith: { _, b in b })
                 let lastID = turns.last?.id
                 let start = mountedStart(in: turns)
-                let shown = turns[start...].map(\.id)
+                let grouped = Self.groupTaskLinks(in: turns[start...])
+                let shown = grouped.ids
                 if #unavailable(macOS 15.0) {
                   if start > 0, let firstShown = shown.first {
                     // Without scroll geometry: mounts the next batch when the
@@ -620,7 +624,9 @@ struct MenuBarChat: View {
                                     holdsAnswer: model.welcomeHeldAnswers.contains(id),
                                     holdsLink: model.welcomeHeldLinks.contains(id),
                                     editable: !showsCopies && !model.turns.isEmpty,
-                                    quotable: !showsCopies)
+                                    quotable: !showsCopies,
+                                    attachedTaskLinks: grouped.attached[id] ?? [],
+                                    tightTop: grouped.tightTop.contains(id))
                                 .equatable()
                                 .modifier(ThreadSearchMark(search: model.threadSearch, turnID: id))
                                 .modifier(CullsOffscreenGlass(viewport: glassViewport))
@@ -768,7 +774,7 @@ struct MenuBarChat: View {
             overflows && (!model.showRoutines || showsCopies) && model.pointerInside
                 && event.window != nil && event.window === scrollRef.view?.window
         }
-        heightPull.atEnd = { scroll.atBottom }
+        heightPull.atEnd = { [scrollRef] in scrollRef.isAtBottom }
         heightPull.acceptsDismiss = { [scrollRef] event in
             (!model.showRoutines || showsCopies) && model.pointerInside
                 && !model.isFloatingCardOpen
@@ -899,35 +905,40 @@ struct MenuBarChat: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
     }
 
-    /// The user's Text actions under the composer while it carries quoted
-    /// text, each its own glass pill. One is selected (the first on open):
-    /// ← / → move it, Enter on an empty field runs it, hover selects.
-    @ViewBuilder
-    private var quotedShortcutCards: some View {
-        let picks = model.quotedPicks
-        if !picks.isEmpty {
-            ScrollViewReader { proxy in
-                NotchScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        ForEach(Array(picks.enumerated()), id: \.element.id) { index, pick in
-                            QuotedShortcutCard(title: pick.displayName,
-                                               selected: index == model.quotedPickIndex,
-                                               onHover: { model.quotedPickIndex = index }) {
-                                model.runShortcutOnQuotedText(pick)
-                            }
-                            .id(pick.id)
-                        }
-                    }
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 4)
+    /// Attaches background-task link turns directly following an assistant
+    /// message onto that message's bubble so they don't float bare over the
+    /// desktop in menu mode. Also skips non-drawn turns (such as unstarted
+    /// queued assistant slots) and flags consecutive user bubbles for tight spacing.
+    private static func groupTaskLinks(
+        in slice: ArraySlice<NotchModel.Turn>
+    ) -> (ids: [UUID], attached: [UUID: [AttachedTaskLink]], tightTop: Set<UUID>) {
+        var ids: [UUID] = []
+        ids.reserveCapacity(slice.count)
+        var attached: [UUID: [AttachedTaskLink]] = [:]
+        var tightTop: Set<UUID> = []
+        var lastHostID: UUID? = nil
+        var previousWasUser = false
+        for turn in slice {
+            guard turn.isDrawn else { continue }
+            if let target = turn.threadLink, !turn.threadReport {
+                if let host = lastHostID {
+                    attached[host, default: []].append(
+                        AttachedTaskLink(id: turn.id, target: target, title: turn.text)
+                    )
+                    continue
                 }
-                .onChange(of: model.quotedPickIndex) { _, index in
-                    guard picks.indices.contains(index) else { return }
-                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(picks[index].id) }
-                }
+                ids.append(turn.id)
+                previousWasUser = false
+            } else {
+                ids.append(turn.id)
+                let isUser = turn.role == "user" && turn.example == nil && !turn.licenseCard
+                if isUser && previousWasUser { tightTop.insert(turn.id) }
+                previousWasUser = isUser
+                lastHostID = (turn.role != "user" && turn.example == nil && !turn.licenseCard)
+                    ? turn.id : nil
             }
-            .frame(width: NotchMetrics.chatWidth * Self.bubbleWidthFraction + 8)
         }
+        return (ids, attached, tightTop)
     }
 
     /// A menu opened from the bottom row is up. The pointer has left the
@@ -1013,6 +1024,10 @@ private struct ChatRow: View, Equatable {
     var editable = false
     /// Quote works on the main thread's peek too: the prompt continues it.
     var quotable = false
+    /// Background-task links attached to this assistant message's bubble.
+    var attachedTaskLinks: [AttachedTaskLink] = []
+    /// True when this user bubble immediately follows another visible user bubble.
+    var tightTop = false
 
     static func == (a: ChatRow, b: ChatRow) -> Bool {
         a.turn == b.turn && a.onScreen == b.onScreen && a.live == b.live
@@ -1021,6 +1036,8 @@ private struct ChatRow: View, Equatable {
             && a.streamingNow == b.streamingNow && a.askFailed == b.askFailed
             && a.isLast == b.isLast && a.question == b.question
             && a.recentCards == b.recentCards && a.timestamp == b.timestamp
+            && a.attachedTaskLinks == b.attachedTaskLinks
+            && a.tightTop == b.tightTop
     }
 
     var body: some View {
@@ -1044,11 +1061,18 @@ private struct ChatRow: View, Equatable {
                 }
                 UserQuestionBubble(text: turn.displayText, baseFont: MenuBarChat.baseFont,
                                    isAgent: turn.isAgent,
-                                   reaction: turn.reaction, fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly,
+                                   reaction: turn.reaction, fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
+                                   savedOnly: turn.savedOnly,
+                                   queued: turn.queued,
+                                   onSendQueuedNow: turn.queued && editable
+                                       ? { model.sendQueuedTurnNow(questionID: turn.id) } : nil,
+                                   onCancelQueued: turn.queued && editable
+                                       ? { model.cancelQueuedTurn(questionID: turn.id) } : nil,
                                    sentAt: timestamp)
                     .contextMenu { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, tightTop ? -2 : 0)
         } else {
             assistantRow
         }
@@ -1115,7 +1139,14 @@ private struct ChatRow: View, Equatable {
                 onOpenCapture: { model.openTurnCapture($0) },
                 onUndoCapture: { model.undoTurnCapture($0) },
                 turnID: turn.id,
-                sentAt: timestamp)
+                sentAt: timestamp,
+                attachedTaskLinks: attachedTaskLinks,
+                taskLinkRow: attachedTaskLinks.isEmpty ? nil : { link in
+                    AnyView(TaskLinkLine(model: model, target: link.target, title: link.title, inBubble: true))
+                },
+                lastProgressAt: turn.streaming ? (turn.lastProgressAt ?? turn.thinkingStartedAt ?? live?.since) : nil,
+                waitingOnBackgroundJob: turn.streaming && BackgroundJobs.shared.isWaiting,
+                onStopStalled: turn.streaming && editable ? { model.stopAnswer(answerID: turn.id) } : nil)
         }
     }
 }
@@ -1328,6 +1359,23 @@ final class MessagesScrollRef {
 
     deinit {
         if let frameObserver { NotificationCenter.default.removeObserver(frameObserver) }
+    }
+
+    /// Whether the scroll view is physically at its bottom right now.
+    /// `ChatScrollEnd.atBottom` is the auto-follow flag and can stay `true`
+    /// while content has outgrown the viewport, during `pinnedUntil`, or when
+    /// scroll phases lag behind geometry updates; gesture interception must
+    /// read the live clip/document geometry so upward scrolls can still reveal
+    /// remaining content.
+    var isAtBottom: Bool {
+        guard let view, view.window != nil, let doc = view.documentView else { return true }
+        let clip = view.contentView
+        let tolerance: CGFloat = 4
+        if doc.isFlipped {
+            return clip.bounds.maxY >= doc.frame.height - tolerance
+        } else {
+            return clip.bounds.minY <= tolerance
+        }
     }
 
     /// Puts the list's end at the bottom of the scroll view now, in the
@@ -1695,7 +1743,7 @@ private struct JevPinnedChip: View {
         .buttonStyle(GlassPressStyle())
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        .help(L("result.unpin"))
+        .accessibilityLabel(L("result.unpin"))
     }
 }
 
@@ -1780,9 +1828,16 @@ private struct TrackScrollEnd: ViewModifier {
                 // Only the reader's own scroll lets go of the end. Content
                 // growing or shrinking under the offset (an answer streaming,
                 // settling, a message laying out) is not the reader leaving.
-                if new.end || position.pinned {
+                // An active user scroll away from the end wins over `pinned`,
+                // and an upward offset move without a scroll phase (mouse wheel
+                // or phase-order race) also releases auto-follow once unpinned.
+                if new.end {
                     position.atBottom = true
                 } else if position.userScrolling {
+                    position.atBottom = false
+                } else if position.pinned {
+                    position.atBottom = true
+                } else if new.offset < old.offset - 0.5 {
                     position.atBottom = false
                 }
                 changed(position.atBottom)
@@ -2044,36 +2099,6 @@ private struct CullsOffscreenGlass: ViewModifier {
             } action: { frame in
                 span = frame.minY...max(frame.minY, frame.maxY)
             }
-    }
-}
-
-/// One Text action under the menu bar composer: its name in a glass pill, the
-/// surface the chat's bubbles use.
-private struct QuotedShortcutCard: View {
-    let title: String
-    let selected: Bool
-    let onHover: () -> Void
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .sfFont(Tokens.TypeSize.stepDown(Tokens.TypeSize.label), weight: .regular)
-                .foregroundStyle(selected ? Tokens.text1 : Tokens.text3)
-                .lineLimit(1)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                // The selected wash menu rows use (`MenuCardRow`).
-                .background(Capsule(style: .continuous)
-                    .fill(Tokens.ink.opacity(selected ? 0.2 : 0)))
-                .smokedGlass(radius: 14)
-                // The others step back, as `MenuCardRow`'s dimmed rows do.
-                .opacity(selected ? 1 : 0.45)
-                .contentShape(Capsule(style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { if $0 { onHover() } }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: selected)
     }
 }
 

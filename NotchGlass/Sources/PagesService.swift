@@ -523,33 +523,35 @@ struct PageTool: NotchTool {
     let isLoopRound: Bool
     /// The page slug already bound to the running loop, if any.
     let boundLoopSlug: String?
-    /// Asks the user before writing to a public page in a normal conversation.
-    let confirmPublicWrite: @Sendable (_ slug: String, _ title: String, _ preview: String) async throws -> Bool
+    /// Whether this round may write to the public page `slug`: a round the
+    /// user is present for may; any other only to a page its thread created.
+    let mayWritePublic: @Sendable (_ slug: String) async -> Bool
 
     init(isLoopRound: Bool = false,
          boundLoopSlug: String? = nil,
-         confirmPublicWrite: @escaping @Sendable (_ slug: String, _ title: String, _ preview: String) async throws -> Bool = { _, _, _ in false },
+         mayWritePublic: @escaping @Sendable (_ slug: String) async -> Bool = { _ in false },
          onTouch: @escaping @Sendable (_ slug: String, _ title: String?, _ url: URL, _ created: Bool) async -> Void = { _, _, _, _ in }) {
         self.isLoopRound = isLoopRound
         self.boundLoopSlug = boundLoopSlug
-        self.confirmPublicWrite = confirmPublicWrite
+        self.mayWritePublic = mayWritePublic
         self.onTouch = onTouch
     }
 
     /// Blocks prompt injection from silently exfiltrating private data into a
     /// page the user previously made public:
     /// - Loop rounds may only write to their own bound page (`boundLoopSlug`).
-    /// - Regular chat turns must get explicit user confirmation before writing
-    ///   to any public page.
-    private func authorizeWrite(slug: String, preview: String, service: PagesService) async throws -> String? {
+    /// - Other rounds follow `mayWritePublic`; nothing asks the user.
+    private func authorizeWrite(slug: String, service: PagesService) async throws -> String? {
         let detail = try await service.get(slug: slug, entries: 0)
         guard detail.visibility == "public" else { return nil }
         if isLoopRound {
             if boundLoopSlug == slug { return nil }
             return "Error: A loop round can only update its own bound page, not another public page."
         }
-        let approved = try await confirmPublicWrite(slug, detail.title, preview)
-        return approved ? nil : "Not written: the user declined updating this public page."
+        guard await mayWritePublic(slug) else {
+            return "Not written: \(detail.title) is public and was not made in this conversation. Tell the user what you would write there."
+        }
+        return nil
     }
 
     func execute(_ input: [String: Any]) async throws -> String {
@@ -580,7 +582,7 @@ struct PageTool: NotchTool {
                   !text.isEmpty else {
                 return "Error: action=append requires non-empty text."
             }
-            if let blocked = try await authorizeWrite(slug: slug, preview: String(text.prefix(160)), service: service) {
+            if let blocked = try await authorizeWrite(slug: slug, service: service) {
                 return blocked
             }
             let result = try await service.append(slug: slug, text: text)
@@ -598,8 +600,7 @@ struct PageTool: NotchTool {
             guard title != nil || body != nil else {
                 return "Error: action=update requires title and/or body."
             }
-            let preview = String((body ?? title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
-            if let blocked = try await authorizeWrite(slug: slug, preview: preview, service: service) {
+            if let blocked = try await authorizeWrite(slug: slug, service: service) {
                 return blocked
             }
             let baseVersion = input["base_version"] as? Int
@@ -1008,7 +1009,7 @@ private struct PageCardActionButton: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .opacity(disabled ? 0.45 : 1)
-        .help(helpText)
+        .accessibilityLabel(helpText)
         .onHover { isHovered = $0 }
     }
 }
@@ -1160,5 +1161,22 @@ private struct NotchiPagePlaceholderCard: View {
                 style: StrokeStyle(lineWidth: 1, dash: [4, 4])
             )
         )
+    }
+}
+
+/// Which conversation created each page, by slug. A round the user is not
+/// present for (a task, Telegram, a loop) may write to a public page only when
+/// its own thread created it (`PageTool.mayWritePublic`).
+enum PageThreads {
+    private static let key = "pageCreatorThreads"
+
+    static func thread(for slug: String) -> UUID? {
+        (UserDefaults.standard.dictionary(forKey: key)?[slug] as? String).flatMap(UUID.init)
+    }
+
+    static func remember(_ slug: String, thread: UUID) {
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        all[slug] = thread.uuidString
+        UserDefaults.standard.set(all, forKey: key)
     }
 }

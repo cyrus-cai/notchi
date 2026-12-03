@@ -416,6 +416,12 @@ struct AgentMessage: Sendable {
     /// Images on a user `.text` turn, sent with it as the provider's image
     /// parts. Empty on every other turn.
     var images: [ChatImage] = []
+    /// On an `.assistantToolCalls` turn: the reasoning the model streamed
+    /// before those calls. Sent back on the later steps of the same answer, so
+    /// a plan made in one step is still there when the next step runs. Only
+    /// steps of the live answer carry it; history from earlier answers is
+    /// plain text.
+    var reasoning: String = ""
 }
 
 /// The streaming-turn capability. A provider that can drive tool calls implements
@@ -505,13 +511,19 @@ struct ToolRegistry: Sendable {
 
     /// `deferring` names the tools to hold back (`ToolCatalog.deferred`); any
     /// of them present adds `load_tools` at the end of the list.
-    init(_ tools: [NotchTool], deferring: Set<String> = [], apps: [ConnectedApp] = []) {
+    /// `preload` names held tools already on the wire from the first turn: every
+    /// current tool of the apps this thread loaded before. `onLoad` hears the
+    /// names each later load adds.
+    init(_ tools: [NotchTool], deferring: Set<String> = [], apps: [ConnectedApp] = [],
+         preload: [String] = [], onLoad: (@Sendable ([String]) -> Void)? = nil) {
         let held = tools.map(\.name).filter { deferring.contains($0) }
         if held.isEmpty {
             self.tools = tools
             loadout = nil
         } else {
             let loadout = ToolLoadout(held: held)
+            loadout.load(preload)
+            loadout.onLoad = onLoad
             // A held tool the catalog has no line for (an MCP server's) is
             // listed by the first sentence of its own description.
             var summaries: [String: String] = [:]
@@ -561,6 +573,15 @@ struct ToolRegistry: Sendable {
         // A held-back tool called by name runs, and stays on the wire from
         // the next turn, so the call has a tool to match.
         if let loadout, loadout.isHeld(call.name) { loadout.load([call.name]) }
+        // Arguments that did not parse as JSON reach no tool. Running the tool on
+        // an empty input makes it guess what was meant.
+        if let unparsed = call.input[ToolArguments.unparsedKey] as? String {
+            out.result = "Error: this call's arguments were not valid JSON (\(unparsed)), so nothing ran. "
+                + "Send the call again with complete JSON arguments. For a long file, write it in "
+                + "smaller parts."
+            out.isError = true
+            return out
+        }
         // The tool's run is part of the turn's processing flow, so it lands on
         // Settings → Audit's chart beside the model calls that asked for it.
         let audit = RequestAudit.shared.beginTool(call.name)
@@ -689,6 +710,9 @@ enum AgentHarnessError: LocalizedError {
 struct AgentHarness {
     let service: AgentCapableService
     let registry: ToolRegistry
+    /// Marks the background shell jobs this run starts, so their end is
+    /// reported to this run (`BackgroundJobs`).
+    let jobOwner = UUID()
     /// Ceiling on tool-call rounds, after which a final no-tools turn is forced.
     /// None by default: a coding task can take many rounds, and a round that
     /// stopped at a cap left the work undone. The user stops a run by hand. Old
@@ -699,27 +723,21 @@ struct AgentHarness {
     /// the last turn that can still call a tool.
     var capWarning: String? = nil
 
-    /// Ceiling on *search* rounds specifically, hit well before `maxIterations`.
-    ///
-    /// Search is the only tool prone to spiralling: on a question the web can't
-    /// cleanly answer, the model reads a page of near-miss results, rewords the
-    /// query, and goes again — each round optimistic, none converging. Left to the
-    /// global cap it burns every iteration, and the one round it finally has to
-    /// answer in is the *last* one: tools vanish, the context is at its fattest,
-    /// and the turn has to produce a final answer from a standing start. That is
-    /// exactly the round we saw come back blank.
-    ///
-    /// So search gets its own, earlier ceiling. Past it the search tool is simply
-    /// no longer advertised — while several rounds of budget remain — so the model
-    /// loses the ability to search *before* it loses the room to compose. Every
-    /// other tool stays; `read_page` in particular is how a model *escapes* a
-    /// fruitless search (open the one promising result and read it), not another
-    /// lap of it.
-    ///
-    /// Was three (measured on 2026-09 models, which spent 8–10 rounds on
-    /// rewordings when the web had no answer). Raised to eight so a research
-    /// question can follow several leads; the nudge starts at the fourth round.
-    var maxSearchRounds: Int = 8
+    /// Every this many tool rounds, the last result carries the run's own
+    /// numbers (`runFacts`): rounds, time, which tools ran and how often they
+    /// failed. Facts, not a rule: the model decides whether to change course.
+    /// Replaced the search-only round ceiling (2026-12-03), which took
+    /// `web_search` away after eight rounds and left every other loop alone.
+    var factsEvery: Int = 5
+
+    /// Wall-clock time after which the run stops calling tools: the next turn
+    /// has none and reports what is done, where it is stuck, and what the user
+    /// can choose. Nil, no limit. Background tasks set it.
+    var timeBudget: TimeInterval? = nil
+
+    /// The reasoning effort each turn of this run asks for
+    /// (`ReasoningEffortHint`). Nil leaves it to the model.
+    var reasoningEffort: String? = nil
 
     /// When true, the first turn of a question whose answer moves with time is
     /// issued with `web_search` required — the model cannot skip it and reply
@@ -746,6 +764,16 @@ struct AgentHarness {
     /// The background task thread whose steps this run records
     /// (`ThreadTrajectory`), for `export_thread`. Nil records nothing.
     var trajectoryThread: UUID?
+    /// Set for a round asked from Telegram or Signal: the service a short
+    /// first line ("好，我去查一下…") is asked from, in parallel with the
+    /// round's first step. Whichever comes first, that line or the model's
+    /// own first text, is the round's opening message; the other is dropped.
+    /// Nil on the Mac, which shows its wait in the panel.
+    var ackService: AIService?
+    /// The service the end-of-answer check (`replyIntent`) is asked from: does
+    /// the reply that ends the run say something was done, or say it will be
+    /// done now? Nil falls back to the lexical `ToolTrail.claimsDone`.
+    var checkService: AIService?
     /// The user's own parts of `system` (saved memories, custom
     /// instructions), cut from the record when it is exported.
     var trajectoryPrivate: [String] = []
@@ -834,7 +862,7 @@ struct AgentHarness {
     @MainActor
     func run(system: String,
              messages: [AgentMessage],
-             onText: @escaping TextSink,
+             onText rawOnText: @escaping TextSink,
              onActivity: @escaping ActivitySink,
              onSources: @escaping SourcesSink,
              onModel: ModelSink? = nil,
@@ -846,6 +874,23 @@ struct AgentHarness {
         var convo = messages
         // Set once the first tool turn's opening sentence was kept as the lead.
         var leadKept = false
+        // The channel first line (`ackService`), raced against the model's
+        // own first text.
+        let ack = AckSlot()
+        let onText: TextSink = { chunk in
+            if !chunk.isEmpty { ack.spoke = true }
+            rawOnText(chunk)
+        }
+        var ackTask: Task<Void, Never>?
+        if let ackService, let onLead, let question = Self.lastUserText(convo) {
+            ackTask = Task { @MainActor in
+                guard let line = await Self.quickAck(service: ackService, question: question),
+                      !ack.spoke, !Task.isCancelled else { return }
+                ack.used = true
+                onLead(line)
+            }
+        }
+        defer { ackTask?.cancel() }
         var iteration = 0
         // The record of a task's steps (`ThreadTrajectory`): the system prompt
         // and question now, then each turn's output, each tool round's results
@@ -869,12 +914,13 @@ struct AgentHarness {
         // The concrete model is reported to `onModel` at most once across the whole
         // answer (a multi-turn tool answer keeps the model of its first turn).
         var reportedModel = false
-        // How many *search* rounds (not generic tool rounds) have completed. Drives
-        // the escalating "stop searching, answer now" nudge that breaks the runaway
-        // re-search loop on queries the web can't cleanly answer — see
-        // `searchStopNudge`. Counts only search rounds because only search is prone
-        // to the loop; a clipboard/time read never spirals.
+        // How many *search* rounds have completed: a round that ends empty after
+        // searches that found nothing says so instead of failing.
         var searchRounds = 0
+        // Each tool round's calls (name, failed), and when the run began, for
+        // `runFacts` and `timeBudget`.
+        var stepLog: [[(String, Bool)]] = []
+        let runStarted = Date()
         // A search/read tool just handed back structured sources and the UI is
         // walking their count/hosts. Raw reasoning often starts immediately on
         // the following model turn; keep that weaker signal from replacing the
@@ -913,6 +959,9 @@ struct AgentHarness {
         // turn's text is held back until we know which one to keep.
         var claimCheckDone = false
         var heldReply: String? = nil
+        // The held reply said it would act now (`ReplyIntent.willDo`): it stays
+        // on screen whatever the check turn does, and that turn's text follows it.
+        var heldReplyStays = false
         // Tools taken off the wire after failing the same way again and again
         // (`repeatFailureLimit`), and the failure counts that decide it.
         var withdrawn: Set<String> = []
@@ -948,15 +997,10 @@ struct AgentHarness {
         while true {
             try Task.checkCancellation()
             // Past the global cap, advertise no tools: the model is forced to answer
-            // from what it has, guaranteeing a terminating turn. Past the *search*
-            // ceiling — which lands several rounds earlier — withdraw only the
-            // searcher, so the model still has `read_page` (and the rest) to finish
-            // the job with, and still has rounds left to do it in.
+            // from what it has, guaranteeing a terminating turn.
             let toolsThisTurn: [ToolSpec]
             if forceNoTools || iteration >= maxIterations {
                 toolsThisTurn = []
-            } else if searchRounds >= maxSearchRounds {
-                toolsThisTurn = registry.specs.filter { !Self.isSearchTool($0.name) && !withdrawn.contains($0.name) }
             } else {
                 toolsThisTurn = registry.specs.filter { !withdrawn.contains($0.name) }
             }
@@ -986,6 +1030,8 @@ struct AgentHarness {
             }
 
             var assistantText = ""
+            // This step's own reasoning, sent back with its tool calls.
+            var stepReasoning = ""
             // Characters this turn put on screen through `onText`, paragraph
             // break included, so a turn that turns out to be a pre-tool preamble
             // can take back exactly what it showed.
@@ -1022,10 +1068,12 @@ struct AgentHarness {
             let trajectoryThread = self.trajectoryThread
             let turnEvents = await NoNoRequestContext.$current.withValue(requestContext) {
                 ThreadTrajectory.$current.withValue(trajectoryThread) {
-                    service.streamTurn(system: system,
-                                       messages: convo,
-                                       tools: toolsThisTurn,
-                                       requiredTool: requiredTool)
+                    ReasoningEffortHint.$current.withValue(reasoningEffort) {
+                        service.streamTurn(system: system,
+                                           messages: convo,
+                                           tools: toolsThisTurn,
+                                           requiredTool: requiredTool)
+                    }
                 }
             }
             do {
@@ -1059,6 +1107,7 @@ struct AgentHarness {
                     }
                 case .reasoningDelta(let piece):
                     reasoningAcc += piece
+                    stepReasoning += piece
                     onReasoning?(reasoningAcc)
                 case .text(let piece):
                     let visible = markupFilter.feed(piece)
@@ -1105,7 +1154,7 @@ struct AgentHarness {
                     if !holding, onRetract != nil {
                         if shownThisTurn > 0,
                            let lead = Self.lead(spoken: spokenText, shown: shownThisTurn,
-                                                kept: leadKept, didTool: didTool, sink: onLead) {
+                                                kept: leadKept || ack.used, didTool: didTool, sink: onLead) {
                             leadKept = true
                             shownThisTurn = 0
                             onLead?(lead)
@@ -1199,9 +1248,21 @@ struct AgentHarness {
             // take that reply back and show this turn's instead.
             if let held = heldReply {
                 heldReply = nil
+                let stays = heldReplyStays
+                heldReplyStays = false
                 let reply = assistantText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if pendingCalls.isEmpty, reply.isEmpty || reply.contains(ToolTrail.keepMarker) {
                     assistantText = held
+                } else if stays {
+                    // The announced work: the reply that announced it stays, and
+                    // any text without a call is said after it.
+                    if pendingCalls.isEmpty {
+                        onActivity(nil, .composing)
+                        let joined = "\n\n" + assistantText
+                        spokenText += joined
+                        onText(joined)
+                        assistantText = held + joined
+                    }
                 } else {
                     onRetract?(held.count)
                     if spokenText.hasSuffix(held) { spokenText.removeLast(held.count) }
@@ -1218,7 +1279,7 @@ struct AgentHarness {
             // is taken back here.
             if !pendingCalls.isEmpty, !holding, shownThisTurn > 0, onRetract != nil,
                let lead = Self.lead(spoken: spokenText, shown: shownThisTurn,
-                                    kept: leadKept, didTool: didTool, sink: onLead) {
+                                    kept: leadKept || ack.used, didTool: didTool, sink: onLead) {
                 leadKept = true
                 shownThisTurn = 0
                 onLead?(lead)
@@ -1285,15 +1346,35 @@ struct AgentHarness {
                 // A reply that says it did something the tool results do not
                 // back: one more round, held off screen, to do it or to say it
                 // was not done (`unbackedClaimNote`).
+                // A reply that says it will do something now, with no call
+                // made: the run would end here with nothing started. On
+                // 2026-12-03 11:12 a reply ended "按这个改表格。" with no call
+                // and the thread sat still. One more round, its reply kept on
+                // screen, to start the work or to say it waits for the user.
                 if !claimCheckDone, !truncated, !forceNoTools, iteration < maxIterations,
-                   !registry.isEmpty, onRetract != nil,
-                   let note = Self.unbackedClaimNote(answer: assistantText, calls: ranCalls) {
-                    claimCheckDone = true
-                    heldReply = assistantText
-                    convo.append(AgentMessage(kind: .text(role: "assistant", text: assistantText)))
-                    convo.append(AgentMessage(kind: .text(role: "user", text: note)))
-                    iteration += 1
-                    continue
+                   !registry.isEmpty {
+                    let intent = await Self.replyIntent(service: checkService,
+                                                        question: question,
+                                                        answer: assistantText)
+                    if intent == .willDo {
+                        claimCheckDone = true
+                        heldReply = assistantText
+                        heldReplyStays = true
+                        convo.append(AgentMessage(kind: .text(role: "assistant", text: assistantText)))
+                        convo.append(AgentMessage(kind: .text(role: "user", text: Self.unstartedWorkNote)))
+                        onActivity(nil, .composing)
+                        iteration += 1
+                        continue
+                    }
+                    if intent == .done, onRetract != nil,
+                       let note = Self.unbackedClaimNote(answer: assistantText, calls: ranCalls) {
+                        claimCheckDone = true
+                        heldReply = assistantText
+                        convo.append(AgentMessage(kind: .text(role: "assistant", text: assistantText)))
+                        convo.append(AgentMessage(kind: .text(role: "user", text: note)))
+                        iteration += 1
+                        continue
+                    }
                 }
                 // Images that do not load: the answer hides them, and the model
                 // gets one more round to replace them — a model asked for
@@ -1371,14 +1452,6 @@ struct AgentHarness {
             // completes a full appear → settle → disappear cycle. The fade in/out
             // itself is the view's `.transition(.opacity)` (see `turnView`).
             let shownAt = Date()
-            // A second batch of tools and still no opening sentence: Telegram
-            // and Signal have shown nothing yet. They get the activity line as
-            // the opening message. It is not part of the answer text; the
-            // panel already shows the same line live.
-            if didTool, !leadKept, !holding, let onLead {
-                leadKept = true
-                onLead(activityLabel(for: pendingCalls, isRepeatRound: true))
-            }
             onActivity(activityLabel(for: pendingCalls, isRepeatRound: didTool),
                        Self.orbState(for: pendingCalls, isRepeatRound: didTool))
             // Under the turn's context, so each tool run's record names the
@@ -1486,19 +1559,14 @@ struct AgentHarness {
             }
             try Task.checkCancellation()
 
-            // If this round searched, escalate the pressure to answer rather than
-            // search yet again: append a round-scaled "stop searching" note to each
-            // search result's text. Keyed off how many search rounds already
-            // finished (`searchRounds`), so the first search runs clean and the nudge
-            // hardens each subsequent round until the cap. This is what stops a model
-            // from re-wording the same fruitless query forever (the "南昌一月气温" loop).
             var resultsToSend = completed
-            if didSearchThisRound,
-               let nudge = Self.searchStopNudge(priorSearchRounds: searchRounds,
-                                                cap: maxSearchRounds) {
-                for i in resultsToSend.indices where Self.isSearchTool(resultsToSend[i].name) {
-                    resultsToSend[i].result += nudge
-                }
+            stepLog.append(completed.map { ($0.name, $0.isError) })
+            if factsEvery > 0, (iteration + 1) % factsEvery == 0, !resultsToSend.isEmpty {
+                resultsToSend[resultsToSend.count - 1].result += Self.runFacts(steps: stepLog, since: runStarted)
+            }
+            if let timeBudget, Date().timeIntervalSince(runStarted) >= timeBudget, !resultsToSend.isEmpty {
+                forceNoTools = true
+                resultsToSend[resultsToSend.count - 1].result += Self.budgetNote(timeBudget)
             }
 
             // The next turn is the capped one, with no tools. Say so on the last
@@ -1534,6 +1602,11 @@ struct AgentHarness {
             if let roundNote, !resultsToSend.isEmpty, let note = roundNote(completed) {
                 resultsToSend[resultsToSend.count - 1].result += note
             }
+            // Background commands of this run that ended, so the model never
+            // has to poll for them.
+            if !resultsToSend.isEmpty, let note = BackgroundJobs.shared.finishedNote(owner: jobOwner) {
+                resultsToSend[resultsToSend.count - 1].result += note
+            }
 
             if let thread = trajectoryThread {
                 ThreadTrajectory.shared.record(.init(
@@ -1541,9 +1614,13 @@ struct AgentHarness {
                     results: resultsToSend.map {
                         .init(callID: $0.id, name: $0.name, text: $0.result, isError: $0.isError)
                     }), thread: thread)
+                let succeeded = Set(resultsToSend.filter { !$0.isError }.map(\.id))
+                TaskResources.shared.record(thread: thread,
+                                            calls: pendingCalls.filter { succeeded.contains($0.id) })
             }
             convo.append(AgentMessage(kind: .assistantToolCalls(text: assistantText,
-                                                                calls: pendingCalls)))
+                                                                calls: pendingCalls),
+                                      reasoning: stepReasoning))
             convo.append(AgentMessage(kind: .toolResults(resultsToSend)))
             Self.pruneOldResults(&convo)
             if didSearchThisRound { searchRounds += 1 }
@@ -1622,20 +1699,29 @@ struct AgentHarness {
     /// returned array (a `tool_result` must map back to its `tool_use` by id, and
     /// some providers also care about order).
     private func runConcurrently(_ calls: [ToolInvocation]) async -> [ToolInvocation] {
-        // Shell commands run in the order the model wrote them, and one
-        // confirmation card is up at a time.
-        if calls.contains(where: { $0.name == RunShellTool.toolName || $0.name == CloudMachineTool.toolName }) {
-            var out: [ToolInvocation] = []
-            for call in calls { out.append(await registry.run(call)) }
-            return out
-        }
-        return await withTaskGroup(of: (Int, ToolInvocation).self) { group in
-            for (i, call) in calls.enumerated() {
-                group.addTask { (i, await registry.run(call)) }
+        await BackgroundJobs.$owner.withValue(jobOwner) {
+            // Shell commands run one after another in the order the model
+            // wrote them, so one confirmation card is up at a time; the other
+            // calls of the turn run beside them.
+            let isShell = { (call: ToolInvocation) in
+                call.name == RunShellTool.toolName || call.name == CloudMachineTool.toolName
             }
-            var out = Array<ToolInvocation?>(repeating: nil, count: calls.count)
-            for await (i, done) in group { out[i] = done }
-            return out.compactMap { $0 }
+            let shellIndices = calls.indices.filter { isShell(calls[$0]) }
+            return await withTaskGroup(of: [(Int, ToolInvocation)].self) { group in
+                if !shellIndices.isEmpty {
+                    group.addTask {
+                        var done: [(Int, ToolInvocation)] = []
+                        for i in shellIndices { done.append((i, await registry.run(calls[i]))) }
+                        return done
+                    }
+                }
+                for (i, call) in calls.enumerated() where !isShell(call) {
+                    group.addTask { [(i, await registry.run(call))] }
+                }
+                var out = Array<ToolInvocation?>(repeating: nil, count: calls.count)
+                for await batch in group { for (i, done) in batch { out[i] = done } }
+                return out.compactMap { $0 }
+            }
         }
     }
 
@@ -1703,7 +1789,6 @@ struct AgentHarness {
     /// a request that carried the tools and the "never say … you did not call a
     /// tool for" rule. The prompt rule alone does not hold on the small models.
     static func unbackedClaimNote(answer: String, calls: [ToolInvocation]) -> String? {
-        guard ToolTrail.claimsDone(answer) else { return nil }
         let keep = "If your reply did not say that anything was done, reply with exactly "
             + ToolTrail.keepMarker + " and nothing else."
         if calls.isEmpty {
@@ -1722,6 +1807,54 @@ struct AgentHarness {
             + "plainly what did not work. " + keep
     }
 
+    /// What the reply that ends a run says about work: that it was done, that
+    /// it will be done now, or neither (an answer, a question, an offer).
+    enum ReplyIntent: String { case done, willDo, neither }
+
+    /// Asked from `service` with reasoning off (`ModelGateway.quick`), so the
+    /// model reading the reply decides, not a word list. Without a service, or
+    /// when the request fails, falls back to `ToolTrail.claimsDone`.
+    static func replyIntent(service: AIService?, question: String, answer: String) async -> ReplyIntent {
+        let fallback: ReplyIntent = ToolTrail.claimsDone(answer) ? .done : .neither
+        guard let service else { return fallback }
+        let system = """
+        You read the last reply an assistant sent to a user. The assistant can act with tools. \
+        Answer with one word:
+        DONE if the reply says the assistant has already done, changed, saved or sent something.
+        WILL if the reply says the assistant itself is doing or going to do something now or next \
+        (for example "按这个改表格。", "我这就去改", "I'll update the sheet now"), without waiting for \
+        the user to answer first.
+        NONE otherwise: it only answers, asks the user something, offers, suggests, or says what \
+        the user could do.
+        """
+        let user = "User's message:\n" + String(question.suffix(1200))
+            + "\n\nAssistant's reply:\n" + String(answer.suffix(1500))
+        var out = ""
+        do {
+            try await ModelGateway.$quick.withValue(true) {
+                try await RequestAudit.$purpose.withValue("reply-check") {
+                    for try await chunk in service.stream(
+                        system: system,
+                        messages: [ChatMessage(role: "user", content: user)]) {
+                        out += chunk
+                        if out.count > 40 { break }
+                    }
+                }
+            }
+        } catch { return fallback }
+        let word = out.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if word.hasPrefix("WILL") { return .willDo }
+        if word.hasPrefix("DONE") { return .done }
+        if word.hasPrefix("NONE") { return .neither }
+        return fallback
+    }
+
+    /// The note for a reply that said it would act now and called no tool.
+    static let unstartedWorkNote = "[System note] Your reply says you are doing this now, but "
+        + "you called no tool, so nothing has started and the user is waiting on it. Start "
+        + "it now with a tool. If the reply actually waits for the user to answer first, "
+        + "reply with exactly " + ToolTrail.keepMarker + " and nothing else."
+
     /// Appended to the last tool result before the capped turn (`maxIterations`).
     /// The user's messages sent during the run, as they reach the model.
     static func userSentNote(_ messages: [String]) -> String {
@@ -1736,7 +1869,7 @@ struct AgentHarness {
         + "and what is still left for them to do or to ask you for."
 
     /// The note handed to a model whose turn produced no answer at all: what we saw,
-    /// and what to do instead. English for the same reason `searchStopNudge` is —
+    /// and what to do instead. English for the same reason `runFacts` is —
     /// every provider, CJK models included, follows an English directive most
     /// reliably, exactly as the tool descriptions are English.
     ///
@@ -1763,55 +1896,37 @@ struct AgentHarness {
              + "so plainly — that is a valid answer. An empty reply is not."
     }
 
-    /// An escalating "stop searching, answer now" nudge appended to each search
-    /// result's text, keyed by how many search rounds have already happened. This is
-    /// the cure for the runaway-search loop: when a query has no clean answer on the
-    /// web (e.g. "南昌一月气温", where every result is near-miss climate filler with no
-    /// hard number), a model left to its own devices keeps *rewording and re-searching*
-    /// forever — each round it sees fresh-but-still-inconclusive results and optimistically
-    /// tries again. The nudge raises the pressure to answer from what's in hand, so the
-    /// model *chooses* to stop (and say "I couldn't find it" if need be) rather than
-    /// being hard-cut. Pressure ramps with the round count rather than slamming a wall,
-    /// so a query that legitimately needs two or three searches isn't strangled.
-    ///
-    /// It is persuasion, not enforcement — a model deep in tool-calling momentum reads
-    /// tool output as *data*, and can talk itself past any amount of politeness. The
-    /// enforcement is `maxSearchRounds` withdrawing the tool outright; this is what
-    /// makes the model arrive there having already decided to answer, instead of being
-    /// surprised by a capability vanishing mid-thought.
-    ///
-    /// Returned text is the instruction the *model* reads, so it is deliberately
-    /// English (and not run through `L()`): every provider — domestic CJK models
-    /// included — follows an English system-style directive most reliably, exactly as
-    /// the tool descriptions are English. `priorSearchRounds` is the number of search
-    /// rounds already completed *before* this one (0 on the first search → no nudge).
-    ///
-    /// `cap` is the harness's `maxSearchRounds` — the *search* ceiling, not the global
-    /// iteration cap. Keying the final tier off the ceiling that actually withdraws the
-    /// tool is what keeps the warning honest: it fires on the round after which search
-    /// really does disappear, so the model is told the truth about its last chance.
-    private static func searchStopNudge(priorSearchRounds: Int, cap: Int) -> String? {
-        // The round about to be appended is search #(priorSearchRounds + 1). The harness
-        // stops advertising the searcher once `searchRounds >= cap`, so the last round in
-        // which a search can still be issued is round `cap`. One short blank line separates
-        // the nudge from the results so it reads as a distinct instruction, not result text.
-        let thisRound = priorSearchRounds + 1
-        let nudge: String
-        if thisRound < 4 {
-            return nil  // the first three searches run clean
-        } else if thisRound >= cap {
-            // Last round a search can still be issued — after this the searcher is gone
-            // from the tool list, so say so plainly rather than implying it's a choice.
-            nudge = "That was your last search — the search tool is no longer available "
-                  + "to you. Answer the user now from what you already have, or read one "
-                  + "page you have already found if a single fact is still missing. If the "
-                  + "answer isn't in these results, say plainly that you could not find it."
-        } else {
-            nudge = "You have searched \(priorSearchRounds) times. Do not search again "
-                  + "unless it is truly unavoidable — answer from what you already have, "
-                  + "or tell the user plainly that the search did not turn up an answer."
+    /// The run's numbers so far, added to a tool result every `factsEvery`
+    /// rounds: rounds and minutes, each tool's calls and failures, and the
+    /// tools of the last rounds. English, like the other notes the model reads.
+    static func runFacts(steps: [[(String, Bool)]], since start: Date) -> String {
+        let minutes = Int(Date().timeIntervalSince(start) / 60)
+        var count: [String: (calls: Int, failed: Int)] = [:]
+        var order: [String] = []
+        for step in steps {
+            for (name, failed) in step {
+                if count[name] == nil { order.append(name) }
+                count[name, default: (0, 0)].calls += 1
+                if failed { count[name, default: (0, 0)].failed += 1 }
+            }
         }
-        return "\n\n[System note] " + nudge
+        let tools = order.map { name -> String in
+            let c = count[name]!
+            return c.failed > 0 ? "\(name) \(c.calls) (\(c.failed) failed)" : "\(name) \(c.calls)"
+        }.joined(separator: ", ")
+        let recent = steps.suffix(4).map { step in
+            Set(step.map(\.0)).sorted().joined(separator: "+")
+        }.joined(separator: " → ")
+        return "\n\n[Run facts, not from the user: \(steps.count) tool rounds, \(minutes) min so far. "
+            + "Calls: \(tools). Last rounds: \(recent). Decide yourself whether the current way is "
+            + "getting closer to the result; if it is not, change it or report what is done.]"
+    }
+
+    /// Added when the run reaches `timeBudget`: the next turn has no tools.
+    static func budgetNote(_ budget: TimeInterval) -> String {
+        "\n\n[System note] This run has used its \(Int(budget / 60)) minutes. No more tools this turn. "
+            + "Write your report now: what is done (with paths, links and numbers), where the work "
+            + "is stuck and why, and what the user can choose: continue it, change the approach, or stop."
     }
 
     /// The thinking-orb mode for the running calls — the semantic twin of
@@ -1863,6 +1978,79 @@ struct AgentHarness {
     /// The text this turn showed, when it qualifies as the answer's lead: the
     /// first tool turn of the answer, a caller that takes a lead, and one short
     /// line. Nil means the text is a pre-tool step and is taken back.
+    /// Which of the channel first line and the model's own text came first.
+    @MainActor final class AckSlot {
+        /// The model has shown text (or the harness sent its activity line).
+        var spoke = false
+        /// The first line was sent as the round's lead.
+        var used = false
+    }
+
+    /// The newest user message in the conversation.
+    static func lastUserText(_ convo: [AgentMessage]) -> String? {
+        for message in convo.reversed() {
+            if case .text(let role, let text) = message.kind, role == "user" { return text }
+        }
+        return nil
+    }
+
+    /// One short line saying what the round is about to do, asked from
+    /// `service` with reasoning off (`ModelGateway.quick`). Requires a JSON
+    /// payload `{"ack": "<sentence>"}` or `{"ack": null}`; any non-compliant
+    /// output is dropped so meta-commentary never leaks into the chat.
+    static func quickAck(service: AIService, question: String) async -> String? {
+        let system = """
+        Respond with ONLY a JSON object containing a single key "ack" (no markdown, no extra text):
+        - If the user's message clearly needs looking something up or running a task, set "ack" to \
+        one short sentence in the user's language saying what you will do next, for example \
+        {"ack": "好，我去查一下 Flighty 的导入规则。"}. Do not answer the message and do not guess any result.
+        - If it can be answered directly without looking anything up, is a brief acknowledgement \
+        (such as "ok", "thanks"), or needs nothing done, return {"ack": null}.
+        """
+        let text = question
+        var out = ""
+        do {
+            try await ModelGateway.$quick.withValue(true) {
+                try await RequestAudit.$purpose.withValue("ack") {
+                    for try await chunk in service.stream(
+                        system: system,
+                        messages: [ChatMessage(role: "user", content: String(text.suffix(2000)))]) {
+                        out += chunk
+                        if out.count > 400 { break }
+                    }
+                }
+            }
+        } catch { return nil }
+        return parseQuickAck(out)
+    }
+
+    private struct QuickAckPayload: Decodable {
+        let ack: String?
+    }
+
+    static func parseQuickAck(_ raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("```") {
+            let lines = trimmed.components(separatedBy: .newlines)
+            if lines.count >= 3, lines.last?.trimmingCharacters(in: .whitespaces) == "```" {
+                trimmed = lines.dropFirst().dropLast().joined(separator: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        guard let data = trimmed.data(using: .utf8),
+              let payload = try? JSONDecoder().decode(QuickAckPayload.self, from: data),
+              let ack = payload.ack else { return nil }
+        let line = ack.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty, line.count <= maxLeadLength, !line.contains("\n") else { return nil }
+        let lowered = line.lowercased()
+        if lowered == "skip" || lowered == "null" || lowered == "none" { return nil }
+        if (line.hasPrefix("(") && line.hasSuffix(")"))
+            || (line.hasPrefix("（") && line.hasSuffix("）")) {
+            return nil
+        }
+        return line
+    }
+
     static func lead(spoken: String, shown: Int, kept: Bool, didTool: Bool,
                      sink: LeadSink?) -> String? {
         guard sink != nil, !kept, !didTool, shown > 0, spoken.count >= shown else { return nil }
@@ -1962,6 +2150,7 @@ struct AgentHarness {
             case WiFiStatusTool.toolName: return L("agent.activity.wifi")
             case RecentSongsTool.toolName: return L("agent.activity.music")
             case ReadFileTool.toolName, NotchiSourceTool.toolName: return L("agent.activity.readFile")
+            case OCRTool.toolName: return L("agent.activity.ocr")
             case RunShellTool.toolName:
                 // Name the command itself, cut to fit the one-line wait slot.
                 if let raw = first.input["command"] as? String {

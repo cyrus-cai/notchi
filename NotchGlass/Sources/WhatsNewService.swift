@@ -125,6 +125,28 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.53",
+            date: "2026-12-03",
+            features: [
+                "Added a Mijia smart home connector with QR code sign-in so you can view and control Xiaomi devices and run scenes from chat.",
+                "Notchi can now OCR text directly from local images, scanned PDFs, image URLs, and images on your clipboard.",
+                "Messages sent while a reply is in progress now show as Queued and run automatically next, with a quiet Stop link if a round stalls for over 60 seconds.",
+            ],
+            improvements: [
+                "Google Sheets edits now batch values, formatting, inline links, notes, and row heights into one request, and third-party connectors cache common tools to cut lookup rounds.",
+                "Removed repetitive confirmation prompts for settings changes, deletions, and tool calls, and redesigned choice prompts as inline conversation messages.",
+                "Rate limits (429) now share a cooldown across the main thread and background tasks, and background shell commands report completion automatically without polling.",
+                "Background task links now sit inside their reply bubble in Menu Bar Chat, selected-text quick actions always open beside the pointer, and redundant icon tooltips and settled status labels are hidden.",
+                "Streamlined forwarded message labels between Telegram and Signal, and loops paused by Notchi now note the reason.",
+            ],
+            fixes: [
+                "Fixed closing Settings or What's New leaving an idle screen instead of returning to the conversation you opened it from.",
+                "Fixed cloud machine shell commands that read local files or send authenticated requests being falsely blocked, and stopped repeated calls during a cloud machine cooldown.",
+                "Fixed malformed tool arguments silently running as empty calls instead of returning an error.",
+                "Fixed the in-chat Buy Notchi License card not opening the license offer directly in Settings.",
+            ]
+        ),
+        Entry(
             version: "0.9.52",
             date: "2026-12-02",
             features: [

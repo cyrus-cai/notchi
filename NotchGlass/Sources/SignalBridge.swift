@@ -1511,14 +1511,8 @@ final class SignalBridge: ObservableObject {
                 .appendingPathComponent("notchi-telegram-\(UUID().uuidString).jpg")
             return (try? jpeg.write(to: url)) != nil ? url : nil
         }
-        let quoted = shown.isEmpty ? "" : shown.split(separator: "\n", omittingEmptySubsequences: false)
-            .map { "› " + $0 }.joined(separator: "\n")
         var body = SignalStyledText()
-        if !quoted.isEmpty {
-            body.append(quoted, styles: ["ITALIC"])
-            body.append("\n")
-        }
-        body.append(L("telegram.forwarded"), styles: ["ITALIC"])
+        body.append(shown.isEmpty ? "telegram:" : "telegram: " + shown)
 
         let previous = chains["main"]
         chains["main"] = Task { [weak self] in

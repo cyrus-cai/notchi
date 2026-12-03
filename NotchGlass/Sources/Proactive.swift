@@ -171,9 +171,8 @@ final class ProactiveEngine: ObservableObject {
     private static let messageGrace: TimeInterval = 2 * 3600
     /// Circuit breaker: maximum generation-model runs per 24 hours.
     private static let maxGenerationsPerDay = 60
-    /// Tool rounds in one `notify` generation, and search rounds among them.
+    /// Tool rounds in one `notify` generation.
     private static let toolRounds = 4
-    private static let searchRounds = 2
     private static let digestLimit = 6000
     private static let memoryFloor: Double = 0.5
 
@@ -658,7 +657,6 @@ final class ProactiveEngine: ObservableObject {
                           context: String) async -> String? {
         var harness = AgentHarness(service: agent, registry: ToolRegistry(tools))
         harness.maxIterations = Self.toolRounds
-        harness.maxSearchRounds = Self.searchRounds
         harness.requestContext = NoNoRequestContext(surface: NoNoRequestContext.suggest)
         var out = ""
         do {

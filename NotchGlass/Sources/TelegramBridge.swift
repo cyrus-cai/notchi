@@ -944,9 +944,8 @@ final class TelegramBridge: ObservableObject {
             }
             // The sentence the answer opened with ("好，我去查一下…") goes out
             // now, on its own; the result follows as the next message.
-            // A lead that does not start the text is the harness's activity
-            // line (`AgentHarness`, second tool batch): sent the same way, and
-            // the answer still starts at 0.
+            // A lead that does not start the text (the acknowledgement line)
+            // is sent the same way, and the answer still starts at 0.
             if !leadSent, base == 0, firstSegment, let lead = answer.lead {
                 leadSent = true
                 let opensText = answer.text.hasPrefix(lead)
@@ -1261,17 +1260,12 @@ final class TelegramBridge: ObservableObject {
             guard let self else { return }
             defer { for file in files { try? FileManager.default.removeItem(at: file) } }
             if !shown.isEmpty {
-                var result = await self.call("sendMessage", [
+                let result = await self.call("sendMessage", [
                     "chat_id": owner,
-                    "text": "<blockquote>" + TelegramFormat.escape(shown) + "</blockquote>\n<i>"
-                        + TelegramFormat.escape(L("signal.forwarded")) + "</i>",
-                    "parse_mode": "HTML", "disable_web_page_preview": true,
+                    "text": "signal: " + shown,
+                    "disable_web_page_preview": true,
                     "disable_notification": true,
                 ])
-                if result["ok"] as? Bool != true {
-                    result = await self.call("sendMessage", ["chat_id": owner, "text": "› " + shown + "\n" + L("signal.forwarded"),
-                                                             "disable_notification": true])
-                }
                 if let id = Self.messageID(result) { self.remember(messageID: id, chatID: owner, thread: threadID) }
             }
             for file in files {

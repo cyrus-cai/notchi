@@ -294,3 +294,190 @@ enum OCRService {
         )
     }
 }
+
+/// `ocr`: extracts text verbatim from an image or scanned PDF using the
+/// configured cloud OCR backend (Notchi Moondream 3.1 or BYOK Google Cloud
+/// Vision) with macOS on-device Vision as fallback.
+struct OCRTool: NotchTool {
+    static let toolName = "ocr"
+    let name = toolName
+    let description = """
+    Extracts text verbatim from an image or scanned PDF using Notchi's OCR \
+    service (cloud OCR with on-device Vision fallback). Pass a local file `path` \
+    on this Mac (image or PDF), a public `http(s)` image `url`, or \
+    `clipboard=true` to read an image currently on the macOS clipboard.
+    """
+    let schema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "path": [
+                "type": "string",
+                "description": "Local image or PDF path on this Mac, e.g. ~/Desktop/screenshot.png or ~/Downloads/scan.pdf.",
+            ],
+            "url": [
+                "type": "string",
+                "description": "Public http(s) URL of an image to download and recognize.",
+            ],
+            "clipboard": [
+                "type": "boolean",
+                "description": "Set true to recognize text from an image currently on the macOS clipboard.",
+            ],
+        ],
+    ]
+
+    private static let maxDownloadBytes = 12 * 1024 * 1024
+    private static let textLimit = 200_000
+
+    func execute(_ input: [String: Any]) async throws -> String {
+        let rawPath = (input["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawURL = (input["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let useClipboard = (input["clipboard"] as? Bool) ?? ((input["clipboard"] as? NSNumber)?.boolValue ?? false)
+
+        if !rawPath.isEmpty {
+            return await recognizeLocalFile(rawPath)
+        }
+        if !rawURL.isEmpty {
+            return await recognizeRemoteImage(rawURL)
+        }
+        if useClipboard {
+            return await recognizeClipboardImage()
+        }
+        return "Error: pass path, url, or clipboard=true."
+    }
+
+    private func recognizeLocalFile(_ rawPath: String) async -> String {
+        guard let url = FilePaths.resolve(rawPath) else {
+            return "Error: that path holds credentials and cannot be read."
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            return "Error: there is no file at \(rawPath)."
+        }
+        if isDir.boolValue {
+            return "Error: \(rawPath) is a folder, not an image or PDF."
+        }
+        let type = UTType(filenameExtension: url.pathExtension)
+        if type?.conforms(to: .pdf) == true {
+            let text = await Task.detached(priority: .userInitiated) {
+                NotchModel.pdfText(url)
+            }.value
+            guard let text, !text.isEmpty else {
+                return "No text found in \(url.lastPathComponent)."
+            }
+            return Self.clipped(text)
+        }
+        let isImage = type?.conforms(to: .image) == true || NSImage(contentsOf: url) != nil
+        guard isImage else {
+            return "Error: \(url.lastPathComponent) is not an image or PDF."
+        }
+        let text = await Task.detached(priority: .userInitiated) {
+            NotchModel.recognizedText(at: url)
+        }.value
+        guard let text, !text.isEmpty else {
+            return "No text found in \(url.lastPathComponent)."
+        }
+        return Self.clipped(text)
+    }
+
+    private func recognizeRemoteImage(_ rawURL: String) async -> String {
+        guard let url = URL(string: rawURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return "Error: url must be a valid http(s) URL."
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await ProxyConfig.urlSession.data(for: request)
+        } catch {
+            return "Error: could not download image (\(error.localizedDescription))."
+        }
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            return "Error: image URL returned HTTP \(http.statusCode)."
+        }
+        guard !data.isEmpty else {
+            return "Error: image URL returned an empty response."
+        }
+        guard data.count <= Self.maxDownloadBytes else {
+            return "Error: image exceeds the 12 MB size limit."
+        }
+        let ext = Self.inferredExtension(mimeType: response.mimeType, url: url)
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notchi-ocr-\(UUID().uuidString).\(ext)")
+        do {
+            try data.write(to: tempURL, options: .atomic)
+        } catch {
+            return "Error: could not stage downloaded image (\(error.localizedDescription))."
+        }
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        guard NSImage(data: data) != nil || UTType(filenameExtension: ext)?.conforms(to: .image) == true else {
+            return "Error: URL did not return a readable image."
+        }
+        let text = await Task.detached(priority: .userInitiated) {
+            NotchModel.recognizedText(at: tempURL)
+        }.value
+        guard let text, !text.isEmpty else {
+            return "No text found in that image."
+        }
+        return Self.clipped(text)
+    }
+
+    private func recognizeClipboardImage() async -> String {
+        enum ClipboardImage {
+            case cgImage(CGImage)
+            case fileURL(URL)
+        }
+        let item: ClipboardImage? = await MainActor.run {
+            let pb = NSPasteboard.general
+            if let image = NSImage(pasteboard: pb),
+               let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                return .cgImage(cg)
+            }
+            if let urls = pb.readObjects(forClasses: [NSURL.self],
+                                         options: [.urlReadingFileURLsOnly: true]) as? [URL],
+               let first = urls.first {
+                let type = UTType(filenameExtension: first.pathExtension)
+                if type?.conforms(to: .image) == true {
+                    return .fileURL(first)
+                }
+            }
+            return nil
+        }
+        guard let item else {
+            return "No image found on the clipboard."
+        }
+        let text: String? = await Task.detached(priority: .userInitiated) {
+            switch item {
+            case .cgImage(let cg): return NotchModel.recognizedText(in: cg)
+            case .fileURL(let url): return NotchModel.recognizedText(at: url)
+            }
+        }.value
+        guard let text, !text.isEmpty else {
+            return "No text found in the clipboard image."
+        }
+        return Self.clipped(text)
+    }
+
+    private static func inferredExtension(mimeType: String?, url: URL) -> String {
+        if let mime = mimeType?.lowercased() {
+            if mime.contains("png") { return "png" }
+            if mime.contains("webp") { return "webp" }
+            if mime.contains("gif") { return "gif" }
+            if mime.contains("tiff") { return "tiff" }
+            if mime.contains("bmp") { return "bmp" }
+            if mime.contains("heic") { return "heic" }
+            if mime.contains("jpeg") || mime.contains("jpg") { return "jpg" }
+        }
+        let ext = url.pathExtension.lowercased()
+        let allowed: Set<String> = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "heic"]
+        return allowed.contains(ext) ? ext : "jpg"
+    }
+
+    private static func clipped(_ text: String) -> String {
+        guard text.count > textLimit else { return text }
+        return String(text.prefix(textLimit)) + "\n…(OCR text truncated)"
+    }
+}

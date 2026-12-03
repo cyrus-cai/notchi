@@ -139,56 +139,73 @@ private struct ConnectorTableRow: View {
         let phase = auth.phase(connector.id)
         let connected = auth.connected.contains(connector.id)
         let server = hub.servers.first { $0.name == connector.id }
-        HStack(alignment: .center, spacing: 10) {
-            tile
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(connector.title)
-                        .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                        .foregroundStyle(Tokens.text1)
-                        .lineLimit(1)
-                    if connector.composio {
-                        SettingsBadge(text: "Third-party", variant: .secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                tile
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(connector.title)
+                            .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                            .foregroundStyle(Tokens.text1)
+                            .lineLimit(1)
+                        if connector.composio {
+                            SettingsBadge(text: "Third-party", variant: .secondary)
+                        }
+                    }
+                    if case .code(let code) = phase {
+                        note(L("connector.code", code), color: Tokens.text3)
+                    } else if case .qrCode = phase {
+                        note(L("connector.mijia.scan"), color: Tokens.text3)
+                    } else if phase == .waiting {
+                        note(L("connector.waiting"), color: Tokens.text3)
+                    } else if case .failed(let message) = phase {
+                        note(message, color: Tokens.danger)
+                    } else if connected, case .failed(let reason)? = server?.status {
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            note(reason, color: Tokens.text3)
+                            UnderlineLink(title: L("mcp.retry")) { hub.restart(connector.id) }
+                                .fixedSize()
+                        }
                     }
                 }
-                if case .code(let code) = phase {
-                    note(L("connector.code", code), color: Tokens.text3)
-                } else if phase == .waiting {
-                    note(L("connector.waiting"), color: Tokens.text3)
-                } else if case .failed(let message) = phase {
-                    note(message, color: Tokens.danger)
-                } else if connected, case .failed(let reason)? = server?.status {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        note(reason, color: Tokens.text3)
-                        UnderlineLink(title: L("mcp.retry")) { hub.restart(connector.id) }
-                            .fixedSize()
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Group {
-                if connected {
-                    if hovering {
-                        SettingsButton(title: L("connector.disconnect"), variant: .ghost, size: .sm) {
-                            auth.disconnect(connector)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Group {
+                    if connected {
+                        if hovering {
+                            SettingsButton(title: L("connector.disconnect"), variant: .ghost, size: .sm) {
+                                auth.disconnect(connector)
+                            }
+                        } else {
+                            Image(icon: "checkmark")
+                                .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                                .foregroundStyle(Tokens.text2)
+                                .padding(.trailing, 10)
+                        }
+                    } else if auth.isWaiting(connector.id) {
+                        SettingsButton(title: L("connector.cancel"), variant: .outline, size: .sm) {
+                            auth.cancel()
                         }
                     } else {
-                        Image(icon: "checkmark")
-                            .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                            .foregroundStyle(Tokens.text2)
-                            .padding(.trailing, 10)
-                    }
-                } else if auth.isWaiting(connector.id) {
-                    SettingsButton(title: L("connector.cancel"), variant: .outline, size: .sm) {
-                        auth.cancel()
-                    }
-                } else {
-                    SettingsButton(title: L("connector.connect"), variant: .secondary, size: .sm) {
-                        onConnect()
+                        SettingsButton(title: L("connector.connect"), variant: .secondary, size: .sm) {
+                            onConnect()
+                        }
                     }
                 }
+                .frame(width: 104, alignment: .trailing)
             }
-            .frame(width: 104, alignment: .trailing)
+            if case .qrCode(let qrURL) = phase, let qr = MijiaAuth.qrImage(from: qrURL) {
+                HStack {
+                    Image(nsImage: qr)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 132, height: 132)
+                        .padding(8)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 34)
+                .padding(.bottom, 4)
+            }
         }
         .frame(minHeight: 40)
         .padding(.vertical, phase == .idle && !(connected && isFailed(server)) ? 0 : 4)
@@ -1314,8 +1331,9 @@ struct InlineSettingsView: View {
         .background(HostWindowProbe(box: settingsHostWindow))
         .onDisappear { if licenseOfferOpen { closeLicenseOffer() } }
         // The prompt card's "Enter key" opens the popup with the field out.
-        .onAppear { takeKeyEntryRequest() }
+        .onAppear { takeKeyEntryRequest(); takeOfferRequest() }
         .onChange(of: license.wantsKeyEntry) { takeKeyEntryRequest() }
+        .onChange(of: license.wantsOffer) { takeOfferRequest() }
         // Bought or activated: the popup turns to the result (key, Done).
         // The Force Click gate is NOT mounted here: its scrim has to cover the
         // whole glass panel, and the settings body stops short of the island's
@@ -2496,7 +2514,6 @@ struct InlineSettingsView: View {
             }
         }
         .animation(Self.settingsSearchSpring, value: showCard)
-        .help(open ? "" : L("settings.search"))
         .accessibilityLabel(L("settings.search"))
     }
 
@@ -4339,6 +4356,14 @@ struct InlineSettingsView: View {
     }
 
     /// The offer card's "Enter key" opened Settings: open the field.
+    /// The thread's license card opens the popup, as the sidebar entry does.
+    /// The host window is probed on the first layout, so the open waits a turn.
+    private func takeOfferRequest() {
+        guard license.wantsOffer else { return }
+        license.wantsOffer = false
+        DispatchQueue.main.async { openLicenseOffer() }
+    }
+
     private func takeKeyEntryRequest() {
         guard license.wantsKeyEntry else { return }
         license.wantsKeyEntry = false
@@ -5060,7 +5085,7 @@ struct InlineSettingsView: View {
                     CommandCodeCLIService.redetect { commandCodeRedetecting = false }
                 }
                 .disabled(commandCodeRedetecting)
-                .notchTooltip(L("commandcode.action.redetect"))
+                .accessibilityLabel(L("commandcode.action.redetect"))
             }
 
             // Chat needs only the sign-in; the CLI matters for agent tasks alone.
@@ -5132,7 +5157,7 @@ struct InlineSettingsView: View {
                 APIKeyStore.redetectDeepRelayCLIToken { deepRelayRedetecting = false }
             }
             .disabled(deepRelayRedetecting)
-            .notchTooltip(L("deeprelay.action.redetect"))
+            .accessibilityLabel(L("deeprelay.action.redetect"))
         }
         .onReceive(NotificationCenter.default.publisher(for: .cliAvailabilityResolved)) { _ in
             cliTick &+= 1
@@ -5663,7 +5688,7 @@ struct InlineSettingsView: View {
                     Task { await manualRefreshModels() }
                 }
                 .disabled(modelsBusy)
-                .notchTooltip(L("model.refresh"))
+                .accessibilityLabel(L("model.refresh"))
                 .opacity(refreshVisible ? 1 : 0)
                 .allowsHitTesting(refreshVisible)
                 // The chip anchors the model picker as a native popover.
@@ -8030,7 +8055,7 @@ struct InlineSettingsView: View {
                                    height: Self.promptAddChipSize)
                     }
                     .buttonStyle(ShortcutChipStyle())
-                    .notchTooltip(L("shortcuts.promptAction.add"))
+                    .accessibilityLabel(L("shortcuts.promptAction.add"))
                 }
 
             // The header box already carries ~9pt of slack below the title text
@@ -8839,7 +8864,6 @@ struct InlineSettingsView: View {
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .accessibilityLabel(L("shortcuts.promptAction.add"))
-        .notchTooltip(L("shortcuts.promptAction.add"))
         .onHover { hovering in
             withAnimation(.easeOut(duration: Tokens.hoverFade)) {
                 if hovering {
@@ -9364,7 +9388,7 @@ struct InlineSettingsView: View {
                         .frame(width: Tokens.Control.inline, height: Tokens.Control.inline)
                 }
                 .buttonStyle(ShortcutChipStyle())
-                .notchTooltip(L("shortcuts.reset"))
+                .accessibilityLabel(L("shortcuts.reset"))
                 .opacity(hoveredShortcutRow == target ? 1 : 0)
                 .allowsHitTesting(hoveredShortcutRow == target)
                 .transition(.scale(scale: 0.72).combined(with: .opacity))

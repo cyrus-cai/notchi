@@ -90,10 +90,7 @@ final class ToastPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
     }
 
-    /// True while the panel holds a card with fields to type into
-    /// (`ApprovalPopup`, a credential card).
-    var takesKeyboard = false
-    override var canBecomeKey: Bool { takesKeyboard }
+    override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 

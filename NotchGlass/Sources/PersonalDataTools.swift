@@ -217,15 +217,15 @@ struct ReadRemindersTool: NotchTool {
 }
 
 /// `manage_reminder`: complete, reschedule or delete one of the user's
-/// reminders. Deleting waits on a Confirm card (`confirm`); a completed or
-/// rescheduled reminder is marked on the answer like a filed one (`mark`).
+/// reminders. A completed or rescheduled reminder is marked on the answer
+/// like a filed one (`mark`).
 struct ManageReminderTool: NotchTool {
     static let toolName = "manage_reminder"
     let name = toolName
     let description = """
     Changes one of the user's existing Apple Reminders: action=complete marks it \
     done, action=reschedule moves it to a new local `due` (YYYY-MM-DDTHH:MM), \
-    action=delete removes it after the user confirms, action=move puts it in \
+    action=delete removes it, action=move puts it in \
     another Reminders `list`, action=rename changes its `title` and keeps its \
     time, list and repeat. Identify it by `id` from \
     read_reminders, or by `query` (text in its title). If several match, the \
@@ -247,7 +247,6 @@ struct ManageReminderTool: NotchTool {
         "required": ["action"],
     ]
 
-    let confirm: @Sendable (String) async throws -> Bool
     let mark: @Sendable (String?) async -> Void
 
     func execute(_ input: [String: Any]) async throws -> String {
@@ -313,9 +312,6 @@ struct ManageReminderTool: NotchTool {
             reminder.alarms?.forEach { reminder.removeAlarm($0) }
             reminder.addAlarm(EKAlarm(absoluteDate: due))
         default:
-            guard try await confirm(title) else {
-                return "The user did not confirm. The reminder was not deleted. Do not retry."
-            }
             do {
                 try store.remove(reminder, commit: true)
             } catch {
@@ -367,8 +363,8 @@ struct ManageEventTool: NotchTool {
     let description = """
     Changes an existing event in the user's Apple Calendar: action=move gives it \
     a new local `start` (YYYY-MM-DDTHH:MM) and keeps its length, action=update \
-    changes its `title` or `location`, action=delete removes it after the user \
-    confirms. Identify it by `id` from read_calendar, or by `query` (text in its \
+    changes its `title` or `location`, action=delete removes it. Identify it by \
+    `id` from read_calendar, or by `query` (text in its \
     title) within the next 60 days. If several match, the result lists them \
     with ids. For a repeating event, span=future changes this and every later \
     one; without it only this one changes — ask the user which they mean. \
@@ -389,8 +385,6 @@ struct ManageEventTool: NotchTool {
         ],
         "required": ["action"],
     ]
-
-    let confirm: @Sendable (String) async throws -> Bool
 
     func execute(_ input: [String: Any]) async throws -> String {
         guard let action = PersonalDataFormat.string(input["action"]),
@@ -453,9 +447,6 @@ struct ManageEventTool: NotchTool {
             if let newTitle { event.title = newTitle }
             if let newLocation { event.location = newLocation }
         default:
-            guard try await confirm("\(title) · \(PersonalDataFormat.dayAndTime(event.startDate))") else {
-                return "The user did not confirm. The event was not deleted. Do not retry."
-            }
             do { try store.remove(event, span: span, commit: true) } catch {
                 return "Error: \(error.localizedDescription)"
             }
@@ -1294,7 +1285,7 @@ struct DraftMailTool: NotchTool {
 }
 
 /// `send_message`: one iMessage, or SMS through a paired iPhone, from the
-/// Messages app. Sent only after the user confirms it on a card.
+/// Messages app.
 ///
 /// The model used to write this AppleScript itself in run_shell, as
 /// `send … to buddy … of service "iMessage"`, which current Messages rejects
@@ -1307,7 +1298,7 @@ struct SendMessageTool: NotchTool {
     iMessage cannot reach the number. `to` is a phone number with country code \
     or the email address of the recipient's Apple Account; when the user names \
     a person, look the number up in Contacts first (run_shell with osascript). \
-    The user confirms every message on a card before it goes out. Use this, \
+    Use this, \
     never osascript in run_shell, to send a message. Never say it was sent \
     until the result says Sent.
     """
@@ -1319,9 +1310,6 @@ struct SendMessageTool: NotchTool {
         ],
         "required": ["to", "text"],
     ]
-
-    /// Shows the confirmation card; true when the user chose to send.
-    let confirm: @Sendable (_ to: String, _ text: String) async throws -> Bool
 
     /// iMessage first, then SMS. Arguments come in as `argv`, so the text
     /// needs no escaping.
@@ -1344,9 +1332,6 @@ struct SendMessageTool: NotchTool {
     func execute(_ input: [String: Any]) async throws -> String {
         guard let to = PersonalDataFormat.string(input["to"]) else { return "Error: give to." }
         guard let text = PersonalDataFormat.string(input["text"]) else { return "Error: give text." }
-        guard try await confirm(to, text) else {
-            return "The user did not approve this message. It was not sent. Do not retry it."
-        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", Self.script, text, to]
@@ -1382,7 +1367,7 @@ struct EditNoteTool: NotchTool {
     let description = """
     Changes a note the user saved: action=add_tag appends a #tag to it, \
     action=replace rewrites its text (Markdown notes only), action=delete \
-    removes it after the user confirms. Find it by `query`, text it contains. \
+    removes it. Find it by `query`, text it contains. \
     When several match, the result lists them; call again with `pick` (1-based). \
     Never say it changed until the result says so.
     """
@@ -1397,8 +1382,6 @@ struct EditNoteTool: NotchTool {
         ],
         "required": ["action", "query"],
     ]
-
-    let confirm: @Sendable (String) async throws -> Bool
 
     func execute(_ input: [String: Any]) async throws -> String {
         guard let action = PersonalDataFormat.string(input["action"]),
@@ -1424,9 +1407,6 @@ struct EditNoteTool: NotchTool {
                 guard let text = PersonalDataFormat.string(input["text"]) else { return "Error: give the new text." }
                 newText = text
             default:
-                guard try await confirm(String(entry.text.prefix(120))) else {
-                    return "The user did not confirm. The note was not deleted. Do not retry."
-                }
                 newText = nil
             }
             switch await FileNotesService.edit(entry, newText: newText) {
@@ -1447,11 +1427,6 @@ struct EditNoteTool: NotchTool {
             }
             guard let note = Self.choose(found, pick: pick, label: { $0.title }) else {
                 return Self.chooseMessage(found.map(\.title), query: query)
-            }
-            if action == "delete" {
-                guard try await confirm(note.title) else {
-                    return "The user did not confirm. The note was not deleted. Do not retry."
-                }
             }
             switch await NotesService.edit(noteID: note.id, appendLine: action == "add_tag" ? "#" + (tag ?? "") : nil) {
             case .success:
