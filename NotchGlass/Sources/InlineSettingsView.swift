@@ -1372,6 +1372,18 @@ struct InlineSettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .appIconAppearanceChanged)) { _ in
             appIconAppearanceRevision &+= 1
         }
+        .onReceive(NotificationCenter.default.publisher(for: .appSettingChanged)) { _ in
+            appLanguage = .current
+            notchModeEnabled = NotchMode.isEnabled
+            placement = .current
+            dockIconVisibility = .current
+            appIconStyle = .current
+            menuBarIconVisibility = .current
+            menuBarCardPlacement = .current
+            screenshotDestination = .current
+            launchAtLogin = LaunchAtLogin.isEnabled
+            hoverSensitivity = .current
+        }
         // The panel's own model menu can switch the backend while this pane is
         // open — to Notchi (the rim lights, the rows stay put) or back off it.
         // A switch to one of theirs is a switch of the thing these rows DO name,
@@ -7913,7 +7925,6 @@ struct InlineSettingsView: View {
     private static let copySenseComparisonRows: [CopySenseComparisonRow] = [
         .init(label: "senseEngine.table.notes", local: true, jev: true),
         .init(label: "senseEngine.table.tasks", local: false, jev: true),
-        .init(label: "senseEngine.table.questions", local: false, jev: true),
         .init(label: "senseEngine.table.details", local: false, jev: true),
     ]
 

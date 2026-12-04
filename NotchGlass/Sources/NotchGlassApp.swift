@@ -11,6 +11,22 @@ enum NotchGlassMain {
         if CommandLine.arguments.contains(GrokSearchMCPServer.launchFlag) {
             GrokSearchMCPServer.runAndExit()
         }
+        #if DEBUG
+        if CommandLine.arguments.contains("--verify-settings-registry") {
+            let failures = MainActor.assumeIsolated {
+                SettingsRegistry.verifyRoundTrip(in: NotchModel())
+            }
+            if failures.isEmpty {
+                print("✓ SettingsRegistry round-trip verified (\(SettingsRegistry.all.count) settings).")
+                Foundation.exit(0)
+            } else {
+                for failure in failures {
+                    fputs("✗ \(failure)\n", stderr)
+                }
+                Foundation.exit(1)
+            }
+        }
+        #endif
         NotchGlassApp.main()
     }
 }

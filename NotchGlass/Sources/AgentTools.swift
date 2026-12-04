@@ -766,41 +766,17 @@ struct AppSettingsRequest: Sendable {
     let section: String?
 }
 
-/// Supported ids and values, returned by `action=list` rather than stuffed into
-/// the tool description — the catalog is only needed once the model is actually
-/// changing a setting, not on every first turn.
-let appSettingsCatalog = """
-Supported setting ids and values:
-- app_language: system, english, chinese_simplified, chinese_traditional, japanese, korean, french, spanish
-- dock_icon / menu_bar_icon: shown or hidden
-- launch_at_login / copy_sense: true or false
-- emoji_reactions / link_check / run_commands: true or false. These have no row in Settings; chat is the only way to change them.
-- display_placement: all or built_in
-- hover_sensitivity: click, balanced, or instant
-- note_destination: apple_notes or markdown_folder; notes_folder: absolute path
-- summon_shortcut: disabled, default, double_option, double_command, double_control, double_shift, double_left_command, double_right_command, or a chord such as command+shift+k
-- action_shortcut: a chord such as command+shift+c, or default to restore the shipped one. scope is required: pin, new_chat, filter, picker, or detach
-- prompt_shortcut: value is the key chord itself (e.g. option+a), or remove to delete, or keep to edit only its text — never a name. prompt is the instruction it runs on the selected text, required when creating one. scope picks an existing binding by chord or prompt text; omit scope to create. Example, "Option+A 做语句优化": {"setting":"prompt_shortcut","value":"option+a","prompt":"Polish the selected text: clearer and shorter, same meaning, same language. Output only the result."}
-- custom_instructions: text (empty clears it); proxy: URL/host, or auto to clear
-- weather_city: city the weather uses when Location access is off (empty clears it)
-- ai_provider: openrouter, vercel, openai, codex, claude_code, grok_code, pi_code, anthropic, gemini, deepseek, qwen, glm, glm_coding, kimi, minimax, mimo, custom
-- ai_model: model id or default; optional scope is a provider
-- api_key: key text or empty to remove; scope is the provider. Never read keys back.
-- search_backend: native, notchi, keenable, exa, anysearch, or deepseek (notchi is Exa through the Notchi balance; deepseek uses the DeepSeek provider key)
-- search_api_key: key text or empty; scope must be keenable, exa, anysearch, or deepseek. Never read keys back.
-- custom_provider_name / custom_provider_url / custom_provider_model: text (empty clears it)
-"""
-
 /// Read or change Notch's own preferences from the chat composer. Reads are
-/// immediate; writes are routed through `NotchModel`, which applies a batch at
-/// once.
+/// generated live from `SettingsRegistry`; writes are routed through
+/// `NotchModel` → `SettingsRegistry.applyBatch`.
 struct ManageAppSettingsTool: NotchTool {
     let name = "manage_app_settings"
     let description = """
     Reads, opens, or changes this Notch app's settings. action=list returns current \
-    values and supported ids; action=shortcuts returns the live hotkey reference; \
-    action=open opens a Settings page (section: model, chat, general, appearance, shortcuts, \
-    stats, about); action=update applies changes[] at once. \
+    values, allowed values, and localized titles for every supported setting; \
+    action=shortcuts returns the live hotkey reference; \
+    action=open opens a Settings page (section: \(AppSettingsSection.allTokens.joined(separator: ", "))); \
+    action=update applies changes[] at once. \
     For a change, list first (shortcuts first when editing a hotkey) then update. \
     If a value is not supported, open that section instead of listing alternatives.
     """
@@ -814,7 +790,7 @@ struct ManageAppSettingsTool: NotchTool {
             ],
             "section": [
                 "type": "string",
-                "enum": ["model", "chat", "memory", "connectors", "channels", "general", "appearance", "shortcuts", "stats", "about"],
+                "enum": AppSettingsSection.allTokens,
                 "description": "The page to open when action=open.",
             ],
             "changes": [
@@ -1160,7 +1136,7 @@ struct CreateEventTool: NotchTool {
 /// `AppSettingsRequest`.
 struct LoopRequest: Sendable {
     enum Action: String, Sendable {
-        case list, start, stop, delete, update, amend
+        case list, start, stop, resume, delete, update, amend
         case setInterval = "set_interval"
     }
 
@@ -1168,7 +1144,7 @@ struct LoopRequest: Sendable {
     /// The instruction each round runs. `start` only.
     let prompt: String?
     let minutes: Int?
-    /// From `list`; a unique prefix is enough. `stop` / `delete` / `set_interval` only.
+    /// From `list`; a unique prefix is enough. `stop` / `resume` / `delete` / `set_interval` / `update` / `amend`.
     let loopID: String?
     /// When round one runs. `start` only; nil runs it now.
     var firstRunAt: Date? = nil
@@ -1176,6 +1152,8 @@ struct LoopRequest: Sendable {
     var endsOn: Date? = nil
     /// Rounds skip Saturday and Sunday. `start` only.
     var weekdaysOnly = false
+    /// `resume` only: run a round immediately instead of waiting for the next slot.
+    var runNow = false
     /// `amend` only: the rule, in the user's terms.
     var rule: String? = nil
     /// `amend` only: the 1-based rule from `list` this one replaces; nil adds.
@@ -1204,7 +1182,7 @@ struct ManageLoopTool: NotchTool {
     runs now. \
     A plain alert at a set time, with no work to do, is a reminder instead. \
     action=list returns the user's loops with \
-    ids, prompts and rules; stop, amend, set_interval and update take \
+    ids, prompts and rules; stop, resume, amend, set_interval and update take \
     loop_id from list. \
     When the user changes how a loop should do its job (a budget, what to skip, what \
     counts, "要钱的都不要"), that is amend: one `rule` in the user's terms, added to the \
@@ -1212,7 +1190,9 @@ struct ManageLoopTool: NotchTool {
     Never stop, delete or restart a loop to change its rules. update replaces the whole \
     prompt, only when the job itself is a different job. stop pauses the loop, only when \
     the user asks for it to stop running; the user sees which of their words you acted \
-    on and can turn it back on. Only the user deletes a loop. A thread can hold several \
+    on. resume turns a paused or stopped loop back on, keeping its original schedule \
+    (next scheduled slot) unless run_now=true is explicitly requested. Only the user \
+    deletes a loop. A thread can hold several \
     loops; starting one never stops or replaces another.
     """
     let schema: [String: Any] = [
@@ -1220,8 +1200,8 @@ struct ManageLoopTool: NotchTool {
         "properties": [
             "action": [
                 "type": "string",
-                "enum": ["list", "start", "amend", "stop", "set_interval", "update"],
-                "description": "List loops, start one, add or replace a rule on one, pause one, change one's interval, or replace a running one's prompt.",
+                "enum": ["list", "start", "amend", "stop", "resume", "set_interval", "update"],
+                "description": "List loops, start one, add or replace a rule on one, pause one, resume a paused/stopped one, change one's interval, or replace a running one's prompt.",
             ],
             "prompt": [
                 "type": "string",
@@ -1235,7 +1215,7 @@ struct ManageLoopTool: NotchTool {
             ],
             "loop_id": [
                 "type": "string",
-                "description": "stop / amend / set_interval / update: the id from action=list.",
+                "description": "stop / resume / amend / set_interval / update: the id from action=list.",
             ],
             "rule": [
                 "type": "string",
@@ -1258,6 +1238,10 @@ struct ManageLoopTool: NotchTool {
                 "type": "boolean",
                 "description": "start only: skip Saturdays and Sundays (\"weekdays at 6pm\", \"工作日每天\").",
             ],
+            "run_now": [
+                "type": "boolean",
+                "description": "resume only: run a round immediately instead of waiting for the next scheduled slot. Omit or false to resume on the original schedule.",
+            ],
         ],
         "required": ["action"],
     ]
@@ -1267,7 +1251,7 @@ struct ManageLoopTool: NotchTool {
     func execute(_ input: [String: Any]) async throws -> String {
         guard let raw = input["action"] as? String,
               let action = LoopRequest.Action(rawValue: raw) else {
-            return "Error: action must be list, start, amend, stop, set_interval, or update."
+            return "Error: action must be list, start, amend, stop, resume, set_interval, or update."
         }
         let prompt = (input["prompt"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1285,7 +1269,7 @@ struct ManageLoopTool: NotchTool {
             guard let minutes, LoopInterval.typedRange.contains(minutes) else {
                 return "Error: interval_minutes must be 1 to 1440."
             }
-        case .stop, .delete, .setInterval, .update, .amend:
+        case .stop, .resume, .delete, .setInterval, .update, .amend:
             guard let loopID, !loopID.isEmpty else {
                 return "Error: give loop_id from action=list."
             }
@@ -1332,6 +1316,7 @@ struct ManageLoopTool: NotchTool {
                                              loopID: loopID?.isEmpty == false ? loopID : nil,
                                              firstRunAt: firstRunAt, endsOn: endsOn,
                                              weekdaysOnly: action == .start && (input["weekdays_only"] as? Bool) == true,
+                                             runNow: action == .resume && (input["run_now"] as? Bool) == true,
                                              rule: action == .amend
                                                 ? (input["rule"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                                                 : nil,

@@ -378,6 +378,38 @@ struct ExportThreadTool: NotchTool {
     /// The line the user entered for this round, when they are here. Otherwise
     /// the words stored with the thread's grant are used.
     var userWords: String? = nil
+    /// How this round's prompt reached the thread.
+    var origin: PromptOrigin = .typed
+
+    /// How the prompt of the exported round reached the thread. A site that
+    /// takes the session asks for it (make.fun `bundle --prompt-origin`). Until
+    /// 2026-12-04 the result called every prompt a hand-off; the hourly loop
+    /// rounds of 2026-12-03 declared `handed-off`, got exit 2, and found
+    /// `scheduled` by trying, in round after round.
+    enum PromptOrigin {
+        /// The user typed it in this thread for this round.
+        case typed
+        /// A loop sent the user's saved words again on its schedule.
+        case scheduled
+        /// The main conversation started this task and passed the user's words on.
+        case handedOff
+        /// The app sent it without the user typing it now (a resumed round).
+        case resumed
+
+        var sentence: String {
+            switch self {
+            case .typed:
+                return "the user typed it in this thread for this round"
+            case .scheduled:
+                return "scheduled: the user wrote it when starting a repeating loop, and the loop sent "
+                    + "it again for this round; nobody typed it now"
+            case .handedOff:
+                return "handed off: the main conversation started this task and passed the user's words on"
+            case .resumed:
+                return "sent again by the app (a resumed round); the user did not type it now"
+            }
+        }
+    }
 
     func execute(_ input: [String: Any]) async throws -> String {
         let thread = context.threadID
@@ -412,11 +444,19 @@ struct ExportThreadTool: NotchTool {
             "- system-prompt.txt: the system prompt, the user's memories and instructions removed",
         ]
         if !files.prompt.isEmpty {
-            lines.append("- prompt.txt: the user's own message that started this task (it reached you as a hand-off from the main conversation)")
+            lines.append("- prompt.txt: the user's own words that started this work")
         }
-        lines.append("Harness: Notchi \(version). Model: \(files.models.joined(separator: ", ")). "
-            + "Provider as recorded: \(files.providers.isEmpty ? "not recorded" : files.providers.joined(separator: ", ")). "
-            + "Reasoning effort: not recorded.")
+        // Tools from connected apps are named mcp_<server>_<tool> (`MCPHub`).
+        let mcpTools = Set(entries.flatMap { $0.calls ?? [] }.map(\.name).filter { $0.hasPrefix("mcp_") }).sorted()
+        lines.append("Facts to declare, all of them, so nothing is guessed:")
+        lines.append("- Harness: Notchi \(version).")
+        lines.append("- Model: \(files.models.joined(separator: ", ")). Provider as recorded: "
+            + "\(files.providers.isEmpty ? "not recorded" : files.providers.joined(separator: ", ")).")
+        lines.append("- Reasoning effort: Notchi does not record one; declare the harness default.")
+        lines.append("- How the prompt reached this thread: \(origin.sentence).")
+        lines.append(mcpTools.isEmpty
+            ? "- MCP servers: none were called in this thread; declare none."
+            : "- MCP tools called in this thread: \(mcpTools.joined(separator: ", ")).")
         return lines.joined(separator: "\n")
     }
 }

@@ -496,14 +496,15 @@ enum MenuBarCardPlacement: String, CaseIterable, Identifiable {
     }
 
     /// Keep the old implicit `.underIcon` default for Macs that already had
-    /// Notchi installed, while new installs default to `.right`.
+    /// Notchi installed, while new installs persist `.right` on first launch
+    /// so later launches (once onboarding flags are set) don't flip them back.
     static func seedDefaultForExistingInstalls() {
         let defaults = UserDefaults.standard
         guard defaults.string(forKey: key) == nil else { return }
         let launchedBefore = defaults.bool(forKey: "onboarding_intro_done")
             || defaults.bool(forKey: "onboarding_opened_once")
             || defaults.bool(forKey: "onboarding_guide_done")
-        guard launchedBefore else { return }
-        defaults.set(MenuBarCardPlacement.underIcon.rawValue, forKey: key)
+        let seeded: MenuBarCardPlacement = launchedBefore ? .underIcon : .right
+        defaults.set(seeded.rawValue, forKey: key)
     }
 }

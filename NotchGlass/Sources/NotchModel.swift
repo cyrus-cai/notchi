@@ -4181,74 +4181,24 @@ final class NotchModel: ObservableObject {
 
     // MARK: - Natural-language app settings
 
-    /// A validated setting update. Validation happens for the whole batch before
-    /// the confirmation card appears, so the card never promises a change that we
-    /// already know is malformed. The payload retains typed values for the commit;
-    /// `summary` is deliberately safe to show (API keys are never echoed).
-    private struct PreparedAppSettingChange {
-        enum Payload {
-            case language(AppLanguage)
-            case dockIcon(DockIconVisibility)
-            case menuBarIcon(MenuBarIconVisibility)
-            case launchAtLogin(Bool)
-            case placement(DisplayPlacement)
-            case hoverSensitivity(HoverSensitivity)
-            case noteDestination(NoteDestination)
-            case notesFolder(String)
-            case copySense(Bool)
-            case emojiReactions(Bool)
-            case linkCheck(Bool)
-            case runCommands(Bool)
-            case shortcut(SummonHotKey)
-            /// `nil` chord ⇒ restore the shipped default for that action.
-            case actionShortcut(AppShortcutAction, ShortcutChord?)
-            /// The whole resulting row — new binding or edited existing one.
-            case promptShortcut(PromptShortcut)
-            case promptShortcutRemoval(UUID)
-            case customInstructions(String)
-            case proxy(String)
-            case weatherCity(String)
-            case aiProvider(Provider)
-            case aiModel(Provider, String)
-            case apiKey(Provider, String)
-            case searchBackend(APIKeyStore.SearchBackend?)
-            case searchAPIKey(APIKeyStore.SearchBackend, String)
-            case customProviderName(String)
-            case customProviderURL(String)
-            case customProviderModel(String)
-        }
-
-        let key: String
-        let summary: String
-        let payload: Payload
-        let isNoOp: Bool
-    }
-
-    private enum AppSettingValidationError: LocalizedError {
-        case message(String)
-        var errorDescription: String? {
-            if case .message(let message) = self { return message }
-            return nil
-        }
-    }
-
     /// At most one settings write runs per round. Models are instructed to
     /// batch, but this runtime gate keeps a malformed multi-call turn from
     /// racing two writes.
     private var settingsWriteAnswers: Set<UUID> = []
 
     /// Entry point injected into `ManageAppSettingsTool` for this answer round.
-    /// Listing is read-only and returns immediately. An update applies at once.
+    /// Listing is generated live from `SettingsRegistry`; updates apply at once.
     func handleAppSettingsRequest(answerID: UUID,
                                   request: AppSettingsRequest) async throws -> String {
-        if request.action == .list { return appSettingsSnapshot() }
+        if request.action == .list { return SettingsRegistry.snapshot(in: self) }
         if request.action == .shortcuts { return appShortcutSnapshot() }
         if request.action == .open {
             guard let requested = request.section,
-                  openAppSettingsSection(requested) else {
-                return "Error: section must be model, search, notes, general, appearance, shortcuts, or about."
+                  let section = AppSettingsSection.parse(requested) else {
+                return "Error: section must be \(AppSettingsSection.allTokens.joined(separator: ", "))."
             }
-            return "Opened the \(requested) settings page so the user can review the available choices."
+            openAppSettingsSection(section)
+            return "Opened the \(section.rawValue) settings page so the user can review the available choices."
         }
 
         guard settingsWriteAnswers.insert(answerID).inserted else {
@@ -4256,153 +4206,7 @@ final class NotchModel: ObservableObject {
         }
         defer { settingsWriteAnswers.remove(answerID) }
 
-        var prepared: [PreparedAppSettingChange] = []
-        var seen = Set<String>()
-        let batchProvider = request.changes
-            .first { Self.settingToken($0.setting) == "ai_provider" }
-            .flatMap { Self.parseProvider($0.value) }
-            ?? APIKeyStore.selectedProvider
-        for raw in request.changes {
-            let change: PreparedAppSettingChange
-            do {
-                change = try prepareAppSettingChange(raw, defaultProvider: batchProvider)
-            } catch {
-                // An unsupported value is most useful when it lands the user on
-                // the actual control and its real choices. This also catches a
-                // model that attempted `update` instead of the advertised `open`
-                // fallback, so the UX does not depend on perfect tool selection.
-                if let section = Self.appSettingsSection(for: raw.setting) {
-                    _ = openAppSettingsSection(section)
-                    return "\(error.localizedDescription) Opened the \(section) settings page so the user can review the available choices."
-                }
-                throw error
-            }
-            guard seen.insert(change.key).inserted else {
-                throw AppSettingValidationError.message(
-                    "The same setting appears more than once in this update: \(change.key).")
-            }
-            prepared.append(change)
-        }
-
-        let effective = prepared.filter { !$0.isNoOp }
-        guard !effective.isEmpty else {
-            return "No change was needed; those settings already have the requested values."
-        }
-
-        // Login-item registration is the only commit that can fail. Do it before
-        // the infallible UserDefaults writes so a refusal cannot leave half a batch
-        // applied.
-        for change in effective {
-            if case .launchAtLogin(let enabled) = change.payload {
-                try LaunchAtLogin.setEnabled(enabled)
-            }
-        }
-
-        var refreshAI = false
-        for change in effective {
-            switch change.payload {
-            case .language(let value):
-                Localization.shared.language = value
-            case .dockIcon(let value):
-                DockIconVisibility.current = value
-                NotificationCenter.default.post(name: .dockIconVisibilityChanged, object: nil)
-            case .menuBarIcon(let value):
-                MenuBarIconVisibility.current = value
-                NotificationCenter.default.post(name: .menuBarIconVisibilityChanged, object: nil)
-            case .launchAtLogin:
-                break // committed first because this one can throw
-            case .placement(let value):
-                DisplayPlacement.current = value
-                NotificationCenter.default.post(name: .displayPlacementChanged, object: nil)
-            case .hoverSensitivity(let value):
-                applyHoverSensitivity(value)
-            case .noteDestination(let value):
-                NoteDestination.current = value
-            case .notesFolder(let path):
-                FileNotesService.folderPath = path
-            case .copySense(let enabled):
-                copySenseEnabled = enabled
-            case .emojiReactions(let enabled):
-                ChatSwitch.emojiReactions = enabled
-            case .linkCheck(let enabled):
-                ChatSwitch.linkCheck = enabled
-            case .runCommands(let enabled):
-                ChatSwitch.runCommands = enabled
-            case .shortcut(let value):
-                SummonHotKey.current = value
-                NotificationCenter.default.post(name: .summonHotKeyChanged, object: nil)
-            case .actionShortcut(let action, let chord):
-                if let chord {
-                    AppShortcutStore.set(chord, for: action)
-                } else {
-                    AppShortcutStore.reset(action)
-                }
-                NotificationCenter.default.post(name: .appShortcutsChanged, object: nil)
-            case .promptShortcut(let binding):
-                // Re-read the list per change: a batch may touch several rows, and
-                // each write must land on the state its predecessors left behind.
-                var list = PromptShortcutStore.current
-                if let index = list.firstIndex(where: { $0.id == binding.id }) {
-                    list[index] = binding
-                } else {
-                    list.append(binding)
-                }
-                PromptShortcutStore.save(list)
-                NotificationCenter.default.post(name: .promptShortcutsChanged, object: nil)
-                // A freshly-settled prompt (created or edited here, or in Settings)
-                // earns its AI display name once — `ensurePromptShortcutName` only
-                // writes when a name is still missing.
-                if binding.isReady { ensurePromptShortcutName(binding) }
-            case .promptShortcutRemoval(let id):
-                var list = PromptShortcutStore.current
-                list.removeAll { $0.id == id }
-                PromptShortcutStore.save(list)
-                NotificationCenter.default.post(name: .promptShortcutsChanged, object: nil)
-            case .customInstructions(let value):
-                customInstructions = value
-            case .proxy(let value):
-                proxyURL = value
-            case .weatherCity(let value):
-                WeatherCity.value = value
-            case .aiProvider(let provider):
-                APIKeyStore.selectedProvider = provider
-                refreshAI = true
-            case .aiModel(let provider, let modelID):
-                APIKeyStore.saveModel(modelID, for: provider)
-                if !modelID.isEmpty { AskModelMRU.record(provider: provider, model: modelID) }
-                refreshAI = true
-            case .apiKey(let provider, let key):
-                APIKeyStore.save(key, for: provider)
-                ModelCatalogStore.leave(provider)   // no-op while it can still serve
-                refreshAI = true
-            case .searchBackend(let backend):
-                APIKeyStore.preferredSearchBackend = backend
-                refreshAI = true
-            case .searchAPIKey(let backend, let key):
-                switch backend {
-                case .notchi:   break
-                case .exa:      APIKeyStore.saveExaKey(key)
-                case .keenable: APIKeyStore.saveKeenableKey(key)
-                case .anysearch: APIKeyStore.saveAnySearchKey(key)
-                case .deepseek:  APIKeyStore.save(key, for: .deepseek)
-                }
-                refreshAI = true
-            case .customProviderName(let value):
-                CustomProvider.name = value
-                refreshAI = true
-            case .customProviderURL(let value):
-                CustomProvider.baseURL = value
-                refreshAI = true
-            case .customProviderModel(let value):
-                CustomProvider.model = value
-                refreshAI = true
-            }
-        }
-        if refreshAI {
-            NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
-        }
-        return "Settings updated after confirmation: "
-            + effective.map(\.summary).joined(separator: "; ") + "."
+        return try SettingsRegistry.applyBatch(request.changes, in: self)
     }
 
     // MARK: - Loops (manage_loop)
@@ -4484,7 +4288,7 @@ final class NotchModel: ObservableObject {
                 + "then every \(LoopInterval.short(minutes))\(span). The user can stop it "
                 + "from the task list."
 
-        case .stop, .delete, .setInterval, .update, .amend:
+        case .stop, .resume, .delete, .setInterval, .update, .amend:
             let matches = manager.loops.filter {
                 $0.id.uuidString.lowercased().hasPrefix(request.loopID?.lowercased() ?? "-")
             }
@@ -4507,6 +4311,19 @@ final class NotchModel: ObservableObject {
                 }
                 return "Rule saved. Every later round follows it; the loop, its thread and its "
                     + "rounds are unchanged" + (loop.active ? "." : ". The loop is still off.")
+            }
+            if request.action == .resume {
+                guard !loop.active else { return "That loop is already running." }
+                bindChatLoops()
+                if request.runNow {
+                    manager.resume(loop.id)
+                    return "Resumed. Running a round now; then every \(LoopInterval.short(loop.intervalMinutes))."
+                }
+                manager.unpause(loop.id)
+                if let next = manager.loop(for: loop.id)?.nextRoundAt {
+                    return "Resumed. Next round at \(Self.captureDueDescription(next)) (in \(LoopInterval.countdown(next.timeIntervalSinceNow))); then every \(LoopInterval.short(loop.intervalMinutes))."
+                }
+                return "Resumed. Every \(LoopInterval.short(loop.intervalMinutes))."
             }
             guard loop.active else { return "That loop is already off." }
             if request.action == .stop {
@@ -4954,113 +4771,11 @@ final class NotchModel: ObservableObject {
         }
     }
 
-    /// Route canonical setting ids onto the category that owns their UI control.
-    /// Kept beside the tool handler so adding a setting means adding its write and
-    /// fallback destination in the same place.
-    private static func appSettingsSection(for setting: String) -> String? {
-        switch settingToken(setting) {
-        case "model", "ai_provider", "ai_model", "api_key",
-             "custom_provider_name", "custom_provider_url", "custom_provider_model":
-            return "model"
-        case "search", "search_backend", "search_api_key":
-            // Search lives inside Model now — its rows are a group on that pane.
-            return "model"
-        case "general", "app_language", "launch_at_login",
-             "proxy", "weather_city", "capture", "notes", "note_destination", "notes_folder":
-            return "general"
-        case "chat", "emoji_reactions", "link_check", "run_commands", "custom_instructions":
-            return "chat"
-        case "shortcuts", "summon_shortcut", "action_shortcut", "prompt_shortcut",
-             "copy_sense", "selection_context":
-            return "shortcuts"
-        case "appearance", "display_placement",
-             "hover_sensitivity", "force_click", "dock_icon", "menu_bar_icon", "message_sounds":
-            return "appearance"
-        case "stats", "usage", "statistics":
-            return "stats"
-        case "about":
-            return "about"
-        default:
-            return nil
-        }
-    }
-
     /// Open the inline Settings surface directly on one category. This is a
-    /// navigation-only capability: it writes no preference and therefore never
-    /// enters the confirmation path.
-    @discardableResult
-    private func openAppSettingsSection(_ requested: String) -> Bool {
-        let section: InlineSettingsView.Section
-        switch Self.settingToken(requested) {
-        case "model":      section = .model
-        case "chat":       section = .chat
-        case "memory", "memories": section = .memories
-        case "connect", "connectors": section = .connect
-        case "channels", "telegram", "signal": section = .channels
-        case "general":    section = .general
-        case "appearance": section = .appearance
-        case "shortcuts":  section = .shortcuts
-        case "stats", "audit", "privacy": section = .privacy
-        case "about":      section = .about
-        default: return false
-        }
-        settingsSection = section.rawValue
+    /// navigation-only capability: it writes no preference.
+    func openAppSettingsSection(_ section: AppSettingsSection) {
+        settingsSection = section.uiSection.rawValue
         openSettings()
-        return true
-    }
-
-    /// A complete, secret-safe snapshot for questions such as "what are my app
-    /// settings?". Stable ids and canonical values make it easy for the model to
-    /// answer in the user's language without guessing how a localized UI label
-    /// maps back onto a future update call.
-    private func appSettingsSnapshot() -> String {
-        let provider = APIKeyStore.selectedProvider
-        let modelID = APIKeyStore.storedModel(for: provider)
-        let shortcut = SummonHotKey.current
-        let backend = APIKeyStore.preferredSearchBackend?.rawValue ?? "native"
-        let providerKey = APIKeyStore.current(for: provider) == nil ? "not_configured" : "configured"
-        let exaKey = APIKeyStore.currentExaKey() == nil ? "not_configured" : "configured"
-        let keenableKey = APIKeyStore.currentKeenableKey() == nil ? "not_configured" : "configured"
-        let anySearchKey = APIKeyStore.currentAnySearchKey() == nil ? "not_configured" : "configured"
-        // Both shortcut families are scoped lists rather than scalars, so they
-        // read the same way api_key/ai_model do: one line per addressable target.
-        let actionShortcuts = AppShortcutAction.live.map {
-            "action_shortcut[\($0.token)]=\(AppShortcutStore.chord(for: $0).displayString)"
-        }
-        let promptShortcuts = PromptShortcutStore.current.map { binding in
-            let chord = binding.shortcut?.displayString ?? "unassigned"
-            return "prompt_shortcut[\(chord)]=\(binding.prompt)"
-        }
-        return [
-            "app_language=\(Self.languageToken(AppLanguage.current))",
-            "dock_icon=\(DockIconVisibility.current.rawValue)",
-            "menu_bar_icon=\(MenuBarIconVisibility.current.rawValue)",
-            "launch_at_login=\(LaunchAtLogin.isEnabled)",
-            "display_placement=\(Self.placementToken(DisplayPlacement.current))",
-            "hover_sensitivity=\(HoverSensitivity.current.rawValue)",
-            "note_destination=\(Self.noteDestinationToken(NoteDestination.current))",
-            "notes_folder=\(FileNotesService.folderPath)",
-            "copy_sense=\(copySenseEnabled)",
-            "emoji_reactions=\(ChatSwitch.emojiReactions)",
-            "link_check=\(ChatSwitch.linkCheck)",
-            "run_commands=\(ChatSwitch.runCommands)",
-            "summon_shortcut=\(shortcut.enabled ? shortcut.displayString : "disabled")",
-            "custom_instructions=\(customInstructions.isEmpty ? "(empty)" : customInstructions)",
-            "proxy=\(proxyURL.isEmpty ? "auto" : proxyURL)",
-            "weather_city=\(WeatherCity.value.isEmpty ? "(empty)" : WeatherCity.value)",
-            "ai_provider=\(Self.providerToken(provider))",
-            "ai_model=\(modelID.isEmpty ? "default" : modelID)",
-            "api_key[\(Self.providerToken(provider))]=\(providerKey)",
-            "search_backend=\(backend)",
-            "search_api_key[exa]=\(exaKey)",
-            "search_api_key[keenable]=\(keenableKey)",
-            "search_api_key[anysearch]=\(anySearchKey)",
-            "custom_provider_name=\(CustomProvider.name.isEmpty ? "(empty)" : CustomProvider.name)",
-            "custom_provider_url=\(CustomProvider.baseURL.isEmpty ? "(empty)" : CustomProvider.baseURL)",
-            "custom_provider_model=\(CustomProvider.model.isEmpty ? "(empty)" : CustomProvider.model)",
-        ].joined(separator: "\n")
-        + "\n" + (actionShortcuts + promptShortcuts).joined(separator: "\n")
-        + "\n\n" + appSettingsCatalog
     }
 
     /// A localized, live reference for shortcut questions asked in chat. It is
@@ -5095,428 +4810,6 @@ final class NotchModel: ObservableObject {
             }
         return reference + "\n\n"
             + (["\(L("shortcuts.promptAction")):"] + promptLines).joined(separator: "\n")
-    }
-
-    private func prepareAppSettingChange(
-        _ raw: AppSettingsRequest.Change,
-        defaultProvider: Provider
-    ) throws -> PreparedAppSettingChange {
-        let setting = Self.settingToken(raw.setting)
-        let value = raw.value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let scoped = raw.scope?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        /// Each change is one plain sentence the user can read straight through —
-        /// "Dock icon will change to Hidden" — not a `Label → value` pair. A `nil`
-        /// display value means the field is being emptied, which is its own
-        /// sentence: "will change to Clear" isn't a thing anyone says.
-        func made(_ key: String, _ label: String, _ displayValue: String?,
-                  _ payload: PreparedAppSettingChange.Payload,
-                  noOp: Bool) -> PreparedAppSettingChange {
-            let summary = displayValue.map { changeSentence(label, confirmationDisplay($0)) }
-                ?? clearedSentence(label)
-            return .init(key: key, summary: summary, payload: payload, isNoOp: noOp)
-        }
-
-        switch setting {
-        case "app_language":
-            guard let newValue = Self.parseLanguage(value) else {
-                throw invalidValue(setting, "system, english, chinese_simplified, chinese_traditional, japanese, korean, french, or spanish")
-            }
-            return made(setting, L("general.appLanguage"), newValue.label,
-                        .language(newValue), noOp: newValue == AppLanguage.current)
-
-        case "dock_icon":
-            guard let newValue = Self.parseDockVisibility(value) else {
-                throw invalidValue(setting, "shown or hidden")
-            }
-            return made(setting, L("general.dockIcon"), newValue.label,
-                        .dockIcon(newValue), noOp: newValue == DockIconVisibility.current)
-
-        case "menu_bar_icon":
-            guard let newValue = Self.parseMenuBarVisibility(value) else {
-                throw invalidValue(setting, "shown or hidden")
-            }
-            return made(setting, L("general.menuBarIcon"), newValue.label,
-                        .menuBarIcon(newValue), noOp: newValue == MenuBarIconVisibility.current)
-
-        case "launch_at_login":
-            guard let enabled = Self.parseBoolean(value) else { throw invalidBoolean(setting) }
-            return made(setting, L("general.launchAtLogin"), localizedToggle(enabled),
-                        .launchAtLogin(enabled), noOp: enabled == LaunchAtLogin.isEnabled)
-
-        case "display_placement":
-            guard let newValue = Self.parsePlacement(value) else {
-                throw invalidValue(setting, "all or built_in")
-            }
-            return made(setting, L("general.showOn"), newValue.label,
-                        .placement(newValue), noOp: newValue == DisplayPlacement.current)
-
-        case "hover_sensitivity":
-            let token = Self.settingToken(value)
-            // `low` was merged into `balanced`.
-            guard let newValue = HoverSensitivity(rawValue: token == "low" ? "balanced" : token) else {
-                throw invalidValue(setting, "click, balanced, or instant")
-            }
-            return made(setting, L("general.hoverSensitivity"), newValue.label,
-                        .hoverSensitivity(newValue), noOp: newValue == HoverSensitivity.current)
-
-        case "note_destination":
-            guard let newValue = Self.parseNoteDestination(value) else {
-                throw invalidValue(setting, "apple_notes or markdown_folder")
-            }
-            return made(setting, L("general.noteDestination"), newValue.label,
-                        .noteDestination(newValue), noOp: newValue == NoteDestination.current)
-
-        case "notes_folder":
-            let path = (value as NSString).expandingTildeInPath
-            guard path.hasPrefix("/") else {
-                throw AppSettingValidationError.message("notes_folder must be an absolute path.")
-            }
-            return made(setting, "Notes folder", (path as NSString).abbreviatingWithTildeInPath,
-                        .notesFolder(path), noOp: path == FileNotesService.folderPath)
-
-        case "copy_sense":
-            guard let enabled = Self.parseBoolean(value) else { throw invalidBoolean(setting) }
-            return made(setting, L("general.copySense"), localizedToggle(enabled),
-                        .copySense(enabled), noOp: enabled == copySenseEnabled)
-
-        case "emoji_reactions":
-            guard let enabled = Self.parseBoolean(value) else { throw invalidBoolean(setting) }
-            return made(setting, L("chat.emojiReactions"), localizedToggle(enabled),
-                        .emojiReactions(enabled), noOp: enabled == ChatSwitch.emojiReactions)
-
-        case "link_check":
-            guard let enabled = Self.parseBoolean(value) else { throw invalidBoolean(setting) }
-            return made(setting, L("chat.linkPrecheck"), localizedToggle(enabled),
-                        .linkCheck(enabled), noOp: enabled == ChatSwitch.linkCheck)
-
-        case "run_commands":
-            guard let enabled = Self.parseBoolean(value) else { throw invalidBoolean(setting) }
-            return made(setting, L("lab.runCommands"), localizedToggle(enabled),
-                        .runCommands(enabled), noOp: enabled == ChatSwitch.runCommands)
-
-        case "summon_shortcut":
-            guard let shortcut = Self.parseShortcut(value) else {
-                throw invalidValue(setting, "disabled, default, double_option, double_command, double_control, double_shift, double_left_command, double_right_command, or a chord like command+shift+k")
-            }
-            return made(setting, L("general.shortcut"),
-                        shortcut.enabled ? shortcut.displayString : L("general.shortcut.off"),
-                        .shortcut(shortcut), noOp: shortcut == SummonHotKey.current)
-
-        case "action_shortcut":
-            guard let scoped, let action = AppShortcutAction.parse(scoped) else {
-                throw AppSettingValidationError.message(
-                    "action_shortcut requires scope=pin, new_chat, filter, picker, or detach.")
-            }
-            if ["default", "reset", "restore"].contains(Self.settingToken(value)) {
-                return made("\(setting)[\(action.token)]", action.label,
-                            action.defaultChord.displayString, .actionShortcut(action, nil),
-                            noOp: AppShortcutStore.chord(for: action) == action.defaultChord)
-            }
-            guard let chord = Self.parseChord(value) else {
-                throw invalidValue(setting, "default or a chord like command+shift+c")
-            }
-            // The same validator the Shortcuts pane runs, so a chord the recorder
-            // would reject can't slip in through chat instead.
-            if let owner = AppShortcutStore.conflictOwner(for: chord, editingAction: action) {
-                throw AppSettingValidationError.message(
-                    "\(chord.displayString) is already used by \(owner).")
-            }
-            if let owner = Self.promptShortcutOwner(for: chord) {
-                throw AppSettingValidationError.message(
-                    "\(chord.displayString) is already used by the prompt shortcut “\(owner)”.")
-            }
-            return made("\(setting)[\(action.token)]", action.label, chord.displayString,
-                        .actionShortcut(action, chord),
-                        noOp: AppShortcutStore.chord(for: action) == chord)
-
-        case "prompt_shortcut":
-            return try preparePromptShortcut(value: value, scope: scoped, prompt: raw.prompt)
-
-        case "custom_instructions":
-            return made(setting, L("general.customInstructions"), value.isEmpty ? nil : value,
-                        .customInstructions(value), noOp: value == customInstructions)
-
-        case "proxy":
-            let cleared = ["", "auto", "automatic", "system", "default"].contains(Self.settingToken(value))
-            guard cleared || ProxyConfig.normalize(value) != nil else {
-                throw AppSettingValidationError.message(
-                    "proxy must be auto or a valid HTTP/HTTPS/SOCKS proxy host or URL.")
-            }
-            let proxy = cleared ? "" : value
-            return made(setting, L("network.proxy"), proxy.isEmpty ? "Auto" : proxy,
-                        .proxy(proxy), noOp: proxy == proxyURL)
-
-        case "weather_city":
-            let city = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            return made(setting, L("weather.city"), city.isEmpty ? nil : city,
-                        .weatherCity(city), noOp: city == WeatherCity.value)
-
-        case "ai_provider":
-            guard let provider = Self.parseProvider(value) else {
-                throw invalidValue(setting, "a supported provider id")
-            }
-            return made(setting, L("model.provider"), provider.displayName,
-                        .aiProvider(provider), noOp: provider == APIKeyStore.selectedProvider)
-
-        case "ai_model":
-            let provider = try scopedProvider(scoped, defaultProvider: defaultProvider)
-            let modelID = ["", "default", "automatic", "auto"].contains(Self.settingToken(value)) ? "" : value
-            let named: (String) -> String = { ModelRatings.isNonoID($0) ? ModelRatings.nonoName(for: $0) : $0 }
-            let shown = modelID.isEmpty ? "Default (\(named(provider.defaultModel)))" : named(modelID)
-            return made("\(setting)[\(provider.rawValue)]", L("model.label"), shown,
-                        .aiModel(provider, modelID),
-                        noOp: modelID == APIKeyStore.storedModel(for: provider))
-
-        case "api_key":
-            let provider = try scopedProvider(scoped, defaultProvider: defaultProvider)
-            guard !provider.isCLI else {
-                throw AppSettingValidationError.message(
-                    "\(provider.displayName) uses its signed-in CLI account, not an API key setting.")
-            }
-            guard !APIKeyStore.hasEnvOverride(for: provider) else {
-                throw AppSettingValidationError.message(
-                    "\(provider.displayName)'s API key is controlled by \(provider.envVarName), so the app setting cannot override it.")
-            }
-            let key = Self.isClearToken(value) ? "" : value
-            let keyLabel = "\(provider.displayName) \(L("model.apiKey"))"
-            // The key itself never appears in the confirmation, so a stored key
-            // gets its own sentence rather than a value to "change to".
-            return .init(key: "\(setting)[\(provider.rawValue)]",
-                         summary: key.isEmpty ? clearedSentence(keyLabel) : keySetSentence(keyLabel),
-                         payload: .apiKey(provider, key),
-                         isNoOp: key == APIKeyStore.stored(for: provider))
-
-        case "search_backend":
-            guard let backend = Self.parseSearchBackend(value) else {
-                throw invalidValue(setting, "native, notchi, keenable, exa, anysearch, or deepseek")
-            }
-            let shown: String
-            switch backend {
-            case .notchi:   shown = L("search.backend.notchi")
-            case .exa:      shown = "Exa"
-            case .keenable: shown = "Keenable"
-            case .anysearch: shown = "AnySearch"
-            case .deepseek:  shown = "DeepSeek"
-            case nil:       shown = L("search.backend.native")
-            }
-            return made(setting, L("search.backend"), shown, .searchBackend(backend),
-                        noOp: backend == APIKeyStore.preferredSearchBackend)
-
-        case "search_api_key":
-            guard let backend = Self.parseConcreteSearchBackend(scoped ?? "") else {
-                throw AppSettingValidationError.message(
-                    "search_api_key requires scope=exa, scope=keenable, scope=anysearch, or scope=deepseek.")
-            }
-            let hasEnv: Bool
-            switch backend {
-            case .notchi:    hasEnv = false
-            case .exa:       hasEnv = APIKeyStore.hasExaEnvOverride()
-            case .keenable:  hasEnv = APIKeyStore.hasKeenableEnvOverride()
-            case .anysearch: hasEnv = APIKeyStore.hasAnySearchEnvOverride()
-            case .deepseek:  hasEnv = APIKeyStore.hasEnvOverride(for: .deepseek)
-            }
-            guard !hasEnv else {
-                throw AppSettingValidationError.message(
-                    "The \(backend.rawValue) key is controlled by an environment variable, so the app setting cannot override it.")
-            }
-            let key = Self.isClearToken(value) ? "" : value
-            let stored: String
-            switch backend {
-            case .notchi:    stored = ""
-            case .exa:       stored = APIKeyStore.storedExaKey()
-            case .keenable:  stored = APIKeyStore.storedKeenableKey()
-            case .anysearch: stored = APIKeyStore.storedAnySearchKey()
-            case .deepseek:  stored = APIKeyStore.stored(for: .deepseek)
-            }
-            let keyLabel = "\(backend.rawValue.capitalized) API key"
-            return .init(key: "\(setting)[\(backend.rawValue)]",
-                         summary: key.isEmpty ? clearedSentence(keyLabel) : keySetSentence(keyLabel),
-                         payload: .searchAPIKey(backend, key), isNoOp: key == stored)
-
-        case "custom_provider_name":
-            return made(setting, L("model.custom.name"), value.isEmpty ? nil : value,
-                        .customProviderName(value), noOp: value == CustomProvider.name)
-
-        case "custom_provider_url":
-            guard value.isEmpty || CustomProvider.normalized(value) != nil else {
-                throw AppSettingValidationError.message("custom_provider_url is not a valid endpoint URL.")
-            }
-            return made(setting, L("model.custom.url"), value.isEmpty ? nil : value,
-                        .customProviderURL(value), noOp: value == CustomProvider.baseURL)
-
-        case "custom_provider_model":
-            return made("ai_model[custom]", L("model.custom.model"), value.isEmpty ? nil : value,
-                        .customProviderModel(value), noOp: value == CustomProvider.model)
-
-        default:
-            throw AppSettingValidationError.message("Unsupported app setting: \(raw.setting).")
-        }
-    }
-
-    /// The one setting that carries two fields: a prompt shortcut is a chord
-    /// *plus* the sentence it runs on the selection. Chat can create one, retarget
-    /// an existing chord, rewrite its text, or delete it — every path lands on the
-    /// same stored row the Shortcuts pane edits, and on the same validation.
-    private func preparePromptShortcut(value: String, scope: String?,
-                                       prompt: String?) throws -> PreparedAppSettingChange {
-        let list = PromptShortcutStore.current
-        let existing = try scope.map { try Self.resolvePromptShortcut($0, in: list) }
-        let token = Self.settingToken(value)
-        let label = L("shortcuts.promptAction")
-
-        if ["remove", "delete", "off", "none", "clear"].contains(token) {
-            guard let existing else {
-                throw AppSettingValidationError.message(
-                    "Removing a prompt shortcut needs scope set to its chord or a distinctive part of its prompt.")
-            }
-            let chord = existing.shortcut?.displayString ?? L("shortcuts.promptAction.set")
-            return .init(key: "prompt_shortcut[\(existing.id)]",
-                         summary: removedSentence("\(label) \(chord)"),
-                         payload: .promptShortcutRemoval(existing.id), isNoOp: false)
-        }
-
-        var updated = existing ?? PromptShortcut()
-        if !["keep", "same", "unchanged"].contains(token) {
-            guard let chord = Self.parseChord(value) else {
-                throw invalidValue("prompt_shortcut",
-                                   "a chord like option+s, or keep, or remove")
-            }
-            if let owner = AppShortcutStore.conflictOwner(for: chord) {
-                throw AppSettingValidationError.message(
-                    "\(chord.displayString) is already used by \(owner).")
-            }
-            if let owner = Self.promptShortcutOwner(for: chord, excluding: updated.id) {
-                throw AppSettingValidationError.message(
-                    "\(chord.displayString) already runs the prompt shortcut \"\(owner)\".")
-            }
-            // A prompt shortcut is global, so the chord has to be one macOS will
-            // actually hand over — the same probe the recorder runs.
-            if existing?.shortcut != chord,
-               !HotKey.isAvailable(keyCode: chord.keyCode, modifiers: chord.modifiers) {
-                throw AppSettingValidationError.message(
-                    "\(chord.displayString) is claimed by macOS or another app, so it cannot be registered.")
-            }
-            updated.shortcut = chord
-        } else if existing == nil {
-            throw AppSettingValidationError.message(
-                "prompt_shortcut=keep only edits an existing binding; send a chord to create one.")
-        }
-
-        if let prompt { updated.prompt = prompt }
-        guard !updated.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AppSettingValidationError.message(
-                "A new prompt shortcut needs `prompt`: the instruction the chord runs on the selected text.")
-        }
-        let chord = updated.shortcut?.displayString ?? L("shortcuts.promptAction.set")
-        return .init(key: "prompt_shortcut[\(updated.id)]",
-                     summary: promptRunSentence("\(label) \(chord)",
-                                                confirmationDisplay(updated.prompt)),
-                     payload: .promptShortcut(updated), isNoOp: existing == updated)
-    }
-
-    private func scopedProvider(_ scope: String?, defaultProvider: Provider) throws -> Provider {
-        guard let scope, !scope.isEmpty else { return defaultProvider }
-        guard let provider = Self.parseProvider(scope) else {
-            throw AppSettingValidationError.message("Unknown provider scope: \(scope).")
-        }
-        return provider
-    }
-
-    private func invalidValue(_ setting: String, _ expected: String) -> AppSettingValidationError {
-        .message("Invalid value for \(setting); expected \(expected).")
-    }
-
-    private func invalidBoolean(_ setting: String) -> AppSettingValidationError {
-        invalidValue(setting, "true or false")
-    }
-
-    /// User-provided free text belongs in the confirmation, but never as a
-    /// multi-line pseudo-row that could visually impersonate another change.
-    private func confirmationDisplay(_ raw: String) -> String {
-        let singleLine = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard singleLine.count > 120 else { return singleLine }
-        return String(singleLine.prefix(119)) + "…"
-    }
-
-    private func localizedToggle(_ enabled: Bool) -> String {
-        switch Localization.shared.language.resolved {
-        case .zhHans: return enabled ? "开启" : "关闭"
-        case .zhHant: return enabled ? "開啟" : "關閉"
-        case .ja:     return enabled ? "オン" : "オフ"
-        case .ko:     return enabled ? "켬" : "끔"
-        case .fr:     return enabled ? "Activé" : "Désactivé"
-        case .es:     return enabled ? "Activado" : "Desactivado"
-        case .en:     return enabled ? "On" : "Off"
-        }
-    }
-
-    // MARK: - Confirmation sentences
-    //
-    // A pending change is written as one ordinary sentence — "Dock icon will
-    // change to Hidden" — because the confirmation card reads as a question the
-    // app is asking, not as a table of fields. Four shapes cover every setting:
-    // a new value, an emptied field, a deleted binding, and a stored key (whose
-    // value is never shown).
-
-    private func changeSentence(_ label: String, _ value: String) -> String {
-        switch Localization.shared.language.resolved {
-        case .zhHans: return "\(label)将改为\(value)"
-        case .zhHant: return "\(label)將改為\(value)"
-        case .ja:     return "\(label)を\(value)に変更します"
-        case .ko:     return "\(label)을 \(value)(으)로 변경합니다"
-        case .fr:     return "\(label) passera à \(value)"
-        case .es:     return "\(label) cambiará a \(value)"
-        case .en:     return "\(label) will change to \(value)"
-        }
-    }
-
-    private func clearedSentence(_ label: String) -> String {
-        switch Localization.shared.language.resolved {
-        case .zhHans: return "\(label)将被清空"
-        case .zhHant: return "\(label)將被清空"
-        case .ja:     return "\(label)を消去します"
-        case .ko:     return "\(label)을 비웁니다"
-        case .fr:     return "\(label) sera effacé"
-        case .es:     return "\(label) se borrará"
-        case .en:     return "\(label) will be cleared"
-        }
-    }
-
-    private func removedSentence(_ label: String) -> String {
-        switch Localization.shared.language.resolved {
-        case .zhHans: return "\(label)将被删除"
-        case .zhHant: return "\(label)將被刪除"
-        case .ja:     return "\(label)を削除します"
-        case .ko:     return "\(label)을 삭제합니다"
-        case .fr:     return "\(label) sera supprimé"
-        case .es:     return "\(label) se eliminará"
-        case .en:     return "\(label) will be removed"
-        }
-    }
-
-    private func keySetSentence(_ label: String) -> String {
-        switch Localization.shared.language.resolved {
-        case .zhHans: return "\(label)将被设置（密钥不会显示）"
-        case .zhHant: return "\(label)將被設定（金鑰不會顯示）"
-        case .ja:     return "\(label)を設定します（キーは表示しません）"
-        case .ko:     return "\(label)을 설정합니다(키는 표시하지 않음)"
-        case .fr:     return "\(label) sera enregistrée (clé masquée)"
-        case .es:     return "\(label) se guardará (clave oculta)"
-        case .en:     return "\(label) will be set (key hidden)"
-        }
-    }
-
-    private func promptRunSentence(_ label: String, _ prompt: String) -> String {
-        switch Localization.shared.language.resolved {
-        case .zhHans: return "\(label) 将运行：\(prompt)"
-        case .zhHant: return "\(label) 將執行：\(prompt)"
-        case .ja:     return "\(label) は次を実行します：\(prompt)"
-        case .ko:     return "\(label) 이(가) 다음을 실행합니다: \(prompt)"
-        case .fr:     return "\(label) exécutera : \(prompt)"
-        case .es:     return "\(label) ejecutará: \(prompt)"
-        case .en:     return "\(label) will run: \(prompt)"
-        }
     }
 
     /// The card a command flagged by `ShellRisk` waits on: what an `osascript`
@@ -5656,291 +4949,6 @@ final class NotchModel: ObservableObject {
         case .es:     return ("¿Ejecutar este comando?", "Ejecutar", "Cancelar")
         case .en:     return ("Run this command?", "Run", "Cancel")
         }
-    }
-
-    private static func settingToken(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "-", with: "_")
-            .replacingOccurrences(of: " ", with: "_")
-    }
-
-    private static func parseBoolean(_ raw: String) -> Bool? {
-        switch settingToken(raw) {
-        case "true", "on", "yes", "enabled", "enable", "show", "shown": return true
-        case "false", "off", "no", "disabled", "disable", "hide", "hidden": return false
-        default: return nil
-        }
-    }
-
-    private static func parseLanguage(_ raw: String) -> AppLanguage? {
-        switch settingToken(raw) {
-        case "system", "auto", "default": return .system
-        case "english", "en": return .english
-        case "chinese_simplified", "simplified_chinese", "zh_hans": return .chineseSimplified
-        case "chinese_traditional", "traditional_chinese", "zh_hant": return .chineseTraditional
-        case "japanese", "ja": return .japanese
-        case "korean", "ko": return .korean
-        case "french", "fr": return .french
-        case "spanish", "es": return .spanish
-        default: return nil
-        }
-    }
-
-    private static func languageToken(_ language: AppLanguage) -> String {
-        switch language {
-        case .system:             return "system"
-        case .english:            return "english"
-        case .chineseSimplified:  return "chinese_simplified"
-        case .chineseTraditional: return "chinese_traditional"
-        case .japanese:           return "japanese"
-        case .korean:             return "korean"
-        case .french:             return "french"
-        case .spanish:            return "spanish"
-        }
-    }
-
-    private static func parseDockVisibility(_ raw: String) -> DockIconVisibility? {
-        switch settingToken(raw) {
-        case "shown", "show", "visible", "on", "true": return .shown
-        case "hidden", "hide", "invisible", "off", "false": return .hidden
-        default: return nil
-        }
-    }
-
-    private static func parseMenuBarVisibility(_ raw: String) -> MenuBarIconVisibility? {
-        switch settingToken(raw) {
-        case "shown", "show", "visible", "on", "true": return .shown
-        case "hidden", "hide", "invisible", "off", "false": return .hidden
-        default: return nil
-        }
-    }
-
-    private static func parsePlacement(_ raw: String) -> DisplayPlacement? {
-        switch settingToken(raw) {
-        case "all", "all_screens", "every_screen": return .all
-        case "built_in", "builtin", "main", "main_screen": return .builtIn
-        default: return nil
-        }
-    }
-
-    private static func placementToken(_ placement: DisplayPlacement) -> String {
-        placement == .all ? "all" : "built_in"
-    }
-
-    private static func parseNoteDestination(_ raw: String) -> NoteDestination? {
-        switch settingToken(raw) {
-        case "apple_notes", "notes", "apple": return .appleNotes
-        case "markdown_folder", "markdown", "folder", "files": return .markdownFolder
-        default: return nil
-        }
-    }
-
-    private static func noteDestinationToken(_ value: NoteDestination) -> String {
-        value == .appleNotes ? "apple_notes" : "markdown_folder"
-    }
-
-    private static func parseProvider(_ raw: String) -> Provider? {
-        switch settingToken(raw) {
-        case "openrouter", "open_router": return .openrouter
-        case "vercel": return .vercel
-        case "deeprelay", "deep_relay": return .deeprelay
-        case "openai", "open_ai": return .openai
-        case "codex": return .codex
-        case "claudecode", "claude_code": return .claudeCode
-        case "grokcode", "grok_code": return .grokCode
-        case "pi", "picode", "pi_code": return .piCode
-        case "dsh", "dshcode", "dsh_code": return .dshCode
-        case "cursor", "cursorcode", "cursor_code": return .cursorCode
-        case "commandcode", "command_code": return .commandCode
-        case "anthropic", "claude": return .anthropic
-        case "gemini", "google": return .gemini
-        case "deepseek", "deep_seek": return .deepseek
-        case "qwen": return .qwen
-        case "glm", "zhipu": return .glm
-        case "glmcoding", "glm_coding", "glm_coding_plan", "glmcodingplan": return .glmCoding
-        case "kimi", "moonshot": return .kimi
-        case "minimax", "mini_max": return .minimax
-        case "mimo", "xiaomi": return .mimo
-        case "custom", "custom_provider": return .custom
-        default: return nil
-        }
-    }
-
-    private static func providerToken(_ provider: Provider) -> String {
-        switch provider {
-        case .claudeCode: return "claude_code"
-        case .grokCode:   return "grok_code"
-        case .piCode:     return "pi_code"
-        case .dshCode:    return "dsh_code"
-        case .cursorCode: return "cursor_code"
-        case .commandCode: return "command_code"
-        case .glmCoding:   return "glm_coding"
-        default:           return provider.rawValue
-        }
-    }
-
-    /// Optional search backends need a nested optional: nil means a recognized
-    /// `native` request, while an outer nil means the text was invalid.
-    private static func parseSearchBackend(_ raw: String) -> APIKeyStore.SearchBackend?? {
-        switch settingToken(raw) {
-        case "native", "default", "provider", "auto": return .some(nil)
-        case "notchi": return .some(.notchi)
-        case "exa": return .some(.exa)
-        case "keenable": return .some(.keenable)
-        case "anysearch", "any_search": return .some(.anysearch)
-        case "deepseek": return .some(.deepseek)
-        default: return nil
-        }
-    }
-
-    private static func parseConcreteSearchBackend(_ raw: String) -> APIKeyStore.SearchBackend? {
-        switch settingToken(raw) {
-        case "exa": return .exa
-        case "keenable": return .keenable
-        case "anysearch", "any_search": return .anysearch
-        case "deepseek": return .deepseek
-        default: return nil
-        }
-    }
-
-    private static func isClearToken(_ raw: String) -> Bool {
-        let token = settingToken(raw)
-        return token.isEmpty || ["clear", "remove", "delete", "none"].contains(token)
-    }
-
-    private static func parseShortcut(_ raw: String) -> SummonHotKey? {
-        let token = settingToken(raw)
-        if ["disabled", "disable", "off", "none"].contains(token) {
-            var shortcut = SummonHotKey.current
-            shortcut.enabled = false
-            return shortcut
-        }
-        if token == "default" {
-            return .defaultConfig
-        }
-        if ["double_option", "double_alt", "option_option"].contains(token) {
-            return .legacyDefaultConfig
-        }
-        let doubles: [String: UInt32] = [
-            "double_command": UInt32(cmdKey), "double_cmd": UInt32(cmdKey),
-            "double_control": UInt32(controlKey), "double_ctrl": UInt32(controlKey),
-            "double_shift": UInt32(shiftKey),
-        ]
-        if let modifier = doubles[token] {
-            return SummonHotKey(keyCode: 0, modifiers: 0,
-                                doubleTapModifier: modifier, enabled: true)
-        }
-        let sided: [String: ModifierSide] = [
-            "double_left_command": .left, "double_left_cmd": .left,
-            "double_right_command": .right, "double_right_cmd": .right,
-        ]
-        if let side = sided[token] {
-            return SummonHotKey(keyCode: 0, modifiers: 0, doubleTapModifier: UInt32(cmdKey),
-                                doubleTapSide: side, enabled: true)
-        }
-
-        guard let chord = parseChord(raw) else { return nil }
-        guard AppShortcutStore.conflictOwner(for: chord, editingSummon: true) == nil else {
-            return nil
-        }
-        return SummonHotKey(keyCode: chord.keyCode, modifiers: chord.modifiers,
-                            doubleTapModifier: 0, enabled: true)
-    }
-
-    /// Written chord → the Carbon pair the recorder would have produced. Accepts
-    /// glyphs (`⌘⇧K`), words (`command+shift+k`), spaces or dashes as separators.
-    /// `nil` when it names no real key or carries no real modifier — the same
-    /// floor the Shortcuts pane enforces, so both entry paths accept exactly the
-    /// same set of chords.
-    private static func parseChord(_ raw: String) -> ShortcutChord? {
-        var chord = raw.lowercased()
-        let replacements = [
-            "⌘": "command+", "⌥": "option+", "⌃": "control+", "⇧": "shift+",
-            "cmd": "command", "alt": "option", "ctrl": "control",
-        ]
-        for (from, to) in replacements { chord = chord.replacingOccurrences(of: from, with: to) }
-        chord = chord.replacingOccurrences(of: "-", with: "+")
-        chord = chord.replacingOccurrences(of: " ", with: "+")
-        let parts = chord.split(separator: "+").map(String.init).filter { !$0.isEmpty }
-        guard let keyName = parts.last, let keyCode = shortcutKeyCode(keyName) else { return nil }
-        var modifiers: UInt32 = 0
-        for part in parts.dropLast() {
-            switch part {
-            case "command": modifiers |= UInt32(cmdKey)
-            case "option":  modifiers |= UInt32(optionKey)
-            case "control": modifiers |= UInt32(controlKey)
-            case "shift":   modifiers |= UInt32(shiftKey)
-            default: return nil
-            }
-        }
-        let real = UInt32(cmdKey) | UInt32(optionKey) | UInt32(controlKey)
-        guard modifiers & real != 0 else { return nil }
-        return ShortcutChord(keyCode: keyCode, modifiers: modifiers)
-    }
-
-    /// The prompt a chord is already bound to, if any — prompt shortcuts live in
-    /// their own list, so `AppShortcutStore.conflictOwner` cannot see them.
-    private static func promptShortcutOwner(for chord: ShortcutChord,
-                                            excluding id: UUID? = nil) -> String? {
-        PromptShortcutStore.current
-            .first { $0.id != id && $0.shortcut == chord }
-            .map { $0.prompt.isEmpty ? L("shortcuts.promptAction") : $0.prompt }
-            .map { $0.count > 40 ? String($0.prefix(39)) + "…" : $0 }
-    }
-
-    /// Find the binding a `scope` selector points at: its id, its current chord,
-    /// or a distinctive part of its prompt. Ambiguity throws rather than guessing
-    /// which of the user's bindings to overwrite.
-    private static func resolvePromptShortcut(_ selector: String,
-                                              in list: [PromptShortcut]) throws -> PromptShortcut {
-        let trimmed = selector.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let id = UUID(uuidString: trimmed), let hit = list.first(where: { $0.id == id }) {
-            return hit
-        }
-        if let chord = parseChord(trimmed), let hit = list.first(where: { $0.shortcut == chord }) {
-            return hit
-        }
-        let needle = trimmed.lowercased()
-        let matches = list.filter { $0.prompt.lowercased().contains(needle) }
-        if let only = matches.first, matches.count == 1 { return only }
-        if matches.count > 1 {
-            throw AppSettingValidationError.message(
-                "scope \"\(trimmed)\" matches \(matches.count) prompt shortcuts; use the chord of the one you mean.")
-        }
-        throw AppSettingValidationError.message(
-            "No prompt shortcut matches scope \"\(trimmed)\". Call action=shortcuts to see the existing ones.")
-    }
-
-    private static func shortcutKeyCode(_ raw: String) -> UInt32? {
-        let named: [String: Int] = [
-            "space": kVK_Space, "return": kVK_Return, "enter": kVK_Return,
-            "tab": kVK_Tab, "escape": kVK_Escape, "esc": kVK_Escape,
-            "delete": kVK_Delete, "backspace": kVK_Delete,
-            "left": kVK_LeftArrow, "right": kVK_RightArrow,
-            "up": kVK_UpArrow, "down": kVK_DownArrow,
-            "f1": kVK_F1, "f2": kVK_F2, "f3": kVK_F3, "f4": kVK_F4,
-            "f5": kVK_F5, "f6": kVK_F6, "f7": kVK_F7, "f8": kVK_F8,
-            "f9": kVK_F9, "f10": kVK_F10, "f11": kVK_F11, "f12": kVK_F12,
-        ]
-        if let code = named[raw] { return UInt32(code) }
-        let ansi: [String: Int] = [
-            "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D,
-            "e": kVK_ANSI_E, "f": kVK_ANSI_F, "g": kVK_ANSI_G, "h": kVK_ANSI_H,
-            "i": kVK_ANSI_I, "j": kVK_ANSI_J, "k": kVK_ANSI_K, "l": kVK_ANSI_L,
-            "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O, "p": kVK_ANSI_P,
-            "q": kVK_ANSI_Q, "r": kVK_ANSI_R, "s": kVK_ANSI_S, "t": kVK_ANSI_T,
-            "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
-            "y": kVK_ANSI_Y, "z": kVK_ANSI_Z,
-            "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3,
-            "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7,
-            "8": kVK_ANSI_8, "9": kVK_ANSI_9,
-            ",": kVK_ANSI_Comma, ".": kVK_ANSI_Period, "/": kVK_ANSI_Slash,
-            ";": kVK_ANSI_Semicolon, "'": kVK_ANSI_Quote, "[": kVK_ANSI_LeftBracket,
-            "]": kVK_ANSI_RightBracket, "\\": kVK_ANSI_Backslash,
-            "-": kVK_ANSI_Minus, "=": kVK_ANSI_Equal, "`": kVK_ANSI_Grave,
-        ]
-        return ansi[raw].map(UInt32.init)
     }
 
     // MARK: - Ask-the-user questions (the `ask_user` tool)
@@ -6923,13 +5931,11 @@ final class NotchModel: ObservableObject {
     enum ClipboardSense: Equatable {
         case idle
         case hinting(panel: Panel)
-        /// The copy is a street address; ⌘C again opens it in Maps.
-        case mapHint
 
         /// An offer is up and waits for the confirming ⌘C.
         var isOffer: Bool {
             switch self {
-            case .hinting, .mapHint: return true
+            case .hinting: return true
             default: return false
             }
         }
@@ -9092,9 +8098,9 @@ final class NotchModel: ObservableObject {
             accessAllowed = senseClipboardAccessAllowed()
             if accessAllowed == true { recordClipboardHistory() }
         }
-        // Disabled still tracks the count, so re-enabling can't hint on some
-        // long-stale copy made while the switch was off.
-        guard copySenseEnabled else {
+        // Disabled (or memory not fed by copies) still tracks the count, so
+        // re-enabling can't act on a stale copy made while off.
+        guard copySenseEnabled, ClipboardHistory.shared.feedsMemory else {
             senseLastChangeCount = count
             return
         }
@@ -9115,13 +8121,6 @@ final class NotchModel: ObservableObject {
         switch clipboardSense {
         case .saving, .saved, .done, .failed:
             return
-        case .mapHint where clip == senseClip:
-            if let shown = senseHintShownAt,
-               Date().timeIntervalSince(shown) >= Self.senseMinReaction {
-                senseOpenInMaps(clip)
-            } else {
-                senseHintShownAt = Date()
-            }
         default:
             senseClassify(clip)
         }
@@ -9192,38 +8191,22 @@ final class NotchModel: ObservableObject {
         return true
     }
 
-    /// Classify a fresh copy and raise (or decline to raise) the hint. An
-    /// account that has bought Notchi Balance and picked Jev in Settings asks
-    /// the gateway (`NoNoAccount.sense`); everyone else, and any failed request,
-    /// uses the on-device engine at the higher `senseActionFloor`. The
-    /// note→reminder split is the same local date check either way.
+    /// Classify a fresh copy to decide whether it should be judged for memory.
+    /// Copies are never executed as reminders, calendar events, questions, or
+    /// map launches — they only feed memory when Memory takes copies.
     private func senseClassify(_ clip: String) {
-        // Locked: no copy prompts (`NotchiLicense.locked`).
+        // Locked: no copy sensing (`NotchiLicense.locked`).
         guard !LicenseLock.isLocked else { return }
+        guard ClipboardHistory.shared.feedsMemory else { return }
         guard clip != senseCapturedClip else { return }   // already filed this text
-        // The busy dots own the strip while a detached answer streams; a hint on
-        // top would be two voices in one mouth. The copy simply goes unsensed.
+        // The busy dots own the strip while a detached answer streams.
         guard roundsInFlight == 0, !noteSaving else { return }
         senseClassifyTask?.cancel()
-        // A street address is offered to Maps, not filed. Read on this Mac.
-        if Self.looksLikeAddress(clip) {
-            senseClip = clip
-            senseHintShownAt = Date()
-            clipboardSense = .mapHint
-            return
-        }
         let startedAt = Date()
         senseClassifyTask = Task { [weak self] in
-            // Jev's tapback for the copy, asked alongside the sense verdict: once
-            // the copy passes, the emoji shows at once instead of waiting for
-            // the text model to write one. A separate Task, not `async let`: an
-            // optimized build aborted here with "freed pointer was not the last
-            // allocation" (the task allocator's stack order).
-            let tapback = Task { await NoNoAccount.shared.react(to: clip, previous: "") }
-            defer { tapback.cancel() }
             let shouldOffer: Bool
             if let verdict = await NoNoAccount.shared.sense(clip) {
-                // A copy that reads as a question is left alone.
+                // A copy that reads as a question or nothing is left alone.
                 shouldOffer = verdict.kind != "none" && verdict.kind != "question"
                     && verdict.saveProbability >= Self.senseRemoteFloor
             } else {
@@ -9231,73 +8214,49 @@ final class NotchModel: ObservableObject {
                 shouldOffer = reading.intent == .note
                     && reading.confidence >= Self.senseActionFloor
             }
-            guard !Task.isCancelled, let self, !self.open, self.copySenseEnabled else { return }
+            guard !Task.isCancelled, let self, !self.open, self.copySenseEnabled,
+                  ClipboardHistory.shared.feedsMemory else { return }
             guard shouldOffer else {
                 Self.copyTiming.notice("skipped \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s")
                 self.senseCancelHint()
                 return
             }
             Self.copyTiming.notice("sense \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s")
-            let emoji = await tapback.value?.emoji
-            guard !Task.isCancelled, !self.open else { return }
-            if let emoji {
-                Self.copyTiming.notice("emoji \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s (jev)")
-                self.clipboardSense = .done(emoji: emoji)
-            }
-            // A copy worth acting on is handled straight away, with no offer to
-            // confirm: reminders and events always, memory when Memory takes
-            // copies.
-            self.senseRemember(clip, startedAt: startedAt, shownEmoji: emoji)
+            self.senseRemember(clip, startedAt: startedAt)
         }
     }
 
-    /// A copy worth acting on. One model call reads it (with the memory
-    /// folder, when Memory takes copies) and decides what to do: set reminders,
-    /// add events, write memory, or nothing. The eyes come out only once it
-    /// decided to do something, and think while that runs. When
-    /// something was done, the model's own one-line reply lands in the main
-    /// thread (the copy as the user's line, its emoji on it), and the ear
-    /// shows that emoji in place of the eyes. A failed step shakes the eyes and
-    /// posts nothing.
+    /// Judge a fresh copy for memory only. Never creates reminders or calendar
+    /// events, never executes commands, and never asks the copy as a question.
+    /// When something is saved to the memory folder, it is recorded in the copy
+    /// thread (with Undo support) and the resting notch nods briefly; when
+    /// nothing belongs in memory, it stays completely silent.
     /// Durations only, never content: `log show --predicate 'category == "copy-timing"'`.
     static let copyTiming = Logger(subsystem: "com.notchglass.app", category: "copy-timing")
 
-    private func senseRemember(_ clip: String, startedAt: Date = Date(), shownEmoji: String? = nil) {
+    private func senseRemember(_ clip: String, startedAt: Date = Date()) {
         senseClassifyTask?.cancel()
         senseHintShownAt = nil
+        guard ClipboardHistory.shared.feedsMemory else { return }
         // Claim the clip now, so the same text copied again is not handled
         // twice. Released on failure.
         senseCapturedClip = clip
         guard !(ai is StubAIService) else {
-            senseWriteFailed()
+            senseLetGo()
             return
         }
-        // No eyes while the model decides: a copy it then leaves alone must not
-        // light the notch for nothing. They come out once there is work to do.
         let service = ai
         let memory = UserMemory.shared
-        let remembers = ClipboardHistory.shared.feedsMemory
         let now = Date()
         let clock = DateFormatter()
         clock.dateFormat = "yyyy-MM-dd HH:mm EEEE"
         let prompt = "Now: \(clock.string(from: now)) (\(TimeZone.current.identifier))\n\n"
-            // The folder's file list with each file's opening lines, not every
-            // file in full: a short prompt is what makes the first line (the
-            // emoji) come back quickly. New lines go in with APPEND.
-            + (remembers ? "Memory folder:\n\(memory.promptList)\n\n" : "Memory: off; do not write FILE or APPEND blocks.\n\n")
-            // Jev's emoji is already up: the user saw an answer begin, so there
-            // has to be a reply to go with it.
-            + (shownEmoji != nil
-               ? "The user has already seen an emoji for this copy. Do not reply NONE: write a REPLY, and do whatever is useful.\n\n"
-               : "")
+            + "Memory folder:\n\(memory.promptList)\n\n"
             + "The user just copied:\n\(clip)"
         Task { [weak self] in
             var reply = ""
-            // An emoji on the notch promises a reply. If the reply cannot come,
-            // the eyes shake in its place instead of the emoji just vanishing.
-            var emojiOnScreen = shownEmoji
             do {
-                // Bills as memory; the audit log names it a reply to a copy.
+                // Bills as memory; the audit log names it a memory check for a copy.
                 let chunks = RequestAudit.$purpose.withValue("copy") {
                     NoNoRequestContext.$current.withValue(
                         NoNoRequestContext(surface: NoNoRequestContext.memory)
@@ -9306,88 +8265,33 @@ final class NotchModel: ObservableObject {
                                        messages: [ChatMessage(role: "user", content: prompt)])
                     }
                 }
-                // Jev's emoji already showing wins; otherwise the reply's first
-                // line, shown the moment it lands.
-                var shownEmoji = shownEmoji != nil
-                for try await chunk in chunks {
-                    reply += chunk
-                    if !shownEmoji, let emoji = Self.leadingEmoji(reply) {
-                        shownEmoji = true
-                        emojiOnScreen = emoji
-                        Self.copyTiming.notice("emoji \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s")
-                        await MainActor.run {
-                            guard let self, self.copySenseEnabled, !self.open else { return }
-                            self.clipboardSense = .done(emoji: emoji)
-                        }
-                    }
-                }
+                for try await chunk in chunks { reply += chunk }
             } catch {
-                let shown = emojiOnScreen != nil
-                await MainActor.run { shown ? self?.senseWriteFailed() : self?.senseLetGo() }
+                await MainActor.run { self?.senseLetGo() }
                 return
             }
             guard let self else { return }
-            let shown = emojiOnScreen != nil
-            guard let plan = Self.parseCopyActions(reply), !plan.isEmpty || !plan.reply.isEmpty else {
-                // Nothing to do, or a reply that does not follow the format.
-                // Unseen, the notch simply stays still. With an emoji up, the
-                // copy still gets a reply; only when that fails do the eyes shake.
-                guard let emoji = emojiOnScreen,
-                      let line = await Self.copyNothingDoneReply(clip, service: service) else {
-                    await MainActor.run { shown ? self.senseWriteFailed() : self.senseLetGo() }
-                    return
-                }
-                await MainActor.run {
-                    self.senseAnswered(clip: clip, reply: line, emoji: emoji, captures: [], at: now)
-                }
+            guard let plan = Self.parseCopyActions(reply), !plan.files.isEmpty else {
+                // Nothing worth keeping in memory: stay completely quiet.
+                await MainActor.run { self.senseLetGo() }
                 return
             }
-            await MainActor.run {
-                // The emoji usually came out with the first line; without one,
-                // the eyes think while the work runs.
-                if case .done = self.clipboardSense {} else { self.clipboardSense = .saving(panel: .note) }
-            }
-            var captures: [Turn.Capture] = []
-            var failed = false
-            for reminder in plan.reminders {
-                let result = await withCheckedContinuation { done in
-                    RemindersService.createReminder(reminder.title, due: reminder.due) { done.resume(returning: $0) }
-                }
-                switch result {
-                case .success(let link): captures.append(Turn.Capture(kind: .reminder, link: link))
-                case .failure: failed = true
-                }
-            }
-            for event in plan.events {
-                let draft = CalendarService.Draft(title: event.title, start: event.start,
-                                                  end: event.end, allDay: false,
-                                                  location: nil, notes: nil)
-                let result = await withCheckedContinuation { done in
-                    CalendarService.createEvent(draft) { done.resume(returning: $0) }
-                }
-                switch result {
-                case .success(let link): captures.append(Turn.Capture(kind: .event, link: link))
-                case .failure: failed = true
-                }
-            }
-            let earlier = (captures: captures, failed: failed)
             let written = await MainActor.run { () -> (captures: [Turn.Capture], failed: Bool) in
-                var captures = earlier.captures
-                var failed = earlier.failed
+                guard ClipboardHistory.shared.feedsMemory else { return ([], false) }
+                var captures: [Turn.Capture] = []
+                var failed = false
                 Self.copyTiming.notice("done \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s")
-                if remembers {
-                    for (file, content, appends) in plan.files {
-                        guard let name = UserMemory.safeName(file) else { continue }
-                        let current = memory.read(name)
-                        let before = MemoryFileBefore(file: name, text: current)
-                        let text = appends && current != nil
-                            ? current!.trimmingCharacters(in: .newlines) + "\n" + content
-                            : content
-                        guard memory.write(name, content: text) == nil else { failed = true; continue }
-                        if let data = try? JSONEncoder().encode(before),
-                           let link = String(data: data, encoding: .utf8) {
-                            captures.append(Turn.Capture(kind: .memory, link: link))
-                        }
+                for (file, content, appends) in plan.files {
+                    guard let name = UserMemory.safeName(file) else { continue }
+                    let current = memory.read(name)
+                    let before = MemoryFileBefore(file: name, text: current)
+                    let text = appends && current != nil
+                        ? current!.trimmingCharacters(in: .newlines) + "\n" + content
+                        : content
+                    guard memory.write(name, content: text) == nil else { failed = true; continue }
+                    if let data = try? JSONEncoder().encode(before),
+                       let link = String(data: data, encoding: .utf8) {
+                        captures.append(Turn.Capture(kind: .memory, link: link))
                     }
                 }
                 return (captures, failed)
@@ -9396,71 +8300,24 @@ final class NotchModel: ObservableObject {
                 await MainActor.run { self.senseWriteFailed() }
                 return
             }
-
-            // The emoji already on the notch stays the copy's answer. A reply
-            // always comes with one, so a model that skipped its EMOJI line
-            // still gets a plain acknowledgement.
-            let emoji = emojiOnScreen ?? (plan.emoji.isEmpty ? "👌" : plan.emoji)
-            var line = plan.reply
-            if !plan.ask, line.isEmpty, written.captures.isEmpty {
-                // Nothing was filed (Memory off, or no usable file name) and no
-                // reply was written: the emoji still needs one.
-                guard let made = await Self.copyNothingDoneReply(clip, service: service) else {
-                    await MainActor.run { self.senseWriteFailed() }
-                    return
-                }
-                line = made
+            guard !written.captures.isEmpty else {
+                await MainActor.run { self.senseLetGo() }
+                return
             }
             await MainActor.run {
-                if plan.ask {
-                    // A question is answered in the main thread by a real round
-                    // (tools, search, the user's model); that answer is the
-                    // reply, so no separate line is posted.
-                    self.askCopyInCopyThread(clip)
-                    self.senseClip = nil
-                    self.clipboardSense = self.copySenseEnabled && !emoji.isEmpty
-                        ? .done(emoji: emoji) : .idle
-                    self.senseDismiss(after: 3)
-                } else {
-                    self.senseAnswered(clip: clip, reply: line, emoji: emoji,
-                                       captures: written.captures, at: now)
-                }
+                self.senseAnswered(clip: clip, reply: plan.reply, emoji: "",
+                                   captures: written.captures, at: now)
             }
         }
     }
 
-    /// Post a handled copy's reply and leave its emoji on the notch for a moment.
+    /// Record a remembered copy in the copy thread and give a brief saved nod.
     private func senseAnswered(clip: String, reply: String, emoji: String,
                                captures: [Turn.Capture], at date: Date) {
         postCopyReply(clip: clip, reply: reply, emoji: emoji, captures: captures, at: date)
         senseClip = nil
-        clipboardSense = copySenseEnabled && !emoji.isEmpty ? .done(emoji: emoji) : .idle
-        senseDismiss(after: 3)
-    }
-
-    /// One sentence for a copy that shows an emoji but had nothing done with
-    /// it (`copyNothingDoneSystemPrompt`). Nil when the request fails.
-    private static func copyNothingDoneReply(_ clip: String, service: AIService) async -> String? {
-        var text = ""
-        do {
-            let chunks = RequestAudit.$purpose.withValue("copy") {
-                NoNoRequestContext.$current.withValue(
-                    NoNoRequestContext(surface: NoNoRequestContext.memory)
-                ) {
-                    service.stream(system: copyNothingDoneSystemPrompt,
-                                   messages: [ChatMessage(role: "user", content: "The user copied:\n\(clip)")])
-                }
-            }
-            for try await chunk in chunks { text += chunk }
-        } catch {
-            return nil
-        }
-        // A model that kept the keyed format answers "REPLY: …".
-        var line = keyedLine(text.trimmingCharacters(in: .whitespacesAndNewlines))
-        if line.uppercased().hasPrefix("REPLY:") {
-            line = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
-        }
-        return line.isEmpty ? nil : line
+        clipboardSense = copySenseEnabled ? .saved(panel: .note) : .idle
+        senseDismiss(after: 2.4)
     }
 
     /// Ask a copied question in the main thread, headless: the round streams
@@ -9617,30 +8474,8 @@ final class NotchModel: ObservableObject {
         }
     }
 
-    /// Ask a copied question in the copy thread, headless: the round streams
-    /// there like one typed at the notch (tools, search, the user's model),
-    /// with the resting notch's busy ear.
-    private func askCopyInCopyThread(_ clip: String) {
-        if let index = copyThreadIndex,
-           !inFlightRounds.contains(where: { $0.threadID == history[index].id }) {
-            let item = history[index]
-            runDetachedRound(threadID: item.id, seed: item.conversation, question: clip)
-        } else {
-            nextSubmitMainThread = false
-            if let id = runDetachedRound(threadID: UUID(), seed: [], question: clip), copyThreadID == nil
-                || copyThreadIndex == nil {
-                copyThreadID = id
-                if let index = history.firstIndex(where: { $0.id == id }) {
-                    history[index].title = L("copyThread.title")
-                    saveHistory()
-                }
-            }
-        }
-    }
-
-    /// A handled copy's exchange in the copy thread: the copy as the user's
-    /// line with the emoji on it, and the model's one-line reply with what it
-    /// filed.
+    /// A remembered copy's exchange in the copy thread: the copy as the user's
+    /// line, and the model's one-line reply with what it saved to memory.
     private func postCopyReply(clip: String, reply: String, emoji: String,
                                captures: [Turn.Capture], at date: Date) {
         guard !reply.isEmpty || !captures.isEmpty else { return }
@@ -9673,21 +8508,13 @@ final class NotchModel: ObservableObject {
     }
 
     struct CopyActions: Equatable {
-        struct Reminder: Equatable { var title: String; var due: Date? }
-        struct Event: Equatable { var title: String; var start: Date; var end: Date }
-        var reminders: [Reminder] = []
-        var events: [Event] = []
         /// File, text, and whether the text is added to the file's end.
         var files: [(String, String, Bool)] = []
         var reply = ""
-        var emoji = ""
-        /// The copy is a question to answer: it is asked in the main thread
-        /// as a normal round, which is its reply.
-        var ask = false
-        var isEmpty: Bool { reminders.isEmpty && events.isEmpty && files.isEmpty && !ask }
+        var isEmpty: Bool { files.isEmpty }
         static func == (a: Self, b: Self) -> Bool {
-            a.reminders == b.reminders && a.events == b.events && a.reply == b.reply && a.ask == b.ask
-                && a.emoji == b.emoji && a.files.map(\.0) == b.files.map(\.0)
+            a.reply == b.reply
+                && a.files.map(\.0) == b.files.map(\.0)
                 && a.files.map(\.1) == b.files.map(\.1) && a.files.map(\.2) == b.files.map(\.2)
         }
     }
@@ -9702,33 +8529,25 @@ final class NotchModel: ObservableObject {
         return head.replacingCharacters(in: colon...colon, with: ":")
     }
 
-    /// The emoji on a reply's first line, once that line is complete.
-    static func leadingEmoji(_ reply: String) -> String? {
-        let text = reply.drop { $0.isWhitespace }
-        guard let end = text.firstIndex(where: \.isNewline) else { return nil }
-        let line = keyedLine(text[..<end])
-        guard line.uppercased().hasPrefix("EMOJI:") else { return nil }
-        return line.dropFirst(6).trimmingCharacters(in: .whitespaces).first.map(String.init)
-    }
-
-    /// `copyActionSystemPrompt`'s reply. Empty for NONE; nil when it does not
-    /// follow the format.
+    /// `copyActionSystemPrompt`'s reply: memory file writes only (`FILE:` /
+    /// `APPEND:`) plus an optional `REPLY:` line. Any action directives
+    /// (`REMINDER:`, `EVENT:`, `ASK`, `EMOJI:`) are ignored so a copy can never
+    /// execute side effects outside memory. Empty for `NONE`; nil when
+    /// malformed.
     static func parseCopyActions(_ reply: String, calendar: Calendar = .current) -> CopyActions? {
+        _ = calendar
         let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         var plan = CopyActions()
         if text.uppercased() == "NONE" { return plan }
-        let clock = DateFormatter()
-        clock.calendar = calendar
-        clock.timeZone = calendar.timeZone
-        clock.locale = Locale(identifier: "en_US_POSIX")
-        clock.dateFormat = "yyyy-MM-dd HH:mm"
-        func date(_ raw: Substring) -> Date? { clock.date(from: raw.trimmingCharacters(in: .whitespaces)) }
         var file: String?
         var appending = false
         var body: [Substring] = []
         func flush() {
             guard let f = file else { return }
-            plan.files.append((f, body.joined(separator: "\n").trimmingCharacters(in: .newlines) + "\n", appending))
+            let trimmed = body.joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if !trimmed.isEmpty {
+                plan.files.append((f, trimmed + "\n", appending))
+            }
             file = nil
             body = []
         }
@@ -9736,31 +8555,12 @@ final class NotchModel: ObservableObject {
             let head = keyedLine(line)
             let upper = head.uppercased()
             func value(_ key: String) -> Substring { Substring(head.dropFirst(key.count)).drop { $0 == " " } }
-            if upper.hasPrefix("REMINDER:") {
+            if upper.hasPrefix("REMINDER:") || upper.hasPrefix("EVENT:") || upper == "ASK" || upper.hasPrefix("EMOJI:") {
+                // Hard guardrail: copies are never executed as reminders, events, or Ask rounds.
                 flush()
-                let parts = value("REMINDER:").components(separatedBy: " @ ")
-                let title = parts[0].trimmingCharacters(in: .whitespaces)
-                guard !title.isEmpty else { return nil }
-                plan.reminders.append(.init(title: title, due: parts.count > 1 ? date(Substring(parts[1])) : nil))
-            } else if upper.hasPrefix("EVENT:") {
-                flush()
-                let parts = value("EVENT:").components(separatedBy: " @ ")
-                guard parts.count == 2 else { return nil }
-                let times = parts[1].components(separatedBy: " - ")
-                guard let start = date(Substring(times[0])) else { return nil }
-                let end = times.count > 1 ? date(Substring(times[1])) ?? start.addingTimeInterval(3600)
-                                          : start.addingTimeInterval(3600)
-                plan.events.append(.init(title: parts[0].trimmingCharacters(in: .whitespaces),
-                                         start: start, end: max(end, start.addingTimeInterval(60))))
-            } else if upper == "ASK" {
-                flush()
-                plan.ask = true
             } else if upper.hasPrefix("REPLY:") {
                 flush()
                 plan.reply = String(value("REPLY:"))
-            } else if upper.hasPrefix("EMOJI:") {
-                flush()
-                plan.emoji = value("EMOJI:").trimmingCharacters(in: .whitespaces).first.map(String.init) ?? ""
             } else if upper.hasPrefix("FILE:") {
                 flush()
                 file = String(value("FILE:"))
@@ -9876,35 +8676,6 @@ final class NotchModel: ObservableObject {
             default: break
             }
         }
-    }
-
-    /// The map offer's confirm: open the copied address in Maps.
-    private func senseOpenInMaps(_ clip: String) {
-        senseCancelHint()
-        let query = clip.split(whereSeparator: \.isNewline).joined(separator: " ")
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "maps://?q=\(encoded)") else { return }
-        Haptics.confirm()
-        NSWorkspace.shared.open(url)
-    }
-
-    /// Whether a copy is a street address and nothing else: the system's
-    /// address detector covering most of it, or, for Chinese addresses it
-    /// misses, administrative and street words around a house number.
-    static func looksLikeAddress(_ clip: String) -> Bool {
-        let text = clip.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (6...200).contains(text.count), text.split(whereSeparator: \.isNewline).count <= 3 else { return false }
-        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.address.rawValue) {
-            let ns = text as NSString
-            let covered = detector.matches(in: text, range: NSRange(location: 0, length: ns.length))
-                .reduce(0) { $0 + $1.range.length }
-            if Double(covered) >= Double(ns.length) * 0.6 { return true }
-        }
-        guard text.count <= 80, !text.contains("?"), !text.contains("？") else { return false }
-        let units = ["省", "市", "区", "區", "县", "縣", "镇", "鎮", "路", "街", "道", "巷", "弄", "大厦", "大廈", "广场", "廣場", "小区", "社区"]
-        let hits = units.filter { text.contains($0) }.count
-        let numbered = text.range(of: #"\d+\s*(号|號|弄|栋|棟|楼|樓|室)"#, options: .regularExpression) != nil
-        return hits >= 2 && numbered
     }
 
     /// Fade an unanswered hint once it has outstayed `senseHintTimeout`.
@@ -13905,8 +12676,10 @@ final class NotchModel: ObservableObject {
                     agentTools.append(CloudMachineTool(egress: egress))
                     // This thread's own record, for a site that asks for the
                     // session that did the work. Every round has it.
-                    agentTools.append(ExportThreadTool(context: egress,
-                                                       userWords: userPresent ? q : nil))
+                    agentTools.append(ExportThreadTool(
+                        context: egress, userWords: userPresent ? q : nil,
+                        origin: userPresent ? .typed : loopRound != nil ? .scheduled
+                            : taskRound ? .handedOff : .resumed))
                     // Logins and keys for the cloud browser, typed on a card
                     // and handed to the model as references only.
                     agentTools.append(CredentialsTool { [weak self] site, fields in
@@ -14160,19 +12933,24 @@ final class NotchModel: ObservableObject {
                         onTools: { [weak self] calls in
                             guard let self else { return }
                             self.markRoundProgress(for: answerID)
-                            let lines = calls.map(ToolTrail.line(for:))
                             let folders = calls.compactMap(ToolTrail.folder(of:))
                             func adding(_ new: [String], to old: [String]) -> [String] {
                                 new.reduce(into: old) { if !$0.contains($1) { $0.append($1) } }
                             }
+                            // The previous answer's trail: commands it marked as
+                            // the form that worked stay marked when run again.
+                            let priorWorked: [String] = {
+                                guard let i = thread.firstIndex(where: { $0.id == answerID }) else { return [] }
+                                return thread[..<i].last { $0.role == "assistant" && !$0.toolTrail.isEmpty }?.toolTrail ?? []
+                            }()
                             if let i = thread.firstIndex(where: { $0.id == answerID }) {
-                                thread[i].toolTrail = Array((thread[i].toolTrail + lines).suffix(ToolTrail.maxLines))
+                                thread[i].toolTrail = ToolTrail.merge(thread[i].toolTrail, calls, priorWorked: priorWorked)
                                 thread[i].folders = adding(folders, to: thread[i].folders)
                                 self.syncInFlight(answerID, thread)
                             }
                             if self.isOnScreen(answerID: answerID),
                                let i = self.turns.firstIndex(where: { $0.id == answerID }) {
-                                self.turns[i].toolTrail = Array((self.turns[i].toolTrail + lines).suffix(ToolTrail.maxLines))
+                                self.turns[i].toolTrail = ToolTrail.merge(self.turns[i].toolTrail, calls, priorWorked: priorWorked)
                                 self.turns[i].folders = adding(folders, to: self.turns[i].folders)
                             }
                         },

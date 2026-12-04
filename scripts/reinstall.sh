@@ -47,6 +47,7 @@ trap 'rm -rf "$LOCK"' EXIT
 
 # --- UI invariants ---------------------------------------------------------
 ./scripts/check-scrollview.sh
+./scripts/check-settings-registry.sh
 
 # --- build -----------------------------------------------------------------
 # The Google connectors' client secret stays out of the repository.
@@ -67,6 +68,12 @@ built_dir="$(xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration "$C
   | awk -F' = ' '/ BUILT_PRODUCTS_DIR = /{print $2; exit}')"
 src="$built_dir/$APP_NAME"
 [ -d "$src" ] || die "Built app not found at $src."
+
+# --- settings registry round-trip check (Debug) ----------------------------
+if [ "$CONFIG" = "Debug" ]; then
+  "$src/Contents/MacOS/Notchi" --verify-settings-registry \
+    || die "SettingsRegistry round-trip verification failed."
+fi
 
 # --- sign ------------------------------------------------------------------
 # Sign the dev build with the same certificate CI uses. Xcode's default

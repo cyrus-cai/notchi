@@ -431,7 +431,6 @@ private struct ClipboardSenseEars: View {
         switch sense {
         case .idle: return "idle"
         case .hinting(let p): return "hint-\(p.rawValue)"
-        case .mapHint: return "hint-map"
         case .saving: return "saving"
         case .saved: return "saved"
         case .done(let emoji): return "done-\(emoji)"
@@ -539,8 +538,6 @@ private struct ClipboardSenseEars: View {
                 earText(panel == .chat ? L("sense.ask")
                         : panel == .reminder ? L("sense.reminder") : L("sense.note"),
                         color: ink)
-            case .mapHint:
-                earText(L("sense.map"), color: ink)
             case .saving, .saved, .done, .failed, .idle:
                 // The write is told by the eyes alone: thinking, a nod, a shake.
                 EmptyView()

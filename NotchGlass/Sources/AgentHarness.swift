@@ -270,12 +270,12 @@ enum ToolTrail {
 
     /// `run_shell: rm ~/Desktop/a.png → exit 0`. Arguments and result cut to a
     /// line each; a path or a command is what the next round needs, not output.
-    static func line(for call: ToolInvocation) -> String {
+    static func line(for call: ToolInvocation, commandLimit: Int = 300) -> String {
         let name = call.name == call.capability ? call.name
             : "\(call.name) action=\(call.input["action"] as? String ?? "")"
         let args: String
         if let command = call.input["command"] as? String {
-            args = clip(command, 300)
+            args = clip(command, commandLimit)
         } else {
             let parts = call.input.keys.sorted().filter { $0 != "action" }.compactMap { key -> String? in
                 guard let value = call.input[key] else { return nil }
@@ -285,6 +285,154 @@ enum ToolTrail {
             args = clip(parts.joined(separator: " "), 300)
         }
         return "\(name): \(args) → \(outcome(of: call))"
+    }
+
+    /// Appended to the line of a command that succeeded after an earlier form of
+    /// the same program and subcommand failed, or that repeats such a form from
+    /// the previous answer.
+    static let workedMarker = " [this full form worked; earlier forms of it failed]"
+    /// How much of a marked command is kept. The flags that made it work are
+    /// usually at its end.
+    static let workedCommandLimit = 2000
+
+    /// The answer's trail after one tool round.
+    ///
+    /// Read back from 2026-12-03 (make.fun loop, 9 hourly rounds of 100–185
+    /// model calls each): six rounds ran `makefun bundle`, got exit 2 for the
+    /// same missing flags, and found them again. The command that worked in the
+    /// round before reached them cut at 300 characters, before those flags, and
+    /// only the newest 20 lines were kept, so it was often gone.
+    ///
+    /// So: a command that succeeds after failed calls with the same program and
+    /// subcommand (`commandKey`) replaces those failed lines and is kept in full,
+    /// marked. A later success with a key the previous answer marked
+    /// (`priorWorked`) is marked again, so the full form passes from round to
+    /// round while it is used. Trimming to `maxLines` drops unmarked lines first.
+    static func merge(_ old: [String], _ calls: [ToolInvocation], priorWorked: [String] = []) -> [String] {
+        let carried = Set(priorWorked.filter { $0.hasSuffix(workedMarker) }
+            .compactMap { commandKey(arguments(ofLine: $0)) })
+        var lines = old
+        for call in calls {
+            guard !failed(call), let command = call.input["command"] as? String,
+                  let key = commandKey(command) else {
+                lines.append(line(for: call))
+                continue
+            }
+            let prefix = line(for: call).prefix { $0 != ":" } + ":"
+            let before = lines.count
+            lines.removeAll { $0.hasPrefix(prefix) && lineFailed($0) && commandKey(arguments(ofLine: $0)) == key }
+            // An unmarked success with the same key is superseded by this one.
+            let marked = lines.count < before || carried.contains(key)
+                || lines.contains { $0.hasPrefix(prefix) && $0.hasSuffix(workedMarker)
+                    && commandKey(arguments(ofLine: $0)) == key }
+            if marked {
+                lines.removeAll { $0.hasPrefix(prefix) && commandKey(arguments(ofLine: $0)) == key }
+                lines.append(line(for: call, commandLimit: workedCommandLimit) + workedMarker)
+            } else {
+                lines.append(line(for: call))
+            }
+        }
+        guard lines.count > maxLines else { return lines }
+        var excess = lines.count - maxLines
+        lines = lines.filter { line in
+            guard excess > 0, !line.hasSuffix(workedMarker) else { return true }
+            excess -= 1
+            return false
+        }
+        return Array(lines.suffix(maxLines))
+    }
+
+    /// The arguments part of a trail line: between `name: ` and the last ` → `.
+    private static func arguments(ofLine line: String) -> String {
+        guard let colon = line.range(of: ": ") else { return line }
+        let rest = line[colon.upperBound...]
+        guard let arrow = rest.range(of: " → ", options: .backwards) else { return String(rest) }
+        return String(rest[..<arrow.lowerBound])
+    }
+
+    /// The line records a call that failed (see `failed`).
+    private static func lineFailed(_ line: String) -> Bool {
+        guard let arrow = line.range(of: " → ", options: .backwards) else { return false }
+        let outcome = line[arrow.upperBound...]
+        if outcome.hasPrefix("exit ") {
+            return outcome.dropFirst("exit ".count).prefix { $0.isNumber || $0 == "-" } != "0"
+        }
+        return outcome.hasPrefix("error") || outcome.hasPrefix("Error") || outcome.hasPrefix("Stopped after")
+            || outcome.hasPrefix("Not run") || outcome.hasPrefix("not approved")
+    }
+
+    /// Commands that only move, show or filter data. They are skipped when
+    /// naming what a command runs.
+    private static let plumbing: Set<String> = [
+        "cd", "export", "set", "source", ".", "ls", "echo", "printf", "cat", "mkdir", "rm", "cp", "mv",
+        "touch", "tail", "head", "grep", "egrep", "sed", "awk", "jq", "wc", "sort", "uniq", "tee", "true",
+        "false", "sleep", "test", "[", "[[", "pwd", "which", "date", "du", "df", "find", "chmod", "ln", "tr",
+        "cut", "xargs", "exit", "if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case",
+        "esac", "md5sum", "sha256sum", "stat", "file", "realpath", "basename", "dirname", "rsync", "tar",
+    ]
+    /// Programs that run a script: their key needs the script or subcommand.
+    private static let interpreters: Set<String> = [
+        "node", "python", "python3", "bash", "sh", "zsh", "deno", "bun", "npx", "ruby", "perl", "uv",
+    ]
+    /// Wrappers whose own arguments come before the real program.
+    private static let wrappers: Set<String> = ["timeout", "sudo", "env", "time", "nice", "nohup", "exec"]
+
+    /// The program a shell command runs and its first one or two plain words,
+    /// paths cut to their last part: `node makefun.mjs bundle` for
+    /// `cd x && K=… && timeout 300 node $K/cli/makefun.mjs bundle --repo …`.
+    /// Heredoc bodies, plumbing (`cd`, `ls`, `tail`, …) and variable
+    /// assignments are skipped. Nil when no segment names a program, or an
+    /// interpreter runs inline code only (`python3 - <<EOF`, `node -e '…'`).
+    static func commandKey(_ command: String) -> String? {
+        // A trail line writes newlines as ` ⏎ ` (`clip`).
+        let text = command.replacingOccurrences(of: " ⏎ ", with: "\n")
+        for segment in CloudMachineTool.splitShell(withoutHeredocBodies(text)) {
+            var words = CloudMachineTool.shellWords(segment)
+            while let first = words.first {
+                if first.contains("="), !first.hasPrefix("-"), !first.hasPrefix("=") {
+                    words.removeFirst()
+                } else if wrappers.contains(first) {
+                    words.removeFirst()
+                    while let w = words.first, w.hasPrefix("-") || Double(w.trimmingCharacters(in: CharacterSet(charactersIn: "smhd"))) != nil {
+                        words.removeFirst()
+                    }
+                } else { break }
+            }
+            guard let head = words.first else { continue }
+            let program = (head as NSString).lastPathComponent
+            if plumbing.contains(program) || head.hasPrefix("<") || head.hasPrefix(">") { continue }
+            var key = [program]
+            var skipNext = false
+            for word in words.dropFirst() {
+                if key.count == 3 { break }
+                if skipNext { skipNext = false; continue }
+                if ["-c", "-e", "--eval"].contains(word) { skipNext = true; continue }
+                if word.hasPrefix("-") || word.hasPrefix("<") || word.hasPrefix(">") || word.contains(" ")
+                    || word.contains("\n") || word.contains("=") || word.isEmpty { continue }
+                key.append((word as NSString).lastPathComponent)
+            }
+            if interpreters.contains(program), key.count < 2 { return nil }
+            return key.joined(separator: " ")
+        }
+        return nil
+    }
+
+    /// The command with each heredoc's body removed (the `<<TAG` line stays).
+    private static func withoutHeredocBodies(_ command: String) -> String {
+        guard command.contains("<<") else { return command }
+        var out: [Substring] = []
+        var terminator: String? = nil
+        for line in command.split(separator: "\n", omittingEmptySubsequences: false) {
+            if let tag = terminator {
+                if line.trimmingCharacters(in: .whitespaces) == tag { terminator = nil }
+                continue
+            }
+            out.append(line)
+            if let match = line.range(of: #"<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#, options: .regularExpression) {
+                terminator = String(line[match]).trimmingCharacters(in: CharacterSet(charactersIn: "<-'\" \t"))
+            }
+        }
+        return out.joined(separator: "\n")
     }
 
     /// A line for a `cloud_machine` call that ran (one the user turned down

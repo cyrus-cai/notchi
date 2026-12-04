@@ -125,6 +125,22 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.54",
+            date: "2026-12-04",
+            features: [
+                "You can now resume paused or stopped loops directly from chat, either on their original schedule or with an immediate run.",
+                "Chat can now change more app settings—including Notch mode, menu bar card position, app icon, Force Click pressure, message sounds, proactivity, memory and clipboard history, and screenshot destination—with open Settings views updating live.",
+            ],
+            improvements: [
+                "Copy sense now focuses strictly on saving useful details to memory instead of auto-creating reminders, calendar events, questions, or map hints, staying quiet when nothing needs keeping.",
+                "Recurring loops and multi-step runs now carry forward the full form of shell commands that worked across rounds, cutting down repeated trial and error.",
+                "Exported thread records now accurately note how each round's prompt arrived (typed, scheduled, handed off, or resumed) and which connected app tools were called.",
+            ],
+            fixes: [
+                "Fixed new installs resetting the menu bar card position from the right edge back under the icon on later launches.",
+            ]
+        ),
+        Entry(
             version: "0.9.53",
             date: "2026-12-03",
             features: [
