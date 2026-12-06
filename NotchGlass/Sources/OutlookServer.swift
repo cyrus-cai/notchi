@@ -19,6 +19,8 @@ final class MCPLocalTransport: MCPTransport, @unchecked Sendable {
     /// The local server for a connector that has one.
     static func server(for spec: MCPServerSpec) -> MCPLocalServer? {
         if spec.oauthConnector == "mijia" { return MijiaServer() }
+        if spec.oauthConnector == "midea" { return MideaServer() }
+        if spec.oauthConnector == "homeassistant" { return HomeAssistantServer() }
         return nil
     }
 

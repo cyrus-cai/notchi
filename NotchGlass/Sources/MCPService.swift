@@ -1086,7 +1086,8 @@ final class MCPHub: ObservableObject {
                 list.first { $0.info.name == raw }?.name
             }
             return ConnectedApp(title: connector?.title ?? server, tools: list.map(\.name),
-                                defaults: defaults, server: connector?.composio == true ? server : nil)
+                                defaults: defaults, server: connector?.composio == true ? server : nil,
+                                reach: ConnectorReach.load(server) ?? connector?.summary)
         }
     }
 
@@ -1452,6 +1453,8 @@ struct MCPConnector: Identifiable, Sendable {
     var composio: Bool
     /// True for a connector signed in via an in-app QR code (e.g. Mijia).
     var qrLogin: Bool
+    /// True for a connector signed in via in-app account + password (e.g. Midea Meiju).
+    var credentialsLogin: Bool
     /// The tools `load_tools(app:)` adds, by the server's names; the rest load
     /// by name. Empty: all of them when there are ten or fewer.
     var defaultTools: [String]
@@ -1460,6 +1463,10 @@ struct MCPConnector: Identifiable, Sendable {
 
     var isConnected: Bool {
         if qrLogin { return MijiaCredentialStore.load() != nil }
+        if credentialsLogin {
+            if id == "homeassistant" { return HomeAssistantCredentialStore.load() != nil }
+            return MideaCredentialStore.load() != nil
+        }
         if composio { return ComposioConnectorStore.load(id) != nil }
         return localFolder ? LocalDriveStore.path(for: id) != nil : MCPTokenStore.load(id) != nil
     }
@@ -1521,7 +1528,8 @@ struct MCPConnector: Identifiable, Sendable {
 
     init(_ id: String, _ title: String, _ url: String, summary: String = "", scopes: [String]? = nil,
          githubClientID: String? = nil, client: StaticClient? = nil, localFolder: Bool = false,
-         composio: Bool = false, qrLogin: Bool = false, defaultTools: [String] = [], category: Category = .developer) {
+         composio: Bool = false, qrLogin: Bool = false, credentialsLogin: Bool = false,
+         defaultTools: [String] = [], category: Category = .developer) {
         self.id = id
         self.title = title
         self.url = URL(string: url)!
@@ -1532,6 +1540,7 @@ struct MCPConnector: Identifiable, Sendable {
         self.localFolder = localFolder
         self.composio = composio
         self.qrLogin = qrLogin
+        self.credentialsLogin = credentialsLogin
         self.defaultTools = defaultTools
         self.category = category
     }
@@ -1647,9 +1656,15 @@ struct MCPConnector: Identifiable, Sendable {
         composioConnector("gumroad", "Gumroad", "Check Gumroad products and sales.", category: .business),
 
         // Smart home
+        MCPConnector("homeassistant", "Home Assistant", "http://homeassistant.local:8123",
+                     summary: "Inspect entities, check sensor states, and control any Home Assistant device or scene.",
+                     credentialsLogin: true, category: .smartHome),
         MCPConnector("mijia", "Mijia", "https://api.io.mi.com/app",
                      summary: "Check status, control Xiaomi / Mijia smart home devices, and run scenes.",
                      qrLogin: true, category: .smartHome),
+        MCPConnector("midea", "Midea", "https://mp-prod.smartmidea.net/mas/v5/app/proxy",
+                     summary: "Check status and control Midea Meiju smart home appliances.",
+                     credentialsLogin: true, category: .smartHome),
     ]
 
     static func find(_ id: String?) -> MCPConnector? {
@@ -1970,6 +1985,8 @@ final class MCPConnectorAuth: ObservableObject {
         case code(String)
         /// In-app QR code sign-in (e.g. Mijia): the login URL encoded into a QR image.
         case qrCode(String)
+        /// In-app account + password sign-in (e.g. Midea Meiju).
+        case credentials
         case failed(String)
     }
 
@@ -2024,7 +2041,7 @@ final class MCPConnectorAuth: ObservableObject {
 
     func isWaiting(_ id: String) -> Bool {
         switch phase(id) {
-        case .waiting, .code, .qrCode: return true
+        case .waiting, .code, .qrCode, .credentials: return true
         default: return false
         }
     }
@@ -2035,7 +2052,7 @@ final class MCPConnectorAuth: ObservableObject {
     var holdsPanel: Bool {
         pendingThirdPartyConsent != nil || current != nil || phases.values.contains {
             switch $0 {
-            case .waiting, .code, .qrCode: return true
+            case .waiting, .code, .qrCode, .credentials: return true
             default: return false
             }
         }
@@ -2072,6 +2089,11 @@ final class MCPConnectorAuth: ObservableObject {
             connectLocalFolder(connector)
             return
         }
+        if connector.credentialsLogin {
+            current = connector.id
+            phases[connector.id] = .credentials
+            return
+        }
         current = connector.id
         phases[connector.id] = .waiting
         Task {
@@ -2088,6 +2110,51 @@ final class MCPConnectorAuth: ObservableObject {
             } catch {
                 guard current == connector.id else { return }
                 fail(error.localizedDescription)
+            }
+        }
+    }
+
+    func submitCredentials(_ connector: MCPConnector, account: String, password: String) {
+        guard connector.credentialsLogin else { return }
+        current = connector.id
+        phases[connector.id] = .waiting
+        qrTask?.cancel()
+        qrTask = Task { [weak self] in
+            do {
+                if connector.id == "homeassistant" {
+                    let creds = try await HomeAssistantClient.verify(baseURL: account, token: password)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self, self.current == connector.id else { return }
+                        self.teardown()
+                        HomeAssistantCredentialStore.save(creds)
+                        self.connected.insert(connector.id)
+                        self.phases[connector.id] = .idle
+                        self.current = nil
+                        MCPHub.shared.reload()
+                        self.notifyIfFromChat(connector)
+                    }
+                } else {
+                    let creds = try await MideaCloudClient.login(account: account, password: password)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self, self.current == connector.id else { return }
+                        self.teardown()
+                        MideaCredentialStore.save(creds)
+                        self.connected.insert(connector.id)
+                        self.phases[connector.id] = .idle
+                        self.current = nil
+                        MCPHub.shared.reload()
+                        self.notifyIfFromChat(connector)
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run {
+                    guard let self, self.current == connector.id else { return }
+                    self.fail(error.localizedDescription)
+                }
             }
         }
     }
@@ -2146,6 +2213,7 @@ final class MCPConnectorAuth: ObservableObject {
             connected.insert(connector.id)
             phases[connector.id] = .idle
             MCPHub.shared.reload()
+            notifyIfFromChat(connector)
             return
         }
         let panel = NSOpenPanel()
@@ -2170,6 +2238,7 @@ final class MCPConnectorAuth: ObservableObject {
         connected.insert(connector.id)
         phases[connector.id] = .idle
         MCPHub.shared.reload()
+        notifyIfFromChat(connector)
     }
 
     func cancel() {
@@ -2195,6 +2264,13 @@ final class MCPConnectorAuth: ObservableObject {
         LocalDriveStore.delete(connector.id)
         ComposioConnectorStore.delete(connector.id)
         if connector.qrLogin { MijiaCredentialStore.delete() }
+        if connector.credentialsLogin {
+            if connector.id == "homeassistant" {
+                HomeAssistantCredentialStore.delete()
+            } else {
+                MideaCredentialStore.delete()
+            }
+        }
         connected.remove(connector.id)
         phases[connector.id] = .idle
         MCPHub.shared.reload()

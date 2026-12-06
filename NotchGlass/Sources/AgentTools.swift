@@ -1205,7 +1205,7 @@ struct ManageLoopTool: NotchTool {
             ],
             "prompt": [
                 "type": "string",
-                "description": "start / update: the instruction each round runs, in the user's language. Self-contained — a round sees this and the previous round, not this conversation. On update it replaces the old prompt in full.",
+                "description": "start / update: the instruction each round runs, in the user's language. Self-contained — a round sees this, the previous round, and what was said in the main conversation since the previous round. On update it replaces the old prompt in full.",
             ],
             "interval_minutes": [
                 "type": "integer",

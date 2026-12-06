@@ -912,6 +912,14 @@ struct AgentHarness {
     /// The background task thread whose steps this run records
     /// (`ThreadTrajectory`), for `export_thread`. Nil records nothing.
     var trajectoryThread: UUID?
+    /// True when this run starts a new session in the record: a loop round.
+    /// `export_thread` exports the record from the last session start, so a
+    /// round's export begins when the round began. The messages the run is
+    /// sent before its question are recorded as context at that time.
+    var trajectorySessionStart = false
+    /// What the session this run starts is (`ThreadTrajectory.Entry.key`), so
+    /// a run of the same loop round after a restart can continue it.
+    var trajectorySessionKey: String?
     /// Set for a round asked from Telegram or Signal: the service a short
     /// first line ("好，我去查一下…") is asked from, in parallel with the
     /// round's first step. Whichever comes first, that line or the model's
@@ -943,6 +951,17 @@ struct AgentHarness {
     /// the user anything, and whether the user asked about it. Facts, not
     /// rules: the model decides what to do with them.
     var roundNote: (@MainActor ([ToolInvocation]) -> String?)?
+
+    /// Calls made elsewhere that this round reports on: a main-thread round
+    /// that tells the user a background task's result. The claim check reads
+    /// them with this round's own calls. On 2026-12-04 16:56 a task report
+    /// round said the menu rows were in, and the check, seeing no call in the
+    /// round itself, spent 44 seconds re-checking the task's work.
+    var backingCalls: (@MainActor () -> [ToolInvocation])?
+
+    /// Whether work handed off earlier (a background task) is still running.
+    /// A reply saying the work is under way is then true without a call.
+    var hasRunningWork: (@MainActor () -> Bool)?
 
     /// Minimum on-screen time for the tool-activity line, so a fast tool (clipboard
     /// and time return in milliseconds) still shows a full, readable cue instead of
@@ -1046,8 +1065,20 @@ struct AgentHarness {
         var recordedCount = convo.count
         var recordedReasoning = 0
         if let thread = trajectoryThread {
+            if trajectorySessionStart {
+                ThreadTrajectory.shared.record(.init(kind: "session", at: Date(),
+                                                     text: UUID().uuidString.lowercased(),
+                                                     key: trajectorySessionKey), thread: thread)
+            }
             ThreadTrajectory.shared.record(.init(kind: "system", at: Date(), text: system,
                                                  privateSpans: trajectoryPrivate), thread: thread)
+            if trajectorySessionStart {
+                for message in convo.dropLast() {
+                    guard case .text(let role, let text) = message.kind else { continue }
+                    ThreadTrajectory.shared.record(.init(kind: role == "user" ? "user" : "agent", at: Date(),
+                                                         text: text, context: true), thread: thread)
+                }
+            }
             if let last = convo.last, case .text(let role, let text) = last.kind, role == "user" {
                 ThreadTrajectory.shared.record(.init(kind: "user", at: Date(), text: text), thread: thread)
             }
@@ -1504,7 +1535,11 @@ struct AgentHarness {
                     let intent = await Self.replyIntent(service: checkService,
                                                         question: question,
                                                         answer: assistantText)
-                    if intent == .willDo {
+                    // Only a reply with no call made at all, and nothing handed
+                    // off still running: on 2026-12-04 22:43 the check fired after
+                    // four device calls in the same answer.
+                    let workRunning = await hasRunningWork?() ?? false
+                    if intent == .willDo, ranCalls.isEmpty, !workRunning {
                         claimCheckDone = true
                         heldReply = assistantText
                         heldReplyStays = true
@@ -1514,12 +1549,17 @@ struct AgentHarness {
                         iteration += 1
                         continue
                     }
+                    let backing = await backingCalls?() ?? []
                     if intent == .done, onRetract != nil,
-                       let note = Self.unbackedClaimNote(answer: assistantText, calls: ranCalls) {
+                       let note = Self.unbackedClaimNote(answer: assistantText, calls: ranCalls + backing) {
                         claimCheckDone = true
                         heldReply = assistantText
                         convo.append(AgentMessage(kind: .text(role: "assistant", text: assistantText)))
-                        convo.append(AgentMessage(kind: .text(role: "user", text: note)))
+                        // The questioned reply is taken back unless the check
+                        // keeps it: the user does not see it. On 2026-12-03 14:25
+                        // the user got an apology for a reply they never read.
+                        convo.append(AgentMessage(kind: .text(role: "user",
+                                                              text: note + Self.unseenReplyNote)))
                         iteration += 1
                         continue
                     }
@@ -1968,7 +2008,9 @@ struct AgentHarness {
         let system = """
         You read the last reply an assistant sent to a user. The assistant can act with tools. \
         Answer with one word:
-        DONE if the reply says the assistant has already done, changed, saved or sent something.
+        DONE if the reply says the assistant has already done, changed, saved or sent something \
+        while answering this user message. A reply that only refers to work done before this \
+        message (the user quotes it, asks about it, or objects to it) is NONE.
         WILL if the reply says the assistant itself is doing or going to do something now or next \
         (for example "按这个改表格。", "我这就去改", "I'll update the sheet now"), without waiting for \
         the user to answer first.
@@ -1996,6 +2038,10 @@ struct AgentHarness {
         if word.hasPrefix("NONE") { return .neither }
         return fallback
     }
+
+    /// Added to `unbackedClaimNote`: the reply it questions is not shown.
+    static let unseenReplyNote = " The user did not see your previous reply. Do not refer "
+        + "to it or apologise for it."
 
     /// The note for a reply that said it would act now and called no tool.
     static let unstartedWorkNote = "[System note] Your reply says you are doing this now, but "

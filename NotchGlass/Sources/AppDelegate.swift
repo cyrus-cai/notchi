@@ -507,7 +507,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.installThreadPullMonitor()
         // The user's own Telegram bot, when one is set up (`TelegramBridge`).
         TelegramBridge.shared.model = model
-        EgressGate.onSend = { [weak model] thread, line in model?.postEgressLine(threadID: thread, line: line) }
         TelegramBridge.shared.start()
         // Signal channel via local `signal-cli`, when linked (`SignalBridge`).
         SignalBridge.shared.model = model
@@ -1508,21 +1507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return (captureID, active)
         }
 
-        let useMenuBar: Bool
-        if !NotchMode.isEnabled {
-            useMenuBar = true
-        } else {
-            switch ScreenshotDestination.current {
-            case .auto:
-                useMenuBar = (screen?.safeAreaInsets.top ?? 0) <= 0
-            case .notch:
-                useMenuBar = false
-            case .menuBar:
-                useMenuBar = true
-            }
-        }
-
-        if useMenuBar,
+        if PrimaryMode.resolvesToMenuBar,
            let screen,
            let cardPanel = panels[NotchModel.menuBarCardDisplay] {
             position(cardPanel, on: screen, id: NotchModel.menuBarCardDisplay)
@@ -2022,11 +2007,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         ))
         menuBar?.apply()
-        // The menu bar eyes play the same work the resting notch shows.
-        menuBarWorkObserver = Publishers.CombineLatest3(
-            model.$roundsInFlight, model.$backgroundOrb, AgentTaskManager.shared.$tasks)
+        // The menu bar eyes play the same work the resting notch shows,
+        // except scheduled loop rounds stay quiet in the menu bar.
+        menuBarWorkObserver = Publishers.CombineLatest4(
+            model.$roundsInFlight, model.$nonLoopRoundsInFlight,
+            model.$backgroundOrb, AgentTaskManager.shared.$tasks)
             .receive(on: RunLoop.main)
-            .sink { [weak self] rounds, orb, tasks in
+            .sink { [weak self] rounds, nonLoopRounds, orb, tasks in
                 let running = tasks.filter(\.isRunning)
                 let mood: NotchiMark.Mood?
                 if !running.isEmpty {
@@ -2036,7 +2023,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     mood = rounds > 0 ? NotchiMark.Mood(orb) : nil
                 }
                 NotchiDirector.work.workMood = mood
-                self?.menuBar?.setWork(mood)
+
+                let nonLoopRunning = running.filter { $0.liveLoopRound == nil }
+                let menuBarMood: NotchiMark.Mood?
+                if !nonLoopRunning.isEmpty {
+                    let activity = (nonLoopRunning.last(where: { $0.activity != nil }) ?? nonLoopRunning.first)?.activity
+                    menuBarMood = NotchIsland.agentMood(for: activity)
+                } else {
+                    menuBarMood = nonLoopRounds > 0 ? NotchiMark.Mood(orb) : nil
+                }
+                self?.menuBar?.setWork(menuBarMood)
             }
     }
 
@@ -2759,24 +2755,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return NSScreen.main ?? NSScreen.screens.first
     }
 
-    /// Where a summoned-from-anywhere open (⌘,) should land: the screen the
-    /// mouse is on when it has a panel, else the preferred screen, or the menu
-    /// bar card when notch mode is off.
+    /// Where a summoned-from-anywhere open (shortcut, notification tap, menu
+    /// action, Dock click) should land: keeps an already-open surface, else
+    /// routes to `PrimaryMode` on the screen under the mouse.
     private func displayForSummon() -> CGDirectDisplayID? {
-        // An open card stays the card.
-        if model.open, model.activeDisplay == NotchModel.menuBarCardDisplay {
-            return NotchModel.menuBarCardDisplay
+        if model.open, let active = model.activeDisplay, panels[active] != nil {
+            return active
         }
-        if let id = NSScreen.containing(NSEvent.mouseLocation)?.displayID,
-           panels[id] != nil {
+        let screen = NSScreen.containing(NSEvent.mouseLocation) ?? preferredScreen()
+        let cardID = NotchModel.menuBarCardDisplay
+        if PrimaryMode.resolvesToMenuBar,
+           let panel = panels[cardID],
+           let screen {
+            position(panel, on: screen, id: cardID)
+            return cardID
+        }
+        if let id = screen?.displayID, panels[id] != nil {
             return id
         }
         if let preferred = preferredScreen()?.displayID, panels[preferred] != nil {
             return preferred
         }
-        let cardID = NotchModel.menuBarCardDisplay
-        if let panel = panels[cardID],
-           let screen = NSScreen.containing(NSEvent.mouseLocation) ?? preferredScreen() {
+        if let panel = panels[cardID], let screen {
             position(panel, on: screen, id: cardID)
             return cardID
         }

@@ -172,6 +172,23 @@ struct ListFilesTool: NotchTool {
 /// Paths the file tools resolve: `~`, `..` and symlinks resolved; nil for a
 /// credential store (`ShellRisk.credentialPaths`).
 enum FilePaths {
+    /// The cloud machine's home (`CloudMachineTool`). Paths under it name files
+    /// on that machine, which the file tools here cannot reach.
+    static let cloudHome = "/data/home"
+
+    /// An error for a path that is on the cloud machine and not on this Mac,
+    /// naming the action that handles it there; nil for any other path. On
+    /// 2026-12-04 a loop round ran files action=edit on
+    /// /data/home/tasks/headline2/main.ts, got "does not exist", and rewrote
+    /// the whole file on the machine instead.
+    static func cloudPathError(_ raw: String, action: String) -> String? {
+        let path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard path == cloudHome || path.hasPrefix(cloudHome + "/"),
+              !FileManager.default.fileExists(atPath: path) else { return nil }
+        return "Error: \(path) is on the cloud machine, not this Mac. Use cloud_machine action=\(action) "
+            + "with the same path."
+    }
+
     static func resolve(_ raw: String) -> URL? {
         let expanded = (raw as NSString).expandingTildeInPath
         let base = expanded.hasPrefix("/") ? expanded : NSHomeDirectory() + "/" + expanded
@@ -219,6 +236,7 @@ struct ReadFileTool: NotchTool {
     func execute(_ input: [String: Any]) async throws -> String {
         guard let raw = (input["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else { return "Error: give the file's path." }
+        if let error = FilePaths.cloudPathError(raw, action: "read") { return error }
         guard let url = FilePaths.resolve(raw) else {
             return "Error: that path holds credentials and cannot be read."
         }
@@ -285,6 +303,7 @@ struct WriteFileTool: NotchTool {
         guard let raw = (input["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else { return "Error: give the file's path." }
         guard let content = input["content"] as? String else { return "Error: give the content." }
+        if let error = FilePaths.cloudPathError(raw, action: "write") { return error }
         guard let url = FilePaths.resolve(raw) else {
             return "Error: that path holds credentials and cannot be written."
         }
@@ -327,6 +346,7 @@ struct EditFileTool: NotchTool {
               let new = input["new_text"] as? String else {
             return "Error: give old_text and new_text."
         }
+        if let error = FilePaths.cloudPathError(raw, action: "edit") { return error }
         guard let url = FilePaths.resolve(raw) else {
             return "Error: that path holds credentials and cannot be changed."
         }
@@ -382,6 +402,7 @@ struct FindFilesTool: NotchTool {
         guard let pattern = (input["pattern"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !pattern.isEmpty else { return "Error: give a pattern." }
         let folderRaw = (input["folder"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "~"
+        if let error = FilePaths.cloudPathError(folderRaw, action: "shell (find)") { return error }
         guard let root = FilePaths.resolve(folderRaw) else { return "Error: that folder holds credentials." }
         let limit = min(max((input["limit"] as? NSNumber)?.intValue ?? 100, 1), 500)
         let home = NSHomeDirectory()
@@ -453,6 +474,7 @@ struct GrepFilesTool: NotchTool {
     func execute(_ input: [String: Any]) async throws -> String {
         guard let pattern = input["pattern"] as? String, !pattern.isEmpty else { return "Error: give a pattern." }
         let pathRaw = (input["path"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "~"
+        if let error = FilePaths.cloudPathError(pathRaw, action: "shell (grep)") { return error }
         guard let url = FilePaths.resolve(pathRaw) else { return "Error: that path holds credentials." }
         let limit = min(max((input["limit"] as? NSNumber)?.intValue ?? 200, 1), 1000)
         var args = ["-rnIE", "--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=Library",

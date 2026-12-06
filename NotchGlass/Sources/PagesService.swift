@@ -458,10 +458,12 @@ struct PageTool: NotchTool {
     Create and update minimalist web pages at https://<slug>.notch.website. \
     Pages are private to the user by default (you cannot make a page public; \
     the user shares it themselves if they want). \
-    Use this when a task is ongoing or recurring (such as a /loop tracking prices, \
-    news, metrics, or status over time), when a report is long or structured enough \
-    to read better as a standalone page than a chat bubble, or when the user asks \
-    for a page. After creating or updating a page, put its URL on its own line in \
+    Create a page only when the user asks for a page, a write-up or a report, or for \
+    an ongoing or recurring job (a loop tracking prices, news, metrics or status over \
+    time). Answering a question is not a reason to make one, however long the answer. \
+    Change an existing page only \
+    when the user asks, or when it is the page of the job you are running. \
+    After creating or updating a page, put its URL on its own line in \
     your reply and keep the chat text brief. \
     Content is Markdown; do not write raw HTML. Besides headings, lists, tables and code, \
     pages support: callouts (`> [!NOTE]`, `> [!TIP]`, `> [!WARNING]`, `> [!CAUTION]`, or \

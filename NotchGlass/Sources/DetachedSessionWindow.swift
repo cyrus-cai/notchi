@@ -189,6 +189,14 @@ private final class DetachedWindow: NSPanel, SelectionQuoteTarget {
     /// state while Notchi is in the background.
     override var canBecomeMain: Bool { !styleMask.contains(.nonactivatingPanel) }
 
+    // AppKit draws Liquid Glass and vibrancy in the inactive (heavier blur /
+    // flat grey) state when the window loses key or Notchi goes to the
+    // background. Keep the active Liquid Glass look at all times, matching
+    // `NotchPanel`. Private NSWindow selectors.
+    @objc func _hasActiveAppearance() -> Bool { true }
+    @objc func _hasActiveAppearanceIgnoringKeyFocus() -> Bool { true }
+    @objc func _hasKeyAppearance() -> Bool { true }
+
     /// Where the press that may become a move started: the pointer on screen and
     /// the window's own corner, both frozen at mouse-down.
     private var dragAnchor: (mouse: NSPoint, origin: NSPoint)?
@@ -352,6 +360,7 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
     /// Every open detached window, so a second detach of the same session
     /// focuses the existing window instead of forking a twin.
     private static var controllers: [DetachedSessionWindowController] = []
+
 
     static func controller(for session: DetachedSession) -> DetachedSessionWindowController? {
         controllers.first { $0.session == session }
@@ -1306,6 +1315,14 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
         // the time this runs.
         if expanding {
             window.setFrame(target, display: true, animate: false)
+            // Hand SwiftUI the new size NOW, in an unanimated transaction. Left to
+            // the next display pass, the hosting view picked the size up after
+            // the reveal's `withAnimation` below had opened, so the whole face's
+            // geometry rode that spring: the card jumped ~14pt up on every growth
+            // and sank back over the next seven frames.
+            withTransaction(Transaction(animation: nil)) {
+                window.contentView?.layoutSubtreeIfNeeded()
+            }
         }
 
         // Landing the window on the smaller frame: the reveal owns the height
@@ -1318,6 +1335,9 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
             committed = true
             if targetHeight < self.window.frame.height - 0.5 {
                 self.window.setFrame(target, display: true, animate: false)
+                withTransaction(Transaction(animation: nil)) {
+                    self.window.contentView?.layoutSubtreeIfNeeded()
+                }
             }
             withAnimation(nil) {
                 self.state.compactRevealHeight = nil
@@ -1634,9 +1654,28 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
                     quickActionsChanged = promptIsEmpty != self.compactPromptWasEmpty
                     self.compactPromptWasEmpty = promptIsEmpty
                 }
+                // Every bare-composer height change — a wrapped draft, quick
+                // actions folding, the History drawer — goes through the same
+                // animated reveal. A hard `setFrame` here made the glass cut to
+                // the new height while the card inside it was still springing.
+                var bareComposer = false
+                if case .shortcutComposer = self.state.session { bareComposer = true }
                 let animated = self.animateForceTouchHistoryResize || quickActionsChanged
+                    || bareComposer
                 self.animateForceTouchHistoryResize = false
-                self.resizeCompactThread(to: h, animated: animated)
+                // A wrap or a paste arrives as a measurement, after the content
+                // already changed, so nothing armed the reveal mask beforehand.
+                // Growing the window in that same turn drew 2-3 frames of the face
+                // laid out for the new frame with no mask: the card jumped up and
+                // came back. Arm first, then resize — the History drawer's order.
+                // A reveal already in flight passes straight through.
+                if bareComposer, animated {
+                    self.withCompactRevealArmed { [weak self] in
+                        self?.resizeCompactThread(to: h, animated: true)
+                    }
+                } else {
+                    self.resizeCompactThread(to: h, animated: animated)
+                }
             })
             .environmentObject(Localization.shared)
             // This window's own edges are the wall its hover tooltips clamp to —
@@ -2583,30 +2622,28 @@ struct DetachedSessionRootView: View {
         ZStack(alignment: .top) {
             compactGlass
             compactFaceContent
+                // Reveal mask lives on the content layer only — never around
+                // `compactGlass`'s macOS 26 `.glassEffect`, which produces
+                // WindowServer dither artifacts at the top of the transparent
+                // band when masked. `compactGlass` itself follows `card` height.
+                .mask(alignment: .top) {
+                    UnevenRoundedRectangle(bottomLeadingRadius: compactCornerRadius,
+                                           bottomTrailingRadius: compactCornerRadius,
+                                           style: .continuous)
+                        .padding(.horizontal, CompactShortcutMetrics.inset)
+                        .padding(.bottom, CompactShortcutMetrics.inset)
+                        .frame(height: state.compactRevealHeight ?? 10_000,
+                               alignment: .top)
+                }
         }
+        // Pinned to the window's top edge. While a reveal runs the glass takes a
+        // fixed height, so this stack is shorter than the window, and left to the
+        // hosting view's default it was CENTRED: every resize slid the card down
+        // by half the difference and snapped it back up when the frame landed.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         // The reveal mask is on the card as of this update pass. Nothing about
         // the window's size may move before this fires (`animateCompactHeight`).
         .onChange(of: state.compactRevealHeight) { _, _ in state.onRevealArmed?() }
-        // History and composer-to-result resizing reveal downward from the
-        // existing top edge. The NSWindow itself is never resized per frame.
-        //
-        // The reveal edge carries the CARD's own bottom corners, not a straight
-        // cut — a plain `Rectangle` mask would wear square bottom corners for the
-        // whole disclosure and read as a box being unrolled. So the mask is
-        // the card's silhouette: inset by the window's own transparent margin
-        // (nothing is ever drawn out there, so nothing is lost) and rounded at
-        // the bottom on the same radius the slab wears. The top stays a square
-        // full-bleed edge — the mask only ever cuts downward, and the band and
-        // chips above the card must never be touched by it.
-        .mask(alignment: .top) {
-            UnevenRoundedRectangle(bottomLeadingRadius: compactCornerRadius,
-                                   bottomTrailingRadius: compactCornerRadius,
-                                   style: .continuous)
-                .padding(.horizontal, CompactShortcutMetrics.inset)
-                .padding(.bottom, CompactShortcutMetrics.inset)
-                .frame(height: state.compactRevealHeight ?? 10_000,
-                       alignment: .top)
-        }
         // Added after the reveal mask so the notification-style composer
         // controls can genuinely cross the card edge instead of being clipped
         // back to its silhouette.
@@ -2711,23 +2748,20 @@ struct DetachedSessionRootView: View {
                 PinStateGlyph(pinned: true, size: 12.5, weight: .semibold)
             })
         }
-        // One 32pt row — the card's header — so the light keeps its place
-        // whether or not a cluster rides beside it.
-        return HStack(spacing: 8) {
-            CompactCloseLight(action: onClose)
+        // Ride the transparent band above the card when Back or Pin is active;
+        // otherwise stay completely empty (no top-left close button).
+        return Group {
             if !segments.isEmpty {
                 GlassSegmentCluster(segments: segments, showsTooltips: false)
+                    .frame(height: DetachedThreadView.headerHeight, alignment: .leading)
+                    .padding(.top, CompactShortcutMetrics.inset)
+                    .padding(.leading, CompactShortcutMetrics.inset)
+                    // While a force click is still being decided the window is drawn as a
+                    // bare cap — the same gate the card's own content is behind.
+                    .opacity(state.pressDepth == nil ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: Tokens.hoverFade), value: pinned)
             }
         }
-        .frame(height: DetachedThreadView.headerHeight, alignment: .leading)
-        .padding(.top, CompactShortcutMetrics.inset + CompactShortcutMetrics.band
-                 + CompactShortcutMetrics.gap + DetachedThreadView.compactCardVerticalInset)
-        .padding(.leading, CompactShortcutMetrics.inset
-                 + DetachedThreadView.compactCardInset - Tokens.Control.inline / 2)
-        // While a force click is still being decided the window is drawn as a
-        // bare cap — the same gate the card's own content is behind.
-        .opacity(state.pressDepth == nil ? 1 : 0)
-        .animation(reduceMotion ? nil : .easeOut(duration: Tokens.hoverFade), value: pinned)
     }
 
     /// What is drawn ON the sheet: only the content crosses over, never the glass
@@ -2818,7 +2852,12 @@ struct DetachedSessionRootView: View {
                 LinearGradient(colors: [.white.opacity(0.05), .white.opacity(0.0)],
                                startPoint: .top, endPoint: .bottom)
                     .frame(height: 90)
-                    .frame(maxHeight: .infinity, alignment: .top)
+                    // minHeight 0 makes the frame take the card's height. With
+                    // maxHeight alone it took the gradient's 90pt, the overlay
+                    // centred it on a shorter card, and the top 16pt sat in the
+                    // transparent band, where the window shadow drew it as a
+                    // dithered grey strip.
+                    .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
                     .blendMode(.plusLighter)
                     .clipShape(shape)
                     .opacity(isBareComposer ? 0 : 1)
@@ -2831,6 +2870,7 @@ struct DetachedSessionRootView: View {
             .overlay(shape.strokeBorder(Tokens.hairline, lineWidth: 1)
                         .opacity(isBareComposer ? 0 : 1))
             .frame(width: pressing ? CompactShortcutMetrics.capDiameter : nil)
+            .frame(height: card, alignment: .top)
             .frame(maxWidth: .infinity, alignment: .leading)
             // The band this card hangs below — the same in both faces, so the
             // top edge is fixed and only the bottom one travels.
@@ -3103,7 +3143,7 @@ enum CompactShortcutMetrics {
     /// (`DetachedThreadView`), and no follow-up line is counted: the
     /// pointer-side card has none.
     static var answerChrome: CGFloat {
-        chrome + DetachedThreadView.headerHeight
+        chrome
     }
 
     // MARK: Where the caret lands
@@ -3703,7 +3743,9 @@ private struct CompactShortcutPromptView: View {
         .opacity(state.pressDepth == nil ? 1 : 0)
         .padding(Self.cardPad)
         .frame(height: cardHeight, alignment: .top)
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: inputHeight)
+        // Same curve as the window's reveal (`animateCompactHeight`), so the card
+        // and the glass around it move as one on every height change.
+        .animation(reduceMotion ? nil : CompactHistoryMotion.spring, value: inputHeight)
         .animation(CompactHistoryMotion.spring, value: trimmed.isEmpty)
         // The chooser covers this whole card — scrim included — the way the Clear
         // card covers the island. Clipped to the card's own silhouette: the scrim
@@ -4269,6 +4311,9 @@ struct DetachedThreadView: View {
     /// growing and handed the tail to its ScrollView is a property of the
     /// thread, not of the newest answer's text (see there).
     @State private var measuredContentHeight: CGFloat = 0
+    @State private var compactCopied = false
+    @State private var compactCopyHovered = false
+    @State private var compactCopyResetTask: Task<Void, Never>?
 
     private static let bottomID = "detached-thread-bottom"
 
@@ -4358,8 +4403,9 @@ struct DetachedThreadView: View {
     /// pointer-side card has none, so its last row rests one prose inset (the
     /// sides') off the card's bottom edge, its own top/bottom padding already
     /// counted separately (`compactWindowHeight`).
-    static let restingTopGap: CGFloat = 6
+    static let restingTopGap: CGFloat = compactCardInset - compactCardVerticalInset
     static let restingBottomGap: CGFloat = compactCardInset - compactCardVerticalInset
+    static let compactCopyRowHeight: CGFloat = 26
     /// The first round's typing bubble: one line of answer text. The compact
     /// card's answer is flat (`AnswerCard.flat`) — no bubble padding around it —
     /// so the row is the line alone, which is what the waiting card budgets.
@@ -4461,6 +4507,7 @@ struct DetachedThreadView: View {
     /// asked about the compact face, whose runways are exactly these gaps.
     static func compactWindowHeight(forContentHeight bare: CGFloat) -> CGFloat {
         bare + restingTopGap + restingBottomGap
+            + compactCopyRowHeight
             + compactCardVerticalInset * 2
             + CompactShortcutMetrics.answerChrome
     }
@@ -4496,8 +4543,10 @@ struct DetachedThreadView: View {
     // the title; the header carries no text of its own.
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header
-                .padding(.horizontal, headerHorizontal)
+            if !compactShortcut {
+                header
+                    .padding(.horizontal, headerHorizontal)
+            }
             // The thread and the composer share one slot: every detached thread
             // can be continued where it stands, and the line to continue it in
             // FLOATS over the scroll's bottom — the panel result view's design,
@@ -4636,6 +4685,12 @@ struct DetachedThreadView: View {
                 }
             }
             .animation(.easeOut(duration: 0.2), value: firstRoundThinking)
+
+            if compactShortcut, hasAnswered {
+                compactCopyBar
+                    .padding(.horizontal, cardHorizontal)
+                    .transition(.opacity)
+            }
         }
         .padding(.top, cardTop)
         .padding(.bottom, cardBottom)
@@ -4768,12 +4823,6 @@ struct DetachedThreadView: View {
         // of the painted recess, so the field stays a chip over the page
         // rather than a dark pill.
         VStack(alignment: .leading, spacing: 8) {
-            if let quote = replyTarget?.quote {
-                SelectionContextChip(selection: quote, isReply: true) {
-                    withAnimation(.easeOut(duration: Tokens.hoverFade)) { replyTarget = nil }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
             if !followUpImages.isEmpty {
                 ComposeImagesAttachedLine(images: followUpImages) { index in
                     guard followUpImages.indices.contains(index) else { return }
@@ -4808,6 +4857,16 @@ struct DetachedThreadView: View {
                     hollow: true,
                     onSubmit: sendFollowUp,
                     onPasteImage: pasteFollowUpImage,
+                    header: {
+                        if let quote = replyTarget?.quote {
+                            SelectionContextChip(selection: quote, isReply: true, embedded: true) {
+                                withAnimation(.easeOut(duration: Tokens.hoverFade)) { replyTarget = nil }
+                            }
+                            .padding(.top, 6)
+                            .padding(.horizontal, 6)
+                            .transition(.opacity)
+                        }
+                    },
                     placeholder: {
                         if threadLoopActive, loopStartedThread, let next = headlineLoop?.nextRoundAt {
                             TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -4827,6 +4886,8 @@ struct DetachedThreadView: View {
                         }
                     })
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.86),
+                               value: replyTarget?.quote != nil)
 
                 if hasAgentMetadata {
                     GlassIconButton(systemName: "command", help: L("agent.detail"),
@@ -5094,6 +5155,56 @@ struct DetachedThreadView: View {
         }
     }
 
+    private var compactCopyBar: some View {
+        HStack(spacing: 0) {
+            Button {
+                let plain = MarkdownParser.plainText(latestAnswerText)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !plain.isEmpty else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(plain, forType: .string)
+                onInAppCopy()
+                Haptics.confirm()
+                withAnimation(.easeOut(duration: 0.15)) { compactCopied = true }
+                compactCopyResetTask?.cancel()
+                compactCopyResetTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.2)) { compactCopied = false }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(icon: compactCopied ? "checkmark" : "doc.on.doc")
+                        .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                    Text(compactCopied ? L("license.copied") : L("result.copyPlainText"))
+                        .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                }
+                .foregroundStyle(compactCopied || compactCopyHovered ? Tokens.text1 : Tokens.text3)
+                .padding(.horizontal, 10)
+                .frame(height: Self.compactCopyRowHeight)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Tokens.ink.opacity(compactCopyHovered || compactCopied ? 0.14 : 0.08))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(Tokens.ink.opacity(compactCopyHovered || compactCopied ? 0.18 : 0.10),
+                                      lineWidth: 0.5)
+                )
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .exemptsDoubleClickPin()
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: Tokens.hoverFade)) {
+                    compactCopyHovered = hovering
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(height: Self.compactCopyRowHeight, alignment: .leading)
+    }
+
     /// The panel's full answer view — wait line and the same right-click
     /// actions the panel offers (copy, copy as Markdown, model ⓘ).
     private func assistantTurn(_ turn: NotchModel.Turn) -> some View {
@@ -5101,10 +5212,10 @@ struct DetachedThreadView: View {
         return AssistantTurnView(
             text: turn.displayText,
             streaming: turn.streaming,
-            activity: turn.toolActivity,
+            activity: compactShortcut ? nil : turn.toolActivity,
             orbState: turn.thinkingOrbState ?? .composing,
-            thinkingWord: turn.thinkingWord ?? "",
-            thinkingSince: turn.streaming ? turn.thinkingStartedAt : nil,
+            thinkingWord: compactShortcut ? "" : (turn.thinkingWord ?? ""),
+            thinkingSince: (!compactShortcut && turn.streaming) ? turn.thinkingStartedAt : nil,
             sources: turn.sources,
             isAgent: turn.isAgent,
             completedAt: (turn.isAgent && isLastTurn) ? store.completedAt : nil,
@@ -5352,13 +5463,7 @@ struct DetachedAgentTaskView: View {
     }
 
     private func elapsedLabel(_ elapsed: TimeInterval) -> some View {
-        let seconds = max(0, Int(elapsed))
-        return Text(NotchModel.formatAgentElapsed(TimeInterval(seconds)))
-            .font(.sf(Tokens.TypeSize.meta))
-            .monospacedDigit()
-            .foregroundStyle(Tokens.text4)
-            .lineLimit(1)
-            .fixedSize()
+        EmptyView()
     }
 
     /// Whether the content's end still sits at (or just below) the viewport's

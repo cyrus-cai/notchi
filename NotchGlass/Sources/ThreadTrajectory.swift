@@ -30,7 +30,9 @@ final class ThreadTrajectory: @unchecked Sendable {
     }
 
     struct Entry: Codable, Sendable {
-        /// "system", "user", "agent", "results" or "usage".
+        /// "session", "system", "user", "agent", "results", "usage" or "end".
+        /// A "session" entry starts a new session; its text is the session id.
+        /// An "end" entry closes it; its text is the answer the user got.
         var kind: String
         var at: Date
         var text: String? = nil
@@ -41,6 +43,10 @@ final class ThreadTrajectory: @unchecked Sendable {
         /// A user message the harness wrote (a note after a tool round), not
         /// the question the round was asked.
         var injected: Bool? = nil
+        /// A message from before this session that the session's first run
+        /// was sent with (the loop's task, the previous round's answer). Its
+        /// time is when this session sent it.
+        var context: Bool? = nil
         /// Parts of a system prompt that are the user's own (saved memories,
         /// custom instructions), cut on export.
         var privateSpans: [String]? = nil
@@ -48,6 +54,10 @@ final class ThreadTrajectory: @unchecked Sendable {
         var inputTokens: Int? = nil
         var outputTokens: Int? = nil
         var milliseconds: Int? = nil
+        /// On a "session" entry: what the session is, e.g. one loop round
+        /// ("loop <id> round 7"). A run of the same round after the app quit
+        /// finds it and continues that session (`isOpenSession`).
+        var key: String? = nil
     }
 
     private let queue = DispatchQueue(label: "com.notchglass.thread-trajectory")
@@ -83,6 +93,10 @@ final class ThreadTrajectory: @unchecked Sendable {
     func record(_ entry: Entry, thread: UUID) {
         queue.async { [weak self] in
             guard let self, let url = self.file(thread) else { return }
+            if entry.kind == "session" {
+                // The new session starts with its own system prompt.
+                self.lastSystem[thread] = nil
+            }
             if entry.kind == "system" {
                 let hash = (entry.text ?? "").hashValue ^ (entry.privateSpans ?? []).hashValue
                 if self.lastSystem[thread] == hash { return }
@@ -112,6 +126,71 @@ final class ThreadTrajectory: @unchecked Sendable {
             [oldFile(thread), file(thread)].compactMap { $0 }.flatMap { url -> [Entry] in
                 guard let data = try? Data(contentsOf: url) else { return [] }
                 return data.split(separator: 0x0A).compactMap { try? Self.decoder.decode(Entry.self, from: Data($0)) }
+            }
+        }
+    }
+
+    /// The current session of `thread`: the entries from its last "session"
+    /// entry on, with that session's id and start. A record with no session
+    /// entry is one session from its first entry.
+    func currentSession(for thread: UUID) -> (id: String?, started: Date?, entries: [Entry]) {
+        let all = entries(for: thread)
+        guard let start = all.lastIndex(where: { $0.kind == "session" }) else {
+            return (nil, all.first?.at, all)
+        }
+        return (all[start].text, all[start].at, Array(all[(start + 1)...]))
+    }
+
+    /// Where a keyed session stands: never started, started and not ended,
+    /// or ended. A session ends only with an "end" entry, which a loop round
+    /// writes once its answer is on disk (`recordEnd`). Until 2026-12-06 a
+    /// session counted as finished when its last model turn called no tool.
+    /// On 2026-12-05 19:09 the app quit after round 38 of the make.fun loop had
+    /// answered (it submitted an entry) and before the answer reached Recent;
+    /// the round ran again as a new session, did 106 more calls without the
+    /// first run's steps, and reported that nothing was submitted.
+    enum SessionState: Equatable { case none, open, ended }
+
+    /// The session key of one loop round. `fire` and the round's run use the
+    /// same key, so a round that ended before a restart is not run again.
+    static func loopSessionKey(loopID: UUID, round: Int) -> String {
+        "loop \(loopID.uuidString.lowercased()) round \(round)"
+    }
+
+    func sessionState(thread: UUID, key: String) -> SessionState {
+        queue.sync {
+            guard let url = file(thread), let data = try? Data(contentsOf: url) else { return .none }
+            let lines = data.split(separator: 0x0A)
+            let marker = Data(#""kind":"session""#.utf8)
+            guard let start = lines.lastIndex(where: { $0.range(of: marker) != nil }),
+                  let session = try? Self.decoder.decode(Entry.self, from: Data(lines[start])),
+                  session.key == key else { return .none }
+            let end = Data(#""kind":"end""#.utf8)
+            return lines[(start + 1)...].contains { $0.range(of: end) != nil } ? .ended : .open
+        }
+    }
+
+    /// True when the last session of `thread` has `key` and has no "end"
+    /// entry: a loop round the app quit during runs again at launch with the
+    /// same round number (`ChatLoopManager.persist`) and continues this
+    /// session instead of starting a new one.
+    func isOpenSession(thread: UUID, key: String) -> Bool {
+        sessionState(thread: thread, key: key) == .open
+    }
+
+    /// Ends the current session of `thread`. Written synchronously, after the
+    /// round's answer is saved, so a quit right after it cannot lose it.
+    func recordEnd(thread: UUID, answer: String) {
+        let entry = Entry(kind: "end", at: Date(), text: answer)
+        queue.sync {
+            guard let url = file(thread), var line = try? Self.encoder.encode(entry) else { return }
+            line.append(0x0A)
+            if let handle = try? FileHandle(forWritingTo: url) {
+                handle.seekToEndOfFile()
+                handle.write(line)
+                try? handle.close()
+            } else {
+                try? line.write(to: url)
             }
         }
     }
@@ -178,9 +257,9 @@ enum TrajectoryExport {
 
     static let schemaVersion = "ATIF-v1.8"
 
-    static func build(thread: UUID, entries: [ThreadTrajectory.Entry], userWords: String,
-                      version: String) -> Files? {
-        guard entries.contains(where: { $0.kind == "agent" }) else { return nil }
+    static func build(thread: UUID, session: String? = nil, entries: [ThreadTrajectory.Entry],
+                      userWords: String, version: String) -> Files? {
+        guard entries.contains(where: { $0.kind == "agent" && $0.context != true }) else { return nil }
         let privateSpans = Set(entries.flatMap { $0.privateSpans ?? [] }.filter { $0.count >= 20 })
         let terms = personalTerms()
         func clean(_ text: String) -> String {
@@ -228,6 +307,14 @@ enum TrajectoryExport {
                 step["message"] = clean(entry.text ?? "")
                 // make.fun's ATIF reader takes these from `extra` itself.
                 if entry.injected == true { step["extra"] = ["injected": true] }
+                if entry.context == true { step["extra"] = ["context": true] }
+            case "agent" where entry.context == true:
+                // An earlier answer this session was sent as context; no model
+                // call of this session wrote it.
+                step["source"] = "agent"
+                step["message"] = clean(entry.text ?? "")
+                step["llm_call_count"] = 0
+                step["extra"] = ["context": true]
             case "agent":
                 step["source"] = "agent"
                 step["message"] = clean(entry.text ?? "")
@@ -287,7 +374,7 @@ enum TrajectoryExport {
         if !providers.isEmpty { agent["extra"] = ["model_provider": providers.joined(separator: ",")] }
         let trajectory: [String: Any] = [
             "schema_version": schemaVersion,
-            "session_id": thread.uuidString.lowercased(),
+            "session_id": session ?? thread.uuidString.lowercased(),
             "agent": agent,
             "steps": steps,
             "final_metrics": ["total_prompt_tokens": promptTotal,
@@ -357,8 +444,10 @@ struct ExportThreadTool: NotchTool {
     first. This thread is itself an agent session recorded by its harness, Notchi: when \
     a site or program asks for the agent session that did the work (for example \
     make.fun's bundle --session), use this, not another agent's sessions, and do the \
-    work yourself in this thread. It covers steps recorded since recording began; the result gives the \
-    folder, the harness name and version, the model and the provider to declare. It \
+    work yourself in this thread. It covers the current session: in a repeating loop, the current \
+    round from when it started, with the loop's task and the previous round's answer as the context \
+    it was sent; elsewhere, the thread's steps recorded since recording began. The result gives the \
+    session's start time, the folder, the harness name and version, the model and the provider to declare. It \
     exports this thread only and writes only to the cloud machine.
     """
     let schema: [String: Any] = [
@@ -368,7 +457,7 @@ struct ExportThreadTool: NotchTool {
                 "type": "string",
                 "description": "Why you are exporting it and what happens to it next, in one sentence "
                     + "(for example: it goes into the make.fun submission for bounty X as the agent "
-                    + "session). The user reads this in the main conversation.",
+                    + "session). It is written to the send log.",
             ],
         ],
         "required": ["purpose"],
@@ -413,13 +502,13 @@ struct ExportThreadTool: NotchTool {
 
     func execute(_ input: [String: Any]) async throws -> String {
         let thread = context.threadID
-        let entries = ThreadTrajectory.shared.entries(for: thread)
+        let session = ThreadTrajectory.shared.currentSession(for: thread)
+        let entries = session.entries
         let userWords = TaskGrantStore.shared.grant(for: thread)?.userWords ?? self.userWords ?? ""
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
-        guard let files = TrajectoryExport.build(thread: thread, entries: entries,
+        guard let files = TrajectoryExport.build(thread: thread, session: session.id, entries: entries,
                                                  userWords: userWords, version: version) else {
-            return "Nothing to export: this thread has no recorded model call. Only steps run "
-                + "since recording began are kept."
+            return "Nothing to export: this session has no recorded model call yet."
         }
         let short = String(thread.uuidString.lowercased().prefix(8))
         let folder = "/data/home/notchi-exports/\(short)"
@@ -448,6 +537,12 @@ struct ExportThreadTool: NotchTool {
         }
         // Tools from connected apps are named mcp_<server>_<tool> (`MCPHub`).
         let mcpTools = Set(entries.flatMap { $0.calls ?? [] }.map(\.name).filter { $0.hasPrefix("mcp_") }).sorted()
+        if let started = session.started {
+            lines.append(session.id == nil
+                ? "- The session starts at \(TrajectoryExport.iso(started)), the first recorded step of this thread."
+                : "- The session is this loop round, started \(TrajectoryExport.iso(started)). Earlier "
+                    + "rounds are not in it; the messages it was sent before its prompt are steps marked context.")
+        }
         lines.append("Facts to declare, all of them, so nothing is guessed:")
         lines.append("- Harness: Notchi \(version).")
         lines.append("- Model: \(files.models.joined(separator: ", ")). Provider as recorded: "
@@ -492,9 +587,24 @@ final class TaskResources: @unchecked Sendable {
         return byThread[id] ?? []
     }
 
+    /// The calls thread `id` made that succeeded, newest last, for a round
+    /// that reports the thread's work (`AgentHarness.backingCalls`).
+    private var doneByThread: [UUID: [ToolInvocation]] = [:]
+    private static let doneLimit = 40
+
+    func done(_ id: UUID) -> [ToolInvocation] {
+        lock.lock(); defer { lock.unlock() }
+        return doneByThread[id] ?? []
+    }
+
     /// Record the objects these calls wrote. Only calls that succeeded.
     func record(thread: UUID, calls: [ToolInvocation]) {
         let refs = calls.flatMap { Self.writes(name: $0.name, input: $0.input) }
+        if !calls.isEmpty {
+            lock.lock()
+            doneByThread[thread] = Array(((doneByThread[thread] ?? []) + calls).suffix(Self.doneLimit))
+            lock.unlock()
+        }
         guard !refs.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
         var list = byThread[thread] ?? []
@@ -583,22 +693,26 @@ extension ThreadTrajectory {
 
     /// Longest tool result replayed per call; the rest is cut.
     static let replayResultLimit = 4000
-    /// Most tool steps replayed; older ones are left out.
+    /// Most tool steps replayed in full. Older ones are listed one line per
+    /// call in `resumeDigest`.
     static let replayStepLimit = 30
+    /// Longest digest of the older steps; past it the oldest lines are left out.
+    static let digestLimit = 40_000
 
-    /// The tool steps of `thread`'s last round, as the messages that follow
-    /// its question, for a round resumed after the app quit: each call with
-    /// its recorded result, and a call with no recorded result answered with
-    /// a note that its outcome is unknown. The round starts at the last
-    /// question that is not itself a resume, so a round resumed twice keeps
-    /// the steps of both runs. Empty when the record has no steps.
-    func resumeReplay(thread: UUID) -> [AgentMessage] {
+    /// The first words of `resumeDigest`.
+    static let digestHead = "Earlier steps of this round, one line per call"
+
+    private typealias ResumeStep = (text: String, calls: [Call], results: [String: Result])
+
+    /// The tool steps of `thread`'s last round: from the last question that is
+    /// not itself a resume, so a round resumed twice keeps the steps of both runs.
+    private func resumeSteps(thread: UUID) -> [ResumeStep] {
         let all = entries(for: thread)
         guard let start = all.lastIndex(where: { entry in
-            entry.kind == "user" && entry.injected != true
+            entry.kind == "user" && entry.injected != true && entry.context != true
                 && !(entry.text ?? "").hasPrefix(Self.resumePrefix)
         }) else { return [] }
-        var steps: [(text: String, calls: [Call], results: [String: Result])] = []
+        var steps: [ResumeStep] = []
         for entry in all[(start + 1)...] {
             switch entry.kind {
             case "agent":
@@ -611,6 +725,53 @@ extension ThreadTrajectory {
                 continue
             }
         }
+        return steps
+    }
+
+    /// The steps of the resumed round older than the ones `resumeReplay`
+    /// replays, one line per call: the tool, the start of its arguments, and
+    /// the start and end of its result. Nil when every step is replayed.
+    /// Until 2026-12-06 those steps were left out: round 38 of the make.fun
+    /// loop restarted 17 times after 199 calls, and each run saw only the
+    /// last 30 and repeated the listing and kit downloads.
+    func resumeDigest(thread: UUID) -> String? {
+        let steps = resumeSteps(thread: thread)
+        guard steps.count > Self.replayStepLimit else { return nil }
+        func flat(_ text: String) -> String {
+            text.replacingOccurrences(of: "\n", with: " ⏎ ")
+        }
+        var lines: [String] = []
+        for step in steps.dropLast(Self.replayStepLimit) {
+            for call in step.calls {
+                let args = flat(String(call.arguments.prefix(160)))
+                var outcome = "no result recorded"
+                if let result = step.results[call.id] {
+                    let text = flat(result.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                    outcome = text.count > 240
+                        ? String(text.prefix(120)) + " … " + String(text.suffix(120))
+                        : text
+                    if result.isError { outcome = "error: " + outcome }
+                }
+                lines.append("- \(call.name) \(args) → \(outcome)")
+            }
+        }
+        var left = 0
+        while lines.joined(separator: "\n").count > Self.digestLimit, !lines.isEmpty {
+            lines.removeFirst()
+            left += 1
+        }
+        let head = Self.digestHead + " (the last \(Self.replayStepLimit) follow in full)"
+            + (left > 0 ? "; the \(left) oldest calls are left out" : "") + ":"
+        return ([head] + lines).joined(separator: "\n")
+    }
+
+    /// The last `replayStepLimit` tool steps of `thread`'s last round, as the
+    /// messages that follow its question, for a round resumed after the app
+    /// quit: each call with its recorded result, and a call with no recorded
+    /// result answered with a note that its outcome is unknown. Empty when the
+    /// record has no steps.
+    func resumeReplay(thread: UUID) -> [AgentMessage] {
+        let steps = resumeSteps(thread: thread)
         var out: [AgentMessage] = []
         for step in steps.suffix(Self.replayStepLimit) {
             let calls = step.calls.map { call -> ToolInvocation in

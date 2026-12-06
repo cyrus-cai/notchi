@@ -1962,6 +1962,71 @@ extension View {
     func arrowCursor() -> some View {
         modifier(ArrowCursor())
     }
+
+    /// Re-assert the normal arrow cursor across a non-activating panel surface
+    /// whenever the pointer is not over editable or selectable text, preventing
+    /// an underlying app's I-beam cursor from bleeding through the glass.
+    func panelArrowCursor(bleed: CGFloat = 0) -> some View {
+        background {
+            PanelArrowCursorSurface()
+                .padding(-bleed)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct PanelArrowCursorSurface: NSViewRepresentable {
+    func makeNSView(context: Context) -> CursorView { CursorView() }
+    func updateNSView(_ nsView: CursorView, context: Context) {}
+
+    final class CursorView: NSView {
+        private var tracking: NSTrackingArea?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .arrow)
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let tracking { removeTrackingArea(tracking) }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.cursorUpdate, .mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            tracking = area
+        }
+
+        override func cursorUpdate(with event: NSEvent) {
+            enforceArrowIfNeeded(for: event)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            enforceArrowIfNeeded(for: event)
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            enforceArrowIfNeeded(for: event)
+        }
+
+        private func enforceArrowIfNeeded(for event: NSEvent) {
+            guard let window else { return }
+            let p = event.locationInWindow
+            guard bounds.contains(convert(p, from: nil)) else { return }
+            if window.isOverEditableText(p) || window.selectableTextView(at: p) != nil {
+                return
+            }
+            let current = NSCursor.current
+            if current == NSCursor.openHand || current == NSCursor.closedHand {
+                return
+            }
+            NSCursor.arrow.set()
+        }
+    }
 }
 
 // MARK: - Double-click pin

@@ -407,20 +407,19 @@ private struct AIModelSetting: AppSetting {
         prompt: String?,
         context: AppSettingBatchContext
     ) throws -> PreparedAppSetting {
+        // Read-only: only the current value passes, as a no-op.
         let provider = try SettingsRegistry.scopedProvider(scope, defaultProvider: context.defaultProvider)
-        let modelID = ["", "default", "automatic", "auto"].contains(SettingsRegistry.token(value)) ? "" : value
-        let named: (String) -> String = { ModelRatings.isNonoID($0) ? ModelRatings.nonoName(for: $0) : $0 }
-        let shown = modelID.isEmpty ? "Default (\(named(provider.defaultModel)))" : named(modelID)
+        let stored = APIKeyStore.storedModel(for: provider)
+        guard value == (stored.isEmpty ? "default" : stored) || value == stored else {
+            throw SettingsRegistry.mainModelReadOnly
+        }
         return PreparedAppSetting(
             id: id,
             dedupKey: "\(id)[\(provider.rawValue)]",
-            summary: SettingsRegistry.changeSentence(L("model.label"), SettingsRegistry.confirmationDisplay(shown)),
-            isNoOp: modelID == APIKeyStore.storedModel(for: provider),
-            needsAIRefresh: true
-        ) {
-            APIKeyStore.saveModel(modelID, for: provider)
-            if !modelID.isEmpty { AskModelMRU.record(provider: provider, model: modelID) }
-        }
+            summary: SettingsRegistry.changeSentence(L("model.label"), SettingsRegistry.confirmationDisplay(value)),
+            isNoOp: true,
+            needsAIRefresh: false
+        ) {}
     }
 }
 
@@ -466,7 +465,6 @@ private struct APIKeySetting: AppSetting {
             needsAIRefresh: true
         ) {
             APIKeyStore.save(key, for: provider)
-            ModelCatalogStore.leave(provider)
         }
     }
 }
@@ -1102,23 +1100,23 @@ enum SettingsRegistry {
         ActionShortcutSetting(),
         PromptShortcutSetting(),
         ScalarAppSetting(
-            id: "screenshot_destination",
-            section: .shortcuts,
-            titleKey: "screenshot.destination",
-            hint: "where global screenshots open: auto, notch, or menu_bar",
-            kind: .enum(["auto", "notch", "menu_bar"]),
-            defaultsKeys: ["screenshotDestination"],
-            read: { _ in screenshotDestinationToken(ScreenshotDestination.current) },
+            id: "primary_mode",
+            section: .appearance,
+            titleKey: "appearance.primaryMode",
+            hint: "default mode for shortcuts, screenshots, and notifications when both Notch and Menu bar are on: notch or menu_bar",
+            kind: .enum(["notch", "menu_bar"]),
+            defaultsKeys: ["primaryMode"],
+            read: { _ in primaryModeToken(PrimaryMode.current) },
             prepare: { value, _ in
-                guard let dest = parseScreenshotDestination(value) else {
-                    throw invalidValue("screenshot_destination", "auto, notch, or menu_bar")
+                guard let mode = parsePrimaryMode(value) else {
+                    throw invalidValue("primary_mode", "notch or menu_bar")
                 }
                 return PreparedAppSetting(
-                    id: "screenshot_destination",
-                    summary: changeSentence(L("screenshot.destination"), dest.label),
-                    isNoOp: dest == ScreenshotDestination.current
+                    id: "primary_mode",
+                    summary: changeSentence(L("appearance.primaryMode"), mode.label),
+                    isNoOp: mode == PrimaryMode.current
                 ) {
-                    ScreenshotDestination.current = dest
+                    PrimaryMode.current = mode
                 }
             }
         ),
@@ -1128,21 +1126,25 @@ enum SettingsRegistry {
             id: "ai_provider",
             section: .model,
             titleKey: "model.provider",
-            kind: .enum(["openrouter", "vercel", "openai", "codex", "claude_code", "grok_code", "pi_code", "dsh_code", "cursor_code", "command_code", "anthropic", "gemini", "deepseek", "qwen", "glm", "glm_coding", "kimi", "minimax", "mimo", "custom"]),
+            // Every provider the model menu offers, from the same list: a
+            // hand-written list missed command_code on 2026-12-04 and the
+            // model told the user it was not set up.
+            hint: "signed-in CLI, no key: "
+                + Provider.offered.filter(\.isCLI).map(providerToken).joined(separator: ", "),
+            kind: .enum(Provider.offered.map(providerToken)),
             defaultsKeys: ["selectedProvider"],
             read: { _ in providerToken(APIKeyStore.selectedProvider) },
             prepare: { value, _ in
-                guard let provider = parseProvider(value) else {
-                    throw invalidValue("ai_provider", "a supported provider id")
+                // Read-only: only the current value passes, as a no-op.
+                guard parseProvider(value) == APIKeyStore.selectedProvider else {
+                    throw SettingsRegistry.mainModelReadOnly
                 }
                 return PreparedAppSetting(
                     id: "ai_provider",
-                    summary: changeSentence(L("model.provider"), provider.displayName),
-                    isNoOp: provider == APIKeyStore.selectedProvider,
-                    needsAIRefresh: true
-                ) {
-                    APIKeyStore.selectedProvider = provider
-                }
+                    summary: changeSentence(L("model.provider"), APIKeyStore.selectedProvider.displayName),
+                    isNoOp: true,
+                    needsAIRefresh: false
+                ) {}
             }
         ),
         AIModelSetting(),
@@ -1248,6 +1250,11 @@ enum SettingsRegistry {
     private static let byID: [String: any AppSetting] = Dictionary(
         uniqueKeysWithValues: all.map { ($0.id, $0) }
     )
+
+    /// The main model is chosen only in the notch's model menu. The agent can
+    /// read it, never change it.
+    static let mainModelReadOnly = AppSettingValidationError.message(
+        "The main model (ai_provider, ai_model) can only be changed by the user in the notch's model menu. Tell the user to pick it there.")
 
     static func setting(for rawID: String) -> (any AppSetting)? {
         byID[token(rawID)]
@@ -1535,18 +1542,16 @@ enum SettingsRegistry {
         }
     }
 
-    static func parseScreenshotDestination(_ raw: String) -> ScreenshotDestination? {
+    static func parsePrimaryMode(_ raw: String) -> PrimaryMode? {
         switch token(raw) {
-        case "auto", "automatic", "default":       return .auto
         case "notch", "island":                    return .notch
         case "menu_bar", "menubar", "menu", "card": return .menuBar
         default: return nil
         }
     }
 
-    static func screenshotDestinationToken(_ dest: ScreenshotDestination) -> String {
-        switch dest {
-        case .auto:    return "auto"
+    static func primaryModeToken(_ mode: PrimaryMode) -> String {
+        switch mode {
         case .notch:   return "notch"
         case .menuBar: return "menu_bar"
         }
@@ -1566,6 +1571,7 @@ enum SettingsRegistry {
 
     static func parseProvider(_ raw: String) -> Provider? {
         switch token(raw) {
+        case "nono", "notchi": return .nono
         case "openrouter", "open_router": return .openrouter
         case "vercel": return .vercel
         case "deeprelay", "deep_relay": return .deeprelay

@@ -1937,7 +1937,7 @@ struct NotchBody: View {
     /// currently serves, whether or not this account has asked through it.
     /// Listed even when the balance is empty or capped — the menu grays those
     /// rows (`AskRecentModelPickerView.unavailable`) instead of dropping them.
-    /// Every model is listed; `NotchiModelVisibility` only orders them.
+    /// Free models switched off in Settings are left out (`NotchiModelVisibility`).
     ///
     /// The lineup is the live `/v1/models` snapshot (`liveByProvider`).
     /// Until that fetch lands, the bundled `auto-us` row keeps the section
@@ -2430,15 +2430,7 @@ struct NotchBody: View {
     /// The elapsed clock itself, in the same language as the collapsed notch's
     /// right ear: monospaced digits that roll rather than hard-cut on each tick.
     private func agentElapsedLabel(_ elapsed: TimeInterval) -> some View {
-        let seconds = max(0, Int(elapsed))
-        return Text(NotchModel.formatAgentElapsed(TimeInterval(seconds)))
-            .sfFont(Tokens.TypeSize.meta)
-            .monospacedDigit()
-            .contentTransition(.numericText(value: Double(seconds)))
-            .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: seconds)
-            .foregroundStyle(Tokens.text4)
-            .lineLimit(1)
-            .fixedSize()
+        EmptyView()
     }
 
     /// Open a settled run where it's actually read: its Recent record, in the
@@ -7101,12 +7093,6 @@ struct NotchBody: View {
 
     private var followUpRow: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let quote = model.activeReplyQuote {
-                SelectionContextChip(selection: quote, isReply: true) {
-                    withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.cancelReply() }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
             if let original = model.activeEditOriginal {
                 SelectionContextChip(selection: original, icon: "pencil", label: L("message.editing")) {
                     withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.cancelEdit() }
@@ -7251,6 +7237,16 @@ struct NotchBody: View {
                 if model.hasText { model.toggleSubmitPanel() }
                 return true
             },
+            header: {
+                if let quote = model.activeReplyQuote {
+                    SelectionContextChip(selection: quote, isReply: true, embedded: true) {
+                        withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.cancelReply() }
+                    }
+                    .padding(.top, 6)
+                    .padding(.horizontal, 6)
+                    .transition(.opacity)
+                }
+            },
             placeholder: {
                 if license.locked {
                     lockedPromptCue(fontSize: NotchBody.followUpFontSize)
@@ -7294,6 +7290,8 @@ struct NotchBody: View {
                    value: model.isStreaming)
         .animation(.spring(response: 0.3, dampingFraction: 0.78),
                    value: threadLoopActive)
+        .animation(.spring(response: 0.3, dampingFraction: 0.86),
+                   value: model.activeReplyQuote != nil)
     }
 
     /// The follow-up field's placeholder, drawn as a SwiftUI label in the slot the
@@ -7906,6 +7904,9 @@ struct SelectionContextChip: View {
     /// source line.
     var icon: String? = nil
     var label: String? = nil
+    /// Drawn inside `ComposerBox` above the prompt line: full-width concentric
+    /// inner strip instead of a floating glass capsule.
+    var embedded: Bool = false
     var drop: () -> Void
 
     @State private var hovering = false
@@ -7928,6 +7929,9 @@ struct SelectionContextChip: View {
                 .sfFont(Tokens.TypeSize.meta, weight: .medium)
                 .foregroundStyle(hovering && !isReply ? Tokens.text2 : Tokens.text3)
                 .lineLimit(1)
+            if embedded {
+                Spacer(minLength: 6)
+            }
             Button(action: drop) {
                 Image(icon: "xmark")
                     .sfFont(Tokens.TypeSize.badge, weight: .semibold)
@@ -7941,11 +7945,10 @@ struct SelectionContextChip: View {
             .accessibilityLabel(label.map { L("file.drop.remove", $0) }
                                 ?? L(isReply ? "message.reply.cancel" : "selection.context.drop"))
         }
-        .padding(.leading, 10)
+        .padding(.leading, embedded ? 7 : 10)
         .padding(.trailing, 5)
-        .frame(height: 24)
-        .glassCapsule(in: Capsule(style: .continuous), brighter: hovering && !isReply)
-        .contentShape(Capsule(style: .continuous))
+        .frame(height: embedded ? 26 : 24)
+        .modifier(SelectionContextChipSurface(embedded: embedded, hovering: hovering && !isReply))
         // The chip names the source; the tooltip shows what is actually riding
         // along, so "which selection?" is answerable without sending anything.
         // The reply chip shows only a word count, so its tooltip carries the quote.
@@ -7972,6 +7975,25 @@ struct SelectionContextChip: View {
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespaces)
         return flat.count > 140 ? String(flat.prefix(140)) + "…" : flat
+    }
+}
+
+private struct SelectionContextChipSurface: ViewModifier {
+    var embedded: Bool
+    var hovering: Bool
+
+    func body(content: Content) -> some View {
+        if embedded {
+            let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+            content
+                .background(shape.fill(Tokens.ink.opacity(0.07)))
+                .contentShape(shape)
+        } else {
+            let shape = Capsule(style: .continuous)
+            content
+                .glassCapsule(in: shape, brighter: hovering)
+                .contentShape(shape)
+        }
     }
 }
 
@@ -9170,7 +9192,7 @@ struct UserQuestionBubble: View {
         }
     }
 
-    private static let reactionOverhang: CGFloat = 9
+    private static let reactionOverhang: CGFloat = 4
 
     @ViewBuilder
     private var channelIcon: some View {

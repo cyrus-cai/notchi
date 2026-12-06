@@ -56,6 +56,7 @@ final class NotchiLicense: ObservableObject {
         /// reopens the same checkout (the gateway reuses an open session).
         case buying
         case activating
+        case deactivating
         case failed(String)
     }
 
@@ -445,6 +446,39 @@ final class NotchiLicense: ObservableObject {
             phase = .failed(message(for: error))
             return false
         }
+    }
+
+    /// Stop holding the key on this Mac. A founding key is never deactivated:
+    /// the gateway would issue the account a new one.
+    @discardableResult
+    func deactivate() async -> Bool {
+        guard key != nil, !freeForGood, phase != .deactivating else { return false }
+        phase = .deactivating
+        if Self.simulates {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            previewKey = nil
+            phase = .idle
+            recompute()
+            return true
+        }
+        do {
+            try await account.deactivateLicense()
+            await account.reloadQuietly()
+            if phase == .deactivating { phase = .idle }
+            return true
+        } catch {
+            phase = .failed(message(for: error))
+            return false
+        }
+    }
+
+    /// Macs the key has left, of how many, for the result page. Nil when the
+    /// gateway has not said.
+    var devicesLeft: (left: Int, max: Int)? {
+        if previewKey != nil { return (2, 3) }
+        guard key != nil, let license = gatewayLicense,
+              let used = license.devicesUsed, let max = license.maxDevices else { return nil }
+        return (Swift.max(0, max - used), max)
     }
 
     func clearFailure() {
@@ -1004,6 +1038,7 @@ struct LicenseOfferCard: View {
     @State private var markDirector = NotchiDirector()
     @State private var stamped = false
     @State private var keyCopied = false
+    @State private var confirmingDeactivate = false
     /// A debug render's stand-in key, to draw the result page.
     private var debugResultKey: String?
     /// Holds how far the passport is open; the window folds it shut on close.
@@ -1129,6 +1164,27 @@ struct LicenseOfferCard: View {
         .padding(.bottom, 22)
         .frame(width: Self.pageWidth, height: Self.pageHeight)
         .background { PassportPageSurface(shape: Self.rightShape, spine: .leading, rosette: false) }
+        .overlay {
+            if confirmingDeactivate {
+                ConfirmationDialogOverlay(onDismiss: { confirmingDeactivate = false },
+                                          outerPadding: 16, cornerRadius: Self.cornerRadius) {
+                    SettingsAlertDialog(
+                        title: L("license.deactivate.confirm.title"),
+                        description: L("license.deactivate.confirm.body"),
+                        confirmTitle: L("license.deactivate"),
+                        cancelTitle: L("clear.cancel"),
+                        destructive: true,
+                        onCancel: { confirmingDeactivate = false },
+                        onConfirm: {
+                            confirmingDeactivate = false
+                            Task { await license.deactivate() }
+                        }
+                    )
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: confirmingDeactivate)
         .overlay(alignment: .topTrailing) {
             // The license prompt card's close control. The result has Done.
             if resultKey == nil && !license.showsHeldLicense {
@@ -1163,15 +1219,20 @@ struct LicenseOfferCard: View {
             PassportStamp(text: L(license.freeForGood ? "license.stamp.founding" : "license.state.activated"))
                 .scaleEffect(stamped ? 1 : 1.8)
                 .opacity(stamped ? 1 : 0)
-            if key != nil {
-                // Placeholder counts and action until the server tracks
-                // activations.
+            if key != nil, license.devicesLeft != nil || !license.freeForGood {
+                // A founding key has no Deactivate: the gateway would issue
+                // the account a new one.
                 HStack(spacing: 12) {
-                    Text(String(format: L("license.devicesLeft"), 2, 3))
-                        .monospacedDigit()
-                        .foregroundStyle(Tokens.text3)
-                    UnderlineLink(title: L("license.deactivate")) {}
-                        .fixedSize()
+                    if let devices = license.devicesLeft {
+                        Text(String(format: L("license.devicesLeft"), devices.left, devices.max))
+                            .monospacedDigit()
+                            .foregroundStyle(Tokens.text3)
+                    }
+                    if !license.freeForGood {
+                        UnderlineLink(title: L("license.deactivate")) { confirmingDeactivate = true }
+                            .fixedSize()
+                            .disabled(license.phase == .deactivating)
+                    }
                 }
                 .font(.sf(Tokens.TypeSize.meta))
                 .padding(.top, 14)
@@ -2224,4 +2285,273 @@ extension ISO8601DateFormatter {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }()
+}
+
+// MARK: - Founding Share Pass (pre-Jan 1)
+
+/// Floating borderless window that presents `FoundingShareCard` centered over
+/// the Settings panel or window, matching `LicenseOfferWindow`'s craft and
+/// dismissal behavior (Esc or click outside).
+@MainActor
+final class FoundingShareWindow {
+    static let shared = FoundingShareWindow()
+
+    private static let margin: CGFloat = 32
+
+    private var panel: LicenseOfferPanel?
+    private var presentation: LicenseOfferPresentation?
+    private var anchorState: FoundingShareAnchorState?
+    private weak var host: NSWindow?
+    private weak var anchorView: NSView?
+    private var observers: [NSObjectProtocol] = []
+    private var outsideClickMonitor: Any?
+
+    var isOpen: Bool { panel != nil }
+
+    func show(over host: NSWindow, anchorView: NSView? = nil, onClose: @escaping () -> Void) {
+        close(animated: false)
+        let presentation = LicenseOfferPresentation()
+        let anchorState = FoundingShareAnchorState()
+        let card = LicenseOfferEntrance(presentation: presentation) {
+            FoundingShareCard(anchorState: anchorState, onClose: onClose)
+        }
+        .padding(Self.margin)
+        let hosting = NSHostingView(rootView: AnyView(card))
+        let panel = LicenseOfferPanel(contentRect: NSRect(origin: .zero, size: hosting.fittingSize),
+                                      styleMask: [.borderless, .nonactivatingPanel],
+                                      backing: .buffered, defer: false)
+        panel.isFloatingPanel = true
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.isMovable = false
+        panel.isReleasedWhenClosed = false
+        panel.appearance = host.effectiveAppearance
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.contentView = hosting
+        panel.alphaValue = 0
+        host.addChildWindow(panel, ordered: .above)
+        self.panel = panel
+        self.host = host
+        self.anchorView = anchorView
+        self.anchorState = anchorState
+        position()
+        panel.makeKey()
+        let center = NotificationCenter.default
+        for (name, object) in [(NSWindow.didMoveNotification, host as NSWindow),
+                               (NSWindow.didResizeNotification, host),
+                               (NSWindow.didResizeNotification, panel)] {
+            observers.append(center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.position() }
+            })
+        }
+        outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            if let self, let panel = self.panel, event.window !== panel {
+                onClose()
+            }
+            return event
+        }
+        self.presentation = presentation
+        InfoPopoverGate.enter()
+        panel.alphaValue = 1
+        DispatchQueue.main.async {
+            withAnimation(LicenseOfferMotion.enter) { presentation.shown = true }
+        }
+    }
+
+    func close(animated: Bool = true) {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+        guard let panel else { return }
+        self.panel = nil
+        InfoPopoverGate.exit()
+        let presentation = self.presentation
+        self.presentation = nil
+        self.anchorState = nil
+        if let host, host.isVisible { host.makeKey() }
+        let remove = {
+            panel.parent?.removeChildWindow(panel)
+            panel.orderOut(nil)
+        }
+        guard animated, let presentation,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return remove() }
+        panel.ignoresMouseEvents = true
+        presentation.closing = true
+        withAnimation(LicenseOfferMotion.exit) { presentation.shown = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + LicenseOfferMotion.exitDuration) { remove() }
+    }
+
+    private func position() {
+        guard let panel, let host else { return }
+        let size = panel.contentView?.fittingSize ?? panel.frame.size
+        var origin: NSPoint
+        var anchorMidY: CGFloat?
+        if let anchorView, let anchorWindow = anchorView.window, !anchorView.bounds.isEmpty {
+            let anchorRect = anchorWindow.convertToScreen(anchorView.convert(anchorView.bounds, to: nil))
+            anchorMidY = anchorRect.midY
+            let gap: CGFloat = 6
+            origin = NSPoint(x: anchorRect.maxX + gap - Self.margin,
+                             y: anchorRect.midY - size.height / 2)
+        } else {
+            origin = NSPoint(x: host.frame.midX - size.width / 2,
+                             y: host.frame.midY - size.height / 2)
+        }
+        if let screen = host.screen ?? NSScreen.main {
+            let bounds = screen.visibleFrame
+            origin.x = min(max(origin.x, bounds.minX - Self.margin + 8), bounds.maxX - size.width + Self.margin - 8)
+            origin.y = min(max(origin.y, bounds.minY - Self.margin + 8), bounds.maxY - size.height + Self.margin - 8)
+        }
+        let frame = NSRect(origin: origin, size: size)
+        if let anchorMidY {
+            anchorState?.arrowOffsetY = frame.midY - anchorMidY
+        } else {
+            anchorState?.arrowOffsetY = 0
+        }
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+    }
+}
+
+@MainActor
+@Observable
+private final class FoundingShareAnchorState {
+    var arrowOffsetY: CGFloat = 0
+}
+
+/// Speech-bubble callout shape: rounded rectangle with a softly filleted
+/// left-pointing arrow along the leading edge so `FoundingShareCard` reads as
+/// a popover anchored to the sidebar's "Invite friends" row.
+private struct FoundingShareBubbleShape: InsettableShape {
+    var cornerRadius: CGFloat = 28
+    var arrowWidth: CGFloat = 10
+    var arrowHeight: CGFloat = 22
+    var arrowOffsetY: CGFloat = 0
+    var insetAmount: CGFloat = 0
+
+    func inset(by amount: CGFloat) -> FoundingShareBubbleShape {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let r = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        let boxMinX = r.minX + arrowWidth
+        let boxMaxX = r.maxX
+        let boxMinY = r.minY
+        let boxMaxY = r.maxY
+        let cr = min(cornerRadius, (boxMaxX - boxMinX) / 2, (boxMaxY - boxMinY) / 2)
+        let halfArrow = arrowHeight / 2
+        let minTipY = boxMinY + cr + halfArrow + 4
+        let maxTipY = boxMaxY - cr - halfArrow - 4
+        let tipY = min(max(r.midY + arrowOffsetY, minTipY), maxTipY)
+
+        let pBottom = CGPoint(x: boxMinX, y: tipY + halfArrow)
+        let pTip = CGPoint(x: r.minX, y: tipY)
+        let pTop = CGPoint(x: boxMinX, y: tipY - halfArrow)
+        let pTopLeftEnd = CGPoint(x: boxMinX, y: boxMinY + cr)
+
+        var path = Path()
+        path.move(to: CGPoint(x: boxMinX + cr, y: boxMinY))
+        path.addLine(to: CGPoint(x: boxMaxX - cr, y: boxMinY))
+        path.addArc(center: CGPoint(x: boxMaxX - cr, y: boxMinY + cr),
+                    radius: cr, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+        path.addLine(to: CGPoint(x: boxMaxX, y: boxMaxY - cr))
+        path.addArc(center: CGPoint(x: boxMaxX - cr, y: boxMaxY - cr),
+                    radius: cr, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+        path.addLine(to: CGPoint(x: boxMinX + cr, y: boxMaxY))
+        path.addArc(center: CGPoint(x: boxMinX + cr, y: boxMaxY - cr),
+                    radius: cr, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+        path.addArc(tangent1End: pBottom, tangent2End: pTip, radius: 5)
+        path.addArc(tangent1End: pTip, tangent2End: pTop, radius: 3.5)
+        path.addArc(tangent1End: pTop, tangent2End: pTopLeftEnd, radius: 5)
+        path.addLine(to: pTopLeftEnd)
+        path.addArc(center: CGPoint(x: boxMinX + cr, y: boxMinY + cr),
+                    radius: cr, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Quiet, understated note card shown before Jan 1: reassures existing users
+/// their copy stays free and embeds the shared `NotchiShareCard` from the main
+/// thread so users can copy the link in one click.
+private struct FoundingShareCard: View {
+    let anchorState: FoundingShareAnchorState
+    let onClose: () -> Void
+
+    private static let cardWidth: CGFloat = 316
+    private static let arrowWidth: CGFloat = 10
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var bubbleShape: FoundingShareBubbleShape {
+        FoundingShareBubbleShape(cornerRadius: 28,
+                                 arrowWidth: Self.arrowWidth,
+                                 arrowHeight: 22,
+                                 arrowOffsetY: anchorState.arrowOffsetY)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(L("paidCutoff.popover.title"))
+                    .font(.sf(14, weight: .semibold))
+                    .foregroundStyle(Tokens.text1)
+                Spacer(minLength: 8)
+                GlassIconButton(systemName: "xmark",
+                                help: L("updatePrompt.dismiss"),
+                                tipEdge: .bottom,
+                                size: Tokens.Control.inline,
+                                glyphSize: Tokens.TypeSize.caption) {
+                    onClose()
+                }
+            }
+            .padding(.bottom, 10)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L("paidCutoff.card.p1"))
+                Text(L("paidCutoff.card.p2"))
+            }
+            .font(.sf(12))
+            .foregroundStyle(Tokens.text2)
+            .lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.bottom, 16)
+
+            if let shareURL = URL(string: NotchModel.paidCutoffShareURL) {
+                NotchiShareCard(url: shareURL, timestamp: nil, fillWidth: true)
+            }
+        }
+        .padding(.leading, 18 + Self.arrowWidth)
+        .padding(.trailing, 18)
+        .padding(.top, 16)
+        .padding(.bottom, 18)
+        .frame(width: Self.cardWidth + Self.arrowWidth, alignment: .leading)
+        .background { surface }
+        .onExitCommand { onClose() }
+    }
+
+    private var surface: some View {
+        let shape = bubbleShape
+        return ZStack {
+            shape.fill(.clear).nativeGlass(in: shape)
+            shape.fill(Tokens.adaptive(dark: NSColor(white: 0.08, alpha: 0.90),
+                                       light: NSColor(white: 0.98, alpha: 0.95)))
+            shape.fill(LinearGradient(colors: [.white.opacity(0.05), .clear],
+                                      startPoint: .top, endPoint: .center))
+                .blendMode(.plusLighter)
+            shape.strokeBorder(
+                LinearGradient(colors: colorScheme == .light
+                                   ? [.black.opacity(0.10), .black.opacity(0.05)]
+                                   : [.white.opacity(0.24), .white.opacity(0.07)],
+                               startPoint: .top, endPoint: .bottom),
+                lineWidth: 0.75)
+        }
+        .compositingGroup()
+        .shadow(color: .black.opacity(colorScheme == .light ? 0.16 : 0.42), radius: 20, y: 10)
+    }
 }

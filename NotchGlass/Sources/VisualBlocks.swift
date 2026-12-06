@@ -1155,60 +1155,184 @@ struct ConnectorInviteCard: View {
     var reason: String? = nil
     @ObservedObject private var auth = MCPConnectorAuth.shared
     @Environment(\.chatBubbleGlass) private var onDesktop
+    @State private var displayedPhase: MCPConnectorAuth.Phase = .idle
+    @State private var qrImage: NSImage? = nil
+    @State private var loginAccount = ""
+    @State private var loginPassword = ""
 
     private var connector: MCPConnector? { MCPConnector.find(connectorID) }
 
     var body: some View {
         if let connector {
-            let phase = auth.phase(connector.id)
+            let livePhase = auth.phase(connector.id)
             let isConnected = auth.connected.contains(connector.id)
             let isWaiting = auth.isWaiting(connector.id)
             let palette = ConnectorBrandPalette.palette(for: connector.id)
             let shape = RoundedRectangle(cornerRadius: ChatBubbleChrome.cardRadius, style: .continuous)
 
-            HStack(alignment: .center, spacing: 11) {
-                Image("ConnectorLogo-\(connector.id)")
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 30, height: 30)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .center, spacing: 11) {
+                    Image("ConnectorLogo-\(connector.id)")
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 30, height: 30)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(connector.title)
-                            .font(.sf(Tokens.TypeSize.form, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                        if connector.composio {
-                            Text("Third-party")
-                                .font(.sf(Tokens.TypeSize.caption, weight: .medium))
-                                .foregroundStyle(palette.ink.opacity(0.88))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(palette.badgeFill, in: Capsule(style: .continuous))
-                                .fixedSize()
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(connector.title)
+                                .font(.sf(Tokens.TypeSize.form, weight: .semibold))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                            if connector.composio {
+                                Text("Third-party")
+                                    .font(.sf(Tokens.TypeSize.caption, weight: .medium))
+                                    .foregroundStyle(palette.ink.opacity(0.88))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(palette.badgeFill, in: Capsule(style: .continuous))
+                                    .fixedSize()
+                            }
                         }
+                        subtitle(for: connector, phase: displayedPhase, palette: palette)
                     }
-                    subtitle(for: connector, phase: phase, palette: palette)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                actionPill(connector: connector, isConnected: isConnected, isWaiting: isWaiting, palette: palette)
+                    actionPill(connector: connector, isConnected: isConnected, isWaiting: isWaiting, palette: palette)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if !isConnected && !isWaiting {
+                        auth.requestConnect(connector, fromChat: true)
+                    }
+                }
+
+                if !isConnected {
+                    inlineAuthBody(connector: connector, phase: displayedPhase, palette: palette)
+                }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
             .background(shape.fill(palette.background))
             .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+            .clipShape(shape)
             .background {
                 if onDesktop { LightGlassShadow(shape: shape) }
             }
-            .contentShape(shape)
-            .onTapGesture {
-                if !isConnected && !isWaiting {
-                    auth.requestConnect(connector, fromChat: true)
+            .onAppear {
+                displayedPhase = livePhase
+                if case .qrCode(let url) = livePhase {
+                    qrImage = MijiaAuth.qrImage(from: url)
                 }
             }
+            .onChange(of: livePhase) { _, newPhase in
+                if case .qrCode(let url) = newPhase {
+                    qrImage = MijiaAuth.qrImage(from: url)
+                }
+                withAnimation(.easeOut(duration: 0.18)) {
+                    displayedPhase = newPhase
+                }
+                if case .qrCode = newPhase {} else {
+                    qrImage = nil
+                }
+            }
+            .onChange(of: isConnected) { _, nowConnected in
+                if nowConnected {
+                    loginAccount = ""
+                    loginPassword = ""
+                    qrImage = nil
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inlineAuthBody(
+        connector: MCPConnector,
+        phase: MCPConnectorAuth.Phase,
+        palette: ConnectorBrandPalette.Palette
+    ) -> some View {
+        switch phase {
+        case .qrCode(let qrURL):
+            if let qr = qrImage ?? MijiaAuth.qrImage(from: qrURL) {
+                HStack {
+                    Image(nsImage: qr)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 132, height: 132)
+                        .padding(8)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 55)
+                .padding(.trailing, 14)
+                .padding(.top, 2)
+                .padding(.bottom, 14)
+                .transition(.opacity)
+            }
+        case .credentials:
+            let isHA = connector.id == "homeassistant"
+            let canSubmit = !loginAccount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !loginPassword.isEmpty
+            VStack(alignment: .leading, spacing: 8) {
+                TextField(
+                    "",
+                    text: $loginAccount,
+                    prompt: Text(L(isHA ? "connector.ha.url" : "connector.midea.account"))
+                        .foregroundStyle(palette.muted)
+                )
+                .textFieldStyle(.plain)
+                .font(.sf(Tokens.TypeSize.meta))
+                .foregroundStyle(palette.ink)
+                .tint(palette.ink)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(palette.badgeFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                HStack(spacing: 8) {
+                    SecureField(
+                        "",
+                        text: $loginPassword,
+                        prompt: Text(L(isHA ? "connector.ha.token" : "connector.midea.password"))
+                            .foregroundStyle(palette.muted)
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(palette.ink)
+                    .tint(palette.ink)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(palette.badgeFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .onSubmit {
+                        guard canSubmit else { return }
+                        auth.submitCredentials(connector, account: loginAccount, password: loginPassword)
+                    }
+
+                    Button {
+                        auth.submitCredentials(connector, account: loginAccount, password: loginPassword)
+                    } label: {
+                        Text(L(isHA ? "connector.ha.submit" : "connector.midea.submit"))
+                            .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                            .foregroundStyle(palette.buttonInk)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(palette.buttonFill, in: Capsule(style: .continuous))
+                            .shadow(color: .black.opacity(0.16), radius: 3, y: 1)
+                    }
+                    .buttonStyle(PlatePressStyle())
+                    .disabled(!canSubmit)
+                    .opacity(canSubmit ? 1 : 0.45)
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 2)
+            .padding(.bottom, 13)
+            .transition(.opacity)
+        default:
+            EmptyView()
         }
     }
 
@@ -1278,8 +1402,13 @@ struct ConnectorInviteCard: View {
                 .font(.sf(Tokens.TypeSize.meta))
                 .foregroundStyle(palette.muted)
                 .lineLimit(2)
+        case .credentials:
+            Text(L(connector.id == "homeassistant" ? "connector.ha.signIn" : "connector.midea.signIn"))
+                .font(.sf(Tokens.TypeSize.meta))
+                .foregroundStyle(palette.muted)
+                .lineLimit(2)
         case .waiting:
-            Text(L("connector.waiting"))
+            Text(L(connector.qrLogin || connector.credentialsLogin ? "telegram.checking" : "connector.waiting"))
                 .font(.sf(Tokens.TypeSize.meta))
                 .foregroundStyle(palette.muted)
                 .lineLimit(1)

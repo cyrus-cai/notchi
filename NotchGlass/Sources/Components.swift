@@ -1419,7 +1419,7 @@ struct AgentRecordBody: View {
 /// The box owns its own height and caret-width state. Those only ever fed its
 /// own silhouette and its placeholder's fade, so keeping them in here is what
 /// lets a call site be a handful of lines.
-struct ComposerBox<Placeholder: View, Trailing: View>: View {
+struct ComposerBox<Header: View, Placeholder: View, Trailing: View>: View {
     @Binding var text: String
     var fontSize: CGFloat = NotchBody.followUpFontSize
     var maxVisibleLines: Int = NotchBody.promptMaxLines
@@ -1452,6 +1452,9 @@ struct ComposerBox<Placeholder: View, Trailing: View>: View {
     var onCommandSubmit: () -> Bool = { false }
     var onBack: () -> Void = {}
     var onTab: () -> Bool = { false }
+    /// Optional content embedded inside the top of the box above the text field
+    /// (e.g. a quoted message chip).
+    @ViewBuilder var header: () -> Header
     @ViewBuilder var placeholder: () -> Placeholder
     /// The control on the trailing edge — a `SendButton` on a chat line, the
     /// `AgentFollowUpKeyHints` labels on an agent one. Shows and hides on the
@@ -1479,73 +1482,76 @@ struct ComposerBox<Placeholder: View, Trailing: View>: View {
     var body: some View {
         // Bottom-aligned so the trailing control stays on the box's last line as
         // a long follow-up unfolds upward, instead of floating at its middle.
-        let box = HStack(alignment: .bottom, spacing: 6) {
-            ZStack(alignment: .leading) {
-                PromptField(
-                    text: $text,
-                    // Empty on purpose: the box can only hard-swap its native
-                    // placeholder, so the slot belongs to the SwiftUI label
-                    // below, which cross-fades and yields to composing pinyin.
-                    placeholder: "",
-                    fontSize: fontSize,
-                    focusTrigger: focusTrigger,
-                    maxVisibleLines: maxVisibleLines,
-                    onSubmit: onSubmit,
-                    editable: editable,
-                    onBack: onBack,
-                    onTab: onTab,
-                    onPasteImage: onPasteImage,
-                    onCommandSubmit: onCommandSubmit,
-                    onCaretWidth: { caretWidth = $0 },
-                    onHeightChange: { if height != $0 { height = $0 } },
-                    currentHeight: fieldHeight
-                )
-                .frame(height: fieldHeight)
-                .opacity(editable ? 1 : 0)
-                .allowsHitTesting(editable)
-                // Shown only while the editor is truly empty — committed text, a
-                // bare line break, and in-progress pinyin all hide it. (Raw
-                // `isEmpty`, not the trimmed one: a ⇧⏎-only field still shows
-                // glyphs, so the ghost must be gone.) When read-only (e.g. trial
-                // ended), always show the placeholder and keep hit-testing so an
-                // inline action button inside it can be clicked.
-                if !editable {
-                    placeholder()
-                        .sfFont(fontSize)
-                        .foregroundStyle(Tokens.placeholder)
-                        .lineLimit(1)
-                        .padding(.leading, PromptField.textInset)
-                        .transition(.opacity)
-                } else if text.isEmpty && caretWidth == 0 {
-                    placeholder()
-                        .sfFont(fontSize)
-                        .foregroundStyle(Tokens.placeholder)
-                        .lineLimit(1)
-                        // Sit on the box's own ~2pt left inset, so the label
-                        // lands where the typed glyphs will.
-                        .padding(.leading, PromptField.textInset)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
+        let box = VStack(alignment: .leading, spacing: 0) {
+            header()
+            HStack(alignment: .bottom, spacing: 6) {
+                ZStack(alignment: .leading) {
+                    PromptField(
+                        text: $text,
+                        // Empty on purpose: the box can only hard-swap its native
+                        // placeholder, so the slot belongs to the SwiftUI label
+                        // below, which cross-fades and yields to composing pinyin.
+                        placeholder: "",
+                        fontSize: fontSize,
+                        focusTrigger: focusTrigger,
+                        maxVisibleLines: maxVisibleLines,
+                        onSubmit: onSubmit,
+                        editable: editable,
+                        onBack: onBack,
+                        onTab: onTab,
+                        onPasteImage: onPasteImage,
+                        onCommandSubmit: onCommandSubmit,
+                        onCaretWidth: { caretWidth = $0 },
+                        onHeightChange: { if height != $0 { height = $0 } },
+                        currentHeight: fieldHeight
+                    )
+                    .frame(height: fieldHeight)
+                    .opacity(editable ? 1 : 0)
+                    .allowsHitTesting(editable)
+                    // Shown only while the editor is truly empty — committed text, a
+                    // bare line break, and in-progress pinyin all hide it. (Raw
+                    // `isEmpty`, not the trimmed one: a ⇧⏎-only field still shows
+                    // glyphs, so the ghost must be gone.) When read-only (e.g. trial
+                    // ended), always show the placeholder and keep hit-testing so an
+                    // inline action button inside it can be clicked.
+                    if !editable {
+                        placeholder()
+                            .sfFont(fontSize)
+                            .foregroundStyle(Tokens.placeholder)
+                            .lineLimit(1)
+                            .padding(.leading, PromptField.textInset)
+                            .transition(.opacity)
+                    } else if text.isEmpty && caretWidth == 0 {
+                        placeholder()
+                            .sfFont(fontSize)
+                            .foregroundStyle(Tokens.placeholder)
+                            .lineLimit(1)
+                            // Sit on the box's own ~2pt left inset, so the label
+                            // lands where the typed glyphs will.
+                            .padding(.leading, PromptField.textInset)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
                 }
-            }
-            // One line at rest is 18pt but the row is pinned to the trailing
-            // control's slot — so a resting field centres in that slot and only
-            // a wrapped follow-up pushes the row taller.
-            .frame(height: max(slotFloor, fieldHeight))
-            // Drives the placeholder's fade during IME pre-composition: pinyin
-            // in the editor flips `caretWidth` while `text` is still empty, and
-            // without this key the label would hard-pop instead of fading.
-            .animation(.easeOut(duration: 0.16), value: caretWidth == 0)
-            .animation(.easeOut(duration: 0.16), value: text.isEmpty)
+                // One line at rest is 18pt but the row is pinned to the trailing
+                // control's slot — so a resting field centres in that slot and only
+                // a wrapped follow-up pushes the row taller.
+                .frame(height: max(slotFloor, fieldHeight))
+                // Drives the placeholder's fade during IME pre-composition: pinyin
+                // in the editor flips `caretWidth` while `text` is still empty, and
+                // without this key the label would hard-pop instead of fading.
+                .animation(.easeOut(duration: 0.16), value: caretWidth == 0)
+                .animation(.easeOut(duration: 0.16), value: text.isEmpty)
 
-            // Held to the slot so a 26pt Send/Stop in the 22pt slot overhangs
-            // into the padding instead of growing the box.
-            trailing()
-                .frame(height: slotFloor)
+                // Held to the slot so a 26pt Send/Stop in the 22pt slot overhangs
+                // into the padding instead of growing the box.
+                trailing()
+                    .frame(height: slotFloor)
+            }
+            .padding(.leading, 13)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
         }
-        .padding(.leading, 13)
-        .padding(.trailing, 6)
-        .padding(.vertical, 6)
         .modifier(ComposerBoxChrome(shape: shape, glass: glass, hollow: hollow,
                                     focused: focused))
         .animation(.easeOut(duration: 0.2), value: focused)
@@ -1557,6 +1563,51 @@ struct ComposerBox<Placeholder: View, Trailing: View>: View {
         } else {
             box
         }
+    }
+}
+
+extension ComposerBox where Header == EmptyView {
+    init(
+        text: Binding<String>,
+        fontSize: CGFloat = NotchBody.followUpFontSize,
+        maxVisibleLines: Int = NotchBody.promptMaxLines,
+        focusTrigger: Bool = false,
+        focused: Bool = false,
+        glass: Bool = false,
+        hollow: Bool = false,
+        pulse: AnyHashable? = nil,
+        pulseTint: Color = .white,
+        slotFloor: CGFloat = Tokens.Control.composerSlot,
+        editable: Bool = true,
+        onSubmit: @escaping () -> Void,
+        onPasteImage: @escaping () -> Bool = { false },
+        onCommandSubmit: @escaping () -> Bool = { false },
+        onBack: @escaping () -> Void = {},
+        onTab: @escaping () -> Bool = { false },
+        @ViewBuilder placeholder: @escaping () -> Placeholder,
+        @ViewBuilder trailing: @escaping () -> Trailing
+    ) {
+        self.init(
+            text: text,
+            fontSize: fontSize,
+            maxVisibleLines: maxVisibleLines,
+            focusTrigger: focusTrigger,
+            focused: focused,
+            glass: glass,
+            hollow: hollow,
+            pulse: pulse,
+            pulseTint: pulseTint,
+            slotFloor: slotFloor,
+            editable: editable,
+            onSubmit: onSubmit,
+            onPasteImage: onPasteImage,
+            onCommandSubmit: onCommandSubmit,
+            onBack: onBack,
+            onTab: onTab,
+            header: { EmptyView() },
+            placeholder: placeholder,
+            trailing: trailing
+        )
     }
 }
 
@@ -3210,16 +3261,7 @@ struct WaitElapsedSuffix: View {
             .transition(.opacity)
     }
 
-    var body: some View {
-        if let stopped {
-            if Int(stopped) >= Int(Self.threshold) { label(Int(stopped)) }
-        } else if let since {
-            TimelineView(.periodic(from: since, by: 1)) { context in
-                let s = Int(context.date.timeIntervalSince(since))
-                if s >= Int(Self.threshold) { label(s) }
-            }
-        }
-    }
+    var body: some View { EmptyView() }
 }
 
 /// Quiet inline "Stop" escape hatch shown at the tail of a wait row only after
@@ -9334,6 +9376,21 @@ struct MenuCardRow: View {
     @Environment(\.menuCardLight) private var menuCardLight
     @State private var hovering = false
 
+    /// The trailing word shows in full while the row is under the pointer or
+    /// holds the keyboard cursor.
+    private var revealsAccessory: Bool { hovering || selected }
+
+    private var titleText: some View {
+        Text(title)
+            .font(brandTitle
+                  ? .brand(fontSize)
+                  : .sf(fontSize, weight: emphasized && selected ? .medium : .regular))
+            // A step darker on the white light-mode card, where
+            // text3 read too faint.
+            .foregroundStyle(selected || (promptShortcutID != nil && hovering)
+                ? Tokens.text1 : (menuCardLight ? Tokens.text2 : Tokens.text3))
+    }
+
     var body: some View {
         let shape = Capsule(style: .continuous)
         return Button(action: action) {
@@ -9351,16 +9408,16 @@ struct MenuCardRow: View {
                         .foregroundStyle(selected ? Tokens.text1 : Tokens.text3)
                         .frame(width: MenuCard.symbolWidth)
                 }
-                Text(title)
-                    .font(brandTitle
-                          ? .brand(fontSize)
-                          : .sf(fontSize, weight: emphasized && selected ? .medium : .regular))
-                    // A step darker on the white light-mode card, where
-                    // text3 read too faint.
-                    .foregroundStyle(selected || (promptShortcutID != nil && hovering)
-                        ? Tokens.text1 : (menuCardLight ? Tokens.text2 : Tokens.text3))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if accessory != nil {
+                    // Shares the row with a trailing word: under the pointer
+                    // the word gets its full width and the title gives way.
+                    FadeTailText { titleText }
+                        .layoutPriority(revealsAccessory ? 0 : 1)
+                } else {
+                    titleText
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
                 if lowBalance {
                     Spacer(minLength: 0)
                     LowBalanceTag()
@@ -9374,11 +9431,12 @@ struct MenuCardRow: View {
                 }
                 if let accessory {
                     if !lowBalance && tag == nil && !notchiMark { Spacer(minLength: 0) }
-                    Text(accessory)
-                        .sfFont(accessoryFontSize, weight: .regular)
-                        .foregroundStyle(selected ? Tokens.text2 : Tokens.text4)
-                        .lineLimit(1)
-                        .fixedSize()
+                    FadeTailText {
+                        Text(accessory)
+                            .sfFont(accessoryFontSize, weight: .regular)
+                            .foregroundStyle(selected ? Tokens.text2 : Tokens.text4)
+                    }
+                    .layoutPriority(revealsAccessory ? 1 : 0)
                 }
                 if let disclosure {
                     if accessory == nil && !lowBalance && tag == nil && !notchiMark { Spacer(minLength: 0) }
@@ -9444,6 +9502,40 @@ struct MenuCardRow: View {
         .animation(.easeOut(duration: Tokens.rowFade), value: hovering)
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+}
+
+/// One line of text that, when short of room, fades out its tail instead of
+/// ending in "…". The text is drawn at full width and clipped, so an animated
+/// change of the room it gets plays as the words sliding into view.
+struct FadeTailText<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @State private var fullWidth: CGFloat = 0
+    @State private var shownWidth: CGFloat = 0
+
+    private static var fade: CGFloat { 12 }
+
+    var body: some View {
+        let cut = fullWidth > shownWidth + 0.5
+        // The hidden copy takes the layout: full width ideally, compressible
+        // like any one-line text. The visible copy never wraps or truncates.
+        content()
+            .lineLimit(1)
+            .hidden()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shownWidth = $0 }
+            .overlay(alignment: .leading) {
+                content()
+                    .fixedSize()
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { fullWidth = $0 }
+            }
+            .mask {
+                HStack(spacing: 0) {
+                    Rectangle()
+                    LinearGradient(colors: [.black, .clear],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(width: cut ? Self.fade : 0)
+                }
+            }
     }
 }
 

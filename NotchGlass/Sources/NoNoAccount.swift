@@ -198,6 +198,9 @@ final class NoNoAccount: ObservableObject {
             /// ISO 8601: when the trial ends or ended. Nil without one.
             var trialEndsAt: String?
             var trialDays: Int?
+            /// How many Macs the key is active on, of `maxDevices`. Nil without a key.
+            var devicesUsed: Int?
+            var maxDevices: Int?
         }
 
         var license: License?
@@ -542,6 +545,12 @@ final class NoNoAccount: ObservableObject {
         if !hasToken { await register() }
         struct Activated: Decodable {}
         let _: Activated = try await post("/license/activate", body: ["key": key], authorized: true)
+    }
+
+    /// Stop holding the license on this account, freeing this Mac's place.
+    func deactivateLicense() async throws {
+        struct Deactivated: Decodable {}
+        let _: Deactivated = try await post("/license/deactivate", body: [String: String](), authorized: true)
     }
 
     /// Re-read `/v1/me` without touching `phase`.

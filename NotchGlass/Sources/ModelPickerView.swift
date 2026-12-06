@@ -2100,24 +2100,10 @@ final class ModelCatalogStore: ObservableObject {
         }
     }
 
-    /// Move the active backend off `gone` once it has no credentials left:
-    /// back to the backend active before it, else Notchi, else the first provider
-    /// that can serve. Left on `gone`, the panel has no backend that answers —
-    /// the Ask chip turns into "Choose model…".
-    static func leave(_ gone: Provider) {
-        guard APIKeyStore.selectedProvider == gone, !ready(gone) else { return }
-        let candidates = [APIKeyStore.previousSelectedProvider, .nono].compactMap { $0 }
-            + Provider.offered
-        guard let next = candidates.first(where: {
-            $0 != gone && Provider.offered.contains($0) && ready($0)
-        }) else { return }
-        APIKeyStore.selectedProvider = next
-    }
-
-    /// Commit a pick made outside Settings (the ⌘⇧I picker): switch the serving
-    /// provider when it changed, save the model under it, and tell the backend to
-    /// rebuild. Settings has its own path (`selectAcrossProviders`), which additionally
-    /// re-syncs the provider-scoped rows on screen.
+    /// A model pick by the user: the notch's model menu (the Ask chip and ⌘⇧I),
+    /// and the `/model` command in Telegram and Signal. With Settings' Model row
+    /// (`InlineSettingsView.selectAcrossProviders`), the only ways the main model
+    /// changes. Nothing automatic may call this — not the agent, a guide or a retry.
     static func select(provider: Provider, model id: String) {
         if APIKeyStore.selectedProvider != provider {
             APIKeyStore.selectedProvider = provider
@@ -2483,7 +2469,9 @@ final class ModelCatalogStore: ObservableObject {
         let hasKey = Self.ready(p)
         let infos: [ModelInfo]
         if let live = liveByProvider[p], !live.isEmpty {
-            infos = live
+            // Free Notchi models switched off in Settings are not offered.
+            let hidden = p == .nono ? NotchiModelVisibility.hidden : []
+            infos = hidden.isEmpty ? live : live.filter { !hidden.contains($0.id) }
         } else {
             // The provider names the vendor for the ids that don't name their own —
             // Codex's "codex", Claude Code's bare "opus"/"sonnet" aliases — so every
@@ -3083,15 +3071,22 @@ struct AskRecentModelPickerView: View {
         allRows.filter { !Self.unavailable($0) }
     }
 
-    /// The row's trailing word. A row on a signed-in CLI says CLI; a row on the
-    /// user's own key needs none, since its section caption says so. Ours names
-    /// today's cap when that is what stops it.
+    /// The row's trailing word. A row on the user's own key or signed-in CLI
+    /// names its provider. Ours names today's cap when that is what stops it.
     static func accessory(for r: Row) -> String? {
-        if r.provider.isCLI { return "CLI" }
-        guard r.provider.isFirstParty else { return nil }
+        guard r.provider.isFirstParty else { return providerLabel(r.provider) }
         guard NoNoAccount.shared.snapshot != nil,
               ModelDetailCard.Wallet.current?.state == .cappedForToday else { return nil }
         return L("nono.dailyCap")
+    }
+
+    /// The provider's name, short enough for a row's trailing word.
+    static func providerLabel(_ p: Provider) -> String {
+        switch p {
+        case .dshCode: return "DSH"
+        case .codex: return "Codex"
+        default: return p.displayName
+        }
     }
 
     /// The house tier — the one row whose name is the product's own wordmark
@@ -3448,10 +3443,16 @@ struct ModelSearchRow: View {
     }
 }
 
-/// Ordering for Notchi's lineup. Every model is listed; the ones the gateway's
-/// `/v1/models` marks `offByDefault`, and the bundled pair, go last.
+/// Ordering for Notchi's lineup, and which free models are switched off. The
+/// ones the gateway's `/v1/models` marks `offByDefault`, and the bundled pair,
+/// go last. A free model can be switched off in Settings → Free models; an
+/// `offByDefault` free model starts off. Paid models are always listed.
+/// Stored as newline-separated ids so Settings can bind it with `@AppStorage`:
+/// a bare id is switched off, a `+id` is an `offByDefault` model switched on.
 @MainActor
 enum NotchiModelVisibility {
+    static let defaultsKey = "notchi_hidden_models"
+
     static var listedLast: Set<String> {
         let served = ModelCatalogStore.shared.liveByProvider[.nono]?
             .filter { $0.notchiPricing?.offByDefault == true }
@@ -3461,11 +3462,56 @@ enum NotchiModelVisibility {
 
     private static let bundledListedLast: Set<String> = ["mimo-v2.6-flash", "mimo-v2.6-pro"]
 
+    /// Free models the gateway marks `offByDefault`: off until switched on.
+    private static var freeOffByDefault: Set<String> {
+        Set(ModelCatalogStore.shared.liveByProvider[.nono]?
+            .filter { $0.notchiPricing?.offByDefault == true && isFree($0.notchiPricing) }
+            .map(\.id) ?? [])
+    }
+
+    /// Input and output both $0. A model whose rates have not loaded is not free.
+    static func isFree(_ pricing: ModelCatalog.ModelList.Entry.NotchiPricing?) -> Bool {
+        guard let pricing else { return false }
+        return pricing.inputPerMTok == 0 && pricing.outputPerMTok == 0
+            && (pricing.cachedInputPerMTok ?? 0) == 0
+    }
+
+    static func hidden(in raw: String) -> Set<String> {
+        let lines = raw.split(separator: "\n").map(String.init)
+        let switchedOn = Set(lines.filter { $0.hasPrefix("+") }.map { String($0.dropFirst()) })
+        return Set(lines.filter { !$0.hasPrefix("+") })
+            .union(freeOffByDefault.subtracting(switchedOn))
+    }
+
+    static var hidden: Set<String> {
+        hidden(in: UserDefaults.standard.string(forKey: defaultsKey) ?? "") // internal-state: per-model menu switches
+    }
+
+    /// `raw` with `id` switched on or off.
+    static func setting(_ id: String, shown: Bool, in raw: String) -> String {
+        let off = freeOffByDefault
+        var lines = Set(raw.split(separator: "\n").map(String.init))
+        lines.remove(id)
+        lines.remove("+" + id)
+        if shown, off.contains(id) { lines.insert("+" + id) }
+        if !shown, !off.contains(id) { lines.insert(id) }
+        return lines.sorted().joined(separator: "\n")
+    }
+
     /// `items` with the `listedLast` models moved to the end, otherwise in
-    /// their own order.
-    static func ordered<T>(_ items: [T], id: (T) -> String) -> [T] {
+    /// their own order. Switched-off models stay: Settings lists them.
+    static func sorted<T>(_ items: [T], id: (T) -> String) -> [T] {
         let last = listedLast
         return items.filter { !last.contains(id($0)) } + items.filter { last.contains(id($0)) }
+    }
+
+    /// `items` with the switched-off free models removed and the `listedLast`
+    /// models moved to the end, otherwise in their own order.
+    static func ordered<T>(_ items: [T], id: (T) -> String) -> [T] {
+        let last = listedLast
+        let hidden = hidden
+        let shown = items.filter { !hidden.contains(id($0)) }
+        return shown.filter { !last.contains(id($0)) } + shown.filter { last.contains(id($0)) }
     }
 }
 

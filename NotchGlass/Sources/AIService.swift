@@ -754,7 +754,11 @@ selected or attached → current_context first, then answer from what it returns
 user, their work, people, preferences, "remember …") → memory action=write it \
 into your memory folder, then answer as usual. What they say now contradicts a \
 memory file → rewrite that file. "Forget …" → rewrite it, or memory action=delete \
-the file that holds it. Do not use `memory` as a log for recurring reports, \
+the file that holds it. The user saying how you, a task or a loop should \
+behave from now on ("别再通报导出", "only tell me about payouts") → memory \
+action=write it as their instruction: every round, task, loop and report reads \
+memory and decides whether it applies. Never put such an instruction into one \
+loop's prompt only. Do not use `memory` as a log for recurring reports, \
 trackers, or digests meant for the user to read — those belong on a `page`.
 """),
     (["start_task"], """
@@ -802,9 +806,9 @@ resume, amend or re-time one, action=list first.
     (["page"], """
 - `page` (action=create, append, update, get, list) is for content *the user* \
 will read and revisit at `https://<slug>.notch.website`: ongoing trackers, \
-recurring loop digests/monitors, daily briefs, or long structured write-ups that \
-would clutter a chat thread (as opposed to `memory`, which is only for facts you \
-recall internally). For any ongoing watch, tracker, or multi-round digest, check \
+recurring loop digests/monitors, daily briefs, or a write-up the user asked for \
+(as opposed to `memory`, which is only for facts you recall internally). A \
+question gets its answer in the reply, not a page the user did not ask for. For any ongoing watch, tracker, or multi-round digest, check \
 `action=list` first to reuse an existing page, or `action=create` one (folding in \
 any prior records kept in `memory`), then `action=append` each new update; put \
 the page URL on its own line in your reply and keep the chat text to one brief \

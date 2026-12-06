@@ -595,7 +595,8 @@ final class RestingResult: ObservableObject {
 
     @discardableResult
     func show(_ text: String, failed: Bool, kind: Kind = .task) -> Bool {
-        guard let model, !model.open, model.liveActivityEnabled, !Self.screenLocked
+        guard let model, !model.open, model.liveActivityEnabled, !Self.screenLocked,
+              NotchMode.isEnabled, !PrimaryMode.resolvesToMenuBar
         else { return false }
         let line = text.split(whereSeparator: \.isNewline).first.map(String.init)?
             .trimmingCharacters(in: .whitespaces) ?? ""

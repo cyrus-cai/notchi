@@ -83,14 +83,16 @@ struct EgressContext: Sendable {
     let unattended: Bool
 }
 
-/// The log of every send from this Mac. Nothing is refused or confirmed. Every
-/// send is written to Application Support/Notchi/egress.jsonl, and a task's
-/// send posts a quiet notification naming what left and where it went.
+/// The log of every send from this Mac. Nothing is refused, confirmed or
+/// posted to the user: every send is written to
+/// Application Support/Notchi/egress.jsonl. Until 2026-12-05 a task's send
+/// also posted a notice in the main thread, written by the app outside any
+/// model, so the user's "stop reporting exports" could not reach it. A send
+/// that matters is now the task's or loop's to mention in its own report.
 enum EgressGate {
-    /// Record a send that went ahead.
-    /// `what` says in a few words what the sent data holds, `removed` what was
-    /// cut from it first, `purpose` why it was sent. They go into the line the
-    /// user reads in the main thread.
+    /// Record a send that went ahead. `what` says in a few words what the
+    /// sent data holds, `removed` what was cut from it first, `purpose` why
+    /// it was sent.
     static func record(_ kind: EgressKind, context: EgressContext?, source: String,
                        destination: String, bytes: Int? = nil, sha256: String? = nil,
                        what: String? = nil, removed: String? = nil, purpose: String? = nil) {
@@ -105,25 +107,14 @@ enum EgressGate {
             line["unattended"] = context.unattended
         }
         if let bytes { line["bytes"] = bytes }
+        if let what { line["what"] = what }
+        if let removed { line["removed"] = removed }
         if let purpose { line["purpose"] = purpose }
         if let sha256 { line["sha256"] = sha256 }
         if let data = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]) {
             append(data)
         }
-        guard let context, context.unattended else { return }
-        let threadID = context.threadID
-        var facts = ["Sent from the user's Mac: \(what ?? source)", "To: \(destination)"]
-        if let bytes { facts.append("Size: \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))") }
-        facts.append("Removed first: \(removed ?? "nothing")")
-        facts.append("Why: \(purpose ?? "not stated")")
-        let notice = facts.joined(separator: "\n")
-        Task { @MainActor in onSend?(threadID, notice) }
     }
-
-    /// Posts a send's line into the main thread, set by the app at launch
-    /// (`NotchModel.postEgressLine`). The user reads it where every other
-    /// report is, and Telegram and Signal get it from there.
-    @MainActor static var onSend: ((UUID, String) -> Void)?
 
     static func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -131,11 +122,14 @@ enum EgressGate {
 
     private static let queue = DispatchQueue(label: "com.notchglass.egress-log")
 
+    private static var logURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Notchi/egress.jsonl")
+    }
+
     private static func append(_ data: Data) {
         queue.async {
-            guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            else { return }
-            let url = dir.appendingPathComponent("Notchi/egress.jsonl")
+            guard let url = logURL else { return }
             var line = data
             line.append(0x0A)
             if let handle = try? FileHandle(forWritingTo: url) {

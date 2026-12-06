@@ -422,23 +422,81 @@ actor InstaBoxMachine {
                                message: message, retryAfter: left)
     }
 
-    private func withMachine<T: Sendable>(_ body: @Sendable (_ id: String, _ key: String) async throws -> T) async throws -> T {
+    /// `resends`: the request may be sent again after an answer that does not
+    /// say whether it arrived (a gateway 502/503/504, a dropped connection).
+    /// Exec is not resent: a command that ran would run twice.
+    private func withMachine<T: Sendable>(resends: Bool = true,
+                                          _ body: @Sendable (_ id: String, _ key: String) async throws -> T) async throws -> T {
         if let held = heldFailure() { throw held }
         do {
-            return try await attemptWithMachine(body)
+            return try await attemptWithMachine(resends: resends, body)
         } catch let failure as InstaBoxFailure {
             hold(after: failure)
             throw heldFailure() ?? failure
         }
     }
 
-    private func attemptWithMachine<T: Sendable>(_ body: @Sendable (_ id: String, _ key: String) async throws -> T) async throws -> T {
+    /// Waits between tries while the machine cannot be reached, 65 seconds in all.
+    private static let unreachableWaits: [Double] = [5, 10, 20, 30]
+    /// How long calls get the held answer after those tries all failed.
+    private static let unreachableHold: TimeInterval = 120
+
+    /// The request never reached the machine: InstaBox could not reach its
+    /// host, or this Mac could not reach InstaBox.
+    private static func neverArrived(_ error: Error) -> Bool {
+        if let failure = error as? InstaBoxFailure { return failure.code == "host_unavailable" }
+        guard let url = error as? URLError else { return false }
+        return [.cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet]
+            .contains(url.code)
+    }
+
+    /// The answer does not say whether the request arrived.
+    private static func mayHaveArrived(_ error: Error) -> Bool {
+        if let failure = error as? InstaBoxFailure {
+            return ["http_502", "http_503", "http_504", "bad_gateway", "service_unavailable",
+                    "gateway_timeout"].contains(failure.code)
+        }
+        guard let url = error as? URLError else { return false }
+        return [.networkConnectionLost, .timedOut].contains(url.code)
+    }
+
+    /// Before 2026-12-06 an unreachable machine (`host_unavailable`) or a
+    /// gateway 502 went to the model on the first answer. On 2026-12-05 19:10
+    /// a loop round sent five `echo alive` calls in two minutes to find out
+    /// whether the machine was back, and at 12:08 two read-only calls failed
+    /// on a 502 that was gone three seconds later. The tool waits now, and
+    /// after 65 seconds says how long the machine has been unreachable and
+    /// holds later calls for two minutes.
+    private func attemptWithMachine<T: Sendable>(resends: Bool,
+                                                 _ body: @Sendable (_ id: String, _ key: String) async throws -> T) async throws -> T {
         var attempt = 0
         var recovered = false
+        var unreachable = 0
+        let started = Date()
         while true {
-            let id = try await ready()
             do {
+                let id = try await ready()
                 return try await body(id, try key())
+            } catch let error where Self.neverArrived(error) || (resends && Self.mayHaveArrived(error)) {
+                guard unreachable < Self.unreachableWaits.count else {
+                    let clock = DateFormatter()
+                    clock.dateFormat = "HH:mm"
+                    throw InstaBoxFailure(
+                        status: (error as? InstaBoxFailure)?.status ?? 0, code: "machine_unreachable",
+                        message: "The cloud machine could not be reached from \(clock.string(from: started)) on; "
+                            + "the tool tried \(unreachable + 1) times over \(Int(Date().timeIntervalSince(started))) seconds "
+                            + "(last answer: \(error.localizedDescription)). Checking whether it is back with "
+                            + "another call does not help.",
+                        retryAfter: Self.unreachableHold)
+                }
+                try await Task.sleep(for: .seconds(Self.unreachableWaits[unreachable]))
+                unreachable += 1
+            } catch let failure as InstaBoxFailure where Self.mayHaveArrived(failure) {
+                // Exec on a gateway error: the command may have run.
+                throw InstaBoxFailure(status: failure.status, code: failure.code,
+                                      message: failure.message + ". The request may or may not have reached the "
+                                          + "machine, so a command may have run: check its effect before running it again.",
+                                      retryAfter: failure.retryAfter)
             } catch let failure as InstaBoxFailure {
                 attempt += 1
                 switch failure.code {
@@ -458,7 +516,7 @@ actor InstaBoxMachine {
 
     func exec(_ command: String, env: [String: String] = [:], cwd: String?,
               timeout: TimeInterval) async throws -> (output: String, exitCode: Int, timedOut: Bool) {
-        let data = try await withMachine { id, key in
+        let data = try await withMachine(resends: false) { id, key in
             // Waking takes up to 45 seconds on top of the command's own time.
             var body: [String: Any] = ["cmd": command, "timeoutSeconds": Int(timeout)]
             // Debian marks the system Python as externally managed, so a plain
@@ -531,7 +589,7 @@ actor InstaBoxMachine {
     }
 
     func publish(port: Int) async throws -> String {
-        let data = try await withMachine { id, key in
+        let data = try await withMachine(resends: false) { id, key in
             try await InstaBoxAPI.send(InstaBoxAPI.request("POST", "/v1/machines/\(id)/ports", key: key),
                                        json: ["port": port])
         }
@@ -557,7 +615,10 @@ struct CloudMachineTool: NotchTool {
     It is not this Mac: it has none of the user's files or apps, and files on it stay \
     between calls. Home is /data/home. action=shell runs a bash command, up to 600 \
     seconds; background=true starts a longer job and returns a log path. \
-    action=read and action=write handle text files on it. action=upload copies a file or \
+    action=read, action=write and action=edit handle text files on it; edit replaces `old_text` \
+    with `new_text` in place, so a small change does not resend the whole file. Paths under \
+    /data/home are on this machine: the files tool (this Mac) cannot read or change them. \
+    action=upload copies a file or \
     folder from this Mac to it and action=download saves a file from it to Downloads; \
     action=publish_port gives a port a public URL. These three ask the user first. \
     action=show_image takes an image file on the machine (a screenshot you made, a \
@@ -588,7 +649,7 @@ struct CloudMachineTool: NotchTool {
     let schema: [String: Any] = [
         "type": "object",
         "properties": [
-            "action": ["type": "string", "enum": ["shell", "read", "write", "upload", "download", "publish_port", "show_image",
+            "action": ["type": "string", "enum": ["shell", "read", "write", "edit", "upload", "download", "publish_port", "show_image",
                                                   "browse", "page_state", "click", "fill", "fill_form", "select",
                                                   "type", "key", "scroll", "back", "show_element"]],
             "url": ["type": "string", "description": "action=browse: the page to open."],
@@ -618,8 +679,12 @@ struct CloudMachineTool: NotchTool {
                            "description": "action=shell: start it and return at once with its log file."],
             "cwd": ["type": "string", "description": "action=shell: working directory. Default /data/home."],
             "path": ["type": "string",
-                     "description": "read, write, download, show_image: the path on the machine. upload: where to put it there."],
+                     "description": "read, write, edit, download, show_image: the path on the machine. upload: where to put it there."],
             "content": ["type": "string", "description": "action=write: the file's full text."],
+            "old_text": ["type": "string",
+                         "description": "action=edit: the exact text to replace, copied from action=read."],
+            "new_text": ["type": "string", "description": "action=edit: what replaces it."],
+            "replace_all": ["type": "boolean", "description": "action=edit: replace every occurrence. Default false."],
             "local_path": ["type": "string", "description": "action=upload: the file or folder on this Mac."],
             "port": ["type": "integer", "description": "action=publish_port: the port the server listens on."],
             "purpose": ["type": "string",
@@ -730,6 +795,7 @@ struct CloudMachineTool: NotchTool {
         case "shell": return try await shell(input)
         case "read": return try await read(input)
         case "write": return try await write(input)
+        case "edit": return try await edit(input)
         case "upload": return try await upload(input)
         case "download": return try await download(input)
         case "publish_port": return try await publish(input)
@@ -737,7 +803,7 @@ struct CloudMachineTool: NotchTool {
         case let action? where Self.browserActions.contains(action):
             return try await browser(input)
         default:
-            return "Error: action must be shell, read, write, upload, download, publish_port, show_image, "
+            return "Error: action must be shell, read, write, edit, upload, download, publish_port, show_image, "
                 + "browse, page_state, click, fill, fill_form, select, type, key, scroll, back or show_element."
         }
     }
@@ -745,7 +811,7 @@ struct CloudMachineTool: NotchTool {
     static let browserActions: Set<String> = ["browse", "page_state", "click", "fill", "fill_form", "select",
                                               "type", "key", "scroll", "back", "show_element"]
 
-    static let allActions: Set<String> = browserActions.union(["shell", "read", "write", "upload", "download",
+    static let allActions: Set<String> = browserActions.union(["shell", "read", "write", "edit", "upload", "download",
                                                                "publish_port", "show_image"])
 
     /// The action a call without a valid one most likely meant, from its other
@@ -757,6 +823,7 @@ struct CloudMachineTool: NotchTool {
         if input["fields"] is [Any] { return "fill_form" }
         if has("local_path") { return "upload" }
         if has("port") { return "publish_port" }
+        if has("old_text"), has("path") { return "edit" }
         if has("content"), has("path") { return "write" }
         if has("key") { return "key" }
         if has("index") { return input["text"] is String ? "fill" : "click" }
@@ -1258,20 +1325,27 @@ struct CloudMachineTool: NotchTool {
 
     /// Key shapes that a shell or read result can print: site API keys, GitHub
     /// and cloud tokens, PEM private keys, a Solana keypair file (64 numbers),
-    /// and the value of a JSON field named like a key. On 2026-12-01
+    /// and the value of a field named like a key. On 2026-12-01
     /// `cat /data/home/.makefun/credentials` put a full `af_…` key in a result,
     /// and a later round pasted it into a run_shell command on the Mac.
+    /// A key's first characters are as much a secret as the whole key, and a
+    /// script prints a field in its own language's quoting. On 2026-12-05 a
+    /// Python script printed `{'key': str(v)[:20]}`: 20 characters of the
+    /// make.fun key, single-quoted, matched no shape and reached the model
+    /// twice. So a known prefix counts from 12 characters, and a field named
+    /// like a key counts with either quote and `:` or `=`.
     private static let secretShapes: [NSRegularExpression] = [
-        #"\bgh[opsur]_[A-Za-z0-9]{20,}"#,
-        #"\bgithub_pat_[A-Za-z0-9_]{20,}"#,
-        #"\bsk-[A-Za-z0-9_-]{20,}"#,
-        #"\baf_[A-Za-z0-9]{32,}"#,
+        #"\bgh[opsur]_[A-Za-z0-9]{12,}"#,
+        #"\bgithub_pat_[A-Za-z0-9_]{12,}"#,
+        #"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}"#,
+        #"\baf_[A-Za-z0-9]{12,}"#,
         #"\bxox[abprs]-[A-Za-z0-9-]{10,}"#,
         #"\bAKIA[0-9A-Z]{16}\b"#,
-        #"\bAIza[0-9A-Za-z_-]{30,}"#,
+        #"\bAIza[0-9A-Za-z_-]{20,}"#,
         #"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"#,
         #"\[\s*\d{1,3}(?:\s*,\s*\d{1,3}){63}\s*\]"#,
-        #"(?<="(?:api_?key|apiKey|access_token|refresh_token|client_secret|secret|password|private_key|token)"\s{0,3}:\s{0,3}")[^"]{16,}(?=")"#,
+        #"(?i)(?<=["'](?:key|api_?key|apikey|access_?token|refresh_?token|client_?secret|secret|password|passwd|private_?key|token|auth_?token|bearer)["']\s{0,3}[:=]\s{0,3}["'])[A-Za-z0-9_\-.+/=]{12,}"#,
+        #"(?<=\b[A-Z0-9_]{0,30}(?:API_KEY|APIKEY|TOKEN|SECRET|PASSWORD|PRIVATE_KEY)\s{0,2}=\s{0,2}["']?)[A-Za-z0-9_\-.+/=]{12,}"#,
     ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     /// The text with each key cut to its first 4 characters and `***`, and a
@@ -1330,6 +1404,33 @@ struct CloudMachineTool: NotchTool {
         let path = Self.remotePath(raw)
         try await InstaBoxMachine.shared.write(Data(content.utf8), to: path)
         return "Saved \(path) on the cloud machine."
+    }
+
+    /// Replaces `old_text` with `new_text` in a text file on the machine. Until
+    /// 2026-12-05 the tool could only rewrite a whole file: a one-line change to
+    /// `/data/home/tasks/headline2/main.ts` went to the files tool, which looks
+    /// on this Mac and found nothing, and the round then sent the full file again.
+    private func edit(_ input: [String: Any]) async throws -> String {
+        guard let raw = Self.text(input, "path") else { return "Error: path is required." }
+        guard let old = input["old_text"] as? String, !old.isEmpty,
+              let new = input["new_text"] as? String else { return "Error: give old_text and new_text." }
+        let path = Self.remotePath(raw)
+        let data = try await InstaBoxMachine.shared.read(path)
+        guard let text = String(data: data, encoding: .utf8) else {
+            return "Error: \(path) is not a UTF-8 text file."
+        }
+        let count = text.components(separatedBy: old).count - 1
+        guard count > 0 else {
+            return "Error: old_text was not found in \(path). Read the file with action=read and copy the text exactly."
+        }
+        let all = (input["replace_all"] as? Bool) == true
+        guard count == 1 || all else {
+            return "Error: old_text occurs \(count) times in \(path). Give more surrounding text so it matches once, or set replace_all=true."
+        }
+        let updated = all ? text.replacingOccurrences(of: old, with: new)
+            : text.replacingCharacters(in: text.range(of: old)!, with: new)
+        try await InstaBoxMachine.shared.write(Data(updated.utf8), to: path)
+        return "Edited \(path) on the cloud machine: replaced \(all ? count : 1) occurrence\(all && count > 1 ? "s" : "")."
     }
 
     private func upload(_ input: [String: Any]) async throws -> String {

@@ -269,9 +269,9 @@ struct StatsPane: View {
     }
 }
 
-/// The archive's lifetime figures, as two muted lines, for About: what was done,
-/// then the rhythm it was done at. They sit under the activity grid that shows
-/// the same days one square at a time.
+/// The archive's lifetime figures, as a 4×2 metric grid, for About: totals on
+/// the first row, rhythm on the second. They sit under the activity grid that
+/// shows the same days one square at a time.
 struct StatsSummaryLines: View {
     let digest: StatsDigest
     /// The token odometer's reading. Not part of the digest on purpose: every
@@ -280,24 +280,47 @@ struct StatsSummaryLines: View {
     let tokens: TokenMeter.Reading
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(L("stats.line.totals",
-                   StatsFormat.total(digest.chatMessages),
-                   StatsFormat.total(digest.captures),
-                   StatsFormat.total(digest.agentMessages),
-                   StatsFormat.compact(tokens.total)))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            Text(L("stats.line.days",
-                   StatsFormat.total(digest.activeDays),
-                   StatsFormat.total(digest.currentStreak),
-                   digest.peakHour.map { StatsFormat.hour($0) } ?? "—"))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                statCell(value: StatsFormat.total(digest.chatMessages),
+                         label: L("stats.conversations"))
+                statCell(value: StatsFormat.total(digest.captures),
+                         label: L("stats.captures"))
+                statCell(value: StatsFormat.total(digest.agentMessages),
+                         label: L("stats.agentRuns"))
+                statCell(value: StatsFormat.compact(tokens.total),
+                         label: L("stats.tokens"))
+            }
+
+            HStack(alignment: .top, spacing: 10) {
+                statCell(value: StatsFormat.total(digest.activeDays),
+                         label: L("stats.activeDays"))
+                statCell(value: StatsFormat.total(digest.currentStreak),
+                         label: L("stats.currentStreak"))
+                statCell(value: StatsFormat.total(digest.longestStreak),
+                         label: L("stats.longestStreak"))
+                statCell(value: digest.peakHour.map { StatsFormat.hour($0) } ?? "—",
+                         label: L("stats.peakHour"))
+            }
         }
-        .font(.sf(Tokens.TypeSize.meta))
-        .foregroundStyle(Tokens.text4)
-        .padding(.leading, 2)
+        .padding(.horizontal, 2)
+    }
+
+    private func statCell(value: String, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.sf(Tokens.TypeSize.reading, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Tokens.text1)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(label)
+                .font(.sf(Tokens.TypeSize.caption))
+                .foregroundStyle(Tokens.text4)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

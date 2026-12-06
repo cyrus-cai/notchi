@@ -94,6 +94,7 @@ enum APIKeyStore {
             let old = selectedProvider
             if old != newValue {
                 UserDefaults.standard.set(old.rawValue, forKey: previousProviderKey)
+                ModelSwitchLog.write("provider \(old.rawValue) -> \(newValue.rawValue)")
             }
             UserDefaults.standard.set(newValue.rawValue, forKey: selectedProviderKey)
             // Every switch to a backend the user brought retargets the Settings
@@ -104,7 +105,7 @@ enum APIKeyStore {
 
     /// The backend that was active before the last switch. When the active
     /// backend's account is disconnected, this is where the selection goes back
-    /// to (`ModelCatalogStore.leave`).
+    /// to.
     static var previousSelectedProvider: Provider? {
         let raw = UserDefaults.standard.string(forKey: previousProviderKey) ?? ""
         return Provider(rawValue: raw)
@@ -649,6 +650,10 @@ enum APIKeyStore {
     static func saveModel(_ model: String, for provider: Provider) {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = modelDefaultsKey(for: provider)
+        let previous = UserDefaults.standard.string(forKey: key) ?? "" // internal-state: read for the switch log
+        if previous != trimmed {
+            ModelSwitchLog.write("model[\(provider.rawValue)] \(previous) -> \(trimmed)")
+        }
         if trimmed.isEmpty {
             UserDefaults.standard.removeObject(forKey: key)
         } else {
@@ -876,4 +881,26 @@ enum CustomProvider {
     /// lands: just the id the user typed. The sentinel stands in while that field
     /// is still empty — `isConfigured` is false then, so it never reaches the wire.
     static var bundledModels: [String] { model.isEmpty ? ["custom"] : [model] }
+}
+
+
+/// Temporary: every change to the main model, with the call stack, appended to
+/// `~/Library/Application Support/Notchi/model-switch.log`, to find what moves
+/// the main model to Auto. Remove once found.
+enum ModelSwitchLog {
+    static func write(_ change: String) {
+        let stack = Thread.callStackSymbols.dropFirst(2).prefix(14).joined(separator: "\n  ")
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(change)\n  \(stack)\n"
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Notchi", isDirectory: true)
+        let url = dir.appendingPathComponent("model-switch.log")
+        guard let data = line.data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            try? handle.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
 }

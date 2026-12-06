@@ -134,6 +134,8 @@ private struct ConnectorTableRow: View {
     var onConnect: () -> Void
     @Environment(\.settingsMetrics) private var metrics
     @State private var hovering = false
+    @State private var loginAccount = ""
+    @State private var loginPassword = ""
 
     var body: some View {
         let phase = auth.phase(connector.id)
@@ -156,8 +158,10 @@ private struct ConnectorTableRow: View {
                         note(L("connector.code", code), color: Tokens.text3)
                     } else if case .qrCode = phase {
                         note(L("connector.mijia.scan"), color: Tokens.text3)
+                    } else if phase == .credentials {
+                        note(L(connector.id == "homeassistant" ? "connector.ha.signIn" : "connector.midea.signIn"), color: Tokens.text3)
                     } else if phase == .waiting {
-                        note(L("connector.waiting"), color: Tokens.text3)
+                        note(L(connector.qrLogin || connector.credentialsLogin ? "telegram.checking" : "connector.waiting"), color: Tokens.text3)
                     } else if case .failed(let message) = phase {
                         note(message, color: Tokens.danger)
                     } else if connected, case .failed(let reason)? = server?.status {
@@ -202,6 +206,39 @@ private struct ConnectorTableRow: View {
                         .padding(8)
                         .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     Spacer(minLength: 0)
+                }
+                .padding(.leading, 34)
+                .padding(.bottom, 4)
+            } else if phase == .credentials {
+                let isHA = connector.id == "homeassistant"
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField(L(isHA ? "connector.ha.url" : "connector.midea.account"), text: $loginAccount)
+                        .textFieldStyle(.plain)
+                        .font(.sf(Tokens.TypeSize.meta))
+                        .foregroundStyle(Tokens.text1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    HStack(spacing: 6) {
+                        SecureField(L(isHA ? "connector.ha.token" : "connector.midea.password"), text: $loginPassword)
+                            .textFieldStyle(.plain)
+                            .font(.sf(Tokens.TypeSize.meta))
+                            .foregroundStyle(Tokens.text1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .onSubmit {
+                                let acc = loginAccount
+                                let pwd = loginPassword
+                                auth.submitCredentials(connector, account: acc, password: pwd)
+                            }
+                        SettingsButton(title: L(isHA ? "connector.ha.submit" : "connector.midea.submit"), variant: .primary, size: .sm) {
+                            let acc = loginAccount
+                            let pwd = loginPassword
+                            auth.submitCredentials(connector, account: acc, password: pwd)
+                        }
+                        .disabled(loginAccount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || loginPassword.isEmpty)
+                    }
                 }
                 .padding(.leading, 34)
                 .padding(.bottom, 4)
@@ -636,6 +673,7 @@ struct InlineSettingsView: View {
         case survey = "Survey"   // the About pane's survey
         case usage = "Usage"     // Blend1 request list — reached from the wallet's links
         case pricing = "Pricing" // Blend1 per-model rates — reached from the wallet's links
+        case freeModels = "FreeModels" // Notchi free models — reached from the Model pane
         case balances = "Balances" // Blend1 gifts and purchases — reached from the wallet's links
         case privacy = "Privacy" // what happens to a Blend1 request — reached from the wallet's links
         case pages = "Pages"     // Notchi pages (*.notch.website) — reached from Chat
@@ -645,14 +683,14 @@ struct InlineSettingsView: View {
         /// Panes whose content is a table or a browser: in the window they take
         /// the pane's full width instead of `SettingsMetrics.contentMaxWidth`.
         var fillsWindowWidth: Bool {
-            self == .usage || self == .pricing || self == .balances
+            self == .usage || self == .pricing || self == .freeModels || self == .balances
                 || self == .pages
         }
 
         /// A sub-page rather than a category: reached from a parent pane, drawn
         /// across the whole panel, and left through the header's back pill or Esc.
         var isDetail: Bool {
-            self == .licenses || self == .survey || self == .usage || self == .pricing || self == .balances
+            self == .licenses || self == .survey || self == .usage || self == .pricing || self == .freeModels || self == .balances
                 || self == .pages || self == .whatsNew
         }
 
@@ -661,7 +699,7 @@ struct InlineSettingsView: View {
         var parent: Section? {
             switch self {
             case .licenses, .survey, .whatsNew: return .about
-            case .usage, .pricing, .balances: return .model
+            case .usage, .pricing, .freeModels, .balances: return .model
             case .pages:  return .chat
             default:               return nil
             }
@@ -708,7 +746,7 @@ struct InlineSettingsView: View {
         var searchKeys: [String] {
             switch self {
             case .model:
-                return ["nono.credit", "model.chat", "model.provider", "model.label", "model.keys.section",
+                return ["nono.pricing.freeModels", "nono.credit", "model.chat", "model.provider", "model.label", "model.keys.section",
                         "decision.title", "search.backend", "ocr.service"]
             case .chat:
                 return ["general.customInstructions", "chat.suggestFollowUp", "proactive.title",
@@ -720,7 +758,8 @@ struct InlineSettingsView: View {
                 return ["general.appLanguage", "general.launchAtLogin", "general.noteDestination",
                         "telegram.lid", "permissions.title", "general.advanced", "network.proxy"]
             case .appearance:
-                return ["appearance.notchMode", "appearance.showOn",
+                return ["appearance.primaryMode",
+                        "appearance.notchMode", "appearance.showOn",
                         "general.hoverSensitivity",
                         "general.menuBarIcon", "menuBarCard.position",
                         "appearance.hoverMode", "general.forceClickPressure",
@@ -729,7 +768,7 @@ struct InlineSettingsView: View {
             case .shortcuts:
                 return ["shortcuts.summon", "shortcuts.card", "shortcuts.screenshotGlobal",
                         "shortcuts.send", "shortcuts.cycleIntent", "shortcuts.recall",
-                        "screenshot.destination", "shortcuts.slash", "shortcuts.copyAnswer", "shortcuts.pin",
+                        "shortcuts.slash", "shortcuts.copyAnswer", "shortcuts.pin",
                         "shortcuts.newChat", "shortcuts.picker"]
             case .channels:
                 return ["telegram.title", "signal.title"]
@@ -870,6 +909,8 @@ struct InlineSettingsView: View {
         /// Synonyms and related terms for individual setting rows.
         static func searchAliases(for key: String) -> [String] {
             switch key {
+            case "nono.pricing.freeModels":
+                return ["free", "free models", "免费", "免费模型"]
             case "nono.credit":
                 return ["pay as you go", "balance", "credit", "wallet", "top up", "billing", "pricing", "usage",
                         "余额", "充值", "按量付费", "账单", "费用"]
@@ -933,6 +974,9 @@ struct InlineSettingsView: View {
                 return ["network", "proxy", "debug", "高级"]
             case "network.proxy":
                 return ["http", "https", "socks", "socks5", "vpn", "clash", "surge", "代理", "翻墙", "网络"]
+            case "appearance.primaryMode":
+                return ["default", "primary", "mode", "target", "screenshot", "notification", "summon",
+                        "主模式", "默认模式", "截图", "通知", "唤起"]
             case "appearance.notchMode":
                 return ["notch", "island", "top", "刘海", "刘海模式", "瀏海"]
             case "appearance.hoverMode":
@@ -963,8 +1007,6 @@ struct InlineSettingsView: View {
                 return ["ask", "note", "remind", "mode", "switch", "切换", "模式"]
             case "shortcuts.recall":
                 return ["history", "previous", "up arrow", "past", "历史", "上一条"]
-            case "screenshot.destination":
-                return ["screenshot", "save", "clipboard", "target", "截图目标"]
             case "shortcuts.slash":
                 return ["command", "menu", "slash", "命令菜单", "斜杠"]
             case "shortcuts.copyAnswer":
@@ -1014,6 +1056,7 @@ struct InlineSettingsView: View {
             case .survey:     return "survey.title"
             case .usage:      return "model.usage"
             case .pricing:    return "model.pricing"
+            case .freeModels: return "nono.pricing.freeModels"
             case .balances:   return "nono.balances"
             case .privacy:    return "nono.privacy.title"
             case .pages:      return "pages.title"
@@ -1072,7 +1115,7 @@ struct InlineSettingsView: View {
     /// the status item immediately.
     @State private var menuBarIconVisibility: MenuBarIconVisibility = .current
     @State private var menuBarCardPlacement: MenuBarCardPlacement = .current
-    @State private var screenshotDestination: ScreenshotDestination = .current
+    @State private var primaryMode: PrimaryMode = .current
 
     /// Whether the app launches itself at login — seeded from the cached value
     /// and refreshed asynchronously via `SMAppService` in `.task` so opening
@@ -1210,8 +1253,6 @@ struct InlineSettingsView: View {
     /// What Settings → Stats draws. `nil` until the first fold over the archive
     /// lands (see `refreshStats`); recomputed whenever the archive grows.
     @State private var stats: StatsDigest?
-    /// The token odometer's reading, refreshed alongside the digest.
-    @State private var statsTokens = TokenMeter.Reading(total: 0)
 
     @State private var surveyGrantSeen = SettingsNewMarks.surveyGrantSeen
 
@@ -1329,7 +1370,11 @@ struct InlineSettingsView: View {
         }
         .thirdPartyConsentHost(active: inWindow, bleed: NotchBody.panelPadding)
         .background(HostWindowProbe(box: settingsHostWindow))
-        .onDisappear { if licenseOfferOpen { closeLicenseOffer() } }
+        .panelArrowCursor(bleed: inWindow ? 0 : NotchBody.panelPadding)
+        .onDisappear {
+            if licenseOfferOpen { closeLicenseOffer() }
+            if FoundingShareWindow.shared.isOpen { FoundingShareWindow.shared.close() }
+        }
         // The prompt card's "Enter key" opens the popup with the field out.
         .onAppear { takeKeyEntryRequest(); takeOfferRequest() }
         .onChange(of: license.wantsKeyEntry) { takeKeyEntryRequest() }
@@ -1380,7 +1425,7 @@ struct InlineSettingsView: View {
             appIconStyle = .current
             menuBarIconVisibility = .current
             menuBarCardPlacement = .current
-            screenshotDestination = .current
+            primaryMode = .current
             launchAtLogin = LaunchAtLogin.isEnabled
             hoverSensitivity = .current
         }
@@ -1418,9 +1463,8 @@ struct InlineSettingsView: View {
                 selectAcrossProviders(provider: .openrouter, model: pending.id)
             } else if provider == .openrouter {
                 modelID = APIKeyStore.storedModel(for: .openrouter)
-                activateIfShown(.openrouter)
-                NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
             }
+            NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
             test()
             Task { await refreshModels() }
         }
@@ -1684,6 +1728,9 @@ struct InlineSettingsView: View {
                     cardDivider
                     if !chatOwn {
                         childRows {
+                            nonoFreeModelsRow
+                                .searchTarget("nono.pricing.freeModels", active: highlightedSearchKey)
+                            cardDivider
                             nonoAccountRow
                                 .searchTarget("nono.credit", active: highlightedSearchKey)
                         }
@@ -1859,6 +1906,13 @@ struct InlineSettingsView: View {
                 // Three independent modes — Notch, Menu bar, and Hover — each
                 // on its own card with its toggle and mode-specific controls,
                 // then the app's icons and the sound effects.
+                if notchModeEnabled && menuBarIconVisibility == .shown {
+                    settingsCard {
+                        primaryModeRow
+                            .searchTarget("appearance.primaryMode", active: highlightedSearchKey)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
                 settingsCard {
                     notchModeRow
                         .searchTarget("appearance.notchMode", active: highlightedSearchKey)
@@ -1941,6 +1995,8 @@ struct InlineSettingsView: View {
                 usageSection
             case .pricing:
                 pricingSection
+            case .freeModels:
+                freeModelsSection
             case .balances:
                 balancesSection
             case .pages:
@@ -2088,8 +2144,9 @@ struct InlineSettingsView: View {
         } else {
         // In the panel the pane is a fixed 266pt and the grouped list is taller,
         // so the list scrolls inside that height instead of running past the
-        // panel's glass. The window is tall enough to show it whole. The
-        // license entry stays under the list in both, outside the scroll.
+        // panel's glass. The window is tall enough to show it whole. Unactivated
+        // license entries stay pinned under the list outside the scroll; once
+        // activated, the entry joins the bottom of the list instead.
         VStack(alignment: .leading, spacing: 0) {
             if inWindow {
                 sidebarList(measuring: measuring)
@@ -2112,9 +2169,21 @@ struct InlineSettingsView: View {
                         }
                 }
             }
-            if license.showsSettingsEntry {
+            if license.showsSettingsEntry && !license.showsHeldLicense {
                 sidebarLicenseItem(measuring: measuring)
                     .padding(.top, 6)
+            } else if NotchModel.isBeforePaidCutoff {
+                SidebarPaidCutoffItem(measuring: measuring) { anchorView in
+                    guard let host = settingsHostWindow.window else { return }
+                    if FoundingShareWindow.shared.isOpen {
+                        FoundingShareWindow.shared.close()
+                    } else {
+                        FoundingShareWindow.shared.show(over: host, anchorView: anchorView) {
+                            FoundingShareWindow.shared.close()
+                        }
+                    }
+                }
+                .padding(.top, 6)
             }
         }
         .frame(height: inWindow ? nil : settingsPaneHeight)
@@ -2153,6 +2222,9 @@ struct InlineSettingsView: View {
                 ForEach(group.sections) { s in
                     sidebarItem(s, measuring: measuring)
                 }
+            }
+            if license.showsSettingsEntry && license.showsHeldLicense {
+                sidebarLicenseItem(measuring: measuring)
             }
             Spacer(minLength: 0)
         }
@@ -2665,8 +2737,8 @@ struct InlineSettingsView: View {
         nono.snapshot?.survey?.status == "approved" && SettingsNewMarks.surveyWaited && !surveyGrantSeen
     }
 
-    private func markSurveyGrantSeen() {
-        guard surveyJustGranted else { return }
+    private func markSurveyGrantSeen(force: Bool = false) {
+        guard force || surveyJustGranted else { return }
         surveyGrantSeen = true
         SettingsNewMarks.surveyGrantSeen = true
     }
@@ -2830,6 +2902,104 @@ struct InlineSettingsView: View {
         }
     }
 
+    /// Quiet pinned bottom-left notice shown before Jan 1: borderless two-line
+    /// typography under a faint hairline, stating the Jan 1 cutoff plainly and
+    /// opening `FoundingShareWindow` on click.
+    private struct SidebarPaidCutoffItem: View {
+        var measuring: Bool
+        var action: (NSView?) -> Void
+
+        @State private var hovering = false
+        @State private var anchorBox = AnchorBox()
+        @Environment(\.settingsWindowPaneHeight) private var windowPane
+
+        private final class AnchorBox {
+            weak var view: NSView?
+        }
+
+        private struct AnchorCapture: NSViewRepresentable {
+            let box: AnchorBox
+            func makeNSView(context: Context) -> NSView {
+                let view = NSView()
+                box.view = view
+                return view
+            }
+            func updateNSView(_ nsView: NSView, context: Context) {
+                box.view = nsView
+            }
+        }
+
+        private var itemShape: RoundedRectangle {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+        }
+
+        var body: some View {
+            if measuring {
+                row.hidden()
+            } else {
+                row
+            }
+        }
+
+        private var row: some View {
+            VStack(alignment: .leading, spacing: 6) {
+                Rectangle()
+                    .fill(Tokens.hairline.opacity(0.7))
+                    .frame(height: 1)
+                    .padding(.horizontal, 10)
+                Button {
+                    action(anchorBox.view)
+                } label: {
+                    content
+                        .background {
+                            itemShape
+                                .fill(Tokens.ink.opacity(hovering ? 0.05 : 0))
+                        }
+                        .background(AnchorCapture(box: anchorBox))
+                        .contentShape(itemShape)
+                }
+                .buttonStyle(.plain).exemptsDoubleClickPin()
+                .onHover { hovering = $0 }
+                .animation(.easeOut(duration: Tokens.rowFade), value: hovering)
+                .contextMenu {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(NotchModel.paidCutoffShareURL, forType: .string)
+                        Haptics.alignment()
+                    } label: {
+                        Label(L("paidCutoff.popover.copy"), systemImage: "doc.on.doc")
+                    }
+                }
+            }
+        }
+
+        private var content: some View {
+            let bump: CGFloat = windowPane != nil ? 0.5 : 0
+            return VStack(alignment: .leading, spacing: 2) {
+                Text(L("paidCutoff.sidebar.title"))
+                    .font(.sf(11.5 + bump, weight: .medium))
+                    .foregroundStyle(hovering ? Tokens.text1 : Tokens.text2)
+                    .lineLimit(1)
+                Text(Self.markdownText(L("paidCutoff.sidebar.subtitle")))
+                    .font(.sf(9.5 + bump))
+                    .foregroundStyle(hovering ? Tokens.text3 : Tokens.text4)
+                    .lineSpacing(1.5)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.88)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+
+        private static func markdownText(_ raw: String) -> AttributedString {
+            (try? AttributedString(markdown: raw, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+                ?? AttributedString(raw)
+        }
+    }
+
     // MARK: - Header
 
     /// The back pill names wherever you are and walks out of it: on a category
@@ -2899,7 +3069,7 @@ struct InlineSettingsView: View {
         }
         .frame(height: Tokens.Control.header)
         .padding(.leading, inWindow ? Self.windowHeaderLeading - NotchBody.panelPadding : 0)
-        .padding(.trailing, 8)
+        .padding(.trailing, inWindow ? 8 : 0)
         .padding(.top, inWindow ? Self.windowHeaderTop : 12)
         .padding(.bottom, 4)
         .animation(.easeOut(duration: Tokens.rowFade), value: statsHover)
@@ -3259,7 +3429,6 @@ struct InlineSettingsView: View {
         if provider == .custom { modelID = customModel }
         catalog.forget(.custom)
         testResult = nil    // the last verdict belonged to the previous endpoint
-        activateIfShown(.custom)
         NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
         Task { await refreshModels() }
     }
@@ -3310,7 +3479,7 @@ struct InlineSettingsView: View {
     /// Point this pane at `newValue` and, when it can answer, make it the active
     /// backend. A provider with no key yet only opens its key field: the backend
     /// in effect stays the last one that works, and it switches once the key is
-    /// saved (`activateIfShown`). The key section follows; the only state where it
+    /// saved. The key section follows; the only state where it
     /// aims elsewhere is a pending model (picker "Add key"), which retargets it
     /// itself.
     private func selectProvider(_ newValue: Provider) {
@@ -3329,13 +3498,9 @@ struct InlineSettingsView: View {
             provider = newValue
             APIKeyStore.broughtProvider = newValue
             modelID = APIKeyStore.storedModel(for: newValue)
-            if ModelCatalogStore.ready(newValue) {
-                APIKeyStore.selectedProvider = newValue
-                notchiActive = false
-                NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
-            } else {
-                // Chosen to be set up: open its key field even while another
-                // backend answers (`setupRequired` stays false then).
+            // Only the key section follows. The main model is chosen in the
+            // notch's model menu, never here.
+            if !ModelCatalogStore.ready(newValue) {
                 keySectionOpen = true
             }
             setKeyScope(newValue)
@@ -4408,6 +4573,51 @@ struct InlineSettingsView: View {
 
     /// What the account holds: gift and bought credit together.
     @State private var balanceEntryHovering = false
+    @State private var freeModelsEntryHovering = false
+    /// Free Notchi models switched off. See `NotchiModelVisibility`.
+    @AppStorage(NotchiModelVisibility.defaultsKey) private var hiddenNotchiModels: String = "" // internal-state: per-model menu switches, set on the Free models page
+
+    private var nonoFreeModelsRow: some View {
+        let count = freeNonoRows.count
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("nono.pricing.freeModels"))
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
+                    .lineLimit(1)
+                    .fixedSize()
+                SettingInfo(L("nono.freeModels.hint"))
+            }
+            Spacer(minLength: 10)
+            HStack(spacing: 8) {
+                if count > 0 {
+                    Text(count == 1 ? L("nono.freeModels.count.one") : L("nono.freeModels.count", count))
+                        .font(.sf(Tokens.TypeSize.form))
+                        .foregroundStyle(Tokens.text2)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                Image(icon: "chevron.right")
+                    .font(.sf(Tokens.TypeSize.badge, weight: .regular))
+                    .foregroundStyle(Tokens.text4)
+                    .opacity(freeModelsEntryHovering ? 1 : 0.6)
+            }
+        }
+        .frame(minHeight: 30)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture { open(.freeModels) }
+        .onHover { freeModelsEntryHovering = $0 }
+        .animation(.easeOut(duration: Tokens.rowFade), value: freeModelsEntryHovering)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .task {
+            if catalog.liveByProvider[.nono] == nil {
+                await catalog.loadNono()
+            }
+        }
+    }
 
     private func nonoCreditLabel(_ snapshot: NoNoAccount.Snapshot?) -> some View {
         // The pane's row label, like every other row's: a smaller, grayer
@@ -4544,10 +4754,100 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// What this balance pays for: every model the gateway serves and the
-    /// rates it charges against the wallet. Not
-    /// a picker — picking happens on the panel. One rule under the header, none
-    /// between rows; it refetches the rates each time it opens.
+    private var freeNonoRows: [NonoLineupRow] {
+        Self.cheapestFirst(NotchiModelVisibility.sorted(nonoLineupRows, id: \.id))
+            .filter { Self.isFree($0) }
+    }
+
+    /// Free models included with Notchi, separate from the pay-as-you-go rates.
+    private var freeModelsSection: some View {
+        let free = freeNonoRows
+        return VStack(alignment: .leading, spacing: 0) {
+            if free.isEmpty && nonoRatesLoading {
+                ProgressView().controlSize(.small)
+                    .frame(maxWidth: .infinity, minHeight: 120, alignment: .center)
+            } else if free.isEmpty {
+                Text(L("nono.freeModels.empty"))
+                    .font(.sf(Tokens.TypeSize.label))
+                    .foregroundStyle(Tokens.text3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 0) {
+                    GridRow {
+                        Text(L("nono.usage.col.model")).settingsCaption()
+                        Color.clear
+                            .gridColumnAlignment(.trailing)
+                        Color.clear
+                            .frame(maxWidth: .infinity)
+                            .gridColumnAlignment(.trailing)
+                    }
+                    .padding(.bottom, 8)
+
+                    Divider().overlay(Tokens.hairline).gridCellColumns(3)
+
+                    ForEach(free) { row in
+                        freeModelRow(row)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .task { await refreshNonoRates() }
+    }
+
+    private func freeModelRow(_ row: NonoLineupRow) -> some View {
+        GridRow(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .center, spacing: 7) {
+                    VendorLogo(vendor: ModelRatings.vendor(for: row.id, provider: .nono),
+                               fallback: row.id)
+                        .frame(width: 15, height: 15)
+                    Text(row.name)
+                        .font(.sf(Tokens.TypeSize.meta + 0.5, weight: .regular))
+                        .foregroundStyle(Tokens.text1)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                Group {
+                    if ModelRatings.isNonoBlend(id: row.id, pricing: row.pricing) {
+                        SettingInfo(L("nono.pricing.blendTagline"))
+                    }
+                    if let line = row.pricing?.saleLine {
+                        SettingInfo(line)
+                    }
+                }
+                .padding(.leading, 15 + 7)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
+            FreeTag()
+            HStack(spacing: 8) {
+                Text(L(pricingOriginKey(row)))
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(Tokens.text3)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                // Whether the model menus offer it.
+                Toggle("", isOn: Binding(
+                    get: { !NotchiModelVisibility.hidden(in: hiddenNotchiModels).contains(row.id) },
+                    set: { shown in
+                        Haptics.levelChange()
+                        hiddenNotchiModels = NotchiModelVisibility.setting(
+                            row.id, shown: shown, in: hiddenNotchiModels)
+                    }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .tint(Tokens.text2)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .padding(.vertical, 9)
+    }
+
+    /// What this balance pays for: every paid model the gateway serves and the
+    /// rates it charges against the wallet. Free models live on their own page
+    /// (`freeModelsSection`).
     private var pricingSection: some View {
         VStack(spacing: 0) {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 0) {
@@ -4567,27 +4867,12 @@ struct InlineSettingsView: View {
 
                 Divider().overlay(Tokens.hairline).gridCellColumns(5)
 
-                // Free models first, pay-as-you-go after. One set of column
-                // headers over both runs, so the rates still line up across
-                // them. A lineup that is all one kind gets no headings.
-                let rows = Self.cheapestFirst(NotchiModelVisibility.ordered(nonoLineupRows, id: \.id))
-                let free = rows.filter { Self.isFree($0) }
-                let paid = Self.byVendor(rows.filter { !Self.isFree($0) })
-                if !free.isEmpty, !paid.isEmpty {
-                    pricingGroupHeader(L("nono.pricing.freeModels"))
-                        .padding(.top, 12)
-                    ForEach(free) { row in
-                        pricingRow(row)
-                    }
-                    pricingGroupHeader(L("nono.pricing.payAsYouGo"))
-                        .padding(.top, 18)
-                    ForEach(paid) { row in
-                        pricingRow(row)
-                    }
-                } else {
-                    ForEach(free.isEmpty ? paid : rows) { row in
-                        pricingRow(row)
-                    }
+                let paid = Self.byVendor(
+                    Self.cheapestFirst(NotchiModelVisibility.sorted(nonoLineupRows, id: \.id))
+                        .filter { !Self.isFree($0) }
+                )
+                ForEach(paid) { row in
+                    pricingRow(row)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -4622,14 +4907,6 @@ struct InlineSettingsView: View {
         guard let pricing = row.pricing else { return false }
         return pricing.inputPerMTok == 0 && pricing.outputPerMTok == 0
             && (pricing.cachedInputPerMTok ?? 0) == 0
-    }
-
-    private func pricingGroupHeader(_ title: String) -> some View {
-        Text(title)
-            .settingsCaption()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .gridCellColumns(5)
-            .padding(.bottom, 2)
     }
 
     private func pricingRow(_ row: NonoLineupRow) -> some View {
@@ -5075,29 +5352,32 @@ struct InlineSettingsView: View {
                     .foregroundStyle(Tokens.text1)
                     .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
 
-                if !installed && !signedIn {
-                    // No CLI yet → link to the install docs.
-                    codexPillButton(L("commandcode.status.get")) {
-                        LinkGate.shared.open(Provider.commandCode.signupURL)
-                    }
-                } else {
-                    statusPill(ok: signedIn,
-                               message: L(signedIn ? "commandcode.status.connected"
-                                                   : "commandcode.status.signedOut"))
-                }
                 Spacer(minLength: 8)
-                // Detection is cached for the whole launch; this re-runs it. Same
-                // chip as the model row's refresh arrow.
-                SettingsButton(title: "",
-                               variant: .ghost,
-                               size: .icon,
-                               systemImage: "arrow.clockwise",
-                               loading: commandCodeRedetecting) {
-                    commandCodeRedetecting = true
-                    CommandCodeCLIService.redetect { commandCodeRedetecting = false }
+
+                HStack(spacing: 6) {
+                    if !installed && !signedIn {
+                        // No CLI yet → link to the install docs.
+                        codexPillButton(L("commandcode.status.get")) {
+                            LinkGate.shared.open(Provider.commandCode.signupURL)
+                        }
+                    } else {
+                        statusPill(ok: signedIn,
+                                   message: L(signedIn ? "commandcode.status.connected"
+                                                       : "commandcode.status.signedOut"))
+                    }
+                    // Detection is cached for the whole launch; this re-runs it. Same
+                    // chip as the model row's refresh arrow.
+                    SettingsButton(title: "",
+                                   variant: .ghost,
+                                   size: .icon,
+                                   systemImage: "arrow.clockwise",
+                                   loading: commandCodeRedetecting) {
+                        commandCodeRedetecting = true
+                        CommandCodeCLIService.redetect { commandCodeRedetecting = false }
+                    }
+                    .disabled(commandCodeRedetecting)
+                    .accessibilityLabel(L("commandcode.action.redetect"))
                 }
-                .disabled(commandCodeRedetecting)
-                .accessibilityLabel(L("commandcode.action.redetect"))
             }
 
             // Chat needs only the sign-in; the CLI matters for agent tasks alone.
@@ -5412,9 +5692,6 @@ struct InlineSettingsView: View {
     /// they can revoke it at openrouter.ai/settings/keys.)
     private func disconnectOpenRouter() {
         APIKeyStore.save("", for: .openrouter)   // empty clears the entry
-        // If OpenRouter was the active backend, it can't answer without its
-        // key — hand back the previous one.
-        ModelCatalogStore.leave(.openrouter)
         apiKey = ""
         testResult = nil
         orAuth.acknowledge()
@@ -6044,17 +6321,18 @@ struct InlineSettingsView: View {
         .padding(.vertical, 6)
     }
 
-    /// Where global screenshots fly into and open when Notchi is closed.
-    private var screenshotDestinationRow: some View {
-        settingRow(label: L("screenshot.destination"), aligned: true) {
+    /// Default surface for summons, global screenshots, and notifications when
+    /// both Notch mode and Menu bar mode are enabled.
+    private var primaryModeRow: some View {
+        settingRow(label: L("appearance.primaryMode"), info: L("appearance.primaryMode.hint")) {
             GlassMenu(
-                title: screenshotDestination.label,
-                items: ScreenshotDestination.allCases.map { dest in
-                    GlassMenuItem(title: dest.label, selected: dest == screenshotDestination) {
-                        guard dest != screenshotDestination else { return }
+                title: primaryMode.label,
+                items: PrimaryMode.allCases.map { mode in
+                    GlassMenuItem(title: mode.label, selected: mode == primaryMode) {
+                        guard mode != primaryMode else { return }
                         Haptics.levelChange()
-                        screenshotDestination = dest
-                        ScreenshotDestination.current = dest
+                        primaryMode = mode
+                        PrimaryMode.current = mode
                     }
                 }
             )
@@ -6626,24 +6904,15 @@ struct InlineSettingsView: View {
             .foregroundStyle(Tokens.text2)
     }
 
-    /// Notchi: make it the active backend. Use Your Key: make the brought
-    /// provider active when it can answer, else open its key field; it becomes
-    /// active when the key lands (`activateIfShown`).
+    /// Which source's rows the card shows. Only that: the main model changes
+    /// when a model is picked (the panel's model menu, or the Provider and
+    /// Model rows here), never by opening a tab to look at it. Use Your Key
+    /// with a provider that cannot answer yet opens its key field.
     private func selectChatSource(own: Bool) {
         guard own != chatOwn else { return }
         chatOwn = own
-        if own {
-            if ModelCatalogStore.ready(provider) {
-                APIKeyStore.selectedProvider = provider
-                notchiActive = false
-                NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
-            } else {
-                keySectionOpen = true
-            }
-        } else {
-            APIKeyStore.selectedProvider = .nono
-            notchiActive = true
-            NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
+        if own, !ModelCatalogStore.ready(provider) {
+            keySectionOpen = true
         }
     }
 
@@ -7982,17 +8251,8 @@ struct InlineSettingsView: View {
                 screenshotHotKey: screenshotHotKey,
                 shortcuts: appShortcuts
             ).enumerated()),
-                    id: \.offset) { index, group in
-                if index == 0 {
-                    // The first group holds the screenshot shortcut; where its
-                    // capture lands sits under it, on the same card.
-                    shortcutGroup(group.title, group.entries, trailing: AnyView(
-                        screenshotDestinationRow
-                            .searchTarget("screenshot.destination", active: highlightedSearchKey)
-                    ))
-                } else {
-                    shortcutGroup(group.title, group.entries)
-                }
+                    id: \.offset) { _, group in
+                shortcutGroup(group.title, group.entries)
             }
         }
         // No top runway: this pane starts flush with the sidebar's first item,
@@ -9828,11 +10088,6 @@ struct InlineSettingsView: View {
             StatsDigest.make(from: items)
         }.value
         stats = digest
-        // The token figure is the one number on the pane that isn't folded from
-        // the archive — it's the meter's own running total (see `TokenMeter`),
-        // re-read on the same beat, since the answer that grew the archive is
-        // also the request that moved the meter.
-        statsTokens = TokenMeter.shared.reading
     }
 
     /// The About pane: who the app is before the version mechanics — an
@@ -9840,63 +10095,39 @@ struct InlineSettingsView: View {
     /// links (`aboutLinks`), then the attribution footnote.
     private var aboutSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // 1 — Identity: who the app is, with the version and its update
-            // action right beside the name so "what you're running / is it
-            // current" reads as one thought instead of three scattered lines.
-            HStack(alignment: .center, spacing: 12) {
-                // App icon, if the bundle carries one — falls back gracefully.
-                // The selected catalog asset, not `NSApp.applicationIconImage`:
-                // on macOS 26 the running icon comes back already rendered for the
-                // current appearance, which can add a system treatment inside this
-                // dark panel. Reading the asset gives either artwork as drawn.
-                // Both catalog assets use the same preview scale so their visible
-                // icon heights stay aligned here and in Appearance.
-                let _ = appIconAppearanceRevision
-                let iconStyle = AppIconStyle.current
-                if let icon = iconStyle.image ?? NSApp.applicationIconImage {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .scaledToFill()
-                        .scaleEffect(iconStyle.previewScale)
-                        .frame(width: 44, height: 44)
-                        .clipped()
+            // 1 — Identity: centered hero with Notchi's animated eyes (no tile
+            // background), brand wordmark, and version + update action below.
+            VStack(alignment: .center, spacing: 0) {
+                NotchiMark(mood: .waiting, eyeHeight: 36, shared: nil)
+                    .padding(.bottom, 16)
+
+                Text("Notchi")
+                    .font(.brand(22))
+                    .foregroundStyle(Tokens.text1)
+
+                HStack(spacing: 8) {
+                    Text(UpdaterService.currentVersion)
+                        .font(.sf(Tokens.TypeSize.label, weight: .regular))
+                        .foregroundStyle(Tokens.text4)
+                    // Hairline between the version and its update action, so
+                    // the two sit as one row without running together.
+                    Rectangle()
+                        .fill(Tokens.ink.opacity(0.12))
+                        .frame(width: 0.5, height: 11)
+                    updateArea
                 }
+                .padding(.top, 6)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Notchi")
-                        .font(.brand(18))
-                        .foregroundStyle(Tokens.text1)
-
-                    HStack(spacing: 8) {
-                        Text(UpdaterService.currentVersion)
-                            .font(.sf(Tokens.TypeSize.label, weight: .regular))
-                            .foregroundStyle(Tokens.text4)
-                        // Hairline between the version and its update action, so
-                        // the two sit as one row without running together.
-                        Rectangle()
-                            .fill(Tokens.ink.opacity(0.12))
-                            .frame(width: 0.5, height: 11)
-                        updateArea
-                    }
-                }
-
-                Spacer(minLength: 0)
+                surveyEntry
             }
+            .frame(maxWidth: .infinity)
+            .padding(.trailing, 20)
+            .padding(.top, 22)
+            .padding(.bottom, 14)
 
-            // 2 — Where else to go: the pages that open here, then the rail of
-            // places that leave.
+            // 2 — Where else to go: the rail of places that leave, activity
+            // overview, and the pages that open here.
             aboutLinks
-
-            // 3 — Attribution. Not one of the things you *do* from About, so it
-            // sits below the rail as a footnote — the last line of the pane, in
-            // the place a colophon belongs.
-            AboutFootnoteLink(title: L("about.licenses")) {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    section = .licenses
-                }
-            }
-            .padding(.top, 2)
-            .searchTarget("about.licenses", active: highlightedSearchKey)
         }
         .task(id: statsFingerprint) { await refreshStats() }
     }
@@ -10022,16 +10253,11 @@ struct InlineSettingsView: View {
                 }
             }
 
-            surveyEntry
-
             // The archive's day grid, moved out of Stats: a year of use is a
             // thing About can say, and it says it without a card around it.
             if let stats, !stats.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    StatsActivityGrid(digest: stats, hovered: $statsHover)
-                    StatsSummaryLines(digest: stats, tokens: statsTokens)
-                }
-                .padding(.top, 14)
+                StatsActivityGrid(digest: stats, hovered: $statsHover)
+                    .padding(.top, 14)
             }
 
             settingsCard {
@@ -10054,31 +10280,70 @@ struct InlineSettingsView: View {
                 AboutUtilityButton(title: L("about.replayIntro"), leaves: false) {
                     replayIntro()
                 }
+
+                cardDivider
+
+                AboutUtilityButton(title: L("about.licenses"), leaves: false) {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        section = .licenses
+                    }
+                }
+                .searchTarget("about.licenses", active: highlightedSearchKey)
             }
-            .padding(.top, 12)
+            .padding(.top, 14)
         }
     }
 
-    /// The survey's row, between the social buttons and the utility list. Shown
-    /// while the gateway runs a survey this account has not had decided: open
-    /// before it answers, a status line while the answer waits for review, and
-    /// after approval a link to the wallet until the Model pane has been opened.
+    /// The survey's pill, centered under the version line. One slot for every
+    /// state the gateway reports:
+    /// - `none`: open, with the credit it pays; tap opens the survey.
+    /// - `pending`: answers sent, waiting for review; not tappable.
+    /// - `approved`, after this Mac waited on the review: the credit was added;
+    ///   tap opens the wallet, which retires the pill.
+    /// - `declined`, after this Mac waited on the review: said once, then gone.
+    /// - no survey, or `approved` / `declined` already acknowledged: nothing.
     @ViewBuilder
     private var surveyEntry: some View {
-        if let survey = nono.snapshot?.survey, survey.status == "none" || survey.status == "pending" {
-            let open = survey.status == "none"
-            AboutSurveyRow(title: open ? L("survey.row") : L("survey.row.sent"),
-                           tag: open ? L("survey.row.credit", surveyAmount(survey.amountUSD))
-                                     : L("survey.row.review"),
-                           action: open ? {
-                               withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { section = .survey }
-                           } : nil)
-                .padding(.top, 9)
-        } else if let survey = nono.snapshot?.survey, surveyJustGranted {
-            AboutSurveyRow(title: L("survey.row.granted", surveyAmount(survey.amountUSD)),
-                           tag: L("survey.row.view"),
-                           action: openGrantedCredit)
-                .padding(.top, 9)
+        if let survey = nono.snapshot?.survey, let face = surveyFace(survey) {
+            AboutSurveyPill(title: face.title, tag: face.tag, tint: face.tint,
+                            action: face.action)
+                .padding(.top, 14)
+                .transition(.opacity)
+                .onDisappear {
+                    // A decline is news only once.
+                    if survey.status == "declined", SettingsNewMarks.surveyWaited {
+                        markSurveyGrantSeen(force: true)
+                    }
+                }
+        }
+    }
+
+    private struct SurveyFace {
+        let title: String
+        let tag: String?
+        let tint: Color
+        let action: (() -> Void)?
+    }
+
+    private func surveyFace(_ survey: NoNoAccount.Snapshot.Survey) -> SurveyFace? {
+        let amount = surveyAmount(survey.amountUSD)
+        switch survey.status {
+        case "none":
+            return SurveyFace(title: L("survey.row"), tag: L("survey.row.credit", amount),
+                              tint: Tokens.accent) {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { section = .survey }
+            }
+        case "pending":
+            return SurveyFace(title: L("survey.row.sent"), tag: L("survey.row.review"),
+                              tint: Tokens.text3, action: nil)
+        case "approved" where surveyJustGranted:
+            return SurveyFace(title: L("survey.row.granted", amount), tag: L("survey.row.view"),
+                              tint: Tokens.accent, action: openGrantedCredit)
+        case "declined" where SettingsNewMarks.surveyWaited && !surveyGrantSeen:
+            return SurveyFace(title: L("survey.row.declined"), tag: nil,
+                              tint: Tokens.text3, action: nil)
+        default:
+            return nil
         }
     }
 
@@ -10738,64 +11003,46 @@ struct InlineSettingsView: View {
     /// The social buttons' capsule across the whole row, lit one step brighter
     /// than they rest, with the credit it is worth as a `ModelDetailCard.Tag`.
     /// Without an action it is a status line and does not answer the pointer.
-    private struct AboutSurveyRow: View {
+    /// The survey's chip under the version line. Same recipe as the compose
+    /// mode word (`UnifiedComposeModeControl`): a 6pt rounded rect with a flat
+    /// wash and coloured text, no glass. Blue while there is something to tap,
+    /// grey while it only reports.
+    private struct AboutSurveyPill: View {
         let title: String
-        let tag: String
+        let tag: String?
+        let tint: Color
         let action: (() -> Void)?
 
         @State private var hovering = false
 
         var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+            let live = action != nil
+            let ink = live ? tint : Tokens.text3
             Button { action?() } label: {
-                HStack(spacing: 9) {
-                    Image(icon: "checklist")
-                        .font(.sf(Tokens.TypeSize.meta, weight: .regular))
-                        .foregroundStyle(Tokens.text1)
-                        .frame(width: 17, height: 17)
+                HStack(spacing: 6) {
                     Text(title)
-                        .font(.sf(Tokens.TypeSize.meta, weight: .regular))
-                        .foregroundStyle(Tokens.text1)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    NewBadge(text: tag, tracking: 0)
+                        .foregroundStyle(ink)
+                    if let tag {
+                        Text(tag)
+                            .foregroundStyle(ink.opacity(0.7))
+                    }
                 }
-                .padding(.leading, 13)
-                .padding(.trailing, 9)
-                .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
-                .prominentSurface(in: Capsule(style: .continuous), lit: hovering)
-                .contentShape(Capsule(style: .continuous))
-            }
-            .buttonStyle(AboutSocialPressStyle())
-            .disabled(action == nil)
-            .onHover { inside in
-                guard action != nil else { return }
-                hovering = inside
-                if inside { Haptics.alignment() }
-            }
-            .animation(.easeInOut(duration: 0.2), value: hovering)
-        }
-    }
-
-    /// The colophon link under the rail: the rows' hover grammar (quiet text
-    /// brightening to text1) with none of their chrome — no row height, no
-    /// chevron — so it reads as a footnote rather than a fifth action.
-    private struct AboutFootnoteLink: View {
-        let title: String
-        let action: () -> Void
-
-        @State private var hovering = false
-
-        var body: some View {
-            Button(action: action) {
-                Text(title)
-                    .font(.sf(Tokens.TypeSize.meta, weight: .regular))
-                    .foregroundStyle(hovering ? Tokens.text1 : Tokens.text4)
-                    .lineLimit(1)
-                    .contentShape(Rectangle())
+                .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                .brightness(live ? 0.1 : 0)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(shape.fill(live
+                    ? tint.opacity(hovering ? 0.24 : 0.16)
+                    : Color.white.opacity(0.07)))
+                .contentShape(shape)
             }
             .buttonStyle(.plain).exemptsDoubleClickPin()
-            .onHover { hovering = $0 }
-            .animation(.easeOut(duration: Tokens.rowFade), value: hovering)
+            .disabled(!live)
+            .onHover { hovering = live && $0 }
+            .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         }
     }
 
@@ -11034,19 +11281,9 @@ struct InlineSettingsView: View {
 
     // MARK: - Cross-provider picker
 
-    /// A key just landed for `p`. When `p` is the provider the Provider row names,
-    /// it was chosen there and left inactive only for want of a key — make it the
-    /// active backend now.
-    private func activateIfShown(_ p: Provider) {
-        guard p == provider, ModelCatalogStore.ready(p) else { return }
-        APIKeyStore.selectedProvider = p
-        notchiActive = false
-        chatOwn = true
-    }
-
-    /// Pick a model: point this pane at its provider (`selectProvider` re-syncs
-    /// every provider-scoped row), make it the active backend, and save the model.
-    /// Callers only pass a provider that can answer — a keyless model goes
+    /// Pick a model in the Model row: point this pane at its provider, make it
+    /// the active backend, and save the model. Besides the notch's model menu,
+    /// this row is the only place the main model changes. A keyless model goes
     /// through the pending flow and lands here once its key is saved.
     private func selectAcrossProviders(provider newProvider: Provider, model id: String) {
         pendingModel = nil   // any committed pick settles the pending ask
@@ -11061,9 +11298,6 @@ struct InlineSettingsView: View {
         // The custom endpoint's Model ID field is another view of the same stored
         // value — keep it in step when the pick came from the picker.
         if newProvider == .custom { customModel = id }
-        // An explicit pick is a "recently used" model from the user's point of
-        // view — record it so the Ask chip's quick menu keeps it after the
-        // selection moves on.
         AskModelMRU.record(provider: newProvider, model: id)
         NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
     }
@@ -11104,7 +11338,6 @@ struct InlineSettingsView: View {
         if let pending = pendingModel, pending.provider == keyScope {
             selectAcrossProviders(provider: pending.provider, model: pending.id)
         } else {
-            activateIfShown(keyScope)
             NotificationCenter.default.post(name: .aiBackendChanged, object: nil)
         }
         // A newly-saved key may unlock the live model list — refresh it.

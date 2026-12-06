@@ -716,9 +716,12 @@ private struct NotchiPageCard: View {
 /// Share card for `https://notch.website`: warm-ivory card matching
 /// `NotchiPageCard` with Notchi's app icon, the download URL, and a one-click
 /// Copy link pill so users can forward it directly to friends.
-private struct NotchiShareCard: View {
+struct NotchiShareCard: View {
     let url: URL
     let timestamp: Date?
+    /// When embedded in a fixed-width host (e.g. `FoundingShareCard`), fill the
+    /// host's width directly instead of clamping to `cardWidthFraction`.
+    var fillWidth: Bool = false
 
     @Environment(\.cardWidthFraction) private var cardWidthFraction
     @State private var hovering = false
@@ -735,84 +738,95 @@ private struct NotchiShareCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        if fillWidth {
+            cardButton
+        } else {
+            FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
+                cardButton
+            }
+        }
+    }
+
+    private var cardButton: some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         let ink = Color(red: 0x1D / 255, green: 0x1D / 255, blue: 0x1F / 255)
         let muted = Color(red: 0x7A / 255, green: 0x7A / 255, blue: 0x80 / 255)
         let paperTop = Color(red: 0xFC / 255, green: 0xFB / 255, blue: 0xF8 / 255)
         let paperBottom = Color(red: 0xF3 / 255, green: 0xF2 / 255, blue: 0xEE / 255)
 
-        FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
+        return Button {
+            copyLink()
+        } label: {
+            HStack(spacing: 11) {
+                if let icon = NSApp.applicationIconImage {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Notchi")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(ink)
+                        .lineLimit(1)
+
+                    Text("notch.website")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(muted)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 4) {
+                    Image(systemName: copied ? "checkmark" : "link")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(copied ? "Copied" : "Copy link")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(ink)
+                )
+                .fixedSize()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(minWidth: fillWidth ? nil : 260,
+                   maxWidth: fillWidth ? .infinity : 340,
+                   alignment: .leading)
+            .background(
+                shape.fill(
+                    LinearGradient(
+                        colors: [paperTop, paperBottom],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            )
+            .overlay(
+                shape.strokeBorder(
+                    Color.black.opacity(hovering ? 0.14 : 0.08),
+                    lineWidth: 0.75
+                )
+            )
+            .shadow(color: Color.black.opacity(hovering ? 0.16 : 0.10),
+                    radius: hovering ? 10 : 7, x: 0, y: hovering ? 4 : 2)
+            .contentShape(shape)
+        }
+        .buttonStyle(PlatePressStyle())
+        .onHover { over in
+            withAnimation(.easeOut(duration: 0.16)) { hovering = over }
+        }
+        .contextMenu {
             Button {
                 copyLink()
             } label: {
-                HStack(spacing: 11) {
-                    if let icon = NSApp.applicationIconImage {
-                        Image(nsImage: icon)
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: 34, height: 34)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Notchi")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(ink)
-                            .lineLimit(1)
-
-                        Text("notch.website · Free before Jan 1")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(muted)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 8)
-
-                    HStack(spacing: 4) {
-                        Image(systemName: copied ? "checkmark" : "link")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(copied ? "Copied" : "Copy link")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(copied ? Color(red: 0x24 / 255, green: 0x8A / 255, blue: 0x3D / 255) : ink)
-                    )
-                    .fixedSize()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
-                .background(
-                    shape.fill(
-                        LinearGradient(
-                            colors: [paperTop, paperBottom],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                )
-                .overlay(
-                    shape.strokeBorder(
-                        Color.black.opacity(hovering ? 0.14 : 0.08),
-                        lineWidth: 0.75
-                    )
-                )
-                .shadow(color: Color.black.opacity(hovering ? 0.16 : 0.10),
-                        radius: hovering ? 10 : 7, x: 0, y: hovering ? 4 : 2)
-                .contentShape(shape)
-            }
-            .buttonStyle(PlatePressStyle())
-            .onHover { over in
-                withAnimation(.easeOut(duration: 0.16)) { hovering = over }
-            }
-            .contextMenu {
-                Button {
-                    copyLink()
-                } label: {
                     Label("Copy Link", systemImage: "doc.on.doc")
                 }
                 Button {
@@ -822,7 +836,6 @@ private struct NotchiShareCard: View {
                 }
             }
             .modifier(BubbleHoverTimestamp(date: timestamp))
-        }
     }
 }
 

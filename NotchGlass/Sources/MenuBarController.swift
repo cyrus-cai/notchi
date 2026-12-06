@@ -302,12 +302,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             menu.addItem(item(L("disable.menuBar.resume"), #selector(resumeForceTouch)))
         }
 
-        // The one setting worth reaching without opening Settings — Notch's
-        // equivalent of a recorder's input-device picker.
-        let modelItem = NSMenuItem(title: L("menuBar.model"), action: nil, keyEquivalent: "")
-        modelItem.submenu = buildModelMenu()
-        menu.addItem(modelItem)
-
         let settings = item(L("menuBar.settings"), #selector(openSettings))
         settings.keyEquivalent = ","
         settings.keyEquivalentModifierMask = [.command]
@@ -346,48 +340,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return formatter.string(from: date ?? Date())
     }
 
-    /// The recently-used models, same list the in-panel ⌘⇧I picker shows, with
-    /// the serving one checked — so switching model is one click from the menu
-    /// bar without any of the picker's chrome. Picking commits through
-    /// `ModelCatalogStore.select`, the same path the picker uses.
-    private func buildModelMenu() -> NSMenu {
-        let menu = NSMenu()
-        let current = APIKeyStore.selectedProvider
-        let currentModel = APIKeyStore.effectiveModel(for: current) ?? current.defaultModel
-
-        // MRU first (newest first), with the serving model pinned in front so it's
-        // always present even on a fresh install that has never picked anything.
-        var rows: [AskModelMRU.Entry] = []
-        if ModelCatalogStore.ready(current), !currentModel.isEmpty {
-            rows.append(AskModelMRU.Entry(provider: current, model: currentModel))
-        }
-        for entry in AskModelMRU.entries where ModelCatalogStore.ready(entry.provider) {
-            if !rows.contains(entry) { rows.append(entry) }
-        }
-
-        if rows.isEmpty {
-            let empty = NSMenuItem(title: L("menuBar.noModel"), action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
-        } else {
-            for (index, row) in rows.prefix(AskModelMRU.capacity).enumerated() {
-                let name = ModelRatings.prettyName(for: row.model, provider: row.provider)
-                let title = "\(name)  ·  \(row.provider.displayName)"
-                let entry = NSMenuItem(title: title, action: #selector(selectModel(_:)),
-                                       keyEquivalent: "")
-                entry.target = self
-                entry.tag = index
-                entry.representedObject = row
-                entry.state = (row.provider == current && row.model == currentModel) ? .on : .off
-                menu.addItem(entry)
-            }
-        }
-
-        menu.addItem(.separator())
-        menu.addItem(item(L("menuBar.modelSettings"), #selector(openModelSettings)))
-        return menu
-    }
-
     /// Menu items are built with `target = self` explicitly: a status-item menu
     /// has no responder chain to walk, so an untargeted action would simply be
     /// disabled.
@@ -408,11 +360,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func resumeForceTouch() { actions.resumeForceTouch() }
 
     @objc private func quit() { NSApp.terminate(nil) }
-
-    @objc private func selectModel(_ sender: NSMenuItem) {
-        guard let row = sender.representedObject as? AskModelMRU.Entry else { return }
-        ModelCatalogStore.select(provider: row.provider, model: row.model)
-    }
 }
 
 /// Whether the app puts an icon in the menu bar — persisted in `UserDefaults`,

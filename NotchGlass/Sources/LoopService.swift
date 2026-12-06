@@ -187,6 +187,24 @@ struct LoopRule: Codable, Equatable {
 
 /// Why a loop is no longer running. Shown in its ⌘ card and in the banner
 /// that announces it, so a loop never stops without saying why.
+/// Why a loop round failed, as far as the loop's schedule cares.
+enum LoopFailure: String {
+    case noCredit, license, upstream, network, other
+
+    /// Only the user can clear it: rounds stop until they do.
+    var needsUser: Bool { self == .noCredit || self == .license }
+
+    static func classify(_ error: Error) -> LoopFailure {
+        if let service = error as? OpenAICompatAIService.ServiceError {
+            if service.isOutOfCredit { return .noCredit }
+            if service.isLicenseRequired { return .license }
+            if let status = service.httpStatus, status >= 500 { return .upstream }
+        }
+        if error is URLError { return .network }
+        return .other
+    }
+}
+
 enum LoopEndReason: String, Codable {
     /// Stop in the ⌘ card.
     case stopped
@@ -202,6 +220,9 @@ enum LoopEndReason: String, Codable {
     case endDate
     /// The agent CLI could not be found.
     case failed
+    /// A round failed on something only the user can fix (no credit, no
+    /// license). No further round runs until they continue it.
+    case needsUser
 
     var cardText: String { L("loop.reason.\(rawValue)") }
 }
@@ -315,6 +336,9 @@ final class ChatLoopManager: ObservableObject {
         var active = true
         /// Ended on a failed round, for the settled row's dot.
         var failed = false
+        /// The first failed round since the last one that worked; nil while
+        /// rounds work. Not saved: a restart reports a failure again.
+        var failingSince: Date? = nil
         /// A stopped loop whose tray row was tapped or closed. The loop is kept
         /// so its thread can continue it.
         var dismissed = false
@@ -612,7 +636,8 @@ final class ChatLoopManager: ObservableObject {
     /// before it answered: the wait restarts, no banner. `done` is a round
     /// whose answer carried `LoopInterval.doneMarker`: the loop pauses there.
     func roundFinished(threadID: UUID, loopID: UUID?, loopRound: Int?, failed: Bool,
-                       quietly: Bool = false, done: Bool = false, answer: String = "") {
+                       quietly: Bool = false, done: Bool = false, answer: String = "",
+                       failure: LoopFailure? = nil) {
         defer { runHeldRounds(onThread: threadID) }
         guard loopRound != nil else { return }
         let id = loopID ?? threadID
@@ -645,14 +670,39 @@ final class ChatLoopManager: ObservableObject {
         LoopLog.write("round \(LoopLog.short(id)) #\(loopRound ?? 0) \(failed ? "failed" : "ok")")
         notify(loop, subtitle: "",
                silent: true, answer: answer)
-        // A failed round does not end the loop; only Stop does. Offline, the
-        // next round runs as soon as the network is back.
+        // The main thread hears of the first failure after a round that
+        // worked, and of the next round that works again. On 2026-12-03 three
+        // loop rounds failed on no credit and a gateway 503, and the user
+        // learned of it only by asking.
         if failed {
-            schedule(id, at: LoopInterval.nextAfterFailure(intervalMinutes: loop.intervalMinutes))
+            let kind = failure ?? .other
+            let first = loops[i].failingSince == nil
+            if first { loops[i].failingSince = Date() }
+            if kind.needsUser {
+                pause(id, reason: .needsUser)
+                if first { onRoundFailed?(loop, kind, answer, nil) }
+                return
+            }
+            // A failed round of any other kind does not end the loop. Offline,
+            // the next round runs as soon as the network is back.
+            let next = LoopInterval.nextAfterFailure(intervalMinutes: loop.intervalMinutes)
+            schedule(id, at: next)
+            if first { onRoundFailed?(loop, kind, answer, next) }
         } else {
+            if loops[i].failingSince != nil {
+                loops[i].failingSince = nil
+                onRecovered?(loop)
+            }
             schedule(id)
         }
     }
+
+    /// The first failed round since one that worked: the loop, why, the
+    /// error text, and when the next round runs (nil when paused for the
+    /// user). Set by `NotchModel`, which tells the user in the main thread.
+    var onRoundFailed: ((ChatLoop, LoopFailure, String, Date?) -> Void)?
+    /// A round worked after failed ones.
+    var onRecovered: ((ChatLoop) -> Void)?
 
     /// A round on the thread just ended, so the thread is free. Rounds held
     /// back while it streamed (due now, or within the fallback wait) run now,
@@ -916,6 +966,14 @@ final class ChatLoopManager: ObservableObject {
         loops[i].nextRoundAt = nil
         persist()
         let loop = loops[i]
+        // The round answered and its answer was saved, and the app quit before
+        // the round was recorded here: it is done, not run again.
+        let key = ThreadTrajectory.loopSessionKey(loopID: id, round: loop.rounds)
+        if ThreadTrajectory.shared.sessionState(thread: threadID, key: key) == .ended {
+            LoopLog.write("fire \(LoopLog.short(id)) round #\(loop.rounds) had ended before the restart; not run again")
+            roundFinished(threadID: threadID, loopID: id, loopRound: loop.rounds, failed: false)
+            return
+        }
         if runRound?(threadID, loop.prompt, loop.rounds, id) == true {
             LoopLog.write("fire \(LoopLog.short(id)) round #\(loop.rounds) started")
             return

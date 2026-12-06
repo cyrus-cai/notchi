@@ -125,6 +125,28 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.55",
+            date: "2026-12-06",
+            features: [
+                "Added Home Assistant and Midea smart home connectors with inline sign-in so you can view and control devices directly from chat.",
+                "Added a Default mode setting (Notch or Menu bar) under Customize to choose where shortcuts, screenshots, and notifications open when both modes are enabled.",
+                "Added a dedicated Free models page in Model settings where you can view included Notchi models and toggle which ones appear in the model picker.",
+                "Added an Invite friends card at the bottom of the Settings sidebar with a one-click share link for the pre–Jan 1, 2027 free-forever offer.",
+            ],
+            improvements: [
+                "Scheduled loops now stay quiet in the menu bar icon, no longer post automatic export notices into the main thread, and pick up your latest instructions from the main conversation on each round.",
+                "Cloud machine now supports targeted in-place file edits, waits and retries automatically through brief disconnects or gateway errors, and catches partial secret leaks in output.",
+                "Connected smart home apps now remember their discovered devices for faster lookups, and regular answers no longer create web pages unless you ask for one.",
+                "Redesigned the About stats summary into a 4×2 metric grid, added a bottom copy bar and active Liquid Glass appearance to compact shortcut windows, and labeled each BYOK and CLI model with its provider in the model picker.",
+            ],
+            fixes: [
+                "Fixed compact shortcut windows jumping vertically or showing a grey dithered strip along the top edge when resizing for wrapped drafts or history.",
+                "Fixed the underlying app's I-beam text cursor bleeding through non-text areas of floating panels.",
+                "Fixed completed loop rounds re-running after an app restart and removed redundant verification checks after background tasks report or device calls succeed.",
+                "Fixed switching Settings tabs, clicking model guides, or running model-pinned shortcuts affecting your main model or recent models list.",
+            ]
+        ),
+        Entry(
             version: "0.9.54",
             date: "2026-12-04",
             features: [

@@ -412,6 +412,30 @@ struct ConnectedApp: Sendable {
     /// The MCP server behind it, whose common tool schemas `load_tools`
     /// hands over (`ComposioCatalog.primer`).
     var server: String? = nil
+    /// What the app connects to, in one line: the devices a smart-home app
+    /// last listed (`ConnectorReach`), or the connector's summary.
+    var reach: String? = nil
+}
+
+/// The line a connected app's own tools last gave about what it reaches,
+/// kept so `load_tools` can name it before any call. On 2026-12-04 22:05 the
+/// user asked for the PM2.5 at home; the model saw only "Midea", did not
+/// take it for the purifier connected that day, and spent 93 seconds on the
+/// outdoor reading.
+enum ConnectorReach {
+    static let limit = 300
+
+    private static func key(_ server: String) -> String { "connector.reach.\(server)" }
+
+    static func save(_ server: String, _ line: String) {
+        let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        UserDefaults.standard.set(String(text.prefix(limit)), forKey: key(server)) // internal-state: device list cache for load_tools
+    }
+
+    static func load(_ server: String) -> String? {
+        UserDefaults.standard.string(forKey: key(server)) // internal-state: device list cache for load_tools
+    }
 }
 
 /// `load_tools`: puts held-back tools on the wire for the rest of this run.
@@ -433,7 +457,8 @@ struct LoadToolsTool: NotchTool {
             .map { "- \($0): \(summaries[$0] ?? ToolCatalog.summary(of: $0) ?? $0)" }
         var text = "Adds tools you do not have yet; they can be called from your next step."
         if !apps.isEmpty {
-            text += " Connected apps: \(apps.map(\.title).joined(separator: ", ")). "
+            let named = apps.map { app in app.reach.map { "\(app.title) (\($0))" } ?? app.title }
+            text += " Connected apps: \(named.joined(separator: ", ")). "
                 + "When the request involves one, call load_tools with its app."
         }
         if !lines.isEmpty {

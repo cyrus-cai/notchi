@@ -696,6 +696,12 @@ struct MijiaServer: MCPLocalServer {
         if devices.isEmpty {
             return filter?.isEmpty == false ? "No Mijia devices matched “\(query ?? "")”." : "No Mijia devices found."
         }
+        if filter?.isEmpty ?? true {
+            ConnectorReach.save("mijia", devices.map { d in
+                let room = (d["room"] as? String).map { " in \($0)" } ?? ""
+                return "\(d["name"] as? String ?? "")\(room)"
+            }.joined(separator: "; "))
+        }
         return prettyJSON(devices)
     }
 

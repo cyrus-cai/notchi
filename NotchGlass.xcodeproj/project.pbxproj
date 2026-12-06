@@ -56,6 +56,8 @@
 		A1000EE0 /* OCRService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000EE1 /* OCRService.swift */; };
 		A1000B71 /* OutlookServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000B72 /* OutlookServer.swift */; };
 		A1000B91 /* MijiaServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000B92 /* MijiaServer.swift */; };
+		A1000B93 /* MideaServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000B94 /* MideaServer.swift */; };
+		A1000B95 /* HomeAssistantServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000B96 /* HomeAssistantServer.swift */; };
 		A1000B73 /* GoogleDriveServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000B74 /* GoogleDriveServer.swift */; };
 		A10000AA /* DiagnosticsLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000BB /* DiagnosticsLog.swift */; };
 		A1000A10 /* MenuBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A11 /* MenuBarController.swift */; };
@@ -138,6 +140,8 @@
 		A1000EE1 /* OCRService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OCRService.swift; sourceTree = "<group>"; };
 		A1000B72 /* OutlookServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutlookServer.swift; sourceTree = "<group>"; };
 		A1000B92 /* MijiaServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MijiaServer.swift; sourceTree = "<group>"; };
+		A1000B94 /* MideaServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MideaServer.swift; sourceTree = "<group>"; };
+		A1000B96 /* HomeAssistantServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeAssistantServer.swift; sourceTree = "<group>"; };
 		A1000B74 /* GoogleDriveServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleDriveServer.swift; sourceTree = "<group>"; };
 		A10000BB /* DiagnosticsLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsLog.swift; sourceTree = "<group>"; };
 		A1000A11 /* MenuBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarController.swift; sourceTree = "<group>"; };
@@ -276,6 +280,8 @@
 				A1000EE1 /* OCRService.swift */,
 				A1000B72 /* OutlookServer.swift */,
 				A1000B92 /* MijiaServer.swift */,
+				A1000B94 /* MideaServer.swift */,
+				A1000B96 /* HomeAssistantServer.swift */,
 				A1000B74 /* GoogleDriveServer.swift */,
 				A10000BB /* DiagnosticsLog.swift */,
 				A1000073 /* UpdaterService.swift */,
@@ -471,6 +477,8 @@
 				A1000EE0 /* OCRService.swift in Sources */,
 				A1000B71 /* OutlookServer.swift in Sources */,
 				A1000B91 /* MijiaServer.swift in Sources */,
+				A1000B93 /* MideaServer.swift in Sources */,
+				A1000B95 /* HomeAssistantServer.swift in Sources */,
 				A1000B73 /* GoogleDriveServer.swift in Sources */,
 				A10000AA /* DiagnosticsLog.swift in Sources */,
 				A1000072 /* UpdaterService.swift in Sources */,
@@ -617,7 +625,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.54;
+				MARKETING_VERSION = 0.9.55;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -640,7 +648,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.54;
+				MARKETING_VERSION = 0.9.55;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
