@@ -1,6 +1,6 @@
 {
   "name": "notchi",
-  "version": "0.9.55",
+  "version": "0.9.56",
   "description": "Install Notchi, the macOS notch AI app, with one command: npx notchi",
   "bin": {
     "notchi": "bin/notchi.js"
