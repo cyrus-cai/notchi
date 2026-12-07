@@ -50,6 +50,9 @@ private func openImageURL(_ urlString: String) {
 /// fan gathers it back.
 struct ImageExpandStack: View {
     let images: [AnswerImageRef]
+    /// Optional hover timestamp attached to the cards' actual visual bounds
+    /// rather than the full column width.
+    var timestamp: Date? = nil
 
     /// The card, and the pile/fan geometry — Interaction Kit's numbers.
     private static let cardW: CGFloat = 190
@@ -146,14 +149,30 @@ struct ImageExpandStack: View {
         return -(bounds.min + bounds.max) / 2
     }
 
-    /// Slide the cards so their leftmost corner sits on the box's leading edge.
-    private var leadingShift: CGFloat {
+    /// The pile's true horizontal span around the ZStack's centre.
+    private var horizontalBounds: (min: CGFloat, max: CGFloat) {
         var low = CGFloat.greatestFiniteMagnitude
+        var high = -CGFloat.greatestFiniteMagnitude
         for index in images.indices {
-            low = min(low, offset(index).width - halfExtent(index).width)
+            let x = offset(index).width
+            let extent = halfExtent(index).width
+            low = min(low, x - extent)
+            high = max(high, x + extent)
         }
-        guard low < .greatestFiniteMagnitude else { return 0 }
-        return -(Self.designWidth / 2 + low)
+        guard low <= high else { return (0, 0) }
+        return (low, high)
+    }
+
+    private var contentWidth: CGFloat {
+        let bounds = horizontalBounds
+        return bounds.max - bounds.min
+    }
+
+    /// Slide the cards so their horizontal span sits centered inside `contentWidth`
+    /// (with their leftmost corner on the box's leading edge).
+    private var horizontalShift: CGFloat {
+        let bounds = horizontalBounds
+        return -(bounds.min + bounds.max) / 2
     }
 
     /// The fan is drawn at the demo's scale and shrunk to fit a narrower answer
@@ -162,18 +181,6 @@ struct ImageExpandStack: View {
 
     var body: some View {
         ZStack {
-            // The gather target: the empty space the fan opened into. Only live
-            // while expanded, so a collapsed pile never eats clicks meant for the
-            // answer around it.
-            if expanded {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        withAnimation(Self.spring) { expanded = false }
-                    }
-                    .exemptsDoubleClickPin()
-            }
-
             ForEach(Array(images.enumerated()), id: \.element.id) { index, _ in
                 ImageStackCard(images: images,
                                index: index,
@@ -193,11 +200,25 @@ struct ImageExpandStack: View {
                     .zIndex(Double(expanded ? 20 + index : 10 + index))
             }
         }
-        .offset(x: leadingShift, y: centeringShift)
-        .frame(width: Self.designWidth, height: contentHeight)
+        .offset(x: horizontalShift, y: centeringShift)
+        .frame(width: contentWidth, height: contentHeight)
         .scaleEffect(scale, anchor: .leading)
-        .frame(height: contentHeight * scale)
+        .frame(width: contentWidth * scale, height: contentHeight * scale, alignment: .leading)
+        .modifier(BubbleHoverTimestamp(date: timestamp, enabled: timestamp != nil))
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            // The gather target: the empty space the fan opened into. Only live
+            // while expanded, so a collapsed pile never eats clicks meant for the
+            // answer around it.
+            if expanded {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(Self.spring) { expanded = false }
+                    }
+                    .exemptsDoubleClickPin()
+            }
+        }
         .background(
             GeometryReader { geo in
                 Color.clear

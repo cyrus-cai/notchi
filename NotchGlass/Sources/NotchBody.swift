@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVFoundation
 import os
 
 /// The content that lives inside the glass, below the constant black notch zone.
@@ -57,6 +58,7 @@ struct NotchBody: View {
     @State private var agentChipAnchorX: CGFloat? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.notchMetrics) private var metrics
+    @ObservedObject private var arrivalPacer = MessageArrivalPacer.shared
 
     /// The picker flags (`showAskModelPicker`, `showAgentPicker`, …) live on the
     /// shared model, and the island and the top-right card each draw a
@@ -1221,11 +1223,17 @@ struct NotchBody: View {
             .padding(.leading, 13)
             .padding(.trailing, 6)
             .padding(.vertical, 6)
-            .background(shape.fill(focused ? Tokens.recessFillLit : Tokens.recessFill))
-            .clipShape(shape)
-            .overlay(
-                shape.strokeBorder(focused ? Tokens.recessRimLit : Tokens.recessRim, lineWidth: 0.5)
-            )
+            .background {
+                LiquidGlassFieldChrome(
+                    hasText: followUpHasDraft,
+                    isFocused: focused,
+                    invalid: false,
+                    height: Double(rowHeight + 12),
+                    showClearButton: false,
+                    onClear: {}
+                )
+                .allowsHitTesting(false)
+            }
             .frame(maxWidth: .infinity)
         }
     }
@@ -1887,11 +1895,27 @@ struct NotchBody: View {
         let paid = Self.byVendor(notchi.filter { !Self.isFreeNotchiRow($0) })
         var own = recents.filter { !$0.provider.isFirstParty }
         own += askBYOKRows.filter { !own.contains($0) }
-        return [
+        var ownProviders: [Provider] = []
+        var ownByProvider: [Provider: [Row]] = [:]
+        for r in own {
+            if ownByProvider[r.provider] == nil { ownProviders.append(r.provider) }
+            ownByProvider[r.provider, default: []].append(r)
+        }
+        var result: [Section] = [
             Section(title: L("nono.pricing.freeModels"), rows: free, folded: true, tag: "Notchi"),
             Section(title: L("nono.pricing.payAsYouGo"), rows: paid, folded: true, tag: "Notchi"),
-            Section(title: L("model.picker.ownKeys"), rows: own),
         ]
+        for p in ownProviders {
+            if let rows = ownByProvider[p], !rows.isEmpty {
+                result.append(Section(
+                    title: p.displayName,
+                    rows: rows,
+                    folded: true,
+                    group: L("model.picker.ownKeys")
+                ))
+            }
+        }
+        return result
     }
 
     /// Auto first, then OpenAI, Anthropic, Google and every other vendor.
@@ -1917,15 +1941,15 @@ struct NotchBody: View {
             && (pricing.cachedInputPerMTok ?? 0) == 0
     }
 
-    /// Every model of every provider the user brought a key for, in the
-    /// provider's own catalog order: the live list once fetched, the bundled
-    /// one before. Read straight from the catalog — `rows(selected:)` sorts and
-    /// folds every provider, which on a gateway is hundreds of rows per open.
-    /// CLI backends are not keys and stay out.
+    /// Every model of every configured third-party provider (keyed, custom, or
+    /// signed-in CLI), in the provider's own catalog order: the live list once
+    /// fetched, the bundled/CLI catalog before. Read straight from the catalog —
+    /// `rows(selected:)` sorts and folds every provider, which on a gateway is
+    /// hundreds of rows per open.
     private var askBYOKRows: [AskRecentModelPickerView.Row] {
         guard model.isConfigured else { return [] }
         return Provider.offered
-            .filter { !$0.isFirstParty && !$0.isCLI && ModelCatalogStore.ready($0) }
+            .filter { !$0.isFirstParty && ModelCatalogStore.ready($0) }
             .flatMap { p -> [AskRecentModelPickerView.Row] in
                 let live = catalog.liveByProvider[p]?.map(\.id) ?? []
                 let ids = live.isEmpty ? p.availableModels : live
@@ -5155,7 +5179,7 @@ struct NotchBody: View {
             loopConversation(segments)
         } else {
             let lastID = model.turns.last?.id
-            let visible = model.conversation.drawnTurns
+            let visible = model.conversation.drawnTurns.filter { !arrivalPacer.isHeld($0.id) }
             let end = mountedEnd(of: visible)
             // What copies did in the copy thread, under the round they came
             // after. Off during a pull: the peek it folds into doesn't draw it.
@@ -5169,6 +5193,7 @@ struct NotchBody: View {
                     .equatable()
                     .modifier(ThreadSearchMark(search: model.threadSearch, turnID: turn.id))
                 }
+                .modifier(MessageFlyIn(turnID: turn.id, enabled: model.open))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .id(turn.id)
             }
@@ -6091,6 +6116,13 @@ struct NotchBody: View {
                     proxy.scrollTo(scrollBottomID, anchor: .bottom)
                 }
             }
+            // A staggered assistant thinking bubble just entered after the
+            // user's question landed; glide the scroll view to keep it in view.
+            .onReceive(MessageArrivalPacer.shared.$revision.dropFirst()) { _ in
+                withAnimation(MessageArrivalPacer.pushUpSpring) {
+                    proxy.scrollTo(scrollBottomID, anchor: .bottom)
+                }
+            }
             // Entering the clipped layout (just crossed the ceiling) lands at the top
             // by default; pin to the bottom so the newest text stays in view. Same
             // pre-layout caveat as the turn-count follow above — a ScrollView on its
@@ -6206,6 +6238,10 @@ struct NotchBody: View {
                                showsLink: !model.welcomeHeldLinks.contains(turn.id))
         } else if turn.licenseCard {
             WelcomeLicenseCard(model: model)
+        } else if let settingsCard = turn.settingsCard {
+            WelcomeSettingsLinkCard(model: model, card: settingsCard)
+        } else if let media = turn.media {
+            WelcomeMediaCard(media: media)
         } else if turn.role == "user" {
             let followsUser: Bool = {
                 guard let idx = index, idx > 0 else { return false }
@@ -6241,13 +6277,11 @@ struct NotchBody: View {
                 UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent, reaction: turn.reaction,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
                                    savedOnly: turn.savedOnly,
-                                   queued: turn.queued,
-                                   onSendQueuedNow: turn.queued && showsContinue
-                                       ? { model.sendQueuedTurnNow(questionID: turn.id) } : nil,
-                                   onCancelQueued: turn.queued && showsContinue
-                                       ? { model.cancelQueuedTurn(questionID: turn.id) } : nil,
                                    sentAt: turnTime)
-                    .contextMenu { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
+                    .liquidGlassContextMenu(
+                        entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete) },
+                        fallback: { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
+                    )
             }
             .padding(.top, followsUser ? -8 : 0)
         } else {
@@ -6263,7 +6297,7 @@ struct NotchBody: View {
             // The panel's wait state (timer, word, activity) is one value, reset by
             // each new question, so it belongs to the active (non-queued) streaming
             // answer only.
-            let ownsPanelWait = thread.last(where: { $0.role == "assistant" && $0.streaming && !$0.queued })?.id == turn.id
+            let ownsPanelWait = thread.last(where: { $0.role == "assistant" && $0.streaming })?.id == turn.id
             let subReportTarget = turn.threadReport ? turn.threadLink : nil
             let subReportTitle = subReportTarget.flatMap { model.subThreadTitle(for: $0) }
             VStack(alignment: .leading, spacing: 14) {
@@ -6397,7 +6431,7 @@ struct NotchBody: View {
     /// card in its own window (the ⌘ menu, pickers) is open — the pointer on that
     /// card reads as outside the island. See the note at their use site.
     private var headerChipsShown: Bool {
-        model.pointerInside || model.isAnswerPinned || model.isFloatingCardOpen
+        true
     }
 
     private func resultHeader() -> some View {
@@ -7949,10 +7983,6 @@ struct SelectionContextChip: View {
         .padding(.trailing, 5)
         .frame(height: embedded ? 26 : 24)
         .modifier(SelectionContextChipSurface(embedded: embedded, hovering: hovering && !isReply))
-        // The chip names the source; the tooltip shows what is actually riding
-        // along, so "which selection?" is answerable without sending anything.
-        // The reply chip shows only a word count, so its tooltip carries the quote.
-        .notchTooltip(preview)
         .onHover { inside in
             hovering = inside
             if !inside { hoveringDrop = false }
@@ -9004,19 +9034,12 @@ struct UserQuestionBubble: View {
     /// Sent with ⌘↵ (`Turn.savedOnly`): a line under the text says it got
     /// no reply and stays in the context.
     var savedOnly: Bool = false
-    /// Waiting behind an earlier streaming round on the same thread (`Turn.queued`):
-    /// rendered inside the bubble (matching `savedOnly` so desktop `MenuBarChat`
-    /// never floats bare text), with quiet hover actions to send now or cancel.
-    var queued: Bool = false
-    var onSendQueuedNow: (() -> Void)? = nil
-    var onCancelQueued: (() -> Void)? = nil
     /// The quick-summon card: the question runs the card's full width as plain
     /// text, with no fill, border or glass behind it.
     var flat: Bool = false
     /// When this turn was sent (`Turn.sentAt`), shown quietly on hover.
     var sentAt: Date? = nil
     @State private var hoveringForwarded = false
-    @State private var hoveringBubble = false
 
     /// Set one step under `baseFont`, the same step the answer card takes.
     private var bubbleFont: CGFloat { Tokens.TypeSize.stepDown(baseFont) }
@@ -9107,10 +9130,30 @@ struct UserQuestionBubble: View {
         return CGFloat(max(2, lines)) * 19 + ChatBubbleChrome.glassVerticalPad * 2
     }
 
-    /// Pill only for a genuinely short question; anything that could wrap past a line
-    /// or two reads better as a rounded card.
+    /// The wrapped notch bubble's height, from the string alone: ~19pt a line
+    /// plus vertical padding. Sizes the multi-line corner radius to match
+    /// `AnswerCard` (`ChatBubbleChrome.wrappedRadius`) instead of jumping
+    /// straight to `cardRadius` (26pt) on a 2-line question.
+    private var estimatedNotchHeight: CGFloat {
+        let wrapped = visibleText.split(separator: "\n", omittingEmptySubsequences: false)
+            .reduce(0) { total, line in
+                let columns = line.unicodeScalars.reduce(0) { $0 + ($1.value >= 0x2E80 ? 2 : 1) }
+                return total + 1 + columns / 48
+            }
+        let lines = expanded ? wrapped : min(wrapped, collapsedLineLimit)
+        return CGFloat(max(2, lines)) * 21 + 20
+    }
+
+    /// Pill only for a genuinely short question; anything that wraps uses the
+    /// same height-scaled continuous corner as `AnswerCard`.
+    private var isMultiLine: Bool {
+        isTruncated || visibleText.contains("\n") || visibleText.count > 44
+    }
+
     private var radius: CGFloat {
-        isTruncated || visibleText.count > 44 ? multiLineRadius : pillRadius
+        isMultiLine
+            ? ChatBubbleChrome.wrappedRadius(multiLineRadius, pill: pillRadius, height: estimatedNotchHeight)
+            : pillRadius
     }
 
     @ViewBuilder
@@ -9170,6 +9213,7 @@ struct UserQuestionBubble: View {
     @Environment(\.cardWidthFraction) private var cardWidthFraction
     /// On the desktop (`MenuBarChat`): its own glass.
     @Environment(\.chatBubbleGlass) private var glass
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         if flat {
@@ -9267,52 +9311,45 @@ struct UserQuestionBubble: View {
                         .foregroundStyle(Tokens.text3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-
-                if queued {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(L("bubble.queued"))
-                            .sfFont(max(Tokens.TypeSize.meta, baseFont - 2))
-                            .foregroundStyle(Tokens.text3)
-                        if hoveringBubble {
-                            if let onSendQueuedNow {
-                                Button(action: onSendQueuedNow) {
-                                    Text(L("bubble.sendNow"))
-                                        .sfFont(max(Tokens.TypeSize.meta, baseFont - 2), weight: .medium)
-                                        .foregroundStyle(Tokens.text2)
-                                }
-                                .buttonStyle(.plain).exemptsDoubleClickPin()
-                                .accessibilityLabel(L("bubble.sendNow"))
-                            }
-                            if let onCancelQueued {
-                                Button(action: onCancelQueued) {
-                                    Image(icon: "xmark")
-                                        .sfFont(max(9, baseFont - 4), weight: .semibold)
-                                        .foregroundStyle(Tokens.text3)
-                                }
-                                .buttonStyle(.plain).exemptsDoubleClickPin()
-                                .accessibilityLabel(L("bubble.cancelQueued"))
-                            }
-                        }
-                    }
-                    .transition(.opacity)
-                }
             }
         }
-        .opacity(queued ? (hoveringBubble ? 0.92 : 0.78) : 1)
-        .onHover { hoveringBubble = $0 }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hoveringBubble)
         .padding(.horizontal, flat ? 0 : (glass ? ChatBubbleChrome.glassHorizontalPad : ChatBubbleChrome.horizontalPad))
         .padding(.vertical, flat ? 0 : (glass ? ChatBubbleChrome.glassVerticalPad : ChatBubbleChrome.verticalPad))
-        .modifier(GlassBubbleSurface(on: glass && !flat, pill: radius == pillRadius,
+        .modifier(GlassBubbleSurface(on: glass && !flat, pill: !isMultiLine,
                                      height: estimatedGlassHeight, tint: tint))
         .background {
             if !glass && !flat {
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(tint.opacity(0.18))
+                let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+                shape
+                    .fill(colorScheme == .dark
+                        ? Color(red: 0.115, green: 0.115, blue: 0.122).opacity(0.36)
+                        : Color(white: 0.985).opacity(0.58))
+                    .overlay(shape.fill(tint.opacity(colorScheme == .dark ? 0.22 : 0.16)))
                     .overlay(
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .strokeBorder(Tokens.hairline, lineWidth: 1)
+                        shape.fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(colorScheme == .dark ? 0.08 : 0.35),
+                                    .clear
+                                ],
+                                startPoint: .top,
+                                endPoint: .center
+                            )
+                        )
                     )
+                    .overlay(
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: colorScheme == .dark
+                                    ? [Color.white.opacity(0.22), tint.opacity(0.24)]
+                                    : [Color.white.opacity(0.92), tint.opacity(0.22)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.85
+                        )
+                    )
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.05), radius: 8, y: 3)
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -9329,9 +9366,10 @@ struct UserQuestionBubble: View {
                             .overlay(Circle().strokeBorder(Tokens.hairline, lineWidth: 1))
                     )
                     .offset(x: Self.reactionOverhang, y: -Self.reactionOverhang)
-                    .transition(.scale(scale: 0.4).combined(with: .opacity))
+                    .transition(.scale(scale: 0.35).combined(with: .opacity))
             }
         }
+        .animation(.spring(response: 0.36, dampingFraction: 0.56), value: reaction)
     }
 }
 
@@ -9762,8 +9800,24 @@ private final class MenuCardAnchorView: NSView {
         self.panel = nil
         self.hosting = nil
         self.isOpen = false
-        panel.parent?.removeChildWindow(panel)
-        panel.orderOut(nil)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.ignoresMouseEvents = true
+            let endOrigin = NSPoint(x: panel.frame.origin.x, y: panel.frame.origin.y + 8)
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                panel.animator().alphaValue = 0
+                panel.animator().setFrameOrigin(endOrigin)
+            }, completionHandler: {
+                MainActor.assumeIsolated {
+                    panel.parent?.removeChildWindow(panel)
+                    panel.orderOut(nil)
+                }
+            })
+        } else {
+            panel.parent?.removeChildWindow(panel)
+            panel.orderOut(nil)
+        }
     }
 
     private func installFrameObservers(on host: NSWindow, panel: NSWindow) {
@@ -10928,6 +10982,321 @@ struct WelcomeLicenseCard: View {
     }
 }
 
+/// An interactive first-run guide strip for Connectors or Channels: renders a
+/// horizontal row of swipeable cards so the user can connect popular apps
+/// directly inline (via `MCPConnectorAuth`) or jump into Telegram / Signal
+/// setup without stacking a tall list inside the chat thread.
+struct WelcomeSettingsLinkCard: View {
+    @ObservedObject var model: NotchModel
+    let card: NotchModel.WelcomeSettingsCard
+    @ObservedObject private var auth = MCPConnectorAuth.shared
+    @ObservedObject private var telegram = TelegramBridge.shared
+    @ObservedObject private var signal = SignalBridge.shared
+    @Environment(\.chatBubbleGlass) private var onDesktop
+    @State private var hoveringMore = false
+
+    private static let featuredConnectorIDs = ["gmail", "googlecalendar", "slack", "github"]
+    private static let tileHeight: CGFloat = 114
+
+    private var featuredConnectors: [MCPConnector] {
+        Self.featuredConnectorIDs.compactMap { MCPConnector.find($0) }
+    }
+
+    var body: some View {
+        NotchScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                switch card {
+                case .connect:
+                    ForEach(featuredConnectors) { connector in
+                        connectorTile(connector)
+                    }
+                    moreTile(title: L("welcome.card.connect.more")) {
+                        model.settingsSection = InlineSettingsView.Section.connect.rawValue
+                        model.openSettings()
+                    }
+                case .channels:
+                    channelTile(
+                        logo: "ConnectorLogo-telegram",
+                        title: L("telegram.title"),
+                        connected: { if case .connected = telegram.state { return true }; return false }()
+                    ) {
+                        model.settingsSection = InlineSettingsView.Section.channels.rawValue
+                        model.openSettings()
+                    }
+                    channelTile(
+                        logo: "ConnectorLogo-signal",
+                        title: L("signal.title"),
+                        connected: { if case .connected = signal.state { return true }; return false }()
+                    ) {
+                        model.settingsSection = InlineSettingsView.Section.channels.rawValue
+                        model.openSettings()
+                        if case .off = signal.state { signal.start() }
+                    }
+                }
+            }
+            .padding(.vertical, 1)
+        }
+    }
+
+    @ViewBuilder
+    private func tileChrome<Content: View>(width: CGFloat, hovered: Bool = false, @ViewBuilder content: () -> Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ChatBubbleChrome.cardRadius, style: .continuous)
+        content()
+            .padding(14)
+            .frame(width: width, height: Self.tileHeight, alignment: .topLeading)
+            .background(shape.fill(Color.white.opacity(hovered ? 0.12 : 0.08)))
+            .overlay(shape.strokeBorder(Tokens.hairline, lineWidth: 1))
+            .clipShape(shape)
+            .modifier(OptionalSmokedGlass(radius: ChatBubbleChrome.cardRadius, on: onDesktop))
+    }
+
+    @ViewBuilder
+    private func connectorTile(_ connector: MCPConnector) -> some View {
+        let phase = auth.phase(connector.id)
+        let isConnected = auth.connected.contains(connector.id)
+        let isWaiting = auth.isWaiting(connector.id)
+
+        tileChrome(width: 132) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top) {
+                    Image("ConnectorLogo-\(connector.id)")
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 28, height: 28)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    Spacer(minLength: 4)
+                    if isConnected {
+                        Image(icon: "checkmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Tokens.text2)
+                            .padding(.top, 2)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                Text(connector.title)
+                    .sfFont(Tokens.TypeSize.form, weight: .medium)
+                    .foregroundStyle(Tokens.text1)
+                    .lineLimit(1)
+
+                if case .code(let code) = phase {
+                    Text(L("connector.code", code))
+                        .sfFont(Tokens.TypeSize.caption)
+                        .foregroundStyle(Tokens.text3)
+                        .lineLimit(1)
+                        .padding(.top, 2)
+                } else if phase == .waiting {
+                    Text(L("connector.waiting"))
+                        .sfFont(Tokens.TypeSize.caption)
+                        .foregroundStyle(Tokens.text3)
+                        .lineLimit(1)
+                        .padding(.top, 2)
+                } else if case .failed(let message) = phase {
+                    Text(message)
+                        .sfFont(Tokens.TypeSize.caption)
+                        .foregroundStyle(Tokens.danger)
+                        .lineLimit(1)
+                        .padding(.top, 2)
+                }
+
+                Spacer(minLength: 6)
+
+                if isConnected {
+                    Text(L("telegram.paired"))
+                        .sfFont(Tokens.TypeSize.meta)
+                        .foregroundStyle(Tokens.text3)
+                        .lineLimit(1)
+                } else if isWaiting {
+                    actionPill(title: L("connector.cancel"), emphasized: false) {
+                        auth.cancel()
+                    }
+                } else {
+                    actionPill(title: L("connector.connect"), emphasized: true) {
+                        auth.requestConnect(connector, fromChat: true)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func channelTile(logo: String, title: String, connected: Bool, action: @escaping () -> Void) -> some View {
+        tileChrome(width: 144) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top) {
+                    Image(logo)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 28, height: 28)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    Spacer(minLength: 4)
+                    if connected {
+                        Image(icon: "checkmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Tokens.text2)
+                            .padding(.top, 2)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                Text(title)
+                    .sfFont(Tokens.TypeSize.form, weight: .medium)
+                    .foregroundStyle(Tokens.text1)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                if connected {
+                    Text(L("telegram.paired"))
+                        .sfFont(Tokens.TypeSize.meta)
+                        .foregroundStyle(Tokens.text3)
+                        .lineLimit(1)
+                } else {
+                    actionPill(title: L("connector.connect"), emphasized: true, action: action)
+                }
+            }
+        }
+    }
+
+    private func moreTile(title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            tileChrome(width: 118, hovered: hoveringMore) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Image(icon: "ellipsis")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Tokens.text2)
+                            .frame(width: 28, height: 28)
+                            .background(Circle().fill(Color.white.opacity(0.08)))
+                        Spacer(minLength: 0)
+                        Image(icon: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(hoveringMore ? Tokens.text2 : Tokens.text3)
+                    }
+                    Spacer(minLength: 0)
+                    Text(title)
+                        .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                        .foregroundStyle(hoveringMore ? Tokens.text1 : Tokens.text2)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: ChatBubbleChrome.cardRadius, style: .continuous))
+        }
+        .buttonStyle(PlatePressStyle()).exemptsDoubleClickPin()
+        .onHover { hoveringMore = $0 }
+    }
+
+    private func actionPill(title: String, emphasized: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                .foregroundStyle(emphasized ? Tokens.text1 : Tokens.text2)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(emphasized ? 0.14 : 0.08))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(Tokens.hairline, lineWidth: 1)
+                )
+                .fixedSize()
+        }
+        .buttonStyle(PlatePressStyle()).exemptsDoubleClickPin()
+    }
+}
+
+/// A silent, seamless looping video clip embedded in the first-run guide
+/// (e.g. showing how clicking the menu bar icon drops down the chat card).
+struct WelcomeMediaCard: View {
+    let media: NotchModel.WelcomeMedia
+    @Environment(\.chatBubbleGlass) private var onDesktop
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ChatBubbleChrome.cardRadius, style: .continuous)
+        let width: CGFloat = 240
+        let height: CGFloat = round(width / media.aspectRatio)
+        LoopingVideoView(resourceName: media.resourceName)
+            .frame(width: width, height: height)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Tokens.hairline, lineWidth: 1))
+            .modifier(OptionalSmokedGlass(radius: ChatBubbleChrome.cardRadius, on: onDesktop))
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct LoopingVideoView: NSViewRepresentable {
+    let resourceName: String
+
+    final class PlayerHostView: NSView {
+        var player: AVQueuePlayer?
+        var looper: AVPlayerLooper?
+        private var playerLayer: AVPlayerLayer?
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.masksToBounds = true
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func load(resourceName: String) {
+            guard player == nil,
+                  let url = Bundle.main.url(forResource: resourceName, withExtension: "mp4") else { return }
+            let item = AVPlayerItem(url: url)
+            let queue = AVQueuePlayer()
+            queue.isMuted = true
+            queue.actionAtItemEnd = .none
+            let looper = AVPlayerLooper(player: queue, templateItem: item)
+            let pLayer = AVPlayerLayer(player: queue)
+            pLayer.videoGravity = .resizeAspectFill
+            pLayer.frame = bounds
+            layer?.addSublayer(pLayer)
+            self.player = queue
+            self.looper = looper
+            self.playerLayer = pLayer
+            queue.play()
+        }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer?.frame = bounds
+            CATransaction.commit()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                player?.play()
+            } else {
+                player?.pause()
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> PlayerHostView {
+        let view = PlayerHostView()
+        view.load(resourceName: resourceName)
+        return view
+    }
+
+    func updateNSView(_ nsView: PlayerHostView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: PlayerHostView, coordinator: ()) {
+        nsView.player?.pause()
+        nsView.looper?.disableLooping()
+        nsView.player = nil
+        nsView.looper = nil
+    }
+}
+
 /// One of the first-run guide's examples (`NotchModel.WelcomeExample`): a
 /// question and the answer it would get, drawn with the thread's own bubble
 /// and answer views so the answer carries its real marks ("Searched the web",
@@ -10954,7 +11323,8 @@ struct WelcomeExampleCard: View {
                 .tracking(0.2)
                 .foregroundStyle(Tokens.text4)
                 .padding(.leading, 12)   // matches the bubble's horizontal inset
-            UserQuestionBubble(text: example.question)
+            UserQuestionBubble(text: example.question,
+                               reaction: showsAnswer ? example.reaction : nil)
             Group {
                 if showsAnswer {
                     AssistantTurnView(text: answer,
@@ -11931,7 +12301,7 @@ struct ScheduledRoutine: Identifiable {
                 get: { routine.active },
                 set: { routine.setActive($0) }))
                 .labelsHidden()
-                .toggleStyle(.switch)
+                .toggleStyle(NotchSwitchToggleStyle())
                 .controlSize(.mini)
                 .tint(Tokens.switchTint)
         }
@@ -12123,23 +12493,61 @@ struct SubThreadList: View {
                         }
                     }
                     if !stoppedLoops.isEmpty {
-                        collapsibleSectionTitle(L("threads.stopped"), count: stoppedLoops.count,
-                                                expanded: $stoppedExpanded)
-                            .padding(.top, activeRows.isEmpty && runningLoops.isEmpty ? 0 : 10)
-                        if stoppedExpanded {
-                            ForEach(stoppedLoops) { routine in
-                                scheduledRow(routine)
+                        LiquidGlassAccordion(variant: .pills, isOpen: $stoppedExpanded) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(stoppedExpanded ? Tokens.text1 : Tokens.text3)
+                                    .rotationEffect(.degrees(stoppedExpanded ? 90 : 0))
+                                Text(L("threads.stopped"))
+                                    .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                                    .foregroundStyle(stoppedExpanded ? Tokens.text1 : Tokens.text2)
+                                Text("(\(stoppedLoops.count))")
+                                    .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                                    .foregroundStyle(Tokens.text4)
+                                Spacer(minLength: 0)
+                            }
+                        } content: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(stoppedLoops) { routine in
+                                    scheduledRow(routine)
+                                }
                             }
                         }
+                        .padding(.top, activeRows.isEmpty && runningLoops.isEmpty ? 0 : 10)
                     }
                     if !archivedRows.isEmpty {
                         let showArchivedHeader = !activeRows.isEmpty || !scheduled.isEmpty
                         if showArchivedHeader {
-                            collapsibleSectionTitle(L("threads.archived"), count: archivedRows.count,
-                                                    expanded: $archivedExpanded)
-                                .padding(.top, 10)
-                        }
-                        if !showArchivedHeader || archivedExpanded {
+                            LiquidGlassAccordion(variant: .pills, isOpen: $archivedExpanded) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(archivedExpanded ? Tokens.text1 : Tokens.text3)
+                                        .rotationEffect(.degrees(archivedExpanded ? 90 : 0))
+                                    Text(L("threads.archived"))
+                                        .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                                        .foregroundStyle(archivedExpanded ? Tokens.text1 : Tokens.text2)
+                                    Text("(\(archivedRows.count))")
+                                        .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                                        .foregroundStyle(Tokens.text4)
+                                    Spacer(minLength: 0)
+                                }
+                            } content: {
+                                LazyVStack(alignment: .leading, spacing: 0) {
+                                    ForEach(archivedRows) { item in
+                                        Button { open(item) } label: {
+                                            rowLabel(item, active: false)
+                                                .padding(.vertical, 8)
+                                                .padding(.horizontal, 8)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(HistoryRowStyle(cornerRadius: 14))
+                                    }
+                                }
+                            }
+                            .padding(.top, 10)
+                        } else {
                             ForEach(archivedRows) { item in
                                 Button { open(item) } label: {
                                     rowLabel(item, active: false)

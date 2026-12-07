@@ -4306,6 +4306,7 @@ struct DetachedThreadView: View {
     @State private var intervalLoopID: UUID? = nil
     @ObservedObject private var chatLoops = ChatLoopManager.shared
     @ObservedObject private var agentManager = AgentTaskManager.shared
+    @ObservedObject private var arrivalPacer = MessageArrivalPacer.shared
     /// The WHOLE thread's laid-out height, mirrored out of the content probe
     /// below. `compactAnswerIsCapped` reads it: whether the card has stopped
     /// growing and handed the tail to its ScrollView is a property of the
@@ -4319,7 +4320,7 @@ struct DetachedThreadView: View {
 
     private var streaming: Bool { store.turns.contains { $0.streaming } }
     private var renderedTurns: [NotchModel.Turn] {
-        store.turns.filter(\.isDrawn)
+        store.turns.filter { $0.isDrawn && !arrivalPacer.isHeld($0.id) }
     }
     private var latestAssistantTurn: NotchModel.Turn? {
         renderedTurns.last(where: { $0.role == "assistant" })
@@ -4566,6 +4567,7 @@ struct DetachedThreadView: View {
                             VStack(alignment: .leading, spacing: 14) {
                                 ForEach(renderedTurns) { turn in
                                     turnView(turn)
+                                        .modifier(MessageFlyIn(turnID: turn.id, enabled: true))
                                 }
                                 Color.clear.frame(height: 1)
                             }
@@ -4657,6 +4659,12 @@ struct DetachedThreadView: View {
                     .onReceive(BubblePacer.shared.$revision.dropFirst()) { _ in
                         if compactShortcut, !compactAnswerIsCapped { return }
                         withAnimation(AssistantTurnView.landingSpring) {
+                            proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                        }
+                    }
+                    .onReceive(MessageArrivalPacer.shared.$revision.dropFirst()) { _ in
+                        if compactShortcut, !compactAnswerIsCapped { return }
+                        withAnimation(MessageArrivalPacer.pushUpSpring) {
                             proxy.scrollTo(Self.bottomID, anchor: .bottom)
                         }
                     }
@@ -5143,7 +5151,7 @@ struct DetachedThreadView: View {
                 }
                 UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent, reaction: turn.reaction,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
-                                   savedOnly: turn.savedOnly, queued: turn.queued, flat: compactShortcut,
+                                   savedOnly: turn.savedOnly, flat: compactShortcut,
                                    sentAt: store.turns.timestamp(for: turn.id))
                     .contextMenu {
                         QuestionTurnMenu(onReply: replyAction(for: turn),

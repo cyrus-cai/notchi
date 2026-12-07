@@ -97,7 +97,7 @@ private struct PermissionStatusPill: View {
 
     var body: some View {
         if status == .granted || status == .checking {
-            SettingsBadge(text: status.pillLabel, variant: .secondary)
+            SettingsBadge(text: status.pillLabel, variant: .secondary, height: SettingsUI.heightSM)
         } else {
             SettingsButton(title: status.pillLabel, variant: .outline, size: .sm, action: action)
         }
@@ -383,7 +383,16 @@ struct InlineSettingsView: View {
     @ObservedObject private var connectorAuth = MCPConnectorAuth.shared
     @ObservedObject private var telegram = TelegramBridge.shared
     @ObservedObject private var signal = SignalBridge.shared
+    @ObservedObject private var cloudAccount = CloudMachineAccount.shared
     @ObservedObject private var instaBox = InstaBoxAccount.shared
+    @ObservedObject private var daytona = DaytonaAccount.shared
+    @State private var daytonaKey = APIKeyStore.currentDaytonaKey() ?? ""
+    @FocusState private var daytonaKeyFocused: Bool
+    @ObservedObject private var modalAccount = ModalAccount.shared
+    @State private var modalTokenID = APIKeyStore.currentModalTokenID() ?? ""
+    @State private var modalTokenSecret = APIKeyStore.currentModalTokenSecret() ?? ""
+    @FocusState private var modalTokenIDFocused: Bool
+    @FocusState private var modalTokenSecretFocused: Bool
     @State private var telegramToken = ""
     @State private var telegramOpenedBotFather = false
     @State private var telegramSetupOpen = false
@@ -613,6 +622,15 @@ struct InlineSettingsView: View {
     /// standard paste field for users who'd rather supply a key by hand.
     @State private var manualKeyEntry = false
 
+    /// Local personal-agent memory folders detected on this Mac (OpenClaw, Hermes).
+    @State private var externalMemoryCandidates: [ExternalMemorySource: [ExternalMemoryCandidate]] = [:]
+    @State private var externalMemoryExpandedSource: ExternalMemorySource?
+    @State private var externalMemoryFeedback: [ExternalMemorySource: String] = [:]
+    @State private var pasteMemoryOpen = false
+    @State private var pasteMemoryText = ""
+    @State private var pastePromptCopied = false
+    @State private var pasteMemoryFeedback: String?
+
     /// Bumped on every `.cliAvailabilityResolved` post, so a CLI account row that
     /// reads its state from a service's statics (rather than from `@State`) redraws
     /// when that state moves off a background queue — the Cursor sign-in, which
@@ -683,7 +701,7 @@ struct InlineSettingsView: View {
         /// Panes whose content is a table or a browser: in the window they take
         /// the pane's full width instead of `SettingsMetrics.contentMaxWidth`.
         var fillsWindowWidth: Bool {
-            self == .usage || self == .pricing || self == .freeModels || self == .balances
+            self == .usage || self == .pricing || self == .balances
                 || self == .pages
         }
 
@@ -1874,6 +1892,10 @@ struct InlineSettingsView: View {
                         }
                     }
                 }
+                // memoryImportSection
+                //     .task {
+                //         externalMemoryCandidates = await ExternalMemoryImporter.detectAll()
+                //     }
             case .general:
                 // App-level settings on one card: language, launch, where notes
                 // are saved, and whether the Mac stays awake. Then what the
@@ -2077,12 +2099,8 @@ struct InlineSettingsView: View {
             // pane fades faster than the new one arrives, so the two never
             // read as overlapping text.
             .transition(.asymmetric(
-                insertion: .opacity
-                    .combined(with: .offset(y: 14 * paneDirection))
-                    .animation(.spring(response: 0.34, dampingFraction: 0.88)),
-                removal: .opacity
-                    .combined(with: .offset(y: -8 * paneDirection))
-                    .animation(.easeOut(duration: 0.12))
+                insertion: .opacity.animation(.easeOut(duration: 0.16)),
+                removal: .opacity.animation(.easeOut(duration: 0.10))
             ))
             }
             // A required setup unfolds the key section past the pane's height
@@ -2152,22 +2170,28 @@ struct InlineSettingsView: View {
                 sidebarList(measuring: measuring)
             } else {
                 settingsSearchField(measuring: measuring)
-                    .padding(.bottom, 8)
+                    .padding(.bottom, 6)
                     .zIndex(1)
+                let sidebarBleed: CGFloat = 10
                 NotchScrollView(
                     .vertical,
                     fade: .custom(start: sidebarScrolledOffTop, end: true,
                                   startFade: metrics.paneTopFade, endFade: 32)
                 ) {
                     sidebarList(measuring: measuring)
-                        // Room for the last category to scroll clear of the
+                        // Room for the selection pill's rounded ends, specular
+                        // rim, and hover swell to clear the scroll clip on the
+                        // sides and top, and for the last category to clear the
                         // bottom taper.
+                        .padding(.horizontal, sidebarBleed)
+                        .padding(.top, 6)
                         .padding(.bottom, 20)
                         .onScrollOffsetChange { offset in
                             let off = offset > 0.5
                             if off != sidebarScrolledOffTop { sidebarScrolledOffTop = off }
                         }
                 }
+                .padding(.horizontal, -sidebarBleed)
             }
             if license.showsSettingsEntry && !license.showsHeldLicense {
                 sidebarLicenseItem(measuring: measuring)
@@ -2466,43 +2490,41 @@ struct InlineSettingsView: View {
     /// categories and rows over the pane; picking one opens its category.
     @ViewBuilder
     private func settingsSearchField(measuring: Bool) -> some View {
-        HStack(spacing: 6) {
-            PhosphorIcon(mark: PhosphorIcons.magnifyingGlass, size: inWindow ? 15 : 13)
-                .foregroundStyle(Tokens.text3)
-                .padding(.trailing, 3)
-            HistorySearchField(text: $settingsQuery,
-                               placeholder: L("settings.search"),
-                               fontSize: SettingsType.label + metrics.typeBump,
-                               focusTrigger: settingsSearchFocus,
-                               onSubmit: {
-                                   if let first = settingsSearchHits.first?.hits.first {
-                                       openSearchHit(first)
-                                   }
-                               })
-            if !settingsQuery.isEmpty {
-                Button {
-                    settingsQuery = ""
-                } label: {
-                    Image(icon: "xmark")
-                        .font(.sf(Tokens.TypeSize.caption, weight: .semibold))
-                        .foregroundStyle(Tokens.text3)
-                        .frame(width: 16, height: 16)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).exemptsDoubleClickPin()
+        ZStack(alignment: .leading) {
+            LiquidGlassFieldChrome(
+                hasText: !settingsQuery.isEmpty,
+                isFocused: settingsSearchFocus,
+                invalid: false,
+                height: 30,
+                onClear: { settingsQuery = "" }
+            )
+            HStack(spacing: 6) {
+                PhosphorIcon(mark: PhosphorIcons.magnifyingGlass, size: inWindow ? 15 : 13)
+                    .foregroundStyle(Tokens.text3)
+                    .padding(.trailing, 3)
+                HistorySearchField(text: $settingsQuery,
+                                   placeholder: L("settings.search"),
+                                   fontSize: SettingsType.label + metrics.typeBump,
+                                   focusTrigger: settingsSearchFocus,
+                                   onSubmit: {
+                                       if let first = settingsSearchHits.first?.hits.first {
+                                           openSearchHit(first)
+                                       }
+                                   })
             }
+            .padding(.leading, 11)
+            .padding(.trailing, !settingsQuery.isEmpty ? 42 : 11)
         }
-        .padding(.horizontal, 10)
-        .frame(height: 28)
-        .glassCapsule(in: Capsule(style: .continuous), brighter: !settingsQuery.isEmpty)
+        .frame(height: 30)
         .contentShape(Capsule(style: .continuous))
         .onTapGesture { settingsSearchFocus = true }
         .onExitCommand { settingsQuery = "" }
         .overlay(alignment: .topLeading) {
             if !measuring && !settingsQuery.trimmingCharacters(in: .whitespaces).isEmpty {
-                settingsSearchCard
-                    .offset(y: 34)
-                    .transition(.opacity)
+                LiquidGlassPopupChrome(opening: .grow, cornerRadius: 24) {
+                    settingsSearchCard
+                }
+                .offset(y: 36)
             }
         }
     }
@@ -2680,7 +2702,6 @@ struct InlineSettingsView: View {
         }
         .padding(MenuCard.cardPad)
         .frame(width: cardWidth, alignment: .leading)
-        .menuCardBackground()
         .environment(\.menuCardLight, inWindow && colorScheme == .light)
     }
 
@@ -2766,7 +2787,8 @@ struct InlineSettingsView: View {
         if settingsSearchOpen { closeSettingsSearch() }
         guard s != section else { return }
         let direction = Self.direction(from: section, to: s)
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+        let anim: Animation = .spring(response: 0.38, dampingFraction: 0.74)
+        withAnimation(anim) {
             labelColumnWidth = Self.labelColumnWidths[s] ?? 0
             paneDirection = direction
             section = s
@@ -2849,11 +2871,12 @@ struct InlineSettingsView: View {
                         if buy {
                             Color.clear.licenseChipSurface(itemShape, hovered: hovering)
                         }
-                        itemShape
-                            .fill(Tokens.ink.opacity(!selected && hovering ? 0.05 : 0))
+                        if !selected && hovering {
+                            LiquidGlassSelectionPill(hovered: true, subtle: true)
+                                .transition(.opacity.animation(.easeOut(duration: 0.14)))
+                        }
                         if selected, let selection {
-                            itemShape
-                                .fill(Tokens.ink.opacity(0.09))
+                            LiquidGlassSelectionPill(hovered: hovering, subtle: false)
                                 .matchedGeometryEffect(id: "sidebarSelection", in: selection)
                         }
                     }
@@ -3319,7 +3342,7 @@ struct InlineSettingsView: View {
                 }
             ))
             .labelsHidden()
-            .toggleStyle(.switch)
+            .toggleStyle(NotchSwitchToggleStyle())
             .controlSize(.mini)
             .tint(Tokens.switchTint)
         }
@@ -4762,6 +4785,8 @@ struct InlineSettingsView: View {
     /// Free models included with Notchi, separate from the pay-as-you-go rates.
     private var freeModelsSection: some View {
         let free = freeNonoRows
+        let hosts = Set(free.map { ModelRatings.nonoHost(id: $0.id, pricing: $0.pricing) })
+        let sharedHost = hosts.count == 1 ? hosts.first : nil
         return VStack(alignment: .leading, spacing: 0) {
             if free.isEmpty && nonoRatesLoading {
                 ProgressView().controlSize(.small)
@@ -4772,31 +4797,37 @@ struct InlineSettingsView: View {
                     .foregroundStyle(Tokens.text3)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 0) {
-                    GridRow {
-                        Text(L("nono.usage.col.model")).settingsCaption()
-                        Color.clear
-                            .gridColumnAlignment(.trailing)
-                        Color.clear
-                            .frame(maxWidth: .infinity)
-                            .gridColumnAlignment(.trailing)
-                    }
-                    .padding(.bottom, 8)
+                SettingInfo(L("nono.freeModels.pickerHint"))
+                    .padding(.bottom, 12)
 
-                    Divider().overlay(Tokens.hairline).gridCellColumns(3)
+                Divider().overlay(Tokens.hairline)
 
-                    ForEach(free) { row in
-                        freeModelRow(row)
-                    }
+                ForEach(free) { row in
+                    freeModelRow(row, showOrigin: sharedHost == nil)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let footerKey = sharedHost.flatMap(Self.freeModelsFooterKey) {
+                    Divider().overlay(Tokens.hairline)
+                        .padding(.top, 2)
+                    SettingInfo(L(footerKey))
+                        .padding(.top, 10)
+                }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .task { await refreshNonoRates() }
     }
 
-    private func freeModelRow(_ row: NonoLineupRow) -> some View {
-        GridRow(alignment: .firstTextBaseline) {
+    private static func freeModelsFooterKey(_ host: ModelRatings.NonoHost) -> String? {
+        switch host {
+        case .us: return "nono.freeModels.footer.us"
+        case .official: return "nono.freeModels.footer.official"
+        case .anyRegion: return nil
+        }
+    }
+
+    private func freeModelRow(_ row: NonoLineupRow, showOrigin: Bool) -> some View {
+        HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .center, spacing: 7) {
                     VendorLogo(vendor: ModelRatings.vendor(for: row.id, provider: .nono),
@@ -4806,41 +4837,30 @@ struct InlineSettingsView: View {
                         .font(.sf(Tokens.TypeSize.meta + 0.5, weight: .regular))
                         .foregroundStyle(Tokens.text1)
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
                 }
                 Group {
-                    if ModelRatings.isNonoBlend(id: row.id, pricing: row.pricing) {
-                        SettingInfo(L("nono.pricing.blendTagline"))
-                    }
                     if let line = row.pricing?.saleLine {
                         SettingInfo(line)
+                    }
+                    if showOrigin {
+                        SettingInfo(L(pricingOriginKey(row)))
                     }
                 }
                 .padding(.leading, 15 + 7)
             }
-            .fixedSize(horizontal: true, vertical: false)
-            .layoutPriority(1)
-            FreeTag()
-            HStack(spacing: 8) {
-                Text(L(pricingOriginKey(row)))
-                    .font(.sf(Tokens.TypeSize.meta))
-                    .foregroundStyle(Tokens.text3)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                // Whether the model menus offer it.
-                Toggle("", isOn: Binding(
-                    get: { !NotchiModelVisibility.hidden(in: hiddenNotchiModels).contains(row.id) },
-                    set: { shown in
-                        Haptics.levelChange()
-                        hiddenNotchiModels = NotchiModelVisibility.setting(
-                            row.id, shown: shown, in: hiddenNotchiModels)
-                    }))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .tint(Tokens.text2)
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            Spacer(minLength: 8)
+            // Whether the model menus offer it.
+            Toggle("", isOn: Binding(
+                get: { !NotchiModelVisibility.hidden(in: hiddenNotchiModels).contains(row.id) },
+                set: { shown in
+                    Haptics.levelChange()
+                    hiddenNotchiModels = NotchiModelVisibility.setting(
+                        row.id, shown: shown, in: hiddenNotchiModels)
+                }))
+                .labelsHidden()
+                .toggleStyle(NotchSwitchToggleStyle())
+                .controlSize(.mini)
+                .tint(Tokens.text2)
         }
         .padding(.vertical, 9)
     }
@@ -5407,7 +5427,7 @@ struct InlineSettingsView: View {
             settingRow(label: L("commandcode.zdr")) {
                 Toggle("", isOn: $commandCodeZeroDataRetention)
                     .labelsHidden()
-                    .toggleStyle(.switch)
+                    .toggleStyle(NotchSwitchToggleStyle())
                     .controlSize(.mini)
                     .tint(Tokens.switchTint)
             }
@@ -6114,7 +6134,7 @@ struct InlineSettingsView: View {
             Spacer(minLength: 0)
             Toggle("", isOn: isOn)
                 .labelsHidden()
-                .toggleStyle(.switch)
+                .toggleStyle(NotchSwitchToggleStyle())
                 .controlSize(.mini)
                 .tint(Tokens.switchTint)
         }
@@ -6246,7 +6266,7 @@ struct InlineSettingsView: View {
                 set: { Haptics.levelChange(); selectDockIconVisibility($0 ? .shown : .hidden) }
             ))
             .labelsHidden()
-            .toggleStyle(.switch)
+            .toggleStyle(NotchSwitchToggleStyle())
             .controlSize(.mini)
             .tint(Tokens.switchTint)
         }
@@ -6263,7 +6283,7 @@ struct InlineSettingsView: View {
                 }
             ))
             .labelsHidden()
-            .toggleStyle(.switch)
+            .toggleStyle(NotchSwitchToggleStyle())
             .controlSize(.mini)
             .tint(Tokens.switchTint)
             .disabled(telegram.lidBusy)
@@ -6455,7 +6475,7 @@ struct InlineSettingsView: View {
             }
         ))
         .labelsHidden()
-        .toggleStyle(.switch)
+        .toggleStyle(NotchSwitchToggleStyle())
         .controlSize(.mini)
         .tint(Tokens.switchTint)
         .accessibilityLabel(L("memory.toggle"))
@@ -6469,6 +6489,248 @@ struct InlineSettingsView: View {
         }
     }
 
+    /// Second card on the Memory tab: one-click import from local personal agents
+    /// (OpenClaw and Hermes Agent), with a folder picker fallback when not found,
+    /// plus a copy-paste prompt flow for cloud AIs (Grok, ChatGPT, Claude).
+    private var memoryImportSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            settingsSection(L("memory.import.title"), searchKey: "memory.import.title") {
+                ForEach(Array(ExternalMemorySource.allCases.enumerated()), id: \.element.id) { index, source in
+                    if index > 0 {
+                        cardDivider
+                    }
+                    memoryImportRow(for: source)
+                }
+                cardDivider
+                memoryImportFromOtherAIRow
+            }
+            Text(L("memory.import.note"))
+                .modifier(SettingsTypeFont(size: SettingsType.description))
+                .foregroundStyle(Tokens.text3)
+                .padding(.horizontal, SettingsMetrics.cardInset)
+        }
+    }
+
+    private var memoryImportFromOtherAIRow: some View {
+        let canSavePaste = !pasteMemoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) {
+            settingRow(
+                label: L("memory.import.paste.title"),
+                info: pasteMemoryFeedback ?? L("memory.import.paste.info"),
+                aligned: true
+            ) {
+                SettingsButton(
+                    title: L("memory.import.action"),
+                    variant: pasteMemoryOpen ? .ghost : .secondary,
+                    size: .sm
+                ) {
+                    Haptics.levelChange()
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        pasteMemoryOpen.toggle()
+                    }
+                }
+            }
+
+            if pasteMemoryOpen {
+                childRows {
+                    cardDivider
+                    HStack(spacing: 12) {
+                        Text(L("memory.import.paste.step1"))
+                            .modifier(SettingsTypeFont(size: SettingsType.description))
+                            .foregroundStyle(Tokens.text2)
+                            .lineLimit(2)
+                        Spacer(minLength: 8)
+                        SettingsButton(
+                            title: pastePromptCopied ? L("memory.import.paste.copied") : L("memory.import.paste.copyPrompt"),
+                            variant: .outline,
+                            size: .sm
+                        ) {
+                            Haptics.levelChange()
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(ExternalMemoryImporter.exportPrompt, forType: .string)
+                            pastePromptCopied = true
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(2))
+                                pastePromptCopied = false
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L("memory.import.paste.step2"))
+                            .modifier(SettingsTypeFont(size: SettingsType.description))
+                            .foregroundStyle(Tokens.text2)
+                            .lineLimit(2)
+
+                        SettingsTextField(
+                            placeholder: L("memory.import.paste.placeholder"),
+                            text: $pasteMemoryText,
+                            lines: 3...7
+                        )
+                    }
+
+                    HStack {
+                        Spacer()
+                        SettingsButton(
+                            title: L("memory.import.paste.save"),
+                            variant: .secondary,
+                            size: .sm
+                        ) {
+                            Haptics.levelChange()
+                            let result = ExternalMemoryImporter.importPastedText(pasteMemoryText, into: memory)
+                            if result.written > 0 {
+                                pasteMemoryFeedback = result.written == 1
+                                    ? L("memory.import.imported.one")
+                                    : String(format: L("memory.import.imported.many"), result.written)
+                                pasteMemoryText = ""
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    pasteMemoryOpen = false
+                                }
+                            } else if let error = result.error {
+                                pasteMemoryFeedback = error
+                            }
+                        }
+                        .disabled(!canSavePaste)
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func memoryImportRow(for source: ExternalMemorySource) -> some View {
+        let candidates = externalMemoryCandidates[source] ?? []
+        let alreadyImported = memory.importedFileCount(for: source) > 0
+        let isExpanded = externalMemoryExpandedSource == source && candidates.count > 1
+
+        VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) {
+            settingRow(label: source.displayName, info: memoryImportInfo(for: source, candidates: candidates, alreadyImported: alreadyImported), aligned: true) {
+                if candidates.isEmpty {
+                    SettingsButton(title: L("memory.import.locate"), variant: .outline, size: .sm) {
+                        Haptics.levelChange()
+                        locateAndImportExternalMemory(for: source)
+                    }
+                } else if candidates.count == 1, let only = candidates.first {
+                    SettingsButton(
+                        title: alreadyImported ? L("memory.import.reimport") : L("memory.import.action"),
+                        variant: .secondary,
+                        size: .sm
+                    ) {
+                        Haptics.levelChange()
+                        runExternalMemoryImport(only, profilePrefix: nil)
+                    }
+                } else {
+                    SettingsButton(
+                        title: alreadyImported ? L("memory.import.reimport") : L("memory.import.action"),
+                        variant: .secondary,
+                        size: .sm
+                    ) {
+                        Haptics.levelChange()
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            externalMemoryExpandedSource = isExpanded ? nil : source
+                        }
+                    }
+                }
+            }
+
+            if isExpanded {
+                childRows {
+                    ForEach(candidates) { candidate in
+                        cardDivider
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(candidate.label)
+                                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                                    .foregroundStyle(Tokens.text1)
+                                    .lineLimit(1)
+                                Text("\(candidate.displayPath) · \(memoryFileCountText(candidate.files.count))")
+                                    .modifier(SettingsTypeFont(size: SettingsType.description))
+                                    .foregroundStyle(Tokens.text3)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 8)
+                            SettingsButton(title: L("memory.import.action"), variant: .secondary, size: .sm) {
+                                Haptics.levelChange()
+                                runExternalMemoryImport(candidate, profilePrefix: candidate.label)
+                            }
+                        }
+                    }
+                    cardDivider
+                    HStack {
+                        Spacer()
+                        SettingsButton(title: L("memory.import.chooseFolder"), variant: .ghost, size: .sm) {
+                            Haptics.levelChange()
+                            locateAndImportExternalMemory(for: source)
+                        }
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    private func memoryImportInfo(for source: ExternalMemorySource,
+                                  candidates: [ExternalMemoryCandidate],
+                                  alreadyImported: Bool) -> String {
+        if let feedback = externalMemoryFeedback[source] {
+            return feedback
+        }
+        if candidates.count == 1, let only = candidates.first {
+            let suffix = alreadyImported ? L("memory.import.alreadyImported") : memoryFileCountText(only.files.count)
+            return "\(only.displayPath) · \(suffix)"
+        }
+        if candidates.count > 1 {
+            let count = String(format: L("memory.import.folders.many"), candidates.count)
+            return alreadyImported ? "\(count) · \(L("memory.import.alreadyImported"))" : count
+        }
+        if alreadyImported {
+            return L("memory.import.alreadyImported")
+        }
+        return L("memory.import.notFound")
+    }
+
+    private func memoryFileCountText(_ count: Int) -> String {
+        count == 1 ? L("memory.import.files.one") : String(format: L("memory.import.files.many"), count)
+    }
+
+    private func runExternalMemoryImport(_ candidate: ExternalMemoryCandidate, profilePrefix: String?) {
+        let result = ExternalMemoryImporter.importCandidate(candidate, profilePrefix: profilePrefix, into: memory)
+        if result.importedCount == 0 {
+            externalMemoryFeedback[candidate.source] = L("memory.import.empty")
+        } else if result.importedCount == 1 {
+            externalMemoryFeedback[candidate.source] = L("memory.import.imported.one")
+        } else {
+            externalMemoryFeedback[candidate.source] = String(format: L("memory.import.imported.many"), result.importedCount)
+        }
+        if externalMemoryExpandedSource == candidate.source {
+            withAnimation(.easeOut(duration: 0.16)) {
+                externalMemoryExpandedSource = nil
+            }
+        }
+    }
+
+    private func locateAndImportExternalMemory(for source: ExternalMemorySource) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let candidate = ExternalMemoryImporter.candidate(for: source, pickedDirectory: url) else {
+            externalMemoryFeedback[source] = L("memory.import.empty")
+            return
+        }
+        if !(externalMemoryCandidates[source] ?? []).contains(where: { $0.id == candidate.id }) {
+            externalMemoryCandidates[source, default: []].append(candidate)
+        }
+        runExternalMemoryImport(candidate, profilePrefix: nil)
+    }
+
     /// Whether Notchi launches itself when you log in. Off by default; flipping it
     /// on registers a login item via `SMAppService` so the notch is there from the
     /// first hover after every restart, with no manual relaunch.
@@ -6479,7 +6741,7 @@ struct InlineSettingsView: View {
                 set: { Haptics.levelChange(); selectLaunchAtLogin($0) }
             ))
             .labelsHidden()
-            .toggleStyle(.switch)
+            .toggleStyle(NotchSwitchToggleStyle())
             .controlSize(.mini)
             .tint(Tokens.switchTint)
         }
@@ -6810,7 +7072,7 @@ struct InlineSettingsView: View {
                 set: { Haptics.levelChange(); model.messageSoundsEnabled = $0 }
             ))
             .labelsHidden()
-            .toggleStyle(.switch)
+            .toggleStyle(NotchSwitchToggleStyle())
             .controlSize(.mini)
             .tint(Tokens.switchTint)
         }
@@ -6865,7 +7127,38 @@ struct InlineSettingsView: View {
             .padding(.horizontal, SettingsMetrics.cardInset)
             .padding(.vertical, SettingsMetrics.cardRowGap)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(SettingsCardSurface())
+            .background {
+                let shape = RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius, style: .continuous)
+                shape
+                    .fill(colorScheme == .dark
+                        ? Color(red: 0.115, green: 0.115, blue: 0.122).opacity(0.36)
+                        : Color(white: 0.985).opacity(0.58))
+                    .overlay(
+                        shape.fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(colorScheme == .dark ? 0.045 : 0.35),
+                                    .clear
+                                ],
+                                startPoint: .top,
+                                endPoint: .center
+                            )
+                        )
+                    )
+                    .overlay(
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: colorScheme == .dark
+                                    ? [Color.white.opacity(0.16), Color.white.opacity(0.06)]
+                                    : [Color.white.opacity(0.90), Color.black.opacity(0.08)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.85
+                        )
+                    )
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.05), radius: 10, y: 4)
+            }
     }
 
     /// A card under a heading. The heading sits outside the card, close to
@@ -7039,7 +7332,7 @@ struct InlineSettingsView: View {
                 }
             ))
             .labelsHidden()
-            .toggleStyle(.switch)
+            .toggleStyle(NotchSwitchToggleStyle())
             .controlSize(.mini)
             .tint(Tokens.switchTint)
         }
@@ -7076,7 +7369,7 @@ struct InlineSettingsView: View {
                 }
             ))
             .labelsHidden()
-            .toggleStyle(.switch)
+            .toggleStyle(NotchSwitchToggleStyle())
             .controlSize(.mini)
             .tint(Tokens.switchTint)
         }
@@ -7113,7 +7406,7 @@ struct InlineSettingsView: View {
                 set: { Haptics.levelChange(); model.suggestFollowUpEnabled = $0 }
             ))
             .labelsHidden()
-            .toggleStyle(.switch)
+            .toggleStyle(NotchSwitchToggleStyle())
             .controlSize(.mini)
             .tint(Tokens.switchTint)
         }
@@ -7152,54 +7445,262 @@ struct InlineSettingsView: View {
     /// `permissionRow` — a label and one neutral capsule on the right. On and
     /// connected, the bot and the account, and a link to start over, placed
     /// like Memory's "Manage your memories".
+    private var cloudMachineMenuTitle: String {
+        cloudAccount.isOn ? cloudAccount.provider.displayName : L("senseMode.off")
+    }
+
+    private var cloudMachineMenuItems: [GlassMenuItem] {
+        [
+            GlassMenuItem(title: L("senseMode.off"), selected: !cloudAccount.isOn) {
+                guard cloudAccount.isOn else { return }
+                Haptics.levelChange()
+                withAnimation(Self.modeToggleAnimation) {
+                    cloudAccount.setOn(false)
+                }
+            },
+        ] + CloudMachineProvider.allCases.map { item in
+            GlassMenuItem(
+                title: item.displayName,
+                selected: cloudAccount.isOn && cloudAccount.provider == item
+            ) {
+                Haptics.levelChange()
+                withAnimation(Self.modeToggleAnimation) {
+                    if cloudAccount.provider != item {
+                        cloudAccount.setOn(false)
+                        cloudAccount.selectProvider(item)
+                    }
+                    cloudAccount.setOn(true)
+                    if item == .daytona, APIKeyStore.currentDaytonaKey() == nil {
+                        DispatchQueue.main.async { daytonaKeyFocused = true }
+                    } else if item == .modal, APIKeyStore.currentModalCredentials() == nil {
+                        DispatchQueue.main.async { modalTokenIDFocused = true }
+                    }
+                }
+            }
+        }
+    }
+
+    private var cloudMachineHintKey: String {
+        guard cloudAccount.isOn else { return "cloud.hint" }
+        switch cloudAccount.provider {
+        case .instaBox: return "cloud.hint"
+        case .daytona: return "cloud.daytona.hint"
+        case .modal: return "cloud.modal.hint"
+        }
+    }
+
     private var cloudMachineSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            settingRow(label: L("cloud.title"), info: L("cloud.hint"), aligned: true, tag: "Beta") {
-                Toggle("", isOn: Binding(
-                    get: { instaBox.isOn },
-                    set: { on in
-                        Haptics.levelChange()
-                        instaBox.setOn(on)
-                    }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .tint(Tokens.switchTint)
+            settingRow(
+                label: L("cloud.title"),
+                info: L(cloudMachineHintKey),
+                aligned: true,
+                tag: "Beta"
+            ) {
+                GlassMenu(title: cloudMachineMenuTitle, items: cloudMachineMenuItems)
             }
-            switch instaBox.state {
-            case .connected(let login):
-                HStack(spacing: 12) {
-                    if !login.isEmpty {
-                        Text(login)
+            if cloudAccount.isOn {
+                switch cloudAccount.provider {
+                case .instaBox:
+                    switch instaBox.state {
+                    case .connected(let login):
+                        HStack(spacing: 12) {
+                            if !login.isEmpty {
+                                Text(login)
+                                    .font(.sf(Tokens.TypeSize.meta))
+                                    .foregroundStyle(Tokens.text3)
+                                    .lineLimit(1)
+                                    .textSelection(.enabled)
+                            }
+                            UnderlineLink(title: L("cloud.manage")) { instaBox.openDashboard() }
+                            UnderlineLink(title: L("cloud.disconnect")) { instaBox.disconnect() }
+                        }
+                        .padding(.top, -6)
+                    case .claiming(let code, _):
+                        HStack(spacing: 12) {
+                            Text(L("cloud.claiming", code))
+                                .font(.sf(Tokens.TypeSize.meta))
+                                .foregroundStyle(Tokens.text3)
+                                .textSelection(.enabled)
+                            TelegramStepPill(title: L("cloud.openPage")) { instaBox.openClaimPage() }
+                        }
+                        .padding(.top, -6)
+                    case .failed:
+                        Text(L("cloud.failed"))
+                            .font(.sf(Tokens.TypeSize.meta))
+                            .foregroundStyle(Tokens.danger)
+                            .padding(.top, -6)
+                    case .off:
+                        EmptyView()
+                    }
+                case .daytona:
+                    switch daytona.state {
+                    case .connected:
+                        HStack(spacing: 12) {
+                            Text(L("cloud.status.connected"))
+                                .font(.sf(Tokens.TypeSize.meta))
+                                .foregroundStyle(Tokens.text3)
+                                .lineLimit(1)
+                            UnderlineLink(title: L("cloud.manage")) { daytona.openDashboard() }
+                            UnderlineLink(title: L("cloud.disconnect")) {
+                                daytona.disconnect()
+                                daytonaKey = ""
+                            }
+                        }
+                        .padding(.top, -6)
+                    case .checking:
+                        Text(L("cloud.status.connecting"))
                             .font(.sf(Tokens.TypeSize.meta))
                             .foregroundStyle(Tokens.text3)
-                            .lineLimit(1)
-                            .textSelection(.enabled)
+                            .padding(.top, -6)
+                    case .needsKey, .failed:
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                SecureField(L("cloud.daytona.keyPlaceholder"), text: $daytonaKey)
+                                    .textFieldStyle(.plain)
+                                    .font(.sf(Tokens.TypeSize.form))
+                                    .foregroundStyle(Tokens.text1)
+                                    .focused($daytonaKeyFocused)
+                                    .onSubmit {
+                                        daytona.connect(apiKey: daytonaKey)
+                                    }
+                                    .settingsInputBox(focused: daytonaKeyFocused)
+                                TelegramStepPill(title: L("cloud.daytona.connect")) {
+                                    daytona.connect(apiKey: daytonaKey)
+                                }
+                                .disabled(daytonaKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .opacity(daytonaKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
+                            }
+                            HStack(spacing: 12) {
+                                UnderlineLink(title: L("cloud.daytona.getKey")) { daytona.openDashboard() }
+                                if case .failed(let detail) = daytona.state {
+                                    Text(detail ?? L("cloud.daytona.failed"))
+                                        .font(.sf(Tokens.TypeSize.meta))
+                                        .foregroundStyle(Tokens.danger)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                        .padding(.top, -4)
+                    case .off:
+                        EmptyView()
                     }
-                    UnderlineLink(title: L("cloud.manage")) { instaBox.openDashboard() }
-                    UnderlineLink(title: L("cloud.disconnect")) { instaBox.disconnect() }
+                case .modal:
+                    switch modalAccount.state {
+                    case .connected:
+                        HStack(spacing: 12) {
+                            Text(L("cloud.status.connected"))
+                                .font(.sf(Tokens.TypeSize.meta))
+                                .foregroundStyle(Tokens.text3)
+                                .lineLimit(1)
+                            UnderlineLink(title: L("cloud.manage")) { modalAccount.openDashboard() }
+                            UnderlineLink(title: L("cloud.disconnect")) {
+                                modalAccount.disconnect()
+                                modalTokenID = ""
+                                modalTokenSecret = ""
+                            }
+                        }
+                        .padding(.top, -6)
+                    case .checking:
+                        Text(L("cloud.status.connecting"))
+                            .font(.sf(Tokens.TypeSize.meta))
+                            .foregroundStyle(Tokens.text3)
+                            .padding(.top, -6)
+                    case .needsCredentials, .failed:
+                        let readyToConnect = !modalTokenID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && !modalTokenSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField(L("cloud.modal.tokenIDPlaceholder"), text: $modalTokenID)
+                                .textFieldStyle(.plain)
+                                .font(.sf(Tokens.TypeSize.form))
+                                .foregroundStyle(Tokens.text1)
+                                .focused($modalTokenIDFocused)
+                                .onSubmit {
+                                    modalTokenSecretFocused = true
+                                }
+                                .settingsInputBox(focused: modalTokenIDFocused)
+                            HStack(spacing: 8) {
+                                SecureField(L("cloud.modal.tokenSecretPlaceholder"), text: $modalTokenSecret)
+                                    .textFieldStyle(.plain)
+                                    .font(.sf(Tokens.TypeSize.form))
+                                    .foregroundStyle(Tokens.text1)
+                                    .focused($modalTokenSecretFocused)
+                                    .onSubmit {
+                                        if readyToConnect {
+                                            modalAccount.connect(tokenID: modalTokenID, tokenSecret: modalTokenSecret)
+                                        }
+                                    }
+                                    .settingsInputBox(focused: modalTokenSecretFocused)
+                                TelegramStepPill(title: L("cloud.modal.connect")) {
+                                    modalAccount.connect(tokenID: modalTokenID, tokenSecret: modalTokenSecret)
+                                }
+                                .disabled(!readyToConnect)
+                                .opacity(readyToConnect ? 1 : 0.5)
+                            }
+                            HStack(spacing: 12) {
+                                UnderlineLink(title: L("cloud.modal.getToken")) { modalAccount.openDashboard() }
+                                if case .failed(let detail) = modalAccount.state {
+                                    Text(detail ?? L("cloud.modal.failed"))
+                                        .font(.sf(Tokens.TypeSize.meta))
+                                        .foregroundStyle(Tokens.danger)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                        .padding(.top, -4)
+                    case .off:
+                        EmptyView()
+                    }
                 }
-                .padding(.top, -6)
-            case .claiming(let code, _):
-                HStack(spacing: 12) {
-                    Text(L("cloud.claiming", code))
-                        .font(.sf(Tokens.TypeSize.meta))
-                        .foregroundStyle(Tokens.text3)
-                        .textSelection(.enabled)
-                    TelegramStepPill(title: L("cloud.openPage")) { instaBox.openClaimPage() }
-                }
-                .padding(.top, -6)
-            case .failed:
+            } else if case .failed = instaBox.state, cloudAccount.provider == .instaBox {
                 Text(L("cloud.failed"))
                     .font(.sf(Tokens.TypeSize.meta))
                     .foregroundStyle(Tokens.danger)
                     .padding(.top, -6)
-            case .off:
-                EmptyView()
+            } else if case .failed(let detail) = daytona.state, cloudAccount.provider == .daytona {
+                Text(detail ?? L("cloud.daytona.failed"))
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(Tokens.danger)
+                    .padding(.top, -6)
+            } else if case .failed(let detail) = modalAccount.state, cloudAccount.provider == .modal {
+                Text(detail ?? L("cloud.modal.failed"))
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(Tokens.danger)
+                    .padding(.top, -6)
+            }
+            if cloudAccount.status == .connected {
+                cardDivider
+                settingRow(
+                    label: L("cloud.browserMacProxy.title"),
+                    info: L("cloud.browserMacProxy.hint"),
+                    aligned: true
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { cloudAccount.useMacBrowserProxy },
+                        set: { on in
+                            Haptics.levelChange()
+                            cloudAccount.setUseMacBrowserProxy(on)
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(NotchSwitchToggleStyle())
+                    .controlSize(.mini)
+                    .tint(Tokens.switchTint)
+                }
             }
         }
-        .onAppear { instaBox.refresh() }
+        .onAppear {
+            cloudAccount.refresh()
+            if daytonaKey.isEmpty, let existing = APIKeyStore.currentDaytonaKey() {
+                daytonaKey = existing
+            }
+            if modalTokenID.isEmpty, let existingID = APIKeyStore.currentModalTokenID() {
+                modalTokenID = existingID
+            }
+            if modalTokenSecret.isEmpty, let existingSecret = APIKeyStore.currentModalTokenSecret() {
+                modalTokenSecret = existingSecret
+            }
+        }
     }
 
     // MARK: - Connectors
@@ -7225,7 +7726,13 @@ struct InlineSettingsView: View {
             items: connectorCategories,
             selection: activeConnectorCategory,
             title: { L("connector.category.\($0.rawValue)") },
-            onSelect: { connectorCategory = $0 }
+            onSelect: { connectorCategory = $0 },
+            badge: { category in
+                guard category == .recommended else { return nil }
+                let list = MCPConnector.connectors(in: category)
+                let connected = list.filter { connectorAuth.connected.contains($0.id) }.count
+                return "\(connected)/\(list.count)"
+            }
         )
     }
 
@@ -7269,7 +7776,7 @@ struct InlineSettingsView: View {
                     }
                 ))
                 .labelsHidden()
-                .toggleStyle(.switch)
+                .toggleStyle(NotchSwitchToggleStyle())
                 .controlSize(.mini)
                 .tint(Tokens.switchTint)
             }
@@ -7319,15 +7826,20 @@ struct InlineSettingsView: View {
         }
         .onChange(of: telegramSettingUp, initial: true) { telegram.holdsPanel = telegramSettingUp }
         .onDisappear { telegram.holdsPanel = false }
-        // A token copied in Telegram fills the field on its own.
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+        // A token copied in Telegram fills the field on its own — poll only
+        // while this section is actively waiting for a token.
+        .task(id: telegramOn && (telegram.state == .off || telegram.state == .invalidToken)) {
             guard telegramOn, telegram.state == .off || telegram.state == .invalidToken else { return }
-            let board = NSPasteboard.general
-            guard board.changeCount != telegramBoardCount else { return }
-            telegramBoardCount = board.changeCount
-            if let copied = board.string(forType: .string), TelegramBridge.looksLikeToken(copied) {
-                telegramOpenedBotFather = true
-                telegramToken = copied.trimmingCharacters(in: .whitespacesAndNewlines)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                let board = NSPasteboard.general
+                guard board.changeCount != telegramBoardCount else { continue }
+                telegramBoardCount = board.changeCount
+                if let copied = board.string(forType: .string), TelegramBridge.looksLikeToken(copied) {
+                    telegramOpenedBotFather = true
+                    telegramToken = copied.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
         }
     }
@@ -7375,7 +7887,7 @@ struct InlineSettingsView: View {
                     }
                 ))
                 .labelsHidden()
-                .toggleStyle(.switch)
+                .toggleStyle(NotchSwitchToggleStyle())
                 .controlSize(.mini)
                 .tint(Tokens.switchTint)
             }
@@ -8025,8 +8537,8 @@ struct InlineSettingsView: View {
             // string and this one opens a grid.
             HStack(spacing: 3) {
                 Text(L("general.copySense"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                    .foregroundStyle(Tokens.text2)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
                     .lineLimit(1)
                     .fixedSize()
                 SettingInfoPopover { copySenseComparisonTable }
@@ -9061,10 +9573,34 @@ struct InlineSettingsView: View {
             .frame(width: Self.promptCardWidth, alignment: .leading)
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
-            .background(PromptShortcutCardSurface(id: binding.id,
-                                                 paletteKey: binding.paletteSeed,
-                                                  hovering: hovered,
-                                                  shape: shape))
+            .background {
+                let tint = PromptShortcutCardPalette.light(binding.paletteSeed ?? binding.id.uuidString)
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay(shape.fill(tint.opacity(hovered ? 0.14 : 0.08)))
+                    .overlay(
+                        shape.fill(
+                            LinearGradient(
+                                colors: [Color.white.opacity(hovered ? 0.14 : 0.08), .clear],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    )
+                    .overlay(
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(hovered ? 0.36 : 0.22), tint.opacity(hovered ? 0.35 : 0.18)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                    )
+                    .shadow(color: .black.opacity(hovered ? 0.14 : 0.06), radius: hovered ? 10 : 5, y: hovered ? 4 : 2)
+            }
+            .scaleEffect(hovered ? 1.03 : 1.0)
+            .animation(.spring(response: 0.32, dampingFraction: 0.62), value: hovered)
             .contentShape(shape)
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -9072,16 +9608,35 @@ struct InlineSettingsView: View {
         // The rail is ordered, scrolls, and has no drag handles: reordering is
         // one move — put this one first — and deleting doesn't need the card
         // opened.
-        .contextMenu {
-            if promptShortcuts.first?.id != binding.id {
-                Button(L("shortcuts.promptAction.moveToFront")) {
-                    movePromptShortcutToFront(binding.id)
+        .liquidGlassContextMenu(
+            entries: {
+                var list: [LGDropdownEntry] = []
+                if promptShortcuts.first?.id != binding.id {
+                    list.append(.item(
+                        title: L("shortcuts.promptAction.moveToFront"),
+                        systemImage: "arrow.up.to.line",
+                        action: { movePromptShortcutToFront(binding.id) }
+                    ))
+                }
+                list.append(.item(
+                    title: L("shortcuts.promptAction.delete"),
+                    systemImage: "trash",
+                    destructive: true,
+                    action: { deletePromptShortcut(binding.id) }
+                ))
+                return list
+            },
+            fallback: {
+                if promptShortcuts.first?.id != binding.id {
+                    Button(L("shortcuts.promptAction.moveToFront")) {
+                        movePromptShortcutToFront(binding.id)
+                    }
+                }
+                Button(L("shortcuts.promptAction.delete"), role: .destructive) {
+                    deletePromptShortcut(binding.id)
                 }
             }
-            Button(L("shortcuts.promptAction.delete"), role: .destructive) {
-                deletePromptShortcut(binding.id)
-            }
-        }
+        )
         .onHover { hovering in
             withAnimation(.easeOut(duration: Tokens.hoverFade)) {
                 if hovering {
@@ -9126,11 +9681,16 @@ struct InlineSettingsView: View {
             .frame(width: Self.promptCardWidth, alignment: .leading)
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
-            .background(shape.fill(Tokens.ink.opacity(hovered ? 0.05 : 0.028)))
+            .background {
+                shape.fill(.ultraThinMaterial)
+                    .opacity(hovered ? 0.55 : 0.30)
+            }
             .overlay(
-                shape.strokeBorder(Tokens.ink.opacity(hovered ? 0.24 : 0.13),
+                shape.strokeBorder(Tokens.ink.opacity(hovered ? 0.28 : 0.15),
                                    style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
             )
+            .scaleEffect(hovered ? 1.025 : 1.0)
+            .animation(.spring(response: 0.32, dampingFraction: 0.65), value: hovered)
             .contentShape(shape)
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -9317,7 +9877,7 @@ struct InlineSettingsView: View {
                     Spacer(minLength: 12)
                     Toggle("", isOn: forceOCR)
                         .labelsHidden()
-                        .toggleStyle(.switch)
+                        .toggleStyle(NotchSwitchToggleStyle())
                         .controlSize(.mini)
                         .tint(Tokens.switchTint)
                 }
@@ -9336,7 +9896,7 @@ struct InlineSettingsView: View {
                         Spacer(minLength: 12)
                         Toggle("", isOn: forceClick)
                             .labelsHidden()
-                            .toggleStyle(.switch)
+                            .toggleStyle(NotchSwitchToggleStyle())
                             .controlSize(.mini)
                             .tint(Tokens.switchTint)
                     }
@@ -10027,41 +10587,63 @@ struct InlineSettingsView: View {
             AuditPane(onInAppCopy: { model.rebaselineClipboardAfterInAppWrite() })
         }
 
-        settingsSection(L("privacy.section.data"), searchKey: "privacy.section.data") {
-            NonoPrivacyNote()
-            cardDivider
-            PrivacyLinkRow(title: L("memory.manage")) {
-                try? FileManager.default.createDirectory(at: UserMemory.folder,
-                                                         withIntermediateDirectories: true)
-                NSWorkspace.shared.open(UserMemory.folder)
-            }
-            .searchTarget("memory.manage", active: highlightedSearchKey)
-            if ClipboardHistory.available {
-                cardDivider
-                PrivacyLinkRow(title: L("clipboardHistory.title")) {
-                    let url = ClipboardHistory.fileURL
-                    if FileManager.default.fileExists(atPath: url.path) {
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
-                    } else {
-                        NSWorkspace.shared.open(url.deletingLastPathComponent())
+        VStack(alignment: .leading, spacing: SettingsMetrics.cardHeadingGap) {
+            Text(L("privacy.section.data"))
+                .settingsHeading()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, SettingsMetrics.cardInset)
+                .searchTarget("privacy.section.data", active: highlightedSearchKey)
+            VStack(alignment: .leading, spacing: 8) {
+                NonoPrivacyNote()
+                LiquidGlassButtonGroup(orientation: .vertical, cornerRadius: 20, horizontalPadding: SettingsMetrics.cardInset) {
+                    PrivacyLinkRow(title: L("memory.manage")) {
+                        try? FileManager.default.createDirectory(at: UserMemory.folder,
+                                                                 withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(UserMemory.folder)
+                    }
+                    .padding(.vertical, 6)
+                    .searchTarget("memory.manage", active: highlightedSearchKey)
+                    if ClipboardHistory.available {
+                        Rectangle().fill(Tokens.ink.opacity(0.12)).frame(height: 0.5)
+                        PrivacyLinkRow(title: L("clipboardHistory.title")) {
+                            let url = ClipboardHistory.fileURL
+                            if FileManager.default.fileExists(atPath: url.path) {
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            } else {
+                                NSWorkspace.shared.open(url.deletingLastPathComponent())
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .searchTarget("clipboardHistory.title", active: highlightedSearchKey)
                     }
                 }
-                .searchTarget("clipboardHistory.title", active: highlightedSearchKey)
             }
         }
+        .padding(.top, SettingsMetrics.cardHeadingGap)
 
-        settingsSection(L("privacy.section.policies"), searchKey: "privacy.section.policies") {
-            privacyLinkRow(L("audit.privacyPolicy"),
-                           url: URL(string: "https://www.notch.website/privacy")!)
-                .searchTarget("audit.privacyPolicy", active: highlightedSearchKey)
-            cardDivider
-            privacyLinkRow(L("privacy.terms"),
-                           url: URL(string: "https://www.notch.website/terms")!)
-                .searchTarget("privacy.terms", active: highlightedSearchKey)
-            cardDivider
-            privacyLinkRow(L("privacy.permissionsGuide"),
-                           url: URL(string: "https://www.notch.website/permissions")!)
+        VStack(alignment: .leading, spacing: SettingsMetrics.cardHeadingGap) {
+            Text(L("privacy.section.policies"))
+                .settingsHeading()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, SettingsMetrics.cardInset)
+                .searchTarget("privacy.section.policies", active: highlightedSearchKey)
+            LiquidGlassButtonGroup(orientation: .vertical, cornerRadius: 20, horizontalPadding: SettingsMetrics.cardInset) {
+                privacyLinkRow(L("audit.privacyPolicy"),
+                               url: URL(string: "https://www.notch.website/privacy")!)
+                    .padding(.vertical, 6)
+                    .searchTarget("audit.privacyPolicy", active: highlightedSearchKey)
+                Rectangle().fill(Tokens.ink.opacity(0.12)).frame(height: 0.5)
+                privacyLinkRow(L("privacy.terms"),
+                               url: URL(string: "https://www.notch.website/terms")!)
+                    .padding(.vertical, 6)
+                    .searchTarget("privacy.terms", active: highlightedSearchKey)
+                Rectangle().fill(Tokens.ink.opacity(0.12)).frame(height: 0.5)
+                privacyLinkRow(L("privacy.permissionsGuide"),
+                               url: URL(string: "https://www.notch.website/permissions")!)
+                    .padding(.vertical, 6)
+            }
         }
+        .padding(.top, SettingsMetrics.cardHeadingGap)
     }
 
     private func privacyLinkRow(_ title: String, url: URL) -> some View {
@@ -10260,11 +10842,8 @@ struct InlineSettingsView: View {
                     .padding(.top, 14)
             }
 
-            settingsCard {
+            LiquidGlassButtonGroup(orientation: .vertical, cornerRadius: 20, horizontalPadding: SettingsMetrics.cardInset) {
                 AboutUtilityButton(title: L("about.whatsNew"), leaves: false) {
-                    // In the window the notes are a page of this Settings (the
-                    // reader fills the pane); in the panel they take the body
-                    // over, which is the flow the notch has always had.
                     if inWindow {
                         open(.whatsNew)
                     } else {
@@ -10273,21 +10852,24 @@ struct InlineSettingsView: View {
                         }
                     }
                 }
+                .padding(.vertical, 6)
                 .searchTarget("whatsnew.title", active: highlightedSearchKey)
 
-                cardDivider
+                Rectangle().fill(Tokens.ink.opacity(0.12)).frame(height: 0.5)
 
                 AboutUtilityButton(title: L("about.replayIntro"), leaves: false) {
                     replayIntro()
                 }
+                .padding(.vertical, 6)
 
-                cardDivider
+                Rectangle().fill(Tokens.ink.opacity(0.12)).frame(height: 0.5)
 
                 AboutUtilityButton(title: L("about.licenses"), leaves: false) {
                     withAnimation(.easeOut(duration: 0.16)) {
                         section = .licenses
                     }
                 }
+                .padding(.vertical, 6)
                 .searchTarget("about.licenses", active: highlightedSearchKey)
             }
             .padding(.top, 14)
@@ -10984,12 +11566,16 @@ struct InlineSettingsView: View {
                 HStack(spacing: 8) {
                     Text(title)
                         .modifier(SettingsTypeFont(size: SettingsType.description))
-                        .foregroundStyle(hovering ? Tokens.text1 : Tokens.text1.opacity(0.92))
+                        .foregroundStyle(hovering ? Tokens.text1 : Tokens.text1.opacity(0.88))
                         .lineLimit(1)
                     Spacer(minLength: 8)
                     Image(icon: leaves ? "arrow.up.right" : "chevron.right")
                         .font(.sf(Tokens.TypeSize.badge, weight: .regular))
-                        .foregroundStyle(hovering ? Tokens.text2 : Tokens.text4)
+                        .foregroundStyle(hovering ? Tokens.text1 : Tokens.text4)
+                        .offset(
+                            x: hovering ? (leaves ? 1.5 : 2.5) : 0,
+                            y: hovering && leaves ? -1.5 : 0
+                        )
                 }
                 .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
                 .contentShape(Rectangle())
@@ -11594,16 +12180,6 @@ private enum SettingsType {
 /// A settings card's floor: a quiet translucent plate over the panel's own
 /// Liquid Glass. Painted rather than a per-card `.glassEffect` + blurred mask:
 /// stacking live backdrop glass layers inside a masked ScrollView stalls
-/// WindowServer compositing during scrolling and pane transitions.
-private struct SettingsCardSurface: View {
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius, style: .continuous)
-        shape
-            .fill(Tokens.ink.opacity(0.055))
-            .overlay(shape.strokeBorder(Tokens.ink.opacity(0.06), lineWidth: 0.5))
-    }
-}
-
 private struct SettingsTypeFont: ViewModifier {
     var size: CGFloat
     var panelWeight: Font.Weight = .regular
@@ -11735,13 +12311,11 @@ struct SettingInfoPopover<Content: View>: View {
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         .holdsPanelWhilePresented(showing)
         .popover(isPresented: $showing, arrowEdge: .bottom) {
-            // No width of its own: the content sizes the popover. A cap here
-            // clipped the widest column instead of wrapping it, so anything
-            // that needs a ceiling (prose) sets its own.
-            content()
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .modifier(GlassPopoverBackground())
+            LiquidGlassPopupChrome(opening: .morph, cornerRadius: 22) {
+                content()
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+            }
         }
     }
 }
@@ -11831,12 +12405,16 @@ private struct PrivacyLinkRow: View {
             HStack(spacing: 8) {
                 Text(title)
                     .modifier(SettingsTypeFont(size: SettingsType.label))
-                    .foregroundStyle(hovering ? Tokens.text1 : Tokens.text1.opacity(0.92))
+                    .foregroundStyle(hovering ? Tokens.text1 : Tokens.text1.opacity(0.88))
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 Image(icon: "arrow.up.right")
                     .font(.sf(Tokens.TypeSize.badge, weight: .regular))
-                    .foregroundStyle(hovering ? Tokens.text2 : Tokens.text4)
+                    .foregroundStyle(hovering ? Tokens.text1 : Tokens.text4)
+                    .offset(
+                        x: hovering ? 1.5 : 0,
+                        y: hovering ? -1.5 : 0
+                    )
             }
             .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
             .contentShape(Rectangle())
@@ -11855,71 +12433,52 @@ private struct NonoPrivacyNote: View {
     @State private var hovered: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) {
+        VStack(alignment: .leading, spacing: 6) {
             group("route", count: 3)
-            divider
             group("stored", count: 4)
-            divider
             group("sent", count: 5)
-            divider
             group("thirdParty", count: 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var divider: some View {
-        Rectangle()
-            .fill(Tokens.ink.opacity(0.07))
-            .frame(height: 0.5)
-    }
-
+    @ViewBuilder
     private func group(_ key: String, count: Int) -> some View {
         let isOpen = expanded.contains(key)
         let isHover = hovered == key
-        return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                NotchPanel.exemptNextDoubleClick()
-                withAnimation(.easeOut(duration: 0.16)) {
-                    if isOpen { expanded.remove(key) }
-                    else { expanded.insert(key) }
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Text(L("nono.privacy.\(key).title"))
-                        .modifier(SettingsTypeFont(size: SettingsType.label))
-                        .foregroundStyle(isHover || isOpen ? Tokens.text1 : Tokens.text1.opacity(0.92))
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Image(icon: "chevron.right")
-                        .font(.sf(Tokens.TypeSize.badge, weight: .regular))
-                        .foregroundStyle(isHover || isOpen ? Tokens.text2 : Tokens.text4)
-                        .rotationEffect(.degrees(isOpen ? 90 : 0))
-                }
-                .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
-                .contentShape(Rectangle())
+        let binding = Binding<Bool>(
+            get: { expanded.contains(key) },
+            set: { next in
+                if next { expanded.insert(key) }
+                else { expanded.remove(key) }
             }
-            .buttonStyle(.plain).exemptsDoubleClickPin()
+        )
+        LiquidGlassAccordion(variant: .tiles, horizontalPadding: SettingsMetrics.cardInset, isOpen: binding) {
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(isOpen || isHover ? Tokens.text1 : Tokens.text3)
+                    .rotationEffect(.degrees(isOpen ? 90 : 0))
+                Text(L("nono.privacy.\(key).title"))
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(isHover || isOpen ? Tokens.text1 : Tokens.text1.opacity(0.92))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+            }
+            .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
             .onHover { inside in
                 if inside { hovered = key }
                 else if hovered == key { hovered = nil }
             }
-            .animation(.easeOut(duration: Tokens.rowFade), value: isHover)
-
-            if isOpen {
-                VStack(alignment: .leading, spacing: 7) {
-                    ForEach(1...count, id: \.self) { i in
-                        // The one fact that matters on this page: we don't keep the
-                        // prompt, the answer, or the files.
-                        bullet(L("nono.privacy.\(key).\(i)"),
-                               emphasized: key == "stored" && i == 4)
-                    }
+        } content: {
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(1...count, id: \.self) { i in
+                    bullet(L("nono.privacy.\(key).\(i)"),
+                           emphasized: key == "stored" && i == 4)
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 2)
-                .transition(.opacity)
             }
+            .padding(.top, 2)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func bullet(_ text: String, emphasized: Bool = false) -> some View {
@@ -11949,6 +12508,7 @@ struct GlassChipFace: View {
     var logoSymbol: String? = nil
     var aura: Bool = false
     var hovering: Bool
+    var suppressSurface: Bool = false
 
     typealias Metrics = (font: CGFloat, chevron: CGFloat, gap: CGFloat,
                          height: CGFloat, lead: CGFloat, trail: CGFloat,
@@ -12000,9 +12560,28 @@ struct GlassChipFace: View {
         .padding(.leading, logoVendor != nil ? 10 : (title.isEmpty ? m.trail : m.lead))
         .padding(.trailing, m.trail)
         .frame(height: m.height)
-        .recessedSurface(in: Capsule(style: .continuous), lit: hovering)
+        .modifier(GlassChipSurfaceModifier(suppress: suppressSurface, hovering: hovering))
         .brandAura(in: Capsule(style: .continuous), active: aura)
         .contentShape(Capsule(style: .continuous))
+    }
+}
+
+private struct GlassChipSurfaceModifier: ViewModifier {
+    var suppress: Bool
+    var hovering: Bool
+
+    func body(content: Content) -> some View {
+        if suppress {
+            content
+        } else {
+            content
+                .background {
+                    LiquidGlassButtonGroup(orientation: .horizontal, hovered: hovering) {
+                        Color.clear
+                    }
+                    .allowsHitTesting(false)
+                }
+        }
     }
 }
 
@@ -12070,15 +12649,18 @@ struct GlassMenu: View {
     @State private var open = false
 
     var body: some View {
-        Button {
-            if !open { onOpen?() }
-            open.toggle()
-        } label: {
+        LiquidGlassButton(
+            height: compact ? 26 : 30,
+            borderAlpha: (hovering || open) ? 0.26 : 0.16,
+            action: {
+                if !open { onOpen?() }
+                open.toggle()
+            }
+        ) {
             GlassChipFace(title: title, compact: compact, logoVendor: logoVendor,
                           logoFallback: logoFallback, logoSymbol: logoSymbol,
-                          hovering: hovering || open)
+                          hovering: hovering || open, suppressSurface: true)
         }
-        .buttonStyle(.plain).exemptsDoubleClickPin()
         .fixedSize()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
@@ -12092,6 +12674,8 @@ private struct GlassMenuCard: View {
     var title: String? = nil
     let items: [GlassMenuItem]
     let pick: (Int) -> Void
+
+    @State private var itemsRevealed = false
 
     /// Rows shown before the list scrolls.
     private static let maxRows = 10
@@ -12132,7 +12716,12 @@ private struct GlassMenuCard: View {
                             haptic: false,
                             action: { pick(index) })
                     .disabled(item.disabled)
-                    .opacity(item.disabled ? 0.5 : 1)
+                    .opacity(item.disabled ? 0.5 : (itemsRevealed ? 1 : 0))
+                    .offset(y: itemsRevealed ? 0 : 6)
+                    .animation(
+                        .easeOut(duration: LGGooey.itemsFade).delay(Double(index) * LGGooey.itemsGap * 0.5),
+                        value: itemsRevealed
+                    )
                     .overlay(alignment: .trailing) {
                         if let tag = item.tag {
                             Image(nsImage: tag)
@@ -12145,7 +12734,7 @@ private struct GlassMenuCard: View {
     }
 
     var body: some View {
-        Group {
+        let inner = Group {
             if items.count > Self.maxRows {
                 NotchScrollView { rows }
                     .frame(height: CGFloat(Self.maxRows) * MenuCard.rowStride)
@@ -12155,7 +12744,12 @@ private struct GlassMenuCard: View {
         }
         .padding(MenuCard.cardPad)
         .frame(width: width, alignment: .leading)
-        .menuCardBackground()
+
+        LiquidGlassPopupChrome(opening: .stretch, cornerRadius: 24) {
+            inner
+        }
+        .onAppear { itemsRevealed = true }
+        .onDisappear { itemsRevealed = false }
     }
 }
 
@@ -12183,20 +12777,18 @@ private struct PickerCard<Content: View>: View {
                         // Painted translucent surface rather than `.glassCapsule`
                         // (`.glassEffect`): this picker lives inside the masked
                         // Settings ScrollView over the panel's own Liquid Glass.
-                        if selected {
-                            cardShape.fill(Tokens.ink.opacity(0.14))
-                                .overlay(
-                                    cardShape.strokeBorder(Tokens.ink.opacity(0.28), lineWidth: 1)
+                        cardShape
+                            .fill(Tokens.ink.opacity(selected ? 0.14 : (hovering ? 0.075 : 0.04)))
+                            .overlay(
+                                cardShape.strokeBorder(
+                                    Tokens.ink.opacity(selected ? 0.28 : (hovering ? 0.18 : 0.09)),
+                                    lineWidth: selected ? 1 : 0.5
                                 )
-                        } else {
-                            cardShape.fill(Tokens.ink.opacity(hovering ? 0.075 : 0.04))
-                                .overlay(
-                                    cardShape.strokeBorder(
-                                        Tokens.ink.opacity(hovering ? 0.18 : 0.09),
-                                        lineWidth: 0.5)
-                                )
-                        }
+                            )
                     }
+                    .scaleEffect(selected ? 1.0 : (hovering ? 1.02 : 0.97))
+                    .animation(.spring(response: 0.34, dampingFraction: 0.72), value: selected)
+                    .animation(.spring(response: 0.28, dampingFraction: 0.78), value: hovering)
                 Text(label)
                     .font(.sf(Tokens.TypeSize.meta, weight: selected ? .medium : .regular))
                     .foregroundStyle(selected ? Tokens.text1 : Tokens.text3)
@@ -12231,38 +12823,21 @@ extension VerticalAlignment {
 /// keeps its own shape, tick marks and interaction animation. The representable
 /// only hands it a plain host view and puts it at that host's local origin, so
 /// its promoted Liquid Glass knob has no SwiftUI-origin offset to reconcile.
-struct NativeDetentSlider: NSViewRepresentable {
+struct NativeDetentSlider: View {
     @Binding var value: Double
     /// Number of detents on the ladder (tick marks + the positions they mark).
     /// Two ticks are the minimum the system allows.
     let ticks: Int
 
     static let controlSize: NSControl.ControlSize = .regular
-
-    /// The stock knob's width at `controlSize`, read from AppKit rather than
-    /// hard-coded — but measured once at launch (`primeMetrics`), never from
-    /// inside a view body. `-[NSSliderCell knobThickness]` drives an AppKit
-    /// render pass, and taking that while SwiftUI is evaluating a body re-enters
-    /// the view graph and trips an AttributeGraph precondition — a hard crash on
-    /// opening Settings → Appearance, where the first slider is built. The
-    /// measured `.regular` width stands in until the probe runs.
-    /// Only trustworthy off an unlaid-out slider for `.regular` (`.small`
-    /// reports 18 here but draws 10) — recheck against a rendered control
-    /// before changing `controlSize`.
     private(set) static var knobWidth: CGFloat = 20
 
-    /// Measure the stock knob off the view-update path. Called once from
-    /// `applicationDidFinishLaunching`, before any settings pane can render.
     static func primeMetrics() {
         let probe = NSSlider()
         probe.controlSize = controlSize
         knobWidth = probe.knobThickness
     }
 
-    /// Normalized x of each detent inside a control `width` points wide. The end
-    /// detents rest half a knob in from the edges, and AppKit draws its tick
-    /// marks on those rest positions — so a label row lines up with the marks by
-    /// following these, not an equal-width split of the control.
     static func tickFractions(count: Int, width: CGFloat) -> [CGFloat] {
         guard count > 1, width > knobWidth else {
             return (0..<count).map { CGFloat($0) / CGFloat(Swift.max(count - 1, 1)) }
@@ -12271,73 +12846,13 @@ struct NativeDetentSlider: NSViewRepresentable {
         return (0..<count).map { (knobWidth / 2 + CGFloat($0) * step) / width }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(value: $value) }
-
-    func makeNSView(context: Context) -> SliderHostView {
-        let slider = NSSlider(value: value,
-                              minValue: 0,
-                              maxValue: Double(ticks - 1),
-                              target: context.coordinator,
-                              action: #selector(Coordinator.valueChanged(_:)))
-        slider.sliderType = .linear
-        slider.numberOfTickMarks = ticks
-        slider.tickMarkPosition = .below
-        slider.allowsTickMarkValuesOnly = true
-        slider.altIncrementValue = 1
-        slider.isContinuous = true
-        // `.regular` is the wide-and-flat system knob (20 x 16); `.small` draws
-        // a narrow vertical pill (10 x 18) that reads as a different control.
-        slider.controlSize = Self.controlSize
-        // The one appearance override: every other control in this panel is
-        // tinted `Tokens.text2`, so the fill stays monochrome instead of
-        // becoming the panel's lone accent-blue element.
-        slider.trackFillColor = NSColor.white.withAlphaComponent(0.55)
-        return SliderHostView(slider: slider)
-    }
-
-    func updateNSView(_ host: SliderHostView, context: Context) {
-        let slider = host.slider
-        context.coordinator.value = $value
-        if slider.numberOfTickMarks != ticks {
-            slider.numberOfTickMarks = ticks
-            slider.maxValue = Double(ticks - 1)
-        }
-        let maximum = Double(ticks - 1)
-        if value > maximum { value = maximum }
-        if slider.doubleValue != value { slider.doubleValue = value }
-    }
-
-    /// A neutral AppKit frame owner between SwiftUI and `NSSlider`. The slider's
-    /// frame is always `(0, 0, bounds.width, bounds.height)`, so its promoted
-    /// interaction layer has no SwiftUI-origin offset to add or omit.
-    final class SliderHostView: NSView {
-        let slider: NSSlider
-
-        init(slider: NSSlider) {
-            self.slider = slider
-            super.init(frame: .zero)
-            addSubview(slider)
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { nil }
-
-        override var intrinsicContentSize: NSSize { slider.intrinsicContentSize }
-
-        override func layout() {
-            super.layout()
-            slider.frame = bounds
-        }
-    }
-
-    final class Coordinator: NSObject {
-        var value: Binding<Double>
-
-        init(value: Binding<Double>) { self.value = value }
-
-        @objc func valueChanged(_ sender: NSSlider) {
-            value.wrappedValue = sender.doubleValue
-        }
+    var body: some View {
+        LiquidGlassRangeSlider(
+            value: $value,
+            range: 0...Double(max(ticks - 1, 1)),
+            step: 1,
+            size: .sm
+        )
     }
 }
 
@@ -12839,6 +13354,7 @@ struct ThirdPartyConnectorConsentOverlay: View {
                 confirmTitle: L("connector.thirdParty.confirm"),
                 cancelTitle: L("clear.cancel"),
                 destructive: false,
+                caution: true,
                 onCancel: { auth.pendingThirdPartyConsent = nil },
                 onConfirm: {
                     let target = connector

@@ -395,7 +395,7 @@ struct WhatsNewView: View {
                         NotificationCenter.default.post(name: .menuBarIconVisibilityChanged, object: nil)
                     }))
                     .labelsHidden()
-                    .toggleStyle(.switch)
+                    .toggleStyle(NotchSwitchToggleStyle())
                     .controlSize(.mini)
                     .tint(Tokens.switchTint)
             }

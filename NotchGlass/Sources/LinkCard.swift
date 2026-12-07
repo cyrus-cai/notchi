@@ -823,10 +823,17 @@ struct NotchiShareCard: View {
         .onHover { over in
             withAnimation(.easeOut(duration: 0.16)) { hovering = over }
         }
-        .contextMenu {
-            Button {
-                copyLink()
-            } label: {
+        .liquidGlassContextMenu(
+            entries: {
+                [
+                    .item(title: "Copy Link", systemImage: "doc.on.doc", action: { copyLink() }),
+                    .item(title: "Open in Browser", systemImage: "safari", action: { LinkGate.shared.open(url) }),
+                ]
+            },
+            fallback: {
+                Button {
+                    copyLink()
+                } label: {
                     Label("Copy Link", systemImage: "doc.on.doc")
                 }
                 Button {
@@ -835,6 +842,7 @@ struct NotchiShareCard: View {
                     Label("Open in Browser", systemImage: "safari")
                 }
             }
+        )
             .modifier(BubbleHoverTimestamp(date: timestamp))
     }
 }
@@ -2064,6 +2072,10 @@ final class BubblePacer: ObservableObject {
         // again and nothing drew the landed bubble until something else did,
         // well after its tone.
         records[id] = record
+        // Signal the arrival timestamp BEFORE publishing `revision` so
+        // `MessagesScrollRef.documentFrameChanged()` is already armed during
+        // the synchronous AppKit layout pass.
+        MessageArrivalPacer.shared.noteSubBubbleArrival()
         // One transaction for the landing and the scroll that follows it: the
         // threads scroll to their tail on `revision`, inside this block. On
         // separate animations the scroll and the bubbles moved on different
@@ -2073,5 +2085,272 @@ final class BubblePacer: ObservableObject {
         // Each bubble plays the reply tone as it lands, like the first.
         if ready, !silenced.contains(id) { MessageTone.play(MessageTone.received) }
         landed[id]?(index)
+    }
+}
+
+/// Coordinates the IM-style staggered arrival of chat messages so a user's
+/// question flies up and lands first and the assistant's thinking bubble
+/// follows a natural beat later, rather than both popping in as one block.
+/// Also tracks freshly arriving turn IDs so views play the physical upward
+/// fly-in only for live arrivals (never for history, card opens, thread
+/// switches, or older-batch loads).
+@MainActor
+final class MessageArrivalPacer: ObservableObject {
+    static let shared = MessageArrivalPacer()
+
+    enum Role {
+        case user
+        case assistant
+    }
+
+    struct Arrival {
+        let role: Role
+        let arrivedAt: Date
+    }
+
+    /// Snapshot of a user message currently flying upward out of the composer
+    /// box into its resting slot in the thread (iMessage / Telegram
+    /// `ChatMessageTransitionNode` pattern).
+    struct FlyingUserMessage: Equatable, Identifiable {
+        let id: UUID
+        let text: String
+        let isAgent: Bool
+        let savedOnly: Bool
+    }
+
+    /// Bumped whenever a held assistant turn is released so observing views
+    /// insert it on the next animated beat.
+    @Published private(set) var revision = 0
+
+    /// Bumped whenever the user sends a message so the composer can play a
+    /// subtle upward launch impulse (iMessage / Telegram feel).
+    @Published private(set) var sendImpulse = 0
+
+    /// Currently flying user bubble rendered in an unclipped overlay above the
+    /// composer and message list; cleared once it lands on the real row.
+    @Published private(set) var flyingUserMessage: FlyingUserMessage? = nil
+    private var flyingClearTask: Task<Void, Never>?
+
+    /// Timestamp & role of the latest live arrival, set synchronously BEFORE
+    /// `turns` or `revision` mutates so `NSScrollView` layout observers are
+    /// already armed on frame 0 without waiting for `.onChange`.
+    private(set) var lastArrivalTime: Date = .distantPast
+    private(set) var lastArrivalRole: Role = .assistant
+    private(set) var lastArrivalToken: Int = 0
+
+    /// Assistant turns briefly held back so the user's question bubble flies
+    /// in and lands before "Thinking…" rises underneath it.
+    private var heldAnswers: Set<UUID> = []
+    private var holdTimers: [UUID: Task<Void, Never>] = [:]
+
+    /// Recently arrived turn IDs eligible for the upward fly-in entrance.
+    private var freshArrivals: [UUID: Arrival] = [:]
+
+    /// Natural IM beat between the user's message launching from the composer
+    /// and Notchi's thinking bubble rising underneath it — gives the user's
+    /// bubble time to finish landing and rest calmly before the reply starts.
+    static let replyBeatDelay: TimeInterval = 0.72
+    /// Duration of the composer-to-thread flight before handing off seamlessly
+    /// to the real row inside the scroll view.
+    static let flightHandoffDelay: TimeInterval = 0.46
+
+    /// Shared physical springs for IM message motion.
+    /// Sent user bubbles carry a crisp launch with a subtle settle; incoming
+    /// assistant bubbles glide in smoothly without bouncy jitter.
+    static let userFlyInSpring: Animation = .spring(response: 0.40, dampingFraction: 0.76)
+    static let assistantFlyInSpring: Animation = .spring(response: 0.44, dampingFraction: 0.92)
+    static let pushUpSpring: Animation = .spring(response: 0.42, dampingFraction: 0.94)
+    static let opacityCurve: Animation = .easeOut(duration: 0.06)
+    static let assistantOpacityCurve: Animation = .easeOut(duration: 0.18)
+
+    /// Launch a flying user bubble overlay from the composer box into the
+    /// thread, then hand off seamlessly to the real row once landed.
+    func launchFlyingUserMessage(_ message: FlyingUserMessage) {
+        flyingClearTask?.cancel()
+        flyingUserMessage = message
+        let id = message.id
+        flyingClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.flightHandoffDelay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.clearFlyingUserMessage(id: id)
+        }
+    }
+
+    func clearFlyingUserMessage(id: UUID? = nil) {
+        if let id, flyingUserMessage?.id != id { return }
+        flyingClearTask?.cancel()
+        flyingClearTask = nil
+        var quiet = Transaction()
+        quiet.disablesAnimations = true
+        withTransaction(quiet) {
+            flyingUserMessage = nil
+        }
+    }
+
+    /// Record a freshly sent user turn and optionally hold its paired
+    /// assistant turn for one natural IM beat before releasing it.
+    func recordExchange(questionID: UUID?, answerID: UUID?, staggerAnswer: Bool,
+                        flyingUser: FlyingUserMessage? = nil) {
+        let now = Date()
+        pruneStale(before: now)
+        if let questionID {
+            freshArrivals[questionID] = Arrival(role: .user, arrivedAt: now)
+            stampArrival(role: .user, at: now)
+            sendImpulse += 1
+            if let flyingUser {
+                launchFlyingUserMessage(flyingUser)
+            }
+        }
+        guard let answerID else { return }
+        if staggerAnswer {
+            heldAnswers.insert(answerID)
+            holdTimers[answerID]?.cancel()
+            holdTimers[answerID] = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(Self.replyBeatDelay * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.releaseAnswer(answerID)
+            }
+        } else {
+            freshArrivals[answerID] = Arrival(role: .assistant, arrivedAt: now)
+            if questionID == nil {
+                stampArrival(role: .assistant, at: now)
+            }
+        }
+    }
+
+    /// Record a standalone newly arriving turn (unqueued answer, steered
+    /// message, saved-only note, background report, or proactive reply).
+    func markArrived(_ id: UUID, role: Role) {
+        let now = Date()
+        pruneStale(before: now)
+        freshArrivals[id] = Arrival(role: role, arrivedAt: now)
+        stampArrival(role: role, at: now)
+        if role == .user {
+            sendImpulse += 1
+        }
+    }
+
+    /// Called by `BubblePacer` right before landing a follow-up bubble in a
+    /// multi-bubble assistant reply.
+    func noteSubBubbleArrival() {
+        stampArrival(role: .assistant, at: Date())
+    }
+
+    /// Whether this assistant turn is still waiting for the user bubble's beat.
+    func isHeld(_ id: UUID) -> Bool {
+        heldAnswers.contains(id)
+    }
+
+    /// Release a held assistant turn into the live thread.
+    func releaseAnswer(_ id: UUID) {
+        guard heldAnswers.remove(id) != nil else { return }
+        holdTimers.removeValue(forKey: id)?.cancel()
+        let now = Date()
+        freshArrivals[id] = Arrival(role: .assistant, arrivedAt: now)
+        stampArrival(role: .assistant, at: now)
+        revision += 1
+    }
+
+    private func stampArrival(role: Role, at now: Date) {
+        lastArrivalRole = role
+        lastArrivalTime = now
+        lastArrivalToken += 1
+    }
+
+    /// Cancel a pending hold without marking it as arrived.
+    func cancelHold(_ id: UUID) {
+        heldAnswers.remove(id)
+        holdTimers.removeValue(forKey: id)?.cancel()
+    }
+
+    /// Returns the arrival metadata if this turn arrived just now and is
+    /// eligible for the live fly-in entrance.
+    func freshArrival(for id: UUID) -> Arrival? {
+        guard let arrival = freshArrivals[id] else { return nil }
+        guard Date().timeIntervalSince(arrival.arrivedAt) < 1.5 else {
+            freshArrivals.removeValue(forKey: id)
+            return nil
+        }
+        return arrival
+    }
+
+    private func pruneStale(before now: Date) {
+        freshArrivals = freshArrivals.filter { now.timeIntervalSince($0.value.arrivedAt) < 3.0 }
+    }
+}
+
+/// Physical IM fly-in for a freshly arriving chat bubble: initializes off-rest
+/// on frame 0 (no flash), fades in fast so the flight itself is visible, and
+/// springs into place. When `translatesUpward` is false (e.g. an overflowing
+/// scroll list whose `NSClipView` spring is already gliding the whole column
+/// upward in lockstep), the bubble only plays a subtle scale-pop + fast fade
+/// so it never collides with the bubble above it.
+struct MessageFlyIn: ViewModifier {
+    let turnID: UUID
+    let enabled: Bool
+    var openedAt: Date = .distantPast
+    var translatesUpward: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var motionLanded: Bool
+    @State private var opacityLanded: Bool
+    @State private var role: MessageArrivalPacer.Role
+    @State private var pendingEntrance: Bool
+
+    @MainActor
+    init(turnID: UUID, enabled: Bool, openedAt: Date = .distantPast, translatesUpward: Bool = true) {
+        self.turnID = turnID
+        self.enabled = enabled
+        self.openedAt = openedAt
+        self.translatesUpward = translatesUpward
+        if enabled,
+           let arrival = MessageArrivalPacer.shared.freshArrival(for: turnID),
+           arrival.arrivedAt >= openedAt {
+            _motionLanded = State(initialValue: false)
+            _opacityLanded = State(initialValue: false)
+            _role = State(initialValue: arrival.role)
+            _pendingEntrance = State(initialValue: true)
+        } else {
+            _motionLanded = State(initialValue: true)
+            _opacityLanded = State(initialValue: true)
+            _role = State(initialValue: .assistant)
+            _pendingEntrance = State(initialValue: false)
+        }
+    }
+
+    func body(content: Content) -> some View {
+        let startOffset: CGFloat = (reduceMotion || !translatesUpward) ? 0 : (role == .user ? 32 : 24)
+        let startScaleX: CGFloat = reduceMotion ? 1.0 : (role == .user ? 0.94 : 0.95)
+        let startScaleY: CGFloat = reduceMotion ? 1.0 : (role == .user ? 0.88 : 0.90)
+        content
+            .scaleEffect(x: motionLanded ? 1.0 : startScaleX,
+                         y: motionLanded ? 1.0 : startScaleY,
+                         anchor: .bottomLeading)
+            .offset(y: motionLanded ? 0 : startOffset)
+            .opacity(opacityLanded ? 1.0 : 0.0)
+            .onAppear {
+                guard pendingEntrance else { return }
+                pendingEntrance = false
+                if reduceMotion {
+                    motionLanded = true
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        opacityLanded = true
+                    }
+                    return
+                }
+                let spring = role == .user
+                    ? MessageArrivalPacer.userFlyInSpring
+                    : MessageArrivalPacer.assistantFlyInSpring
+                let fade = role == .user
+                    ? MessageArrivalPacer.opacityCurve
+                    : MessageArrivalPacer.assistantOpacityCurve
+                DispatchQueue.main.async {
+                    withAnimation(fade) {
+                        opacityLanded = true
+                    }
+                    withAnimation(spring) {
+                        motionLanded = true
+                    }
+                }
+            }
     }
 }

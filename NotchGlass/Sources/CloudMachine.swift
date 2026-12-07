@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Combine
 import SwiftUI
 
 // MARK: - InstaBox HTTP
@@ -102,9 +103,9 @@ final class InstaBoxAccount: ObservableObject {
     /// Enabled by default whenever an InstaBox key is configured, unless the
     /// user explicitly turned it off in Settings.
     nonisolated private static var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: enabledKey) == nil
+        UserDefaults.standard.object(forKey: enabledKey) == nil // internal-state: beta cloud machine provider state
             ? true
-            : UserDefaults.standard.bool(forKey: enabledKey)
+            : UserDefaults.standard.bool(forKey: enabledKey) // internal-state: beta cloud machine provider state
     }
 
     /// Whether a round offers `cloud_machine`.
@@ -140,7 +141,7 @@ final class InstaBoxAccount: ObservableObject {
     func setOn(_ on: Bool) {
         claim?.cancel()
         claim = nil
-        UserDefaults.standard.set(on, forKey: Self.enabledKey)
+        UserDefaults.standard.set(on, forKey: Self.enabledKey) // internal-state: beta cloud machine provider state
         guard on else {
             state = .off
             return
@@ -258,7 +259,7 @@ final class InstaBoxAccount: ObservableObject {
 /// The one machine Notchi keeps on the user's account, created on first use and
 /// found again by its label. It pauses itself when idle and exec wakes it, so
 /// Notchi never pauses it: a machine paused by request does not wake on use.
-actor InstaBoxMachine {
+actor InstaBoxMachine: CloudMachineBackend {
     static let shared = InstaBoxMachine()
 
     private static let idKey = "instabox.machineID"
@@ -597,6 +598,1268 @@ actor InstaBoxMachine {
     }
 }
 
+// MARK: - Provider & Backend
+
+enum CloudMachineProvider: String, CaseIterable, Identifiable, Sendable {
+    case instaBox = "instabox"
+    case daytona = "daytona"
+    case modal = "modal"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .instaBox: return "InstaBox"
+        case .daytona: return "Daytona"
+        case .modal: return "Modal"
+        }
+    }
+
+    var homeDirectory: String {
+        switch self {
+        case .instaBox: return "/data/home"
+        case .daytona: return "/home/daytona"
+        case .modal: return "/data/home"
+        }
+    }
+}
+
+protocol CloudMachineBackend: Actor {
+    func exec(_ command: String, env: [String: String], cwd: String?,
+              timeout: TimeInterval) async throws -> (output: String, exitCode: Int, timedOut: Bool)
+    func read(_ path: String) async throws -> Data
+    func write(_ data: Data, to path: String) async throws
+    func upload(_ file: URL, to path: String) async throws
+    func download(_ path: String) async throws -> URL
+    func publish(port: Int) async throws -> String
+    func forget() async
+}
+
+// MARK: - Daytona HTTP
+
+struct DaytonaFailure: LocalizedError, Sendable {
+    let status: Int
+    let code: String
+    let message: String
+
+    var errorDescription: String? { "Daytona: \(message) (\(code))" }
+
+    static func parse(_ data: Data, status: Int) -> DaytonaFailure {
+        if let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            let nested = object["error"] as? [String: Any]
+            let code = nested?["code"] as? String
+                ?? object["code"] as? String
+                ?? object["error"] as? String
+                ?? "http_\(status)"
+            let message = nested?["message"] as? String
+                ?? object["message"] as? String
+                ?? String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240).description
+                ?? "HTTP \(status)"
+            return DaytonaFailure(status: status, code: code, message: message.isEmpty ? "HTTP \(status)" : message)
+        }
+        let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return DaytonaFailure(status: status, code: "http_\(status)",
+                              message: raw.isEmpty ? "HTTP \(status)" : String(raw.prefix(240)))
+    }
+}
+
+enum DaytonaAPI {
+    static var base: String {
+        if let env = ProcessInfo.processInfo.environment["DAYTONA_API_URL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return env.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        return "https://app.daytona.io/api"
+    }
+
+    static func request(_ method: String, _ path: String,
+                        baseURL: String? = nil,
+                        query: [URLQueryItem] = [],
+                        key: String,
+                        timeout: TimeInterval = 40) -> URLRequest {
+        let root = (baseURL ?? base).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var parts = URLComponents(string: root + path)!
+        if !query.isEmpty { parts.queryItems = query }
+        var req = URLRequest(url: parts.url!)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        return req
+    }
+
+    @discardableResult
+    static func send(_ request: URLRequest, json: [String: Any]? = nil,
+                     disconnectOn401: Bool = true) async throws -> Data {
+        var request = request
+        if let json {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: json)
+        }
+        let (data, response) = try await ProxyConfig.urlSession.data(for: request)
+        try check(response, body: data, disconnectOn401: disconnectOn401)
+        return data
+    }
+
+    static func check(_ response: URLResponse, body: Data, disconnectOn401: Bool = true) throws {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard !(200..<300).contains(status) else { return }
+        if status == 401, disconnectOn401 {
+            Task { @MainActor in DaytonaAccount.shared.keyWasRejected() }
+        }
+        throw DaytonaFailure.parse(body, status: status)
+    }
+
+    static func object(_ data: Data) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+
+    static func array(_ data: Data) -> [[String: Any]] {
+        if let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] { return list }
+        if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let items = (obj["items"] ?? obj["sandboxes"] ?? obj["data"]) as? [[String: Any]] {
+            return items
+        }
+        return []
+    }
+}
+
+// MARK: - Daytona Account
+
+@MainActor
+final class DaytonaAccount: ObservableObject {
+    static let shared = DaytonaAccount()
+
+    enum State: Equatable {
+        case off
+        case needsKey
+        case checking
+        case connected
+        case failed(String?)
+    }
+
+    @Published private(set) var state: State = .off
+    private var checkTask: Task<Void, Never>?
+
+    private static let enabledKey = "daytona.enabled"
+
+    nonisolated private static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: enabledKey) == nil // internal-state: beta cloud machine provider state
+            ? true
+            : UserDefaults.standard.bool(forKey: enabledKey) // internal-state: beta cloud machine provider state
+    }
+
+    nonisolated static var isAvailable: Bool {
+        DebugFeatureFlags.cloudMachine
+            && isEnabled && APIKeyStore.currentDaytonaKey() != nil
+    }
+
+    private init() {
+        if Self.isAvailable {
+            state = .connected
+        }
+    }
+
+    var isOn: Bool {
+        switch state {
+        case .connected, .checking, .needsKey: return true
+        case .off, .failed: return false
+        }
+    }
+
+    func setOn(_ on: Bool) {
+        checkTask?.cancel()
+        checkTask = nil
+        UserDefaults.standard.set(on, forKey: Self.enabledKey) // internal-state: beta cloud machine provider state
+        guard on else {
+            state = .off
+            return
+        }
+        if APIKeyStore.currentDaytonaKey() != nil {
+            state = .connected
+            refresh()
+        } else {
+            state = .needsKey
+        }
+    }
+
+    /// Saves a Daytona API key and verifies it against `GET /sandbox`.
+    func connect(apiKey: String) {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        checkTask?.cancel()
+        state = .checking
+        UserDefaults.standard.set(true, forKey: Self.enabledKey) // internal-state: beta cloud machine provider state
+        checkTask = Task {
+            do {
+                _ = try await DaytonaAPI.send(
+                    DaytonaAPI.request("GET", "/sandbox", key: trimmed, timeout: 20),
+                    disconnectOn401: false)
+                APIKeyStore.saveDaytonaKey(trimmed)
+                await DaytonaMachine.shared.forget()
+                state = .connected
+            } catch is CancellationError {
+            } catch let failure as DaytonaFailure {
+                DiagnosticsLog.shared.record(provider: "Daytona", kind: "auth-failed")
+                state = .failed(failure.status == 401 || failure.status == 403 ? nil : failure.message)
+            } catch {
+                DiagnosticsLog.shared.record(provider: "Daytona", kind: "auth-failed")
+                state = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    func refresh() {
+        guard Self.isAvailable, let key = APIKeyStore.currentDaytonaKey() else { return }
+        Task {
+            do {
+                _ = try await DaytonaAPI.send(DaytonaAPI.request("GET", "/sandbox", key: key, timeout: 20))
+                if case .connected = state { return }
+                state = .connected
+            } catch {
+                // 401 is handled inside DaytonaAPI.check; transient network errors leave state as-is.
+            }
+        }
+    }
+
+    func disconnect() {
+        setOn(false)
+        APIKeyStore.saveDaytonaKey("")
+        Task { await DaytonaMachine.shared.forget() }
+    }
+
+    func keyWasRejected() {
+        guard APIKeyStore.currentDaytonaKey() != nil else { return }
+        disconnect()
+        state = .failed(nil)
+    }
+
+    func openDashboard() {
+        if let url = URL(string: "https://app.daytona.io/dashboard/keys") { NSWorkspace.shared.open(url) }
+    }
+}
+
+// MARK: - Daytona Machine
+
+actor DaytonaMachine: CloudMachineBackend {
+    static let shared = DaytonaMachine()
+
+    private static let idKey = "daytona.sandboxID"
+    private static let labelKey = "app"
+    private static let labelValue = "notchi"
+
+    private var sandboxID = UserDefaults.standard.string(forKey: DaytonaMachine.idKey) // internal-state: cached remote sandbox ID
+    private var toolboxBaseURL: String?
+    private var preparing: Task<(id: String, toolbox: String), Error>?
+
+    private func key() throws -> String {
+        guard let key = APIKeyStore.currentDaytonaKey() else {
+            throw DaytonaFailure(status: 0, code: "not_connected",
+                                 message: "The Daytona cloud machine is not connected.")
+        }
+        return key
+    }
+
+    func forget() {
+        sandboxID = nil
+        toolboxBaseURL = nil
+        UserDefaults.standard.removeObject(forKey: Self.idKey) // internal-state: cached remote sandbox ID
+    }
+
+    private func remember(_ id: String) {
+        if sandboxID != id { toolboxBaseURL = nil }
+        sandboxID = id
+        UserDefaults.standard.set(id, forKey: Self.idKey) // internal-state: cached remote sandbox ID
+    }
+
+    private func ready() async throws -> (id: String, toolbox: String) {
+        if let preparing { return try await preparing.value }
+        let task = Task { try await self.prepare() }
+        preparing = task
+        defer { preparing = nil }
+        return try await task.value
+    }
+
+    private func prepare() async throws -> (id: String, toolbox: String) {
+        let key = try key()
+        if sandboxID == nil { sandboxID = try await findLabelled(key: key) }
+        let id: String
+        if let existing = sandboxID {
+            id = try await ensureStarted(existing, key: key)
+        } else {
+            id = try await create(key: key)
+        }
+        let toolbox: String
+        if let cached = toolboxBaseURL {
+            toolbox = cached
+        } else {
+            toolbox = try await fetchToolboxBase(id: id, key: key)
+            toolboxBaseURL = toolbox
+        }
+        return (id, toolbox)
+    }
+
+    private func findLabelled(key: String) async throws -> String? {
+        let data = try await DaytonaAPI.send(DaytonaAPI.request("GET", "/sandbox", key: key))
+        let sandboxes = DaytonaAPI.array(data)
+        for box in sandboxes {
+            let state = (box["state"] as? String ?? "").lowercased()
+            if state == "destroyed" || state == "destroying" || state == "deleting" { continue }
+            if let labels = box["labels"] as? [String: Any],
+               (labels[Self.labelKey] as? String) == Self.labelValue,
+               let id = box["id"] as? String {
+                remember(id)
+                return id
+            }
+        }
+        return nil
+    }
+
+    private func create(key: String) async throws -> String {
+        let suffix = UUID().uuidString.prefix(8).lowercased()
+        let data = try await DaytonaAPI.send(
+            DaytonaAPI.request("POST", "/sandbox", key: key, timeout: 120),
+            json: [
+                "name": "notchi-\(suffix)",
+                "labels": [Self.labelKey: Self.labelValue],
+                "autoStopInterval": 30,
+                "autoArchiveInterval": 10080,
+            ])
+        let reply = DaytonaAPI.object(data)
+        guard let id = reply["id"] as? String else {
+            throw DaytonaFailure(status: 0, code: "bad_reply", message: "Unexpected reply creating sandbox.")
+        }
+        remember(id)
+        try await waitUntilStarted(id: id, key: key)
+        return id
+    }
+
+    private func ensureStarted(_ id: String, key: String) async throws -> String {
+        let box: [String: Any]
+        do {
+            box = DaytonaAPI.object(try await DaytonaAPI.send(
+                DaytonaAPI.request("GET", "/sandbox/\(id)", key: key)))
+        } catch let failure as DaytonaFailure where failure.status == 404 {
+            forget()
+            return try await create(key: key)
+        }
+        let state = (box["state"] as? String ?? "").lowercased()
+        switch state {
+        case "started":
+            return id
+        case "stopped", "archived":
+            _ = try await DaytonaAPI.send(
+                DaytonaAPI.request("POST", "/sandbox/\(id)/start", key: key, timeout: 60))
+            try await waitUntilStarted(id: id, key: key)
+            return id
+        case "paused":
+            do {
+                _ = try await DaytonaAPI.send(
+                    DaytonaAPI.request("POST", "/sandbox/\(id)/resume", key: key, timeout: 60))
+            } catch {
+                _ = try await DaytonaAPI.send(
+                    DaytonaAPI.request("POST", "/sandbox/\(id)/start", key: key, timeout: 60))
+            }
+            try await waitUntilStarted(id: id, key: key)
+            return id
+        case "creating", "starting", "resuming", "restoring", "stopping", "pausing":
+            try await waitUntilStarted(id: id, key: key)
+            return id
+        case "destroyed", "destroying", "deleting":
+            forget()
+            return try await create(key: key)
+        case "error", "build_failed":
+            throw DaytonaFailure(status: 0, code: "sandbox_error",
+                                 message: "The Daytona sandbox is in an error state. Open app.daytona.io/dashboard to check or recreate it.")
+        default:
+            return id
+        }
+    }
+
+    private func waitUntilStarted(id: String, key: String) async throws {
+        let deadline = Date().addingTimeInterval(240)
+        while Date() < deadline {
+            let box = DaytonaAPI.object(try await DaytonaAPI.send(
+                DaytonaAPI.request("GET", "/sandbox/\(id)", key: key)))
+            let state = (box["state"] as? String ?? "").lowercased()
+            switch state {
+            case "started":
+                return
+            case "stopped", "archived":
+                _ = try await DaytonaAPI.send(
+                    DaytonaAPI.request("POST", "/sandbox/\(id)/start", key: key, timeout: 60))
+            case "error", "build_failed", "destroyed":
+                throw DaytonaFailure(status: 0, code: "sandbox_\(state)",
+                                     message: "The Daytona sandbox failed to start (state: \(state)).")
+            default:
+                break
+            }
+            try await Task.sleep(for: .seconds(2))
+        }
+        throw DaytonaFailure(status: 0, code: "start_timeout",
+                             message: "The Daytona sandbox took more than 4 minutes to start.")
+    }
+
+    private func fetchToolboxBase(id: String, key: String) async throws -> String {
+        let data = try await DaytonaAPI.send(
+            DaytonaAPI.request("GET", "/sandbox/\(id)/toolbox-proxy-url", key: key))
+        let reply = DaytonaAPI.object(data)
+        guard let raw = reply["url"] as? String, !raw.isEmpty else {
+            throw DaytonaFailure(status: 0, code: "bad_reply", message: "Missing toolbox proxy URL.")
+        }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return trimmed.hasSuffix("/\(id)") ? trimmed : "\(trimmed)/\(id)"
+    }
+
+    private func withSandbox<T: Sendable>(
+        _ body: @Sendable (_ id: String, _ toolbox: String, _ key: String) async throws -> T
+    ) async throws -> T {
+        for attempt in 0..<2 {
+            let (id, toolbox) = try await ready()
+            let key = try key()
+            do {
+                return try await body(id, toolbox, key)
+            } catch let failure as DaytonaFailure where attempt == 0 && (failure.status == 404 || failure.status == 502 || failure.status == 503) {
+                toolboxBaseURL = nil
+                try await Task.sleep(for: .seconds(2))
+            }
+        }
+        let (id, toolbox) = try await ready()
+        return try await body(id, toolbox, try key())
+    }
+
+    private static let baseEnv = ["PIP_BREAK_SYSTEM_PACKAGES": "1"]
+
+    private static func shellQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    func exec(_ command: String, env: [String: String] = [:], cwd: String?,
+              timeout: TimeInterval) async throws -> (output: String, exitCode: Int, timedOut: Bool) {
+        let merged = Self.baseEnv.merging(env) { _, given in given }
+        let exports = merged.keys.sorted().map { "export \($0)=\(Self.shellQuoted(merged[$0] ?? ""))" }.joined(separator: "; ")
+        let fullCommand = exports.isEmpty ? command : "\(exports); \(command)"
+        let data: Data
+        do {
+            data = try await withSandbox { _, toolbox, key in
+                var payload: [String: Any] = [
+                    "command": fullCommand,
+                    "timeout": Int(timeout),
+                ]
+                if let cwd { payload["cwd"] = cwd }
+                let req = DaytonaAPI.request("POST", "/process/execute",
+                                             baseURL: toolbox, key: key,
+                                             timeout: timeout + 45)
+                return try await DaytonaAPI.send(req, json: payload)
+            }
+        } catch let urlError as URLError where urlError.code == .timedOut {
+            return ("", -1, true)
+        }
+        let reply = DaytonaAPI.object(data)
+        let output = reply["result"] as? String ?? reply["stdout"] as? String ?? ""
+        let exitCode = (reply["exitCode"] as? NSNumber)?.intValue ?? -1
+        let timedOut = exitCode == 124 || (reply["timedOut"] as? Bool ?? false)
+        return (output, exitCode, timedOut)
+    }
+
+    func read(_ path: String) async throws -> Data {
+        try await withSandbox { _, toolbox, key in
+            let req = DaytonaAPI.request("GET", "/files/download",
+                                         baseURL: toolbox,
+                                         query: [URLQueryItem(name: "path", value: path)],
+                                         key: key, timeout: 60)
+            return try await DaytonaAPI.send(req)
+        }
+    }
+
+    private func ensureParentDirectory(_ path: String, toolbox: String, key: String) async {
+        let parent = (path as NSString).deletingLastPathComponent
+        guard !parent.isEmpty, parent != "/" else { return }
+        let req = DaytonaAPI.request("POST", "/files/folder",
+                                     baseURL: toolbox,
+                                     query: [URLQueryItem(name: "path", value: parent),
+                                             URLQueryItem(name: "mode", value: "755")],
+                                     key: key, timeout: 30)
+        _ = try? await DaytonaAPI.send(req, disconnectOn401: false)
+    }
+
+    private static func multipartBody(data: Data, filename: String, boundary: String) -> Data {
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
+        body.append(data)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        return body
+    }
+
+    func write(_ data: Data, to path: String) async throws {
+        try await withSandbox { _, toolbox, key in
+            await self.ensureParentDirectory(path, toolbox: toolbox, key: key)
+            let boundary = "Notchi-\(UUID().uuidString)"
+            var req = DaytonaAPI.request("POST", "/files/upload",
+                                         baseURL: toolbox,
+                                         query: [URLQueryItem(name: "path", value: path)],
+                                         key: key, timeout: 120)
+            req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            req.httpBody = Self.multipartBody(data: data, filename: (path as NSString).lastPathComponent, boundary: boundary)
+            try await DaytonaAPI.send(req)
+        }
+    }
+
+    func upload(_ file: URL, to path: String) async throws {
+        let data = try Data(contentsOf: file)
+        try await write(data, to: path)
+    }
+
+    func download(_ path: String) async throws -> URL {
+        try await withSandbox { _, toolbox, key in
+            let req = DaytonaAPI.request("GET", "/files/download",
+                                         baseURL: toolbox,
+                                         query: [URLQueryItem(name: "path", value: path)],
+                                         key: key, timeout: 120)
+            let (temp, response) = try await ProxyConfig.urlSession.download(for: req)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status) else {
+                let body = (try? Data(contentsOf: temp)) ?? Data()
+                try? FileManager.default.removeItem(at: temp)
+                try DaytonaAPI.check(response, body: body)
+                throw DaytonaFailure.parse(body, status: status)
+            }
+            return temp
+        }
+    }
+
+    func publish(port: Int) async throws -> String {
+        try await withSandbox { id, _, key in
+            do {
+                let data = try await DaytonaAPI.send(DaytonaAPI.request(
+                    "GET", "/sandbox/\(id)/ports/\(port)/signed-preview-url",
+                    query: [URLQueryItem(name: "expiresInSeconds", value: "86400")],
+                    key: key))
+                if let url = DaytonaAPI.object(data)["url"] as? String, !url.isEmpty {
+                    return url
+                }
+            } catch let failure as DaytonaFailure where failure.status == 404 || failure.status == 400 {
+                // Fall back to standard preview URL if signed preview URLs are unavailable.
+            }
+            let data = try await DaytonaAPI.send(DaytonaAPI.request(
+                "GET", "/sandbox/\(id)/ports/\(port)/preview-url", key: key))
+            return DaytonaAPI.object(data)["url"] as? String ?? ""
+        }
+    }
+}
+
+// MARK: - Modal Helper
+
+struct ModalFailure: LocalizedError, Sendable {
+    let code: String
+    let message: String
+    let authFailed: Bool
+    let notRunning: Bool
+
+    var errorDescription: String? { "Modal: \(message) (\(code))" }
+
+    static func parse(_ data: Data, status: Int32) -> ModalFailure {
+        if let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            let code = object["code"] as? String ?? "exit_\(status)"
+            let message = object["message"] as? String ?? "Helper exited with status \(status)."
+            let authFailed = object["authFailed"] as? Bool ?? false
+            let notRunning = object["notRunning"] as? Bool ?? false
+            return ModalFailure(code: code, message: message, authFailed: authFailed, notRunning: notRunning)
+        }
+        let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let message = raw.isEmpty ? "Modal helper exited with status \(status)." : String(raw.prefix(240))
+        return ModalFailure(code: "exit_\(status)", message: message, authFailed: false, notRunning: false)
+    }
+}
+
+enum ModalHelper {
+    private static func executableURL() throws -> URL {
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/notchi-modal-helper")
+        if FileManager.default.isExecutableFile(atPath: bundled.path) {
+            return bundled
+        }
+        throw ModalFailure(
+            code: "helper_missing",
+            message: "Bundled Modal helper is missing. Reinstall Notchi to restore it.",
+            authFailed: false,
+            notRunning: false
+        )
+    }
+
+    static func run(
+        _ args: [String],
+        credentials: (tokenID: String, tokenSecret: String),
+        stdinJSON: [String: Any]? = nil,
+        timeout: TimeInterval = 180,
+        disconnectOnAuthFailure: Bool = true
+    ) async throws -> [String: Any] {
+        let helperURL = try executableURL()
+        let stdinData = try stdinJSON.map { try JSONSerialization.data(withJSONObject: $0) }
+
+        var env = ProcessInfo.processInfo.environment
+        ProxyConfig.apply(to: &env)
+        env["MODAL_TOKEN_ID"] = credentials.tokenID
+        env["MODAL_TOKEN_SECRET"] = credentials.tokenSecret
+
+        let (stdoutData, stderrData, exitCode) = try await runProcess(
+            executableURL: helperURL,
+            arguments: args,
+            environment: env,
+            stdinData: stdinData,
+            timeout: timeout
+        )
+
+        guard exitCode == 0 else {
+            let failure = ModalFailure.parse(stderrData.isEmpty ? stdoutData : stderrData, status: exitCode)
+            if failure.authFailed, disconnectOnAuthFailure {
+                Task { @MainActor in ModalAccount.shared.credentialsWereRejected() }
+            }
+            throw failure
+        }
+
+        return (try? JSONSerialization.jsonObject(with: stdoutData)) as? [String: Any] ?? [:]
+    }
+
+    private static func runProcess(
+        executableURL: URL,
+        arguments: [String],
+        environment: [String: String],
+        stdinData: Data?,
+        timeout: TimeInterval
+    ) async throws -> (Data, Data, Int32) {
+        let proc = Process()
+        proc.executableURL = executableURL
+        proc.arguments = arguments
+        proc.environment = environment
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+
+        let stdinPipe: Pipe?
+        if stdinData != nil {
+            let pipe = Pipe()
+            proc.standardInput = pipe
+            stdinPipe = pipe
+        } else {
+            proc.standardInput = FileHandle.nullDevice
+            stdinPipe = nil
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        try proc.run()
+                    } catch {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+
+                    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                    timer.schedule(deadline: .now() + timeout)
+                    timer.setEventHandler {
+                        if proc.isRunning { proc.terminate() }
+                    }
+                    timer.resume()
+
+                    if let data = stdinData, let pipe = stdinPipe {
+                        pipe.fileHandleForWriting.write(data)
+                        try? pipe.fileHandleForWriting.close()
+                    }
+
+                    let group = DispatchGroup()
+                    var out = Data()
+                    var err = Data()
+
+                    group.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        out = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
+
+                    group.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        err = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
+
+                    proc.waitUntilExit()
+                    group.wait()
+                    timer.cancel()
+
+                    continuation.resume(returning: (out, err, proc.terminationStatus))
+                }
+            }
+        } onCancel: {
+            if proc.isRunning { proc.terminate() }
+        }
+    }
+}
+
+// MARK: - Modal Account
+
+@MainActor
+final class ModalAccount: ObservableObject {
+    static let shared = ModalAccount()
+
+    enum State: Equatable {
+        case off
+        case needsCredentials
+        case checking
+        case connected
+        case failed(String?)
+    }
+
+    @Published private(set) var state: State = .off
+    private var checkTask: Task<Void, Never>?
+
+    private static let enabledKey = "modal.enabled"
+
+    nonisolated private static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: enabledKey) == nil // internal-state: beta cloud machine provider state
+            ? true
+            : UserDefaults.standard.bool(forKey: enabledKey) // internal-state: beta cloud machine provider state
+    }
+
+    nonisolated static var isAvailable: Bool {
+        DebugFeatureFlags.cloudMachine
+            && isEnabled && APIKeyStore.currentModalCredentials() != nil
+    }
+
+    private init() {
+        if Self.isAvailable {
+            state = .connected
+        }
+    }
+
+    var isOn: Bool {
+        switch state {
+        case .connected, .checking, .needsCredentials: return true
+        case .off, .failed: return false
+        }
+    }
+
+    func setOn(_ on: Bool) {
+        checkTask?.cancel()
+        checkTask = nil
+        UserDefaults.standard.set(on, forKey: Self.enabledKey) // internal-state: beta cloud machine provider state
+        guard on else {
+            state = .off
+            return
+        }
+        if APIKeyStore.currentModalCredentials() != nil {
+            state = .connected
+            refresh()
+        } else {
+            state = .needsCredentials
+        }
+    }
+
+    func connect(tokenID: String, tokenSecret: String) {
+        let id = tokenID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = tokenSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !secret.isEmpty else { return }
+        checkTask?.cancel()
+        state = .checking
+        UserDefaults.standard.set(true, forKey: Self.enabledKey) // internal-state: beta cloud machine provider state
+        checkTask = Task {
+            do {
+                _ = try await ModalHelper.run(
+                    ["verify"],
+                    credentials: (id, secret),
+                    timeout: 30,
+                    disconnectOnAuthFailure: false
+                )
+                APIKeyStore.saveModalCredentials(tokenID: id, tokenSecret: secret)
+                await ModalMachine.shared.forget()
+                state = .connected
+            } catch is CancellationError {
+            } catch let failure as ModalFailure {
+                DiagnosticsLog.shared.record(provider: "Modal", kind: "auth-failed")
+                state = .failed(failure.authFailed ? nil : failure.message)
+            } catch {
+                DiagnosticsLog.shared.record(provider: "Modal", kind: "auth-failed")
+                state = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    func refresh() {
+        guard Self.isAvailable, let creds = APIKeyStore.currentModalCredentials() else { return }
+        Task {
+            do {
+                _ = try await ModalHelper.run(["verify"], credentials: creds, timeout: 25)
+                if case .connected = state { return }
+                state = .connected
+            } catch {
+                // Auth failures are handled in ModalHelper.run; transient errors leave state as-is.
+            }
+        }
+    }
+
+    func disconnect() {
+        setOn(false)
+        APIKeyStore.saveModalCredentials(tokenID: "", tokenSecret: "")
+        Task { await ModalMachine.shared.forget() }
+    }
+
+    func credentialsWereRejected() {
+        guard APIKeyStore.currentModalCredentials() != nil else { return }
+        disconnect()
+        state = .failed(nil)
+    }
+
+    func openDashboard() {
+        if let url = URL(string: "https://modal.com/settings/tokens") { NSWorkspace.shared.open(url) }
+    }
+}
+
+// MARK: - Modal Machine
+
+actor ModalMachine: CloudMachineBackend {
+    static let shared = ModalMachine()
+
+    private static let idKey = "modal.sandboxID"
+    private var sandboxID = UserDefaults.standard.string(forKey: ModalMachine.idKey) // internal-state: cached remote sandbox ID
+    private var preparing: Task<String, Error>?
+
+    private func credentials() throws -> (tokenID: String, tokenSecret: String) {
+        guard let creds = APIKeyStore.currentModalCredentials() else {
+            throw ModalFailure(
+                code: "not_connected",
+                message: "The Modal cloud machine is not connected.",
+                authFailed: false,
+                notRunning: false
+            )
+        }
+        return creds
+    }
+
+    func forget() {
+        sandboxID = nil
+        UserDefaults.standard.removeObject(forKey: Self.idKey) // internal-state: cached remote sandbox ID
+    }
+
+    private func remember(_ id: String) {
+        sandboxID = id
+        UserDefaults.standard.set(id, forKey: Self.idKey) // internal-state: cached remote sandbox ID
+    }
+
+    private func ready() async throws -> String {
+        if let preparing { return try await preparing.value }
+        let task = Task { try await self.prepare() }
+        preparing = task
+        defer { preparing = nil }
+        return try await task.value
+    }
+
+    private func prepare() async throws -> String {
+        let creds = try credentials()
+        var args = ["ensure"]
+        if let existing = sandboxID, !existing.isEmpty {
+            args += ["--sandbox-id", existing]
+        }
+        let reply = try await ModalHelper.run(args, credentials: creds, timeout: 195)
+        guard let id = reply["sandboxID"] as? String, !id.isEmpty else {
+            throw ModalFailure(
+                code: "bad_reply",
+                message: "Unexpected reply starting Modal sandbox.",
+                authFailed: false,
+                notRunning: false
+            )
+        }
+        remember(id)
+        return id
+    }
+
+    private func withSandbox<T: Sendable>(
+        _ body: @Sendable (_ id: String, _ creds: (tokenID: String, tokenSecret: String)) async throws -> T
+    ) async throws -> T {
+        for attempt in 0..<2 {
+            let id = try await ready()
+            let creds = try credentials()
+            do {
+                return try await body(id, creds)
+            } catch let failure as ModalFailure where attempt == 0 && failure.notRunning {
+                forget()
+            }
+        }
+        let id = try await ready()
+        return try await body(id, try credentials())
+    }
+
+    func exec(_ command: String, env: [String: String] = [:], cwd: String?,
+              timeout: TimeInterval) async throws -> (output: String, exitCode: Int, timedOut: Bool) {
+        let reply = try await withSandbox { id, creds in
+            var payload: [String: Any] = [
+                "sandboxID": id,
+                "command": command,
+                "env": env,
+                "timeoutSec": timeout,
+            ]
+            if let cwd { payload["cwd"] = cwd }
+            return try await ModalHelper.run(
+                ["exec"],
+                credentials: creds,
+                stdinJSON: payload,
+                timeout: timeout + 45
+            )
+        }
+        let output = reply["output"] as? String ?? ""
+        let exitCode = (reply["exitCode"] as? NSNumber)?.intValue ?? -1
+        let timedOut = reply["timedOut"] as? Bool ?? (exitCode == 124)
+        return (output, exitCode, timedOut)
+    }
+
+    func read(_ path: String) async throws -> Data {
+        let temp = try await download(path)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        return try Data(contentsOf: temp)
+    }
+
+    func write(_ data: Data, to path: String) async throws {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notchi-modal-write-\(UUID().uuidString)")
+        try data.write(to: temp)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try await upload(temp, to: path)
+    }
+
+    func upload(_ file: URL, to path: String) async throws {
+        try await withSandbox { id, creds in
+            _ = try await ModalHelper.run(
+                ["write", "--sandbox-id", id, "--remote", path, "--local", file.path],
+                credentials: creds,
+                timeout: 150
+            )
+        }
+    }
+
+    func download(_ path: String) async throws -> URL {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notchi-modal-read-\(UUID().uuidString)")
+        do {
+            try await withSandbox { id, creds in
+                _ = try await ModalHelper.run(
+                    ["read", "--sandbox-id", id, "--remote", path, "--local", temp.path],
+                    credentials: creds,
+                    timeout: 150
+                )
+            }
+            return temp
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
+        }
+    }
+
+    func publish(port: Int) async throws -> String {
+        try await withSandbox { id, creds in
+            let reply = try await ModalHelper.run(
+                ["publish", "--sandbox-id", id, "--port", String(port)],
+                credentials: creds,
+                timeout: 45
+            )
+            return reply["url"] as? String ?? ""
+        }
+    }
+}
+
+// MARK: - Unified Cloud Machine Account
+
+/// Unified facade over the active cloud machine provider (InstaBox, Daytona, or Modal).
+/// Existing InstaBox state and keys are preserved seamlessly.
+@MainActor
+final class CloudMachineAccount: ObservableObject {
+    static let shared = CloudMachineAccount()
+
+    enum Status: Equatable {
+        case off
+        case connecting
+        case connected
+        case failed
+    }
+
+    private static let providerKey = "cloud.provider"
+    private static let browserMacProxyKey = "cloud.browserMacProxy"
+
+    @Published private(set) var provider: CloudMachineProvider
+    @Published private(set) var useMacBrowserProxy: Bool
+    private var relays: [Any] = []
+
+    private init() {
+        let saved = UserDefaults.standard.string(forKey: Self.providerKey) // internal-state: beta cloud machine provider selection
+            .flatMap(CloudMachineProvider.init(rawValue:))
+        self.provider = saved ?? .instaBox
+        self.useMacBrowserProxy = UserDefaults.standard.bool(forKey: Self.browserMacProxyKey) // internal-state: route cloud browser via Mac
+        relays = [
+            InstaBoxAccount.shared.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() },
+            DaytonaAccount.shared.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() },
+            ModalAccount.shared.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() },
+        ]
+    }
+
+    nonisolated static var isMacBrowserProxyEnabled: Bool {
+        UserDefaults.standard.bool(forKey: browserMacProxyKey) // internal-state: route cloud browser via Mac
+    }
+
+    nonisolated static var activeProvider: CloudMachineProvider {
+        UserDefaults.standard.string(forKey: providerKey) // internal-state: beta cloud machine provider selection
+            .flatMap(CloudMachineProvider.init(rawValue:)) ?? .instaBox
+    }
+
+    nonisolated static var activeHomeDirectory: String {
+        activeProvider.homeDirectory
+    }
+
+    nonisolated static var activeMachine: any CloudMachineBackend {
+        switch activeProvider {
+        case .instaBox: return InstaBoxMachine.shared
+        case .daytona: return DaytonaMachine.shared
+        case .modal: return ModalMachine.shared
+        }
+    }
+
+    nonisolated static var isAvailable: Bool {
+        switch activeProvider {
+        case .instaBox: return InstaBoxAccount.isAvailable
+        case .daytona: return DaytonaAccount.isAvailable
+        case .modal: return ModalAccount.isAvailable
+        }
+    }
+
+    nonisolated static var unavailableReason: String? {
+        guard DebugFeatureFlags.cloudMachine, !isAvailable else { return nil }
+        switch activeProvider {
+        case .instaBox:
+            return InstaBoxAccount.unavailableReason
+        case .daytona:
+            if APIKeyStore.currentDaytonaKey() != nil {
+                return "it is turned off in Settings → Chat → Cloud machine"
+            }
+            return "it is not connected to a Daytona account; add a Daytona API key in Settings → Chat → Cloud machine"
+        case .modal:
+            if APIKeyStore.currentModalCredentials() != nil {
+                return "it is turned off in Settings → Chat → Cloud machine"
+            }
+            return "it is not connected to a Modal account; add a Modal Token ID and Token Secret in Settings → Chat → Cloud machine"
+        }
+    }
+
+    func selectProvider(_ next: CloudMachineProvider) {
+        guard next != provider else { return }
+        provider = next
+        UserDefaults.standard.set(next.rawValue, forKey: Self.providerKey) // internal-state: beta cloud machine provider selection
+        CloudMachineNetwork.forget(next)
+        Task {
+            await CloudBrowserCDP.resetWritten()
+            await CloudDesktopBridge.resetWritten()
+            await CloudBrowserRelay.shared.resetWritten()
+        }
+    }
+
+    func setUseMacBrowserProxy(_ on: Bool) {
+        guard on != useMacBrowserProxy else { return }
+        useMacBrowserProxy = on
+        UserDefaults.standard.set(on, forKey: Self.browserMacProxyKey) // internal-state: route cloud browser via Mac
+        if !on {
+            Task { await CloudBrowserRelay.shared.disconnect() }
+        }
+    }
+
+    var status: Status {
+        switch provider {
+        case .instaBox:
+            switch InstaBoxAccount.shared.state {
+            case .off: return .off
+            case .claiming: return .connecting
+            case .connected: return .connected
+            case .failed: return .failed
+            }
+        case .daytona:
+            switch DaytonaAccount.shared.state {
+            case .off, .needsKey: return .off
+            case .checking: return .connecting
+            case .connected: return .connected
+            case .failed: return .failed
+            }
+        case .modal:
+            switch ModalAccount.shared.state {
+            case .off, .needsCredentials: return .off
+            case .checking: return .connecting
+            case .connected: return .connected
+            case .failed: return .failed
+            }
+        }
+    }
+
+    var isOn: Bool {
+        switch provider {
+        case .instaBox: return InstaBoxAccount.shared.isOn
+        case .daytona: return DaytonaAccount.shared.isOn
+        case .modal: return ModalAccount.shared.isOn
+        }
+    }
+
+    var hasAnyKey: Bool {
+        switch provider {
+        case .instaBox: return APIKeyStore.currentInstaBoxKey() != nil
+        case .daytona: return APIKeyStore.currentDaytonaKey() != nil
+        case .modal: return APIKeyStore.currentModalCredentials() != nil
+        }
+    }
+
+    func setOn(_ on: Bool) {
+        switch provider {
+        case .instaBox: InstaBoxAccount.shared.setOn(on)
+        case .daytona: DaytonaAccount.shared.setOn(on)
+        case .modal: ModalAccount.shared.setOn(on)
+        }
+    }
+
+    func refresh() {
+        switch provider {
+        case .instaBox: InstaBoxAccount.shared.refresh()
+        case .daytona: DaytonaAccount.shared.refresh()
+        case .modal: ModalAccount.shared.refresh()
+        }
+    }
+}
+
+// MARK: - Outbound network
+
+/// What the active cloud machine can reach on the internet. Backends differ:
+/// an InstaBox machine reaches any site, and a Daytona sandbox on a lower
+/// account tier reaches only an allow-list (package registries, GitHub). On
+/// 2026-12-06 a Daytona sandbox's browser got ERR_CONNECTION_RESET and
+/// ERR_QUIC_PROTOCOL_ERROR, curl got 000, the tool said nothing about why, and
+/// the model spent its calls probing and then told the user the machine had
+/// no internet at all.
+///
+/// The check runs only after a result shows a connection failure, so a machine
+/// with open network never pays for it. The answer is kept per provider for six
+/// hours and goes into the tool description and into later failure results.
+enum CloudMachineNetwork {
+    enum Reach: String { case open, limited, none }
+
+    struct Probe {
+        let reach: Reach
+        let reached: [String]
+        let blocked: [String]
+        let at: Date
+    }
+
+    private static let general = ["example.com", "www.wikipedia.org"]
+    private static let allowListed = ["pypi.org", "registry.npmjs.org", "github.com"]
+    private static let maxAge: TimeInterval = 6 * 3600
+    private static let lock = NSLock()
+    private static func key(_ provider: CloudMachineProvider) -> String { "cloud.network.\(provider.rawValue)" }
+
+    /// The kept answer for the active provider, if it is recent.
+    static var known: Probe? {
+        let provider = CloudMachineAccount.activeProvider
+        lock.lock(); defer { lock.unlock() }
+        guard let saved = UserDefaults.standard.dictionary(forKey: key(provider)), // internal-state: cached cloud network check
+              let reach = (saved["reach"] as? String).flatMap(Reach.init(rawValue:)),
+              let at = saved["at"] as? Double else { return nil }
+        let date = Date(timeIntervalSince1970: at)
+        guard Date().timeIntervalSince(date) < maxAge else { return nil }
+        return Probe(reach: reach, reached: saved["reached"] as? [String] ?? [],
+                     blocked: saved["blocked"] as? [String] ?? [], at: date)
+    }
+
+    static func forget(_ provider: CloudMachineProvider) {
+        UserDefaults.standard.removeObject(forKey: key(provider)) // internal-state: cached cloud network check
+    }
+
+    /// Asks the machine which hosts answer, all in parallel, six seconds each.
+    static func check() async -> Probe? {
+        let provider = CloudMachineAccount.activeProvider
+        let hosts = general + allowListed
+        let script = hosts.map {
+            "( c=$(curl -s -o /dev/null -m 6 -w '%{http_code}' https://\($0)/ 2>/dev/null); echo \"$c \($0)\" ) &"
+        }.joined(separator: " ") + " wait"
+        guard let result = try? await CloudMachineAccount.activeMachine.exec(script, env: [:], cwd: nil, timeout: 30)
+        else { return nil }
+        var reached: [String] = []
+        var blocked: [String] = []
+        for line in result.output.split(separator: "\n") {
+            let parts = line.split(separator: " ")
+            guard parts.count == 2, hosts.contains(String(parts[1])) else { continue }
+            if parts[0] == "000" { blocked.append(String(parts[1])) } else { reached.append(String(parts[1])) }
+        }
+        guard !reached.isEmpty || !blocked.isEmpty else { return nil }
+        let reach: Reach = general.contains(where: reached.contains) ? .open
+            : reached.isEmpty ? .none : .limited
+        let probe = Probe(reach: reach, reached: reached.sorted(), blocked: blocked.sorted(), at: Date())
+        lock.lock()
+        UserDefaults.standard.set(["reach": reach.rawValue, "reached": probe.reached, "blocked": probe.blocked, // internal-state: cached cloud network check
+                                   "at": probe.at.timeIntervalSince1970], forKey: key(provider))
+        lock.unlock()
+        return probe
+    }
+
+    /// Connection failures as curl, Chromium, Python, Node and pip print them.
+    private static let failureShapes = try! NSRegularExpression(pattern: [
+        #"net::ERR_(CONNECTION_(RESET|REFUSED|CLOSED|TIMED_OUT|FAILED)|QUIC_PROTOCOL_ERROR|TIMED_OUT|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE|INTERNET_DISCONNECTED|TUNNEL_CONNECTION_FAILED|EMPTY_RESPONSE|SSL_PROTOCOL_ERROR)"#,
+        #"curl: \((6|7|28|35|52|56)\)"#,
+        #"Could not resolve host|Failed to connect to|Connection reset by peer|Connection timed out|Network is unreachable"#,
+        #"NameResolutionError|Max retries exceeded|ConnectionResetError|Temporary failure in name resolution"#,
+        #"\b(ECONNRESET|ENOTFOUND|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN)\b|TypeError: fetch failed"#,
+        #"(?m)^000(\s|$)"#,
+    ].joined(separator: "|"))
+
+    static func showsFailure(_ output: String) -> Bool {
+        failureShapes.firstMatch(in: output, range: NSRange(output.startIndex..., in: output)) != nil
+    }
+
+    /// One line on what this machine can reach, or nil when it reaches any site.
+    static func fact(_ probe: Probe) -> String? {
+        let provider = CloudMachineAccount.activeProvider.displayName
+        let time = probe.at.formatted(date: .omitted, time: .shortened)
+        switch probe.reach {
+        case .open:
+            return nil
+        case .limited:
+            return "The \(provider) machine reaches only an allow-list of hosts (\(probe.reached.joined(separator: ", ")) answered); "
+                + "general sites such as \(probe.blocked.filter(general.contains).joined(separator: " and ")) do not (checked \(time)). "
+                + "This is the account's network setting, not a fault on the machine: do not probe or try to fix it."
+        case .none:
+            return "The \(provider) machine has no outbound internet: none of \((general + allowListed).joined(separator: ", ")) "
+                + "answered (checked \(time)). Do not probe or try to fix it."
+        }
+    }
+
+    /// What to do instead, for a page or a download the machine cannot reach.
+    static func instead(browser: Bool) -> String {
+        var line = "Fetch public pages and data with read_page or run_shell on this Mac"
+        if browser {
+            line += CloudMachineAccount.isMacBrowserProxyEnabled
+                ? "; the browser was set to go through this Mac, but that link did not come up for this call"
+                : "; the user can turn on Settings → Chat → Cloud machine → Route browser via this Mac so this browser opens any site"
+        }
+        return line + "."
+    }
+
+    /// A note for a result that shows a connection failure, when the machine's
+    /// network is the cause. Nil when the machine reaches any site (the failure
+    /// is that site's) or the check could not run.
+    static func note(for output: String, browser: Bool) async -> String? {
+        guard showsFailure(output) else { return nil }
+        var probe = known
+        if probe == nil || probe?.reach == .open && Date().timeIntervalSince(probe!.at) > 600 {
+            probe = await check() ?? probe
+        }
+        guard let probe, let fact = fact(probe) else { return nil }
+        return "\n[Network: \(fact) \(instead(browser: browser))]"
+    }
+}
+
 // MARK: - Tool
 
 /// Runs work on the user's InstaBox machine instead of this Mac. Separate from
@@ -607,45 +1870,60 @@ actor InstaBoxMachine {
 struct CloudMachineTool: NotchTool {
     static let toolName = "cloud_machine"
     let name = CloudMachineTool.toolName
-    let description = """
-    Uses the user's own Linux machine in the cloud (Debian amd64, 4 vCPU, 8 GB, \
-    passwordless sudo; Docker, Node, Python, Go, Rust, git, gh and Chromium installed). \
-    It has no GPU: do not download or run a language model on it; a local model there \
-    answers at a few tokens a second. \
-    It is not this Mac: it has none of the user's files or apps, and files on it stay \
-    between calls. Home is /data/home. action=shell runs a bash command, up to 600 \
-    seconds; background=true starts a longer job and returns a log path. \
-    action=read, action=write and action=edit handle text files on it; edit replaces `old_text` \
-    with `new_text` in place, so a small change does not resend the whole file. Paths under \
-    /data/home are on this machine: the files tool (this Mac) cannot read or change them. \
-    action=upload copies a file or \
-    folder from this Mac to it and action=download saves a file from it to Downloads; \
-    action=publish_port gives a port a public URL. These three ask the user first. \
-    action=show_image takes an image file on the machine (a screenshot you made, a \
-    chart) and returns a Markdown image line for your answer; use it to show the user \
-    a picture, not publish_port. pip install works without extra flags. \
-    A shell command that only fetches public pages or JSON with curl or wget and \
-    filters the reply is refused here: use read_page, or run_shell on this Mac. \
-    It also has a Chromium that you drive, 1 to 3 seconds a call: action=browse opens a URL \
-    and returns the page as numbered elements ([n role "name" value=…]) with its text. \
-    action=fill_form fills a whole form in one call: `fields` (each {index, text}), \
-    `check` (check boxes to tick) and `submit` (the button to press after), and \
-    returns each field's value; use it for every form instead of one fill per call. \
-    action=click presses element `index` (buttons, links, check boxes, radio \
-    buttons; for a check box the result says whether it is now checked), action=fill types `text` into field `index` (replacing what is there), \
-    action=select chooses option `text` in drop-down `index`, action=type and \
-    action=key send text or a key (Enter, Tab, ctrl+a) to what has focus, \
-    action=scroll moves the page, action=back goes back, and action=page_state reads \
-    the page again. action=show_element takes a picture of element `index` (a \
-    captcha image) and returns a Markdown image line for your answer, so the user \
-    sees it. Every one of them returns the page as it is afterwards; an \
-    element keeps its number until the page changes. On a long page, pass \
-    `find` (action=page_state find=Password) to get just the matching elements \
-    instead of reading the saved output in parts; with no match the whole page \
-    comes back, so do not open it again to see it. The browser keeps its \
-    cookies between calls. It closes after 20 minutes without a browser call: \
-    sign-ins stay, a half-filled form does not. The first call can take a minute while the machine starts.
-    """
+    var description: String {
+        let home = CloudMachineAccount.activeHomeDirectory
+        let spec: String
+        switch CloudMachineAccount.activeProvider {
+        case .instaBox:
+            spec = "Uses the user's own Linux machine in the cloud (Debian amd64, 4 vCPU, 8 GB, passwordless sudo; Docker, Node, Python, Go, Rust, git, gh and Chromium installed)."
+        case .daytona:
+            spec = "Uses the user's own Linux sandbox in Daytona (Ubuntu/Debian, persistent disk, Python, Node, git; install extra tools as needed)."
+        case .modal:
+            spec = "Uses the user's own Linux sandbox in Modal (Debian, 2 vCPU, 2 GB RAM, Python 3.12, persistent volume mounted at /data/home, 30-minute idle timeout; install extra tools with apt/pip as needed)."
+        }
+        let network = CloudMachineNetwork.known.flatMap { probe in
+            CloudMachineNetwork.fact(probe).map { $0 + " " + CloudMachineNetwork.instead(browser: true) + " " }
+        } ?? ""
+        return """
+        \(spec) \(network)\
+        It has no GPU: do not download or run a language model on it; a local model there \
+        answers at a few tokens a second. \
+        It is not this Mac: it has none of the user's files or apps, and files on it stay \
+        between calls. Home is \(home). action=shell runs a bash command, up to 600 \
+        seconds; background=true starts a longer job: one that ends within a few seconds returns its \
+        output at once, otherwise you get its pid and log path, and wait_job with that pid waits for it. \
+        action=read, action=write and action=edit handle text files on it; edit replaces `old_text` \
+        with `new_text` in place, so a small change does not resend the whole file. Paths under \
+        \(home) are on this machine: the files tool (this Mac) cannot read or change them. \
+        action=upload copies a file or \
+        folder from this Mac to it and action=download saves a file from it to Downloads; \
+        action=publish_port gives a port a public URL. These three ask the user first. \
+        action=show_image takes an image file on the machine (a screenshot you made, a \
+        chart) and returns a Markdown image line for your answer; use it to show the user \
+        a picture, not publish_port. pip install works without extra flags. \
+        A shell command that only fetches public pages or JSON with curl or wget and \
+        filters the reply is refused here: use read_page, or run_shell on this Mac. \
+        It also has a Chromium that you drive, 1 to 3 seconds a call: action=browse opens a URL \
+        and returns the page as numbered elements ([n role "name" value=…]) with its text. \
+        action=fill_form fills a whole form in one call: `fields` (each {index, text}), \
+        `check` (check boxes to tick) and `submit` (the button to press after), and \
+        returns each field's value; use it for every form instead of one fill per call. \
+        action=click presses element `index` (buttons, links, check boxes, radio \
+        buttons; for a check box the result says whether it is now checked), action=fill types `text` into field `index` (replacing what is there), \
+        action=select chooses option `text` in drop-down `index`, action=type and \
+        action=key send text or a key (Enter, Tab, ctrl+a) to what has focus, \
+        action=scroll moves the page, action=back goes back, and action=page_state reads \
+        the page again. action=show_element takes a picture of element `index` (a \
+        captcha image) and returns a Markdown image line for your answer, so the user \
+        sees it. Every one of them returns the page as it is afterwards; an \
+        element keeps its number until the page changes. On a long page, pass \
+        `find` (action=page_state find=Password) to get just the matching elements \
+        instead of reading the saved output in parts; with no match the whole page \
+        comes back, so do not open it again to see it. The browser keeps its \
+        cookies between calls. It closes after 20 minutes without a browser call: \
+        sign-ins stay, a half-filled form does not. The first call can take a minute while the machine starts.
+        """
+    }
     let schema: [String: Any] = [
         "type": "object",
         "properties": [
@@ -677,7 +1955,7 @@ struct CloudMachineTool: NotchTool {
                                 "description": "action=shell: seconds before it is stopped. Default 60."],
             "background": ["type": "boolean",
                            "description": "action=shell: start it and return at once with its log file."],
-            "cwd": ["type": "string", "description": "action=shell: working directory. Default /data/home."],
+            "cwd": ["type": "string", "description": "action=shell: working directory. Default: the machine's home."],
             "path": ["type": "string",
                      "description": "read, write, edit, download, show_image: the path on the machine. upload: where to put it there."],
             "content": ["type": "string", "description": "action=write: the file's full text."],
@@ -758,9 +2036,14 @@ struct CloudMachineTool: NotchTool {
     """
 
     func execute(_ input: [String: Any]) async throws -> String {
-        let out = try await perform(input)
+        var out = try await perform(input)
         let action = (input["action"] as? String) ?? Self.inferAction(input)
-        if Self.browserActions.contains(action), guideGiven.take() {
+        let isBrowser = Self.browserActions.contains(action)
+        if isBrowser || action == "shell",
+           let note = await CloudMachineNetwork.note(for: out, browser: isBrowser) {
+            out += note
+        }
+        if isBrowser, guideGiven.take() {
             return out + Self.browserGuide
         }
         return out
@@ -918,7 +2201,7 @@ struct CloudMachineTool: NotchTool {
         guard let pathRange = line.range(of: #"/tmp/notchi-snap-\d+\.png"#, options: .regularExpression) else {
             return output
         }
-        let temp = try await InstaBoxMachine.shared.download(String(line[pathRange]))
+        let temp = try await CloudMachineAccount.activeMachine.download(String(line[pathRange]))
         let folder = try capturesFolder()
         let target = folder.appendingPathComponent("element-\(UUID().uuidString.prefix(8)).png")
         try FileManager.default.moveItem(at: temp, to: target)
@@ -954,10 +2237,11 @@ struct CloudMachineTool: NotchTool {
 
     /// File calls take absolute paths only.
     private static func remotePath(_ raw: String) -> String {
+        let home = CloudMachineAccount.activeHomeDirectory
         if raw.hasPrefix("/") { return raw }
-        if raw == "~" { return "/data/home" }
-        if raw.hasPrefix("~/") { return "/data/home/" + raw.dropFirst(2) }
-        return "/data/home/" + raw
+        if raw == "~" { return home }
+        if raw.hasPrefix("~/") { return home + "/" + raw.dropFirst(2) }
+        return home + "/" + raw
     }
 
     /// Search URLs refused once by `searchInBrowser`. A second browse of the
@@ -1210,12 +2494,12 @@ struct CloudMachineTool: NotchTool {
     static func dataFiles(in command: String, cwd: String?) -> [String] {
         let ext = #"\.(html?|json|xml|md|txt|csv|tsv|log)\b"#
         var paths = Set<String>()
-        let absolute = try? NSRegularExpression(pattern: #"(?<![\w:/.])(/(?:tmp|data/home)/[\w./-]+"# + ext + ")")
+        let absolute = try? NSRegularExpression(pattern: #"(?<![\w:/.])(/(?:tmp|data/home|home/daytona)/[\w./-]+"# + ext + ")")
         let ns = command as NSString
         for match in absolute?.matches(in: command, range: NSRange(location: 0, length: ns.length)) ?? [] {
             paths.insert(ns.substring(with: match.range(at: 1)))
         }
-        var dir = cwd ?? "/data/home"
+        var dir = cwd ?? CloudMachineAccount.activeHomeDirectory
         if let cd = command.range(of: #"\bcd\s+(/[\w./-]+)"#, options: .regularExpression) {
             dir = String(command[cd].dropFirst(2)).trimmingCharacters(in: .whitespaces)
         }
@@ -1278,23 +2562,46 @@ struct CloudMachineTool: NotchTool {
         if (input["background"] as? Bool) == true || (input["background"] as? String) == "true" {
             // The command rides an env var, so it needs no quoting. A job's output
             // must go to a file: its later writes to exec's output fail once exec returns.
-            let log = "/data/home/.notchi/jobs/job-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).log"
+            let home = CloudMachineAccount.activeHomeDirectory
+            let log = "\(home)/.notchi/jobs/job-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).log"
             let start = """
-            mkdir -p /data/home/.notchi/jobs && nohup bash -c 'bash -lc "$NOTCHI_JOB"; echo "[exit code: $?]"' >\(log) 2>&1 </dev/null & echo $!
+            mkdir -p \(home)/.notchi/jobs && nohup bash -c 'bash -lc "$NOTCHI_JOB"; echo "[exit code: $?]"' >\(log) 2>&1 </dev/null & echo $!
             """
-            let result = try await InstaBoxMachine.shared.exec(start, env: ["NOTCHI_JOB": command],
-                                                               cwd: cwd, timeout: 60)
-            let pid = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let result = try await CloudMachineAccount.activeMachine.exec(start, env: ["NOTCHI_JOB": command],
+                                                                          cwd: cwd, timeout: 60)
+            let pidText = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let pid = Int32(pidText.split(separator: "\n").last.map(String.init) ?? "") else {
+                return "Error: the job did not start on the cloud machine. Output: \(Self.maskingSecrets(pidText))"
+            }
+            BackgroundJobs.shared.registerCloud(pid: pid, log: log, command: command)
+            // On 2026-12-06 one round started 35 background jobs that each ended
+            // within two seconds, and every one cost three calls (start, wait,
+            // read the log). A job that ends this soon comes back as a
+            // foreground call would.
+            let began = Date()
+            for pause in [1.5, 2.5, 4.0] {
+                try await Task.sleep(for: .seconds(pause))
+                await Self.pollJobs([pid], lines: 400)
+                if let job = BackgroundJobs.shared.cloudJob(pid), job.ended != nil {
+                    let body = job.tail.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let head = "[exit code: \(job.exitCode.map(String.init) ?? "unknown")]"
+                    return (body.isEmpty ? head : head + "\n" + body)
+                        + "\n(Started with background=true; it ended within \(Int(Date().timeIntervalSince(began)) + 1) "
+                        + "seconds, so this is its output and there is nothing to wait for. Log: \(log))"
+                }
+            }
             return """
-            Started on the cloud machine, pid \(pid). Output goes to \(log); the last line reads \
-            [exit code: N] once it ends. Check it with action=shell (tail \(log)), stop it with kill \(pid). \
+            Started on the cloud machine, pid \(pid), still running after \(Int(Date().timeIntervalSince(began))) \
+            seconds. Output goes to \(log) on the cloud machine; the last line reads [exit code: N] once it ends. \
+            Wait for it with wait_job pids=[\(pid)], which returns its exit code and the end of its log; \
+            stop it with action=shell (kill \(pid)). \
             The machine pauses after 30 idle minutes, and a job that only waits can pause with it.
             """
         }
         let timeout = (input["timeout_seconds"] as? NSNumber).map { min(max($0.doubleValue, 1), 600) } ?? 60
         let files = Self.dataFiles(in: command, cwd: cwd)
-        let result = try await InstaBoxMachine.shared.exec(Self.withAgeCheck(command, files: files),
-                                                           cwd: cwd, timeout: timeout)
+        let result = try await CloudMachineAccount.activeMachine.exec(Self.withAgeCheck(command, files: files),
+                                                                      env: [:], cwd: cwd, timeout: timeout)
         // On 2026-11-27 `timeout 60 poly apikey … | tail -40` ran into the 90 s
         // limit: the CLI waited for a sign-in in a browser, and `timeout` stops
         // only its own child while another process still holds the pipe.
@@ -1313,9 +2620,51 @@ struct CloudMachineTool: NotchTool {
         return Self.maskingSecrets(reply)
     }
 
+    /// Looks up background jobs on the cloud machine in one call and records in
+    /// `BackgroundJobs` which have ended, their exit code (the log's last line,
+    /// written by the wrapper in `shell`) and the end of their log. A failed
+    /// call leaves the jobs as they were.
+    static func pollJobs(_ pids: [Int32], lines: Int = 30) async {
+        let known = pids.compactMap { BackgroundJobs.shared.cloudJob($0) }
+        guard !known.isEmpty else { return }
+        let marker = "@@NOTCHI_JOB"
+        let script = known.map { job in
+            "if kill -0 \(job.pid) 2>/dev/null; then echo '\(marker) \(job.pid) run'; "
+                + "else echo '\(marker) \(job.pid) end'; fi; tail -n \(lines) '\(job.log)' 2>/dev/null"
+        }.joined(separator: "; ")
+        guard let result = try? await CloudMachineAccount.activeMachine.exec(script, env: [:], cwd: nil, timeout: 30)
+        else { return }
+        var sections: [(pid: Int32, gone: Bool, body: [Substring])] = []
+        for line in result.output.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasPrefix(marker + " ") {
+                let parts = line.split(separator: " ")
+                if parts.count == 3, let pid = Int32(parts[1]) {
+                    sections.append((pid, parts[2] == "end", []))
+                    continue
+                }
+            }
+            if !sections.isEmpty { sections[sections.count - 1].body.append(line) }
+        }
+        for section in sections {
+            var body = section.body
+            while let last = body.last, last.trimmingCharacters(in: .whitespaces).isEmpty { body.removeLast() }
+            var exitCode: Int32?
+            if let last = body.last, last.hasPrefix("[exit code: "), last.hasSuffix("]") {
+                exitCode = Int32(last.dropFirst("[exit code: ".count).dropLast())
+                body.removeLast()
+            }
+            let tail = maskingSecrets(body.joined(separator: "\n"))
+            if exitCode != nil || section.gone {
+                BackgroundJobs.shared.finishCloud(pid: section.pid, exitCode: exitCode, tail: tail)
+            } else {
+                BackgroundJobs.shared.updateCloudTail(pid: section.pid, tail: tail)
+            }
+        }
+    }
+
     private func read(_ input: [String: Any]) async throws -> String {
         guard let raw = Self.text(input, "path") else { return "Error: path is required." }
-        let data = try await InstaBoxMachine.shared.read(Self.remotePath(raw))
+        let data = try await CloudMachineAccount.activeMachine.read(Self.remotePath(raw))
         guard let text = String(data: data.prefix(Self.readLimit), encoding: .utf8) else {
             return "This is not a text file (\(data.count) bytes). Use action=download."
         }
@@ -1402,7 +2751,7 @@ struct CloudMachineTool: NotchTool {
         guard let raw = Self.text(input, "path") else { return "Error: path is required." }
         guard let content = input["content"] as? String else { return "Error: content is required." }
         let path = Self.remotePath(raw)
-        try await InstaBoxMachine.shared.write(Data(content.utf8), to: path)
+        try await CloudMachineAccount.activeMachine.write(Data(content.utf8), to: path)
         return "Saved \(path) on the cloud machine."
     }
 
@@ -1415,7 +2764,7 @@ struct CloudMachineTool: NotchTool {
         guard let old = input["old_text"] as? String, !old.isEmpty,
               let new = input["new_text"] as? String else { return "Error: give old_text and new_text." }
         let path = Self.remotePath(raw)
-        let data = try await InstaBoxMachine.shared.read(path)
+        let data = try await CloudMachineAccount.activeMachine.read(path)
         guard let text = String(data: data, encoding: .utf8) else {
             return "Error: \(path) is not a UTF-8 text file."
         }
@@ -1429,7 +2778,7 @@ struct CloudMachineTool: NotchTool {
         }
         let updated = all ? text.replacingOccurrences(of: old, with: new)
             : text.replacingCharacters(in: text.range(of: old)!, with: new)
-        try await InstaBoxMachine.shared.write(Data(updated.utf8), to: path)
+        try await CloudMachineAccount.activeMachine.write(Data(updated.utf8), to: path)
         return "Edited \(path) on the cloud machine: replaced \(all ? count : 1) occurrence\(all && count > 1 ? "s" : "")."
     }
 
@@ -1447,7 +2796,7 @@ struct CloudMachineTool: NotchTool {
         let destination = Self.remotePath(Self.text(input, "path") ?? local.lastPathComponent)
         guard isFolder.boolValue else {
             try Self.checkSize(local)
-            try await InstaBoxMachine.shared.upload(local, to: destination)
+            try await CloudMachineAccount.activeMachine.upload(local, to: destination)
             let size = (try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? Int) ?? nil
             EgressGate.record(.uploadFiles, context: egress, source: local.path,
                               destination: destination, bytes: size,
@@ -1459,9 +2808,9 @@ struct CloudMachineTool: NotchTool {
         defer { try? FileManager.default.removeItem(at: archive) }
         try Self.checkSize(archive)
         let archiveSize = (try? FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? Int) ?? nil
-        let remoteArchive = "/data/home/.notchi/uploads/\(UUID().uuidString).tgz"
-        try await InstaBoxMachine.shared.upload(archive, to: remoteArchive)
-        let unpack = try await InstaBoxMachine.shared.exec(
+        let remoteArchive = "\(CloudMachineAccount.activeHomeDirectory)/.notchi/uploads/\(UUID().uuidString).tgz"
+        try await CloudMachineAccount.activeMachine.upload(archive, to: remoteArchive)
+        let unpack = try await CloudMachineAccount.activeMachine.exec(
             "mkdir -p \"$NOTCHI_DEST\" && tar xzf \"$NOTCHI_ARCHIVE\" -C \"$NOTCHI_DEST\"; code=$?; rm -f \"$NOTCHI_ARCHIVE\"; exit $code",
             env: ["NOTCHI_DEST": destination, "NOTCHI_ARCHIVE": remoteArchive], cwd: nil, timeout: 300)
         guard unpack.exitCode == 0 else { return "Error: unpacking failed: \(unpack.output)" }
@@ -1517,7 +2866,7 @@ struct CloudMachineTool: NotchTool {
             return "Not downloaded: this file holds a key or credential. "
                 + "Tell the user where it is on the cloud machine if they need it."
         }
-        let temp = try await InstaBoxMachine.shared.download(path)
+        let temp = try await CloudMachineAccount.activeMachine.download(path)
         let fm = FileManager.default
         let folder = fm.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         let name = (path as NSString).lastPathComponent
@@ -1547,7 +2896,7 @@ struct CloudMachineTool: NotchTool {
         guard Self.imageTypes.contains(ext) else {
             return "Error: show_image takes a png, jpg, gif or webp file. Convert it on the machine first."
         }
-        let temp = try await InstaBoxMachine.shared.download(path)
+        let temp = try await CloudMachineAccount.activeMachine.download(path)
         let fm = FileManager.default
         let size = (try? fm.attributesOfItem(atPath: temp.path)[.size] as? NSNumber)?.intValue ?? 0
         guard size <= Self.imageLimit else {
@@ -1565,7 +2914,7 @@ struct CloudMachineTool: NotchTool {
 
     private func publish(_ input: [String: Any]) async throws -> String {
         guard let port = (input["port"] as? NSNumber)?.intValue else { return "Error: port is required." }
-        let url = try await InstaBoxMachine.shared.publish(port: port)
+        let url = try await CloudMachineAccount.activeMachine.publish(port: port)
         EgressGate.record(.publishPort, context: egress, source: "port \(port)", destination: url,
                           what: "port \(port) on the cloud machine, now open to anyone with the link",
                           removed: "nothing", purpose: Self.text(input, "purpose"))
@@ -1582,7 +2931,7 @@ struct CloudMachineTool: NotchTool {
 /// own exec, so a script on the machine keeps one server running behind a unix
 /// socket. The script is written to the machine on the first call after launch.
 enum CloudDesktopBridge {
-    static let path = "/data/home/.notchi/cu-bridge.mjs"
+    static var path: String { "\(CloudMachineAccount.activeHomeDirectory)/.notchi/cu-bridge.mjs" }
     /// A first call may start the desktop, the server and Chromium.
     private static let timeout: TimeInterval = 180
 
@@ -1591,17 +2940,19 @@ enum CloudDesktopBridge {
         func set(_ value: Bool) { done = value }
     }
     private static let written = Written()
+    static func resetWritten() async { await written.set(false) }
 
     static func run(_ job: [String: Any]) async throws -> String {
         let payload = String(decoding: try JSONSerialization.data(withJSONObject: job), as: UTF8.self)
+        let scriptPath = path
         for attempt in 0..<2 {
             if !(await written.done) {
-                try await InstaBoxMachine.shared.write(Data(script.utf8), to: path)
+                try await CloudMachineAccount.activeMachine.write(Data(script.utf8), to: scriptPath)
                 await written.set(true)
             }
             let sent = Date()
-            let result = try await InstaBoxMachine.shared.exec(
-                "node \(path) run", env: ["NOTCHI_CU": payload], cwd: nil, timeout: timeout)
+            let result = try await CloudMachineAccount.activeMachine.exec(
+                "node \(scriptPath) run", env: ["NOTCHI_CU": payload], cwd: nil, timeout: timeout)
             // A machine made again since the script was written.
             if attempt == 0, result.output.contains("Cannot find module") {
                 await written.set(false)
@@ -2564,35 +3915,83 @@ enum CloudDesktopBridge {
 /// with the page settling. Typed text reaches React fields, which the old path
 /// left empty. Other apps on the desktop still go through `CloudDesktopBridge`.
 enum CloudBrowserCDP {
-    static let path = "/data/home/.notchi/cdp-bridge.mjs"
+    static var path: String { "\(CloudMachineAccount.activeHomeDirectory)/.notchi/cdp-bridge.mjs" }
     /// Words in a result that mean the step needs the user (the bot-check stop
     /// note in the script); the harness ends the turn's tool work on it.
     static let handOffMarker = "stop now. Do not retry, reload or script around it"
-    private static let timeout: TimeInterval = 90
+    private static let timeout: TimeInterval = 150
 
     private actor Written {
         private(set) var done = false
         func set(_ value: Bool) { done = value }
     }
     private static let written = Written()
+    static func resetWritten() async { await written.set(false) }
+
+    private static func macBrowserLocale() -> (lang: String, acceptLang: String) {
+        let preferred = Locale.preferredLanguages.prefix(3).map { raw -> String in
+            let comps = Locale.Components(identifier: raw)
+            let lang = comps.languageComponents.languageCode?.identifier ?? "en"
+            if let region = comps.languageComponents.region?.identifier {
+                return "\(lang)-\(region)"
+            }
+            if let script = comps.languageComponents.script?.identifier {
+                if lang == "zh" && script == "Hans" { return "zh-CN" }
+                if lang == "zh" && script == "Hant" { return "zh-TW" }
+            }
+            return lang
+        }
+        var tags: [String] = []
+        for tag in preferred {
+            if !tags.contains(tag) { tags.append(tag) }
+            if let base = tag.split(separator: "-").first.map(String.init), !tags.contains(base) {
+                tags.append(base)
+            }
+        }
+        if tags.isEmpty { tags = ["en-US", "en"] }
+        let primary = tags[0]
+        var parts = [primary]
+        var q = 0.9
+        for tag in tags.dropFirst() {
+            parts.append(String(format: "%@;q=%.1f", tag, max(0.1, q)))
+            q -= 0.1
+        }
+        return (primary, parts.joined(separator: ","))
+    }
 
     static func run(_ job: [String: Any]) async throws -> String {
         let payload = String(decoding: try JSONSerialization.data(withJSONObject: job), as: UTF8.self)
+        let scriptPath = path
+        let wantMacProxy = CloudMachineAccount.isMacBrowserProxyEnabled
+        let relayConnected = wantMacProxy ? await CloudBrowserRelay.shared.ensureConnected() : false
+        let locale = macBrowserLocale()
+        var env: [String: String] = [
+            "NOTCHI_CU": payload,
+            "NOTCHI_BROWSER_TZ": TimeZone.current.identifier,
+            "NOTCHI_BROWSER_LANG": locale.lang,
+            "NOTCHI_BROWSER_ACCEPT_LANG": locale.acceptLang,
+            "NOTCHI_BROWSER_PROXY_WANTED": wantMacProxy ? "1" : "0",
+            "NOTCHI_BROWSER_PROXY": relayConnected ? "socks5://127.0.0.1:\(CloudBrowserRelay.socksPort)" : "",
+        ]
         for attempt in 0..<2 {
             if !(await written.done) {
-                try await InstaBoxMachine.shared.write(Data(script.utf8), to: path)
+                try await CloudMachineAccount.activeMachine.write(Data(script.utf8), to: scriptPath)
                 await written.set(true)
             }
             let sent = Date()
-            let result = try await InstaBoxMachine.shared.exec(
-                "node \(path) run", env: ["NOTCHI_CU": payload], cwd: nil, timeout: timeout)
+            let result = try await CloudMachineAccount.activeMachine.exec(
+                "node \(scriptPath) run", env: env, cwd: nil, timeout: timeout)
             if attempt == 0, result.output.contains("Cannot find module") {
                 await written.set(false)
                 continue
             }
-            let output = CloudDesktopBridge.logTiming(result.output, roundTrip: Date().timeIntervalSince(sent))
+            var output = CloudDesktopBridge.logTiming(result.output, roundTrip: Date().timeIntervalSince(sent))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if wantMacProxy && !relayConnected && !output.contains("cloud machine IP") {
+                output += "\n[Note: Mac proxy unavailable; this request accessed the site from the cloud machine IP, so verification challenges may appear more often.]"
+            }
             if result.timedOut { return "[stopped after \(Int(timeout)) seconds] " + output }
-            return output.trimmingCharacters(in: .whitespacesAndNewlines)
+            return output
         }
         return "Error: the browser script could not be written to the cloud machine."
     }
@@ -2614,7 +4013,8 @@ import os from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 
 const CDP_PORT = 9333;
-const PROFILE = '/data/home/.notchi/chromium';
+const HOME = fs.existsSync('/data/home') ? '/data/home' : os.homedir();
+const PROFILE = `${HOME}/.notchi/chromium`;
 const TARGET_FILE = '/tmp/notchi-cdp-target';
 // The URL of the last browse: the link a user can open themselves. A sign-in
 // page's own URL carries a session `state` that fails in another browser.
@@ -2651,30 +4051,186 @@ async function cdpUp() {
 // 2026-11-30 the first launch failed, the model ran `pkill -f chromium` in the
 // shell itself, and the next call started it.
 const CHROMIUM_LOG = '/tmp/notchi-chromium.log';
+const LAUNCH_CFG_FILE = '/tmp/notchi-cdp-launch-cfg.json';
+const ENV_STAMP_FILE = `${HOME}/.notchi/browser-env-stamp.json`;
+const ENV_SETUP_LOG = '/tmp/notchi-browser-env.log';
+const RELAY_STATUS_FILE = '/tmp/notchi-relay-status.json';
+const ENV_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
+
+function desiredLaunchCfg() {
+  return {
+    proxy: process.env.NOTCHI_BROWSER_PROXY || '',
+    tz: process.env.NOTCHI_BROWSER_TZ || '',
+    lang: process.env.NOTCHI_BROWSER_LANG || '',
+    acceptLang: process.env.NOTCHI_BROWSER_ACCEPT_LANG || '',
+  };
+}
+
+function readLaunchCfg() {
+  try { return JSON.parse(fs.readFileSync(LAUNCH_CFG_FILE, 'utf8')); } catch { return null; }
+}
+
+function sameLaunchCfg(a, b) {
+  if (!a || !b) return false;
+  return (a.proxy || '') === (b.proxy || '')
+    && (a.tz || '') === (b.tz || '')
+    && (a.lang || '') === (b.lang || '')
+    && (a.acceptLang || '') === (b.acceptLang || '');
+}
+
+function hasBin(bin) {
+  try { execFileSync('which', [bin], { stdio: 'ignore' }); return true; } catch { return false; }
+}
+
+function findChromium() {
+  for (const bin of ['google-chrome-stable', 'google-chrome', 'chromium', 'chromium-browser']) {
+    if (hasBin(bin)) return bin;
+  }
+  return null;
+}
+
+// Installs/updates Google Chrome stable (on amd64; arm64 keeps Chromium) and
+// CJK + common Latin fonts once per machine (refreshed weekly). Best-effort:
+// failures are logged and never block browsing with an existing browser.
+function ensureBrowserEnv() {
+  let stamp = null;
+  try { stamp = JSON.parse(fs.readFileSync(ENV_STAMP_FILE, 'utf8')); } catch {}
+  const now = Date.now();
+  const isX64 = os.arch() === 'x64';
+  const hasChrome = hasBin('google-chrome-stable') || hasBin('google-chrome');
+  const fresh = stamp && stamp.v === 1 && (now - (stamp.ts || 0) < ENV_REFRESH_MS) && (!isX64 || hasChrome);
+  if (fresh) return;
+
+  const sudo = process.getuid() === 0 ? '' : (hasBin('sudo') ? 'sudo -n ' : '');
+  const parts = [];
+  if (isX64) {
+    if (!hasChrome) {
+      parts.push(
+        `curl -fsSL -o /tmp/google-chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb `
+        + `&& ${sudo}env DEBIAN_FRONTEND=noninteractive apt-get update -qq `
+        + `&& (${sudo}env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/google-chrome.deb || (${sudo}env DEBIAN_FRONTEND=noninteractive apt-get install -f -y -qq)) `
+        + `&& rm -f /tmp/google-chrome.deb`
+      );
+    } else if (!stamp || (now - (stamp.ts || 0) >= ENV_REFRESH_MS)) {
+      parts.push(
+        `${sudo}env DEBIAN_FRONTEND=noninteractive apt-get update -qq `
+        + `&& ${sudo}env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade google-chrome-stable`
+      );
+    }
+  }
+
+  let hasCJKFont = false;
+  try {
+    const out = execFileSync('fc-list', [':lang=zh'], { encoding: 'utf8', timeout: 3000 });
+    hasCJKFont = out.trim().length > 0;
+  } catch {}
+  if (!hasCJKFont) {
+    parts.push(
+      `${sudo}env DEBIAN_FRONTEND=noninteractive apt-get update -qq `
+      + `&& ${sudo}env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fonts-noto-cjk fonts-liberation fonts-dejavu-core`
+    );
+  }
+
+  if (parts.length > 0 && hasBin('apt-get')) {
+    try {
+      const cmd = `(${parts.join('; ')}) >> ${ENV_SETUP_LOG} 2>&1 || true`;
+      execFileSync('sh', ['-c', cmd], { timeout: 90000, stdio: 'ignore' });
+    } catch {}
+  }
+
+  try {
+    fs.mkdirSync(`${HOME}/.notchi`, { recursive: true });
+    fs.writeFileSync(ENV_STAMP_FILE, JSON.stringify({ v: 1, ts: now, arch: os.arch() }));
+  } catch {}
+}
+
+// Keeps Xvfb :1 at 1920x1080 so the desktop matches the browser window size.
+function ensureDisplay1920() {
+  if (!fs.existsSync('/tmp/.X11-unix/X1')) {
+    if (hasBin('Xvfb')) {
+      try {
+        spawn('Xvfb', [':1', '-screen', '0', '1920x1080x24', '-ac'], {
+          detached: true, stdio: 'ignore',
+        }).unref();
+        execFileSync('sh', ['-c', 'for i in $(seq 1 20); do [ -S /tmp/.X11-unix/X1 ] && exit 0; sleep 0.1; done'], { timeout: 3000 });
+      } catch {}
+    }
+    return;
+  }
+  try {
+    const out = execFileSync('xdpyinfo', [], { env: desktopEnv, encoding: 'utf8', timeout: 2000 });
+    if (/dimensions:\s+1920x1080\s+pixels/.test(out)) return;
+  } catch {
+    return;
+  }
+  try {
+    execFileSync('xrandr', ['-s', '1920x1080'], { env: desktopEnv, stdio: 'ignore', timeout: 2000 });
+    return;
+  } catch {}
+  try {
+    const ps = execFileSync('pgrep', ['-af', 'Xvfb :1'], { encoding: 'utf8', timeout: 2000 });
+    if (ps.includes('Xvfb :1') && hasBin('Xvfb')) {
+      execFileSync('pkill', ['-f', 'Xvfb :1'], { stdio: 'ignore' });
+      execFileSync('sh', ['-c', 'sleep 0.3; rm -f /tmp/.X1-lock /tmp/.X11-unix/X1'], { timeout: 2000 });
+      spawn('Xvfb', [':1', '-screen', '0', '1920x1080x24', '-ac'], {
+        detached: true, stdio: 'ignore',
+      }).unref();
+      execFileSync('sh', ['-c', 'for i in $(seq 1 20); do [ -S /tmp/.X11-unix/X1 ] && exit 0; sleep 0.1; done'], { timeout: 3000 });
+    }
+  } catch {}
+}
+
 async function launch(waitMs) {
-  const log = fs.openSync(CHROMIUM_LOG, 'w');
-  spawn('chromium', [
+  const bin = findChromium();
+  if (!bin) {
+    throw new Error('Chromium is not installed on this cloud machine. Install google-chrome-stable (or chromium) first via action=shell.');
+  }
+  const cfg = desiredLaunchCfg();
+  const hasDisplay = fs.existsSync('/tmp/.X11-unix/X1');
+  const args = [
     `--remote-debugging-port=${CDP_PORT}`, '--remote-debugging-address=127.0.0.1',
     `--user-data-dir=${PROFILE}`, '--no-first-run', '--no-default-browser-check',
-    '--disable-features=Translate', '--password-store=basic', '--window-size=1280,800',
-    '--window-position=0,0', 'about:blank',
-  ], { detached: true, stdio: ['ignore', log, log], env: desktopEnv }).unref();
+    '--disable-features=Translate', '--password-store=basic', '--window-size=1920,1080',
+    '--window-position=0,0',
+    ...(cfg.lang ? [`--lang=${cfg.lang}`] : []),
+    ...(cfg.acceptLang ? [`--accept-lang=${cfg.acceptLang}`] : []),
+    ...(cfg.proxy ? [`--proxy-server=${cfg.proxy}`, '--proxy-bypass-list=localhost;127.0.0.1;::1'] : []),
+    ...(uid === 0 && hasDisplay ? ['--no-sandbox'] : []),
+    ...(hasDisplay ? [] : ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage']),
+    'about:blank',
+  ];
+  const launchEnv = {
+    ...desktopEnv,
+    ...(cfg.tz ? { TZ: cfg.tz } : {}),
+  };
+  const log = fs.openSync(CHROMIUM_LOG, 'w');
+  spawn(bin, args, { detached: true, stdio: ['ignore', log, log], env: launchEnv }).unref();
   for (let i = 0; i < waitMs / 100; i++) {
     await sleep(100);
-    if (await cdpUp()) return true;
+    if (await cdpUp()) {
+      try { fs.writeFileSync(LAUNCH_CFG_FILE, JSON.stringify({ ...cfg, bin })); } catch {}
+      return true;
+    }
   }
   return false;
 }
 
 async function ensureBrowser() {
-  if (await cdpUp()) return '';
+  ensureBrowserEnv();
+  const desired = desiredLaunchCfg();
+  if (await cdpUp()) {
+    const running = readLaunchCfg();
+    if (sameLaunchCfg(running, desired)) return '';
+  }
   try { fs.unlinkSync(NEXT_FILE); } catch {}
   try { execFileSync('pkill', ['-f', `user-data-dir=${PROFILE}`]); } catch {}
   for (let i = 0; i < 20 && fs.existsSync(`${PROFILE}/SingletonLock`); i++) {
     await sleep(150);
     if (i === 10) try { fs.unlinkSync(`${PROFILE}/SingletonLock`); } catch {}
   }
+  ensureDisplay1920();
   if (await launch(10000)) return 'started';
+  try { execFileSync('pkill', ['-9', '-x', 'chrome']); } catch {}
   try { execFileSync('pkill', ['-9', '-x', 'chromium']); } catch {}
   await sleep(1000);
   for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
@@ -2683,9 +4239,9 @@ async function ensureBrowser() {
   if (await launch(20000)) return 'restarted';
   let tail = '';
   try { tail = fs.readFileSync(CHROMIUM_LOG, 'utf8').trim().split('\n').slice(-6).join('\n'); } catch {}
-  throw new Error('Chromium did not start with its debugging port after two launches, the second after '
-    + 'stopping every Chromium on the machine. Do not restart it from the shell; tell the user the cloud '
-    + 'browser is not starting.' + (tail ? `\nChromium printed:\n${tail}` : ''));
+  throw new Error('Chrome did not start with its debugging port after two launches, the second after '
+    + 'stopping every browser process on the machine. Do not restart it from the shell; tell the user the cloud '
+    + 'browser is not starting.' + (tail ? `\nBrowser printed:\n${tail}` : ''));
 }
 
 class Session {
@@ -3376,6 +4932,20 @@ async function run() {
         + `language, a number without a label).\n${state}`;
   }
   lines.push(state);
+  if (process.env.NOTCHI_BROWSER_PROXY_WANTED === '1') {
+    let fellBack = !process.env.NOTCHI_BROWSER_PROXY;
+    if (!fellBack) {
+      try {
+        const st = JSON.parse(fs.readFileSync(RELAY_STATUS_FILE, 'utf8'));
+        if (!st.connected || (st.lastFallbackAt && st.lastFallbackAt >= started)) fellBack = true;
+      } catch {
+        fellBack = true;
+      }
+    }
+    if (fellBack) {
+      lines.push('[Note: Mac proxy unavailable; this request accessed the site from the cloud machine IP, so verification challenges may appear more often.]');
+    }
+  }
   page.close();
 
   let out = lines.join('\n');
@@ -3403,15 +4973,15 @@ struct CloudMachineStatusChip: View {
     /// `GlassSegmentCluster(bareChip:)`.
     var bareChip: Bool = true
     var openSettings: () -> Void
-    @ObservedObject private var account = InstaBoxAccount.shared
+    @ObservedObject private var account = CloudMachineAccount.shared
 
     private enum Look: Equatable { case connected, connecting, failed }
 
     private var look: Look? {
         guard DebugFeatureFlags.cloudMachine else { return nil }
-        switch account.state {
+        switch account.status {
         case .off: return nil
-        case .claiming: return .connecting
+        case .connecting: return .connecting
         case .connected: return .connected
         case .failed: return .failed
         }
@@ -3452,27 +5022,27 @@ struct CloudMachineStatusMenuRow: View {
     /// other rows use it.
     var compact: Bool = true
     var showDivider: Bool = true
-    @ObservedObject private var account = InstaBoxAccount.shared
+    @ObservedObject private var account = CloudMachineAccount.shared
     @Environment(\.menuCardLight) private var menuCardLight
 
     static var isShown: Bool {
         guard DebugFeatureFlags.cloudMachine else { return false }
-        if case .off = InstaBoxAccount.shared.state {
-            return APIKeyStore.currentInstaBoxKey() != nil
+        let shared = CloudMachineAccount.shared
+        if shared.status == .off {
+            return shared.hasAnyKey
         }
         return true
     }
 
     private var on: Bool {
-        if case .off = account.state { return false }
-        return true
+        account.status != .off
     }
 
     private var status: String {
-        switch account.state {
-        case .claiming: return L("cloud.menu.connecting")
+        switch account.status {
+        case .connecting: return L("cloud.menu.connecting")
         case .failed: return L("cloud.menu.failed")
-        default: return "InstaBox"
+        default: return account.provider.displayName
         }
     }
 
@@ -3504,7 +5074,7 @@ struct CloudMachineStatusMenuRow: View {
                         set: { Haptics.levelChange(); account.setOn($0) }
                     ))
                     .labelsHidden()
-                    .toggleStyle(.switch)
+                    .toggleStyle(NotchSwitchToggleStyle())
                     .controlSize(.mini)
                     .tint(Tokens.switchTint)
                 }

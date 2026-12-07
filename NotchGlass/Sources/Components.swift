@@ -1465,6 +1465,7 @@ struct ComposerBox<Header: View, Placeholder: View, Trailing: View>: View {
     /// 0 until the field reports its first layout — until then the box is one
     /// line of its own type size, which is exactly what it will measure.
     @State private var height: CGFloat = 0
+    @State private var totalHeight: CGFloat = 0
     @State private var caretWidth: CGFloat = 0
 
     private var fieldHeight: CGFloat {
@@ -1543,17 +1544,18 @@ struct ComposerBox<Header: View, Placeholder: View, Trailing: View>: View {
                 .animation(.easeOut(duration: 0.16), value: caretWidth == 0)
                 .animation(.easeOut(duration: 0.16), value: text.isEmpty)
 
-                // Held to the slot so a 26pt Send/Stop in the 22pt slot overhangs
-                // into the padding instead of growing the box.
+                let dropletSplit = !isEmpty && (totalHeight == 0 || totalHeight <= 44)
                 trailing()
-                    .frame(height: slotFloor)
+                    .frame(width: dropletSplit ? (max(slotFloor, fieldHeight) + 12) : nil,
+                           height: slotFloor)
+                    .padding(.leading, dropletSplit ? 6 : 0)
             }
             .padding(.leading, 13)
-            .padding(.trailing, 6)
+            .padding(.trailing, (!isEmpty && (totalHeight == 0 || totalHeight <= 44)) ? 0 : 6)
             .padding(.vertical, 6)
         }
-        .modifier(ComposerBoxChrome(shape: shape, glass: glass, hollow: hollow,
-                                    focused: focused))
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { totalHeight = $0 }
+        .modifier(ComposerBoxChrome(focused: focused, hasText: !isEmpty))
         .animation(.easeOut(duration: 0.2), value: focused)
         .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isEmpty)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: fieldHeight)
@@ -1615,39 +1617,23 @@ extension ComposerBox where Header == EmptyView {
 /// sunk into the island). Glass is the detached recipe: a Liquid Glass chip
 /// that samples whatever sits behind the window, so the field stays more
 /// open than a dark painted pill.
-private struct ComposerBoxChrome<S: InsettableShape>: ViewModifier {
-    var shape: S
-    var glass: Bool
-    var hollow: Bool = false
+private struct ComposerBoxChrome: ViewModifier {
     var focused: Bool
+    var hasText: Bool = false
 
     func body(content: Content) -> some View {
-        if hollow {
-            content
-                // Just enough floor to separate the field from the page — a
-                // wash, not the glass chip's lit fill.
-                .background(shape.fill(Tokens.ink.opacity(focused ? 0.12 : 0.08)))
-                .contentShape(shape)
-                .overlay(
-                    shape.strokeBorder(Tokens.ink.opacity(focused ? 0.30 : 0.20),
-                                       lineWidth: 0.5)
-                        .allowsHitTesting(false)
+        content
+            .background {
+                LiquidGlassFieldChrome(
+                    hasText: hasText,
+                    isFocused: focused,
+                    invalid: false,
+                    height: nil,
+                    showClearButton: false,
+                    onClear: {}
                 )
-        } else if glass {
-            content
-                .clipShape(shape)
-                .glassCapsule(in: shape, brighter: focused)
-        } else {
-            content
-                .background(
-                    shape.fill(focused ? Tokens.recessFillLit : Tokens.recessFill)
-                )
-                .clipShape(shape)
-                .overlay(
-                    shape.strokeBorder(focused ? Tokens.recessRimLit : Tokens.recessRim,
-                                       lineWidth: 0.5)
-                )
-        }
+                .allowsHitTesting(false)
+            }
     }
 }
 
@@ -1940,7 +1926,7 @@ struct GlassSegmentCluster: View {
     }
 
     var body: some View {
-        HStack(spacing: glass ? 2 : 6) {
+        let segmentRow = HStack(spacing: glass ? 2 : 6) {
             ForEach(identifiedSegments) { item in
                 let seg = item.segment
                 if showsTooltips && seg.showsTooltip {
@@ -1953,24 +1939,13 @@ struct GlassSegmentCluster: View {
                 }
             }
         }
-        .padding(glass ? 3 : 0)
-        // The whole cluster is the chip: glass carries ALL the resting dimming
-        // (rendered behind the glyphs, so they stay pure white even at rest) and
-        // lights fully when hovered or while a segment is engaged.
-        .background {
+        Group {
             if glass {
-                let lit = clusterHovered || segments.contains { $0.engaged }
-                // At rest the pill is barely there: no rim, no contact shadow,
-                // and the glass itself down to a whisper — a drawn outline
-                // standing around two marks that are doing nothing reads as a
-                // second frame inside the card's own rim, and even the material's
-                // own specular edge is that outline at any real opacity. The
-                // hover is what makes it a control: the whole capsule comes back
-                // — glass, rim and all — under the pointer (see `rim:`).
-                Color.clear
-                    .glassCapsule(in: Capsule(style: .continuous), brighter: lit, smoked: smoked,
-                                  rim: lit ? 1 : 0)
-                    .opacity(smoked ? 1 : (lit ? 1 : 0.15))
+                LiquidGlassButtonGroup(orientation: .horizontal, hovered: clusterHovered || segments.contains { $0.engaged }) {
+                    segmentRow
+                }
+            } else {
+                segmentRow
             }
         }
         .onHover { inside in
@@ -2000,9 +1975,7 @@ struct GlassSegmentCluster: View {
                 .background {
                     if glass {
                         Circle().fill(Tokens.ink.opacity(
-                            segmentHighlight
-                                ? (seg.engaged ? 0.20 : (hovering ? 0.12 : 0))
-                                : 0))
+                            segmentHighlight && seg.engaged ? 0.20 : 0))
                     } else if bareChip {
                         // Bare cluster: there is no pill to brighten, so the glass
                         // arrives per glyph — one round chip that lights under the
@@ -2135,34 +2108,30 @@ struct TabChip: View {
         active ? Tokens.text1 : (hovering ? Tokens.text1 : Tokens.text2)
     }
 
-    private var tile: RoundedRectangle {
-        RoundedRectangle(cornerRadius: Self.corner, style: .continuous)
-    }
-
     var body: some View {
-        Button(action: action) {
-            Group {
-                switch typeface {
-                case .meta:
-                    Text(title)
-                        .sfFont(Tokens.TypeSize.meta, weight: .medium)
-                        .foregroundStyle(ink)
-                case .caption:
-                    Text(title)
-                        .captionLabel(color: ink)
-                }
+        let labelView = Group {
+            switch typeface {
+            case .meta:
+                Text(title)
+                    .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                    .foregroundStyle(ink)
+            case .caption:
+                Text(title)
+                    .captionLabel(color: ink)
             }
-            .lineLimit(1)
-            .padding(.horizontal, 11)
-            .frame(height: Self.height)
-            .background(tile.fill(Tokens.ink.opacity(active ? 0.17 : (hovering ? 0.11 : 0.06))))
-            .overlay(tile.strokeBorder(Tokens.ink.opacity(active ? 0.22 : (hovering ? 0.16 : 0.11)),
-                                       lineWidth: 0.5))
-            .contentShape(tile)
         }
-        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .lineLimit(1)
+        .padding(.horizontal, 11)
+        .frame(height: Self.height)
+
+        LiquidGlassButton(
+            height: Double(Self.height),
+            borderAlpha: active ? 0.30 : (hovering ? 0.22 : 0.14),
+            action: action
+        ) {
+            labelView
+        }
         .onHover { hovering = $0 }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
     }
 }
 
@@ -2470,53 +2439,69 @@ extension View {
     func glassCapsule<S: InsettableShape>(in shape: S, brighter: Bool, tint: Color? = nil,
                                           smoked: Bool = false,
                                           rim: Double = 1) -> some View {
-        self
-            .background {
-                if #available(macOS 26.0, *) {
-                    shape.fill(.clear)
-                        .glassEffect(smoked
-                            ? .clear.tint(.black.opacity(GlassMaterial.bakedTint)).interactive()
-                            : .clear.interactive(), in: shape)
-                } else {
-                    LegacyGlassBackdrop().clipShape(shape)
-                }
-            }
-            .overlay {
-                if smoked {
-                    shape.fill(Color.black.opacity(0.30)).allowsHitTesting(false)
-                }
-            }
-            // Both overlays are purely decorative (tint + specular rim). They sit ON
-            // TOP of the content, and a filled/stroked Shape is hit-testable by
-            // default — which would swallow taps meant for any control *nested* inside
-            // a capsule (e.g. a remove × or inline button). Mark them non-interactive
-            // so clicks pass through to the content below.
-            //
-            // `tint`, when set, washes the fill in a colour instead of plain white — a
-            // whisper of hue so a chip can read as a slightly different colour from its
-            // untinted siblings while staying in the same glass material.
-            .overlay(
-                shape.fill((tint ?? .white)
-                    .opacity(tint != nil ? (brighter ? 0.30 : 0.20) : (brighter ? 0.10 : 0.04)))
+        modifier(GlassCapsuleModifier(shape: shape, brighter: brighter, tint: tint, smoked: smoked, rim: rim))
+    }
+}
+
+private struct GlassCapsuleModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let brighter: Bool
+    let tint: Color?
+    let smoked: Bool
+    let rim: Double
+
+    func body(content: Content) -> some View {
+        if rim > 0.01 && !smoked {
+            content
+                .background {
+                    LiquidGlassButtonGroup(orientation: .horizontal, hovered: brighter) {
+                        Color.clear
+                    }
                     .allowsHitTesting(false)
-            )
-            .overlay(
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            .white.opacity((brighter ? 0.32 : 0.20) * rim),
-                            .white.opacity(0.06 * rim),
-                        ],
-                        startPoint: .top, endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
+                }
+                .overlay {
+                    if let tint {
+                        shape.fill(tint.opacity(brighter ? 0.24 : 0.14))
+                            .allowsHitTesting(false)
+                    }
+                }
+        } else {
+            content
+                .background {
+                    if #available(macOS 26.0, *) {
+                        shape.fill(.clear)
+                            .glassEffect(smoked
+                                ? .clear.tint(.black.opacity(GlassMaterial.bakedTint)).interactive()
+                                : .clear.interactive(), in: shape)
+                    } else {
+                        LegacyGlassBackdrop().clipShape(shape)
+                    }
+                }
+                .overlay {
+                    if smoked {
+                        shape.fill(Color.black.opacity(0.30)).allowsHitTesting(false)
+                    }
+                }
+                .overlay(
+                    shape.fill((tint ?? .white)
+                        .opacity(tint != nil ? (brighter ? 0.30 : 0.20) : (brighter ? 0.10 : 0.04)))
+                        .allowsHitTesting(false)
                 )
-                .allowsHitTesting(false)
-            )
-            // Real Liquid Glass barely casts a shadow — it reads as a thin chip of
-            // glass, not a floating card. Just a whisper of a contact shadow to
-            // seat it on the island; the specular rim does the rest of the work.
-            .shadow(color: .black.opacity(0.10 * rim), radius: 1.5, y: 0.5)
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                .white.opacity((brighter ? 0.32 : 0.20) * rim),
+                                .white.opacity(0.06 * rim),
+                            ],
+                            startPoint: .top, endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
+                    .allowsHitTesting(false)
+                )
+                .shadow(color: .black.opacity(0.10 * rim), radius: 1.5, y: 0.5)
+        }
     }
 }
 
@@ -2607,61 +2592,11 @@ struct ConfirmationDialogOverlay<Content: View>: View {
                 .onTapGesture(perform: onDismiss)
                 .exemptsDoubleClickPin()
 
-            content
-                // Dark glass in either system appearance (see `Tokens.adaptive`).
-                .environment(\.colorScheme, .dark)
-                .background {
-                    ConfirmationDialogGlass(cornerRadius: cornerRadius,
-                                            edgeGlow: edgeGlow,
-                                            dense: floating)
-                }
-                .shadow(color: .black.opacity(floating ? 0.28 : 0), radius: 18, y: 6)
-                .padding(outerPadding)
-        }
-    }
-}
-
-private struct ConfirmationDialogGlass: View {
-    var cornerRadius: CGFloat = Tokens.Radius.modal
-    var edgeGlow: Bool = false
-    var dense: Bool = false
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        ZStack {
-            shape.fill(.clear)
-                .nativeGlass(in: shape)
-                .overlay(shape.fill(Color.black.opacity(dense ? 0.72 : 0.16)))
-            shape
-                .fill(LinearGradient(colors: [.white.opacity(0.12), .clear],
-                                     startPoint: .top, endPoint: .center))
-                .blendMode(.plusLighter)
-
-            if edgeGlow {
-                // Light only in the RIM: an angular sweep of silver,
-                // blurred so it has no drawn edge of its own and added
-                // (plusLighter) so it brightens the glass instead of painting a
-                // border on it. Two passes — a tight one that lives in the hairline
-                // and a wide, fainter one that bleeds a few points inward.
-                let sweep = AngularGradient(colors: Tokens.prismHues,
-                                            center: .center, angle: .degrees(-45))
-                shape.strokeBorder(sweep, lineWidth: 1.4)
-                    .blur(radius: 2.5)
-                    .blendMode(.plusLighter)
-                    .opacity(0.9)
-                shape.strokeBorder(sweep, lineWidth: 4)
-                    .blur(radius: 9)
-                    .blendMode(.plusLighter)
-                    .opacity(0.45)
+            LiquidGlassDialog(cornerRadius: cornerRadius) {
+                content
             }
-
-            shape.strokeBorder(
-                LinearGradient(colors: [.white.opacity(0.34), .white.opacity(0.08)],
-                               startPoint: .top, endPoint: .bottom),
-                lineWidth: 0.75)
+            .padding(outerPadding)
         }
-        .compositingGroup()
-        .shadow(color: .black.opacity(0.40), radius: 22, y: 12)
     }
 }
 
@@ -3609,11 +3544,7 @@ struct AssistantTurnView: View {
     /// much, it is concentric with the pill's rounded end: the same gap on the
     /// left as on the top and bottom.
     private var waitOrbPull: CGFloat {
-        // A flat card has no padding to pull the orb back through: the row
-        // already starts on the card's own text edge.
-        guard !flat else { return 0 }
-        if toolWaitOnly || readingWaitOnly || dotsWaitOnly { return ChatBubbleChrome.horizontalPad }
-        return max(0, ChatBubbleChrome.horizontalPad - waitOrbInset)
+        0
     }
 
     /// The card holds nothing but a running tool's wait line. It shows no
@@ -4070,13 +4001,13 @@ struct AssistantTurnView: View {
             if (cardHasContent || !layout.hasMore) && bubblesGone == 0 {
                 AnswerCard(visible: cardHasContent,
                            idealAtLeast: FractionWidthLayout.minimumLineWidth(layout.lead, fontSize: cardFont),
-                           chrome: !toolWaitOnly && !readingWaitOnly && !dotsWaitOnly,
+                           chrome: true,
                            bare: leadIsTableOnly,
                            flat: flat,
                            timestamp: streaming ? nil : sentAt) {
                     cardContent
                 }
-                    .contextMenu { answerTurnMenu }
+                    .liquidGlassContextMenu(entries: { answerTurnEntries() }, fallback: { answerTurnMenu })
                     .transition(Self.leaving)
             }
 
@@ -4089,16 +4020,47 @@ struct AssistantTurnView: View {
                 case .link(let url, let label):
                     let title = cardTitle(url, label: label)
                     LinkCardView(url: url, title: title, timestamp: streaming ? nil : sentAt)
-                        .contextMenu {
-                            if let onQuote {
-                                Button {
-                                    onQuote([title, url.absoluteString]
-                                        .compactMap { $0 }.joined(separator: "\n"))
-                                } label: {
-                                    Label(L("message.reply"), systemImage: "arrowshape.turn.up.left")
+                        .liquidGlassContextMenu(
+                            entries: {
+                                var items: [LGDropdownEntry] = []
+                                if let onQuote {
+                                    items.append(.item(
+                                        title: L("message.reply"),
+                                        systemImage: "arrowshape.turn.up.left",
+                                        action: {
+                                            onQuote([title, url.absoluteString]
+                                                .compactMap { $0 }.joined(separator: "\n"))
+                                        }
+                                    ))
+                                    items.append(.separator())
+                                }
+                                items.append(.item(
+                                    title: "Copy Link",
+                                    systemImage: "doc.on.doc",
+                                    action: {
+                                        let pb = NSPasteboard.general
+                                        pb.clearContents()
+                                        pb.setString(url.absoluteString, forType: .string)
+                                    }
+                                ))
+                                items.append(.item(
+                                    title: "Open in Browser",
+                                    systemImage: "safari",
+                                    action: { LinkGate.shared.open(url) }
+                                ))
+                                return items
+                            },
+                            fallback: {
+                                if let onQuote {
+                                    Button {
+                                        onQuote([title, url.absoluteString]
+                                            .compactMap { $0 }.joined(separator: "\n"))
+                                    } label: {
+                                        Label(L("message.reply"), systemImage: "arrowshape.turn.up.left")
+                                    }
                                 }
                             }
-                        }
+                        )
                         .transition(Self.landing)
                 case .text(let body):
                     let attachHere = hasTaskLinks && allRestLanded && item.id == lastRestID
@@ -4121,14 +4083,14 @@ struct AssistantTurnView: View {
                                 .textSelection(.enabled)
                         }
                     }
-                    .contextMenu { answerTurnMenu }
+                    .liquidGlassContextMenu(entries: { answerTurnEntries() }, fallback: { answerTurnMenu })
                     .transition(Self.landing)
                 case .media(let body):
                     FractionWidthLayout(fraction: cardWidthFraction) {
-                        MarkdownBlocks(source: body, baseFont: cardFont, color: color)
-                            .modifier(BubbleHoverTimestamp(date: streaming ? nil : sentAt, enabled: !flat))
+                        MarkdownBlocks(source: body, baseFont: cardFont, color: color,
+                                       hoverTimestamp: (!flat && !streaming) ? sentAt : nil)
                     }
-                    .contextMenu { answerTurnMenu }
+                    .liquidGlassContextMenu(entries: { answerTurnEntries() }, fallback: { answerTurnMenu })
                     .transition(Self.landing)
                 }
             }
@@ -4163,7 +4125,7 @@ struct AssistantTurnView: View {
                     .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: Self.fade), value: showWait)
+        .animation(.spring(response: 0.36, dampingFraction: 0.84), value: showWait)
         .animation(.easeInOut(duration: Self.fade), value: showActivityRow)
         .animation(.easeInOut(duration: 0.12), value: activity != nil)
         // The question card fades in when the model asks and out when the pick (or
@@ -4183,31 +4145,28 @@ struct AssistantTurnView: View {
     private static let leaving: AnyTransition = .asymmetric(
         insertion: .identity,
         removal: .opacity.combined(with: .offset(y: -14)))
-    private static let landing: AnyTransition =
-        .scale(scale: 0.85, anchor: .topLeading).combined(with: .opacity)
+    private static let landing: AnyTransition = .asymmetric(
+        insertion: .offset(y: 16)
+            .combined(with: .scale(scale: 0.92, anchor: .bottomLeading))
+            .combined(with: .opacity),
+        removal: .opacity.combined(with: .scale(scale: 0.94, anchor: .bottomLeading))
+    )
     /// Also the curve of the thread's scroll to its tail when a bubble lands
     /// (`BubblePacer`), so the rows under the new bubble keep their place.
-    static let landingSpring: Animation = .spring(response: 0.34, dampingFraction: 0.82)
+    static let landingSpring: Animation = MessageArrivalPacer.assistantFlyInSpring
 
     /// The typing indicator between two bubbles: the waiting mark, or the
-    /// running tool's line when the model went back to search. Never boxed.
+    /// running tool's line when the model went back to search. Rides in the
+    /// same pill bubble chrome as MenuBarChat.
     private var typingBubble: some View {
-        // A chrome-less card keeps its padding, so the mark is pulled back
-        // through it onto the column edge; a flat card has no padding to pull.
-        let pull = flat ? 0 : ChatBubbleChrome.horizontalPad
-        return AnswerCard(chrome: false, flat: flat) {
+        AnswerCard(chrome: true, flat: flat) {
             if let waitLine {
-                // No chrome around a wait line: the mark sits on the column edge.
-                // One text line tall, like the dots: the orb is taller than the
-                // line and would otherwise make this bubble taller than theirs.
                 waitRow(waitLine)
-                    .padding(.leading, -pull)
+                    .padding(.leading, -waitOrbPull)
                     .frame(height: Self.lineHeight(cardFont), alignment: .leading)
             } else {
-                // No chrome either: the mark on the column edge, unboxed.
                 ThinkingDots(minHeight: Self.lineHeight(cardFont))
                     .fixedSize()
-                    .padding(.leading, -pull)
             }
         }
         .allowsHitTesting(false)
@@ -4305,7 +4264,7 @@ struct AssistantTurnView: View {
                            streaming: streaming)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
-                .contextMenu { answerTurnMenu }
+                .liquidGlassContextMenu(entries: { answerTurnEntries() }, fallback: { answerTurnMenu })
                 // Reserve a line's worth of height while the answer is still empty
                 // so the wait overlay has somewhere to sit and the bubble doesn't
                 // pop from zero-height to one-line when the first token lands.
@@ -4347,13 +4306,11 @@ struct AssistantTurnView: View {
                         // opacity 0 — every frame, scrolling or not.
                         if !streaming {
                         } else if waitLine == nil {
-                            let pull = dotsWaitOnly && !flat ? ChatBubbleChrome.horizontalPad : 0
                             ThinkingDots(minHeight: Self.lineHeight(cardFont))
                                 .fixedSize()
                                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
-                                    waitRowWidth = $0 - pull
+                                    waitRowWidth = $0
                                 }
-                                .padding(.leading, -pull)
                                 .transition(.opacity)
                         } else if let waitLine {
                             waitRow(waitLine)
@@ -4441,6 +4398,82 @@ struct AssistantTurnView: View {
 
     /// Right-click on the answer bubble: copy, copy as Markdown,
     /// which model answered — grouped like a Messages context menu.
+    private func answerTurnEntries() -> [LGDropdownEntry] {
+        var list: [LGDropdownEntry] = []
+        if hasText {
+            if onQuote != nil || onReply != nil {
+                list.append(.item(
+                    title: L("message.quote"),
+                    systemImage: "text.quote",
+                    action: {
+                        if let selection = SelectionQuote.takeMenuSelection(), let onQuote {
+                            onQuote(selection)
+                        } else if let onReply {
+                            onReply()
+                        } else if let onQuote {
+                            let whole = MarkdownParser.plainText(renderedText)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            let limit = NotchModel.replyQuoteLimit
+                            onQuote(whole.count > limit ? String(whole.prefix(limit)) + "…" : whole)
+                        }
+                    }
+                ))
+                list.append(.separator())
+            }
+            if !isAgent {
+                list.append(.item(
+                    title: L("result.copyPlainText"),
+                    systemImage: "doc.on.doc",
+                    action: { copyAnswerPlainText() }
+                ))
+            }
+            list.append(.item(
+                title: L("result.copyMarkdown"),
+                systemImage: "text.alignleft",
+                action: { copyAnswerMarkdown() }
+            ))
+            if let onReplaceOriginal, !streaming {
+                list.append(.item(
+                    title: L("result.replaceOriginal"),
+                    systemImage: "arrow.uturn.left",
+                    action: onReplaceOriginal
+                ))
+            }
+            if showsFooterMetadata {
+                let caption = Self.footerModelCaption(answerModel: answerModel, regenModel: regenModel)
+                if caption != nil || completedAt != nil {
+                    list.append(.separator())
+                }
+                if let caption {
+                    list.append(.item(
+                        title: L("result.modelUsed", caption),
+                        systemImage: "info.circle",
+                        disabled: true,
+                        action: {}
+                    ))
+                }
+                if let completedAt {
+                    list.append(.item(
+                        title: L("result.completedAt", completedAt.formatted(date: .abbreviated, time: .shortened)),
+                        systemImage: "clock",
+                        disabled: true,
+                        action: {}
+                    ))
+                }
+            }
+        }
+        if let onDelete, !streaming {
+            if hasText { list.append(.separator()) }
+            list.append(.item(
+                title: L("message.delete"),
+                systemImage: "trash",
+                destructive: true,
+                action: onDelete
+            ))
+        }
+        return list
+    }
+
     @ViewBuilder
     private var answerTurnMenu: some View {
         if hasText {
@@ -4518,6 +4551,21 @@ struct QuestionTurnMenu: View {
     var onReply: (() -> Void)?
     var onEdit: (() -> Void)? = nil
     var onDelete: (() -> Void)?
+
+    static func entries(onReply: (() -> Void)?, onEdit: (() -> Void)? = nil, onDelete: (() -> Void)?) -> [LGDropdownEntry] {
+        var list: [LGDropdownEntry] = []
+        if let onReply {
+            list.append(.item(title: L("message.reply"), systemImage: "arrowshape.turn.up.left", action: onReply))
+        }
+        if let onEdit {
+            list.append(.item(title: L("message.edit"), systemImage: "pencil", action: onEdit))
+        }
+        if let onDelete {
+            if !list.isEmpty { list.append(.separator()) }
+            list.append(.item(title: L("message.delete"), systemImage: "trash", destructive: true, action: onDelete))
+        }
+        return list
+    }
 
     var body: some View {
         if let onReply {
@@ -4614,6 +4662,7 @@ struct AnswerCard<Content: View>: View {
     @State private var cardHeight: CGFloat = 0
     @Environment(\.cardWidthFraction) private var widthFraction
     @Environment(\.chatBubbleGlass) private var glass
+    @Environment(\.colorScheme) private var colorScheme
 
     private var radius: CGFloat {
         guard visible else { return 0 }
@@ -4675,15 +4724,41 @@ struct AnswerCard<Content: View>: View {
                 .environment(\.answerCardInnerMetrics, innerMetrics)
                 .padding(.horizontal, pad ? ChatBubbleChrome.horizontalPad : 0)
                 .padding(.vertical, pad ? ChatBubbleChrome.verticalPad : 0)
-                .background(
+                .background {
                     shape
-                        .fill(Tokens.ink.opacity(pad ? 0.06 : 0))
+                        .fill(colorScheme == .dark
+                            ? Color(red: 0.115, green: 0.115, blue: 0.122).opacity(pad ? 0.38 : 0)
+                            : Color(white: 0.985).opacity(pad ? 0.60 : 0))
                         .overlay(
-                            shape.strokeBorder(pad ? Tokens.hairline : .clear, lineWidth: 1)
+                            shape.fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(pad ? (colorScheme == .dark ? 0.05 : 0.35) : 0),
+                                        .clear
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .center
+                                )
+                            )
                         )
+                        .overlay(
+                            shape.strokeBorder(
+                                LinearGradient(
+                                    colors: pad
+                                        ? (colorScheme == .dark
+                                            ? [Color.white.opacity(0.18), Color.white.opacity(0.06)]
+                                            : [Color.white.opacity(0.90), Color.black.opacity(0.08)])
+                                        : [.clear, .clear],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.85
+                            )
+                        )
+                        .shadow(color: .black.opacity(pad ? (colorScheme == .dark ? 0.18 : 0.05) : 0), radius: 8, y: 3)
                         .opacity(chrome && pad ? 1 : 0)
                         .animation(.easeOut(duration: 0.2), value: chrome)
-                )
+                }
                 .contentShape(shape)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     cardHeight = $0
@@ -5405,8 +5480,7 @@ enum AnswerLinks {
         let timed = value("timed") == "1"
         let title = MarkdownParser.plainText(value("line") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let menu = NSMenu()
-        let reminder = ClosureMenuItem(title: L("answerDate.reminder")) {
+        let runReminder = {
             RemindersService.createReminder(title, due: timed ? date : nil) { result in
                 switch result {
                 case .success:
@@ -5420,7 +5494,7 @@ enum AnswerLinks {
                 }
             }
         }
-        let event = ClosureMenuItem(title: L("answerDate.event")) {
+        let runEvent = {
             let start = timed ? date : Calendar.current.startOfDay(for: date)
             let end = Calendar.current.date(byAdding: timed ? .hour : .day, value: 1, to: start) ?? start
             CalendarService.createEvent(CalendarService.Draft(title: title, start: start, end: end,
@@ -5436,22 +5510,11 @@ enum AnswerLinks {
                 }
             }
         }
-        menu.addItem(reminder)
-        menu.addItem(event)
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        LiquidGlassContextMenuPanel.show(entries: [
+            .item(title: L("answerDate.reminder"), systemImage: "checklist", action: runReminder),
+            .item(title: L("answerDate.event"), systemImage: "calendar.badge.plus", action: runEvent),
+        ])
     }
-}
-
-/// An NSMenuItem that runs a closure.
-private final class ClosureMenuItem: NSMenuItem {
-    private let run: () -> Void
-    init(title: String, run: @escaping () -> Void) {
-        self.run = run
-        super.init(title: title, action: #selector(fire), keyEquivalent: "")
-        target = self
-    }
-    required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
-    @objc private func fire() { run() }
 }
 
 // MARK: - Block-level markdown
@@ -6640,6 +6703,10 @@ struct MarkdownBlocks: View {
     /// incomplete then, and a visual fence that cannot parse yet becomes a
     /// skeleton rather than a code island.
     var streaming: Bool = false
+    /// Optional hover timestamp for standalone media segments (`.media`),
+    /// forwarded to each rendered gallery/block so the timestamp hugs the
+    /// media's own visual bounds instead of the full column width.
+    var hoverTimestamp: Date? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -6659,7 +6726,7 @@ struct MarkdownBlocks: View {
             ForEach(items) { item in
                 switch item {
                 case .gallery(_, let images):
-                    ImageExpandStack(images: images)
+                    ImageExpandStack(images: images, timestamp: hoverTimestamp)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case .block(let i, let block):
                     // Per-block styling lives in `MarkdownBlockRow`, shared with
@@ -6672,6 +6739,7 @@ struct MarkdownBlocks: View {
                                      isStreamingTail: streaming && i == parsed.count - 1)
                         .equatable()
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .modifier(BubbleHoverTimestamp(date: hoverTimestamp, enabled: hoverTimestamp != nil))
                 }
             }
         }
@@ -9453,7 +9521,7 @@ struct MenuCardRow: View {
                     // the whole row flips it and the switch never eats a press.
                     Toggle("", isOn: .constant(isOn))
                         .labelsHidden()
-                        .toggleStyle(.switch)
+                        .toggleStyle(NotchSwitchToggleStyle())
                         .controlSize(.mini)
                         .tint(Tokens.switchTint)
                         .allowsHitTesting(false)
@@ -9561,7 +9629,7 @@ struct MenuCardSlab: View {
     private func darkSlab(_ shape: RoundedRectangle) -> some View {
         ZStack {
             shape.fill(.clear).nativeGlass(in: shape)
-                .overlay(shape.fill(Color.black.opacity(0.66)))
+                .overlay(shape.fill(Color.black.opacity(0.56)))
             shape
                 .fill(LinearGradient(colors: [.white.opacity(0.10), .clear],
                                      startPoint: .top, endPoint: .center))
@@ -9609,13 +9677,10 @@ private struct MenuCardBackground: ViewModifier {
     @Environment(\.menuCardLight) private var light
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: MenuCard.radius, style: .continuous)
-        content
-            .environment(\.colorScheme, light ? .light : .dark)
-            .background { MenuCardSlab() }
-            .clipShape(shape)
-            .shadow(color: .black.opacity(light ? 0.10 : 0.30), radius: 3, y: 1)
-            .shadow(color: .black.opacity(light ? 0.14 : 0.35), radius: 16, y: 8)
+        LiquidGlassPopupChrome(opening: .grow, cornerRadius: max(MenuCard.radius, 24)) {
+            content
+        }
+        .environment(\.colorScheme, light ? .light : .dark)
     }
 }
 
@@ -9623,44 +9688,10 @@ private struct ManageMenuCardBackground: ViewModifier {
     @Environment(\.menuCardLight) private var light
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: ManageMenuMetrics.radius,
-                                     style: .continuous)
-        if light {
+        LiquidGlassPopupChrome(opening: .stretch, cornerRadius: max(ManageMenuMetrics.radius, 24)) {
             content
-                .environment(\.colorScheme, .light)
-                .background { LightMenuSlab(shape: shape) }
-                .clipShape(shape)
-                .shadow(color: .black.opacity(0.10), radius: 3, y: 1)
-                .shadow(color: .black.opacity(0.14), radius: 16, y: 8)
-        } else {
-            darkBody(content, shape: shape)
         }
-    }
-
-    private func darkBody(_ content: Content, shape: RoundedRectangle) -> some View {
-        content.environment(\.colorScheme, .dark).background {
-            shape.fill(.clear).nativeGlass(in: shape)
-                .overlay(shape.fill(Color.black.opacity(0.38)))
-        }
-        .overlay(
-            shape.fill(
-                LinearGradient(colors: [.white.opacity(0.09), .clear],
-                               startPoint: .top, endPoint: .center)
-            )
-            .blendMode(.plusLighter)
-            .allowsHitTesting(false)
-        )
-        .overlay(
-            shape.strokeBorder(
-                LinearGradient(colors: [.white.opacity(0.30), .white.opacity(0.07)],
-                               startPoint: .top, endPoint: .bottom),
-                lineWidth: 0.75
-            )
-            .allowsHitTesting(false)
-        )
-        .clipShape(shape)
-        .shadow(color: .black.opacity(0.30), radius: 3, y: 1)
-        .shadow(color: .black.opacity(0.35), radius: 16, y: 8)
+        .environment(\.colorScheme, light ? .light : .dark)
     }
 }
 

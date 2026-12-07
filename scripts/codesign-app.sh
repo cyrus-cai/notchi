@@ -138,14 +138,14 @@ fi
 # outside first would immediately invalidate it. (`--deep` would do this too but
 # Apple deprecated it, and it applies the main executable's options to nested
 # code, which is wrong: entitlements belong only to the main executable.)
-nested="$(find "$APP" -type f \( -name '*.dylib' -o -name '*.so' \) 2>/dev/null || true)"
+nested="$(find "$APP" -type f \( -name '*.dylib' -o -name '*.so' -o -path '*/Contents/Helpers/*' \) 2>/dev/null || true)"
 if [ -n "$nested" ]; then
   info "Signing nested code…"
   printf '%s\n' "$nested" | while IFS= read -r lib; do
     [ -n "$lib" ] || continue
     printf '    %s\n' "$(basename "$lib")"
     # shellcheck disable=SC2086
-    codesign --force --sign "$sign_as" --timestamp=none $keychain_args "$lib"
+    codesign --force --sign "$sign_as" --timestamp=none $hardened_args $keychain_args "$lib"
   done
 fi
 

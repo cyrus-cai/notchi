@@ -50,7 +50,7 @@ final class UserMemory: ObservableObject {
 
     /// Per file, and for the opening lines the prompt carries per file.
     static let fileCharLimit = 20_000
-    static let fileLimit = 200
+    static let fileLimit = 1_000
     private static let headLines = 3
     private static let promptCharLimit = 6_000
 
@@ -174,13 +174,13 @@ final class UserMemory: ObservableObject {
 
     /// Create or replace a file. Returns an error for the model, or nil.
     @discardableResult
-    func write(_ name: String, content: String) -> String? {
+    func write(_ name: String, content: String, ignoreFileLimit: Bool = false) -> String? {
         guard let url = url(name) else { return "Error: give a plain file name, e.g. \"projects.md\"." }
         guard content.count <= Self.fileCharLimit else {
             return "Error: keep a file under \(Self.fileCharLimit) characters; split it into several files."
         }
         let isNew = !FileManager.default.fileExists(atPath: url.path)
-        guard !isNew || fileURLs().count < Self.fileLimit else {
+        guard ignoreFileLimit || !isNew || fileURLs().count < Self.fileLimit else {
             return "Error: the folder holds \(Self.fileLimit) files; merge or delete some first."
         }
         do {
@@ -212,6 +212,12 @@ final class UserMemory: ObservableObject {
     }
 
     func delete(_ id: String) { remove(id) }
+
+    /// Returns how many memory files currently live under `<source.rawValue>/`.
+    func importedFileCount(for source: ExternalMemorySource) -> Int {
+        let prefix = source.rawValue + "/"
+        return entries.filter { $0.id.hasPrefix(prefix) }.count
+    }
 
     /// Every file. Copy history has its own switch and is kept.
     func deleteAll() {
@@ -481,5 +487,512 @@ struct MemoryDeleteTool: NotchTool {
         return await MainActor.run {
             UserMemory.shared.remove(file) ? "Deleted \(file)." : "No file named \"\(file)\"."
         }
+    }
+}
+
+// MARK: - External personal agent memory import (OpenClaw & Hermes Agent)
+
+enum ExternalMemorySource: String, CaseIterable, Identifiable, Sendable {
+    case openClaw = "openclaw"
+    case hermes = "hermes"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .openClaw: return "OpenClaw"
+        case .hermes:   return "Hermes Agent"
+        }
+    }
+}
+
+struct ExternalMemoryCandidate: Identifiable, Equatable, Sendable {
+    let source: ExternalMemorySource
+    let label: String
+    let directory: URL
+    let files: [URL]
+    let displayPath: String
+
+    var id: String { directory.standardizedFileURL.path }
+}
+
+struct ExternalMemoryImportResult: Equatable, Sendable {
+    let source: ExternalMemorySource
+    let importedCount: Int
+    let skippedCount: Int
+}
+
+enum ExternalMemoryImporter {
+    private static let maxFilesPerImport = 20
+
+    /// Prompt users copy into ChatGPT / Claude / Grok Bot to export their memory
+    /// as clean Markdown ready to paste back into Notchi.
+    static let exportPrompt = """
+    Export everything you remember about me so I can import it into another assistant.
+
+    Output clean Markdown in a single code block, grouped under these headings (omit any empty section):
+    # About Me
+    # Work & Projects
+    # Preferences & Style
+    # People & Context
+    # Ongoing Notes
+
+    Rules:
+    - Keep concrete facts, tools, preferences, workflows, and instructions verbatim.
+    - Do not include passwords, API keys, tokens, or sensitive financial/health numbers.
+    - No intro or outro outside the code block.
+    """
+
+    /// Save pasted Markdown/text from another AI into `imported/from-ai*.md`.
+    /// Strips an outer fenced code block if present, and splits cleanly when over
+    /// `UserMemory.fileCharLimit`. Returns the number of files written and any
+    /// error encountered.
+    @MainActor
+    static func importPastedText(_ raw: String, into memory: UserMemory = .shared) -> (written: Int, error: String?) {
+        let cleaned = stripOuterCodeFence(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return (0, nil) }
+        if !memory.enabled {
+            memory.enabled = true
+        }
+
+        let chunks = splitIntoChunks(cleaned, limit: UserMemory.fileCharLimit)
+        var written = 0
+        var lastError: String?
+        for chunk in chunks {
+            guard let name = nextAvailableImportedName(in: memory) else { break }
+            if let error = memory.write(name, content: chunk, ignoreFileLimit: true) {
+                lastError = error
+            } else {
+                written += 1
+            }
+        }
+        return (written, lastError)
+    }
+
+    private static func stripOuterCodeFence(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("```") else { return trimmed }
+        var lines = trimmed.components(separatedBy: .newlines)
+        guard lines.count >= 2 else { return trimmed }
+        lines.removeFirst()
+        if let last = lines.last, last.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func splitIntoChunks(_ text: String, limit: Int) -> [String] {
+        guard text.count > limit else { return [text] }
+        var chunks: [String] = []
+        var remaining = text[...]
+        while !remaining.isEmpty {
+            if remaining.count <= limit {
+                chunks.append(String(remaining).trimmingCharacters(in: .whitespacesAndNewlines))
+                break
+            }
+            let endIdx = remaining.index(remaining.startIndex, offsetBy: limit)
+            let slice = remaining[..<endIdx]
+            let splitAt = slice.lastIndex(of: "\n") ?? endIdx
+            let piece = String(remaining[..<splitAt]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !piece.isEmpty { chunks.append(piece) }
+            remaining = remaining[splitAt...].drop(while: \.isNewline)
+        }
+        return chunks
+    }
+
+    @MainActor
+    private static func nextAvailableImportedName(in memory: UserMemory) -> String? {
+        let existing = Set(memory.entries.map(\.id))
+        if !existing.contains("imported/from-ai.md") {
+            return "imported/from-ai.md"
+        }
+        for i in 2...50 {
+            let candidate = "imported/from-ai-\(i).md"
+            if !existing.contains(candidate) { return candidate }
+        }
+        return "imported/from-ai.md"
+    }
+
+    /// Detect local memory folders for all supported personal agents off the main actor.
+    static func detectAll() async -> [ExternalMemorySource: [ExternalMemoryCandidate]] {
+        await Task.detached(priority: .userInitiated) {
+            var map: [ExternalMemorySource: [ExternalMemoryCandidate]] = [:]
+            for source in ExternalMemorySource.allCases {
+                map[source] = detectSync(source: source)
+            }
+            return map
+        }.value
+    }
+
+    /// Build a candidate from a user-selected folder (e.g. via `NSOpenPanel`).
+    /// If the user picks a parent folder like `~/.openclaw` or `~/.hermes`,
+    /// automatically checks its nested `workspace/` or `memories/` folder first.
+    static func candidate(for source: ExternalMemorySource, pickedDirectory: URL) -> ExternalMemoryCandidate? {
+        let resolvedDir = resolvePickedDirectory(source: source, dir: pickedDirectory)
+        let files = collectFiles(for: source, in: resolvedDir, allowFallbackMarkdown: true)
+        guard !files.isEmpty else { return nil }
+        return ExternalMemoryCandidate(
+            source: source,
+            label: resolvedDir.lastPathComponent,
+            directory: resolvedDir,
+            files: files,
+            displayPath: abbreviateHome(resolvedDir)
+        )
+    }
+
+    /// Import a candidate's Markdown files into `UserMemory.shared` under `<source.rawValue>/`.
+    /// Original files are read-only and never modified.
+    @MainActor
+    static func importCandidate(_ candidate: ExternalMemoryCandidate,
+                                profilePrefix: String? = nil,
+                                into memory: UserMemory = .shared) -> ExternalMemoryImportResult {
+        if !memory.enabled {
+            memory.enabled = true
+        }
+        var imported = 0
+        var skipped = 0
+        let folder = candidate.source.rawValue
+        let prefix: String
+        if let profilePrefix, !profilePrefix.isEmpty {
+            prefix = sanitizeSlug(profilePrefix) + "-"
+        } else {
+            prefix = ""
+        }
+
+        for fileURL in candidate.files.prefix(maxFilesPerImport) {
+            guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else {
+                skipped += 1
+                continue
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                skipped += 1
+                continue
+            }
+
+            let targetStem = targetFileStem(for: fileURL, relativeTo: candidate.directory)
+            let targetName = "\(folder)/\(prefix)\(targetStem).md"
+            let content = truncateToLimit(trimmed, limit: UserMemory.fileCharLimit)
+            if memory.write(targetName, content: content, ignoreFileLimit: true) == nil {
+                imported += 1
+            } else {
+                skipped += 1
+            }
+        }
+        return ExternalMemoryImportResult(source: candidate.source, importedCount: imported, skippedCount: skipped)
+    }
+
+    // MARK: - Detection
+
+    private static func detectSync(source: ExternalMemorySource) -> [ExternalMemoryCandidate] {
+        switch source {
+        case .openClaw: return detectOpenClaw()
+        case .hermes:   return detectHermes()
+        }
+    }
+
+    private static func detectOpenClaw() -> [ExternalMemoryCandidate] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let env = ProcessInfo.processInfo.environment
+
+        var candidates: [ExternalMemoryCandidate] = []
+        var seen = Set<String>()
+
+        func probe(_ dir: URL, label: String) {
+            let canonical = dir.resolvingSymlinksInPath().standardizedFileURL
+            guard !seen.contains(canonical.path), isDirectory(canonical) else { return }
+            let files = collectFiles(for: .openClaw, in: canonical, allowFallbackMarkdown: false)
+            guard !files.isEmpty else { return }
+            seen.insert(canonical.path)
+            candidates.append(ExternalMemoryCandidate(
+                source: .openClaw,
+                label: label,
+                directory: canonical,
+                files: files,
+                displayPath: abbreviateHome(canonical)
+            ))
+        }
+
+        func probeConfig(_ configURL: URL, defaultLabel: String) {
+            for ws in extractOpenClawWorkspaces(from: configURL, home: home) {
+                let label = defaultLabel.isEmpty ? ws.lastPathComponent : defaultLabel
+                probe(ws, label: label)
+            }
+        }
+
+        // 1. Environment overrides (when inherited by the process)
+        if let ws = env["OPENCLAW_WORKSPACE_DIR"], !ws.isEmpty {
+            probe(expandPath(ws, home: home), label: "Custom")
+        }
+        if let cfg = env["OPENCLAW_CONFIG_PATH"], !cfg.isEmpty {
+            probeConfig(expandPath(cfg, home: home), defaultLabel: "Custom")
+        }
+        if let state = env["OPENCLAW_STATE_DIR"], !state.isEmpty {
+            let stateURL = expandPath(state, home: home)
+            probeConfig(stateURL.appendingPathComponent("openclaw.json"), defaultLabel: "Custom")
+            probe(stateURL.appendingPathComponent("workspace"), label: "Custom")
+            probe(stateURL, label: "Custom")
+        }
+        if let profile = env["OPENCLAW_PROFILE"], !profile.isEmpty, profile != "default" {
+            let pDir = home.appendingPathComponent(".openclaw-\(profile)")
+            probeConfig(pDir.appendingPathComponent("openclaw.json"), defaultLabel: profile)
+            probe(pDir.appendingPathComponent("workspace"), label: profile)
+        }
+
+        // 2. Default ~/.openclaw config & workspace
+        let defaultRoot = home.appendingPathComponent(".openclaw")
+        probeConfig(defaultRoot.appendingPathComponent("openclaw.json"), defaultLabel: "Default")
+        probe(defaultRoot.appendingPathComponent("workspace"), label: "Default")
+        probe(defaultRoot, label: "Default")
+
+        // 3. Named profiles ~/.openclaw-*
+        if let homeEntries = try? fm.contentsOfDirectory(at: home, includingPropertiesForKeys: [.isDirectoryKey]) {
+            let profileDirs = homeEntries
+                .filter { $0.lastPathComponent.hasPrefix(".openclaw-") && isDirectory($0) }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            for pDir in profileDirs {
+                let profileName = String(pDir.lastPathComponent.dropFirst(".openclaw-".count))
+                probeConfig(pDir.appendingPathComponent("openclaw.json"), defaultLabel: profileName)
+                probe(pDir.appendingPathComponent("workspace"), label: profileName)
+                probe(pDir, label: profileName)
+            }
+        }
+
+        // 4. Legacy Clawdbot / Moltbot paths
+        for legacy in [("clawdbot", "Clawdbot"), ("moltbot", "Moltbot")] {
+            let root = home.appendingPathComponent(".\(legacy.0)")
+            probeConfig(root.appendingPathComponent("\(legacy.0).json"), defaultLabel: legacy.1)
+            probe(root.appendingPathComponent("workspace"), label: legacy.1)
+            probe(root, label: legacy.1)
+        }
+
+        return candidates
+    }
+
+    private static func detectHermes() -> [ExternalMemoryCandidate] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let env = ProcessInfo.processInfo.environment
+
+        var candidates: [ExternalMemoryCandidate] = []
+        var seen = Set<String>()
+
+        func probe(_ dir: URL, label: String) {
+            let canonical = dir.resolvingSymlinksInPath().standardizedFileURL
+            guard !seen.contains(canonical.path), isDirectory(canonical) else { return }
+            let files = collectFiles(for: .hermes, in: canonical, allowFallbackMarkdown: false)
+            guard !files.isEmpty else { return }
+            seen.insert(canonical.path)
+            candidates.append(ExternalMemoryCandidate(
+                source: .hermes,
+                label: label,
+                directory: canonical,
+                files: files,
+                displayPath: abbreviateHome(canonical)
+            ))
+        }
+
+        // 1. Environment override
+        if let hermesHome = env["HERMES_HOME"], !hermesHome.isEmpty {
+            let base = expandPath(hermesHome, home: home)
+            probe(base.appendingPathComponent("memories"), label: base.lastPathComponent)
+        }
+
+        // 2. Default ~/.hermes/memories
+        let hermesRoot = home.appendingPathComponent(".hermes")
+        probe(hermesRoot.appendingPathComponent("memories"), label: "Default")
+
+        // 3. Named profiles ~/.hermes/profiles/*/memories
+        let profilesDir = hermesRoot.appendingPathComponent("profiles")
+        if let profiles = try? fm.contentsOfDirectory(at: profilesDir, includingPropertiesForKeys: [.isDirectoryKey]) {
+            for pDir in profiles.filter({ isDirectory($0) })
+                .sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+                probe(pDir.appendingPathComponent("memories"), label: pDir.lastPathComponent)
+            }
+        }
+
+        return candidates
+    }
+
+    // MARK: - File collection & helpers
+
+    private static func resolvePickedDirectory(source: ExternalMemorySource, dir: URL) -> URL {
+        switch source {
+        case .openClaw:
+            let workspace = dir.appendingPathComponent("workspace")
+            if isDirectory(workspace), !collectFiles(for: .openClaw, in: workspace, allowFallbackMarkdown: false).isEmpty {
+                return workspace
+            }
+            return dir
+        case .hermes:
+            let memories = dir.appendingPathComponent("memories")
+            if isDirectory(memories), !collectFiles(for: .hermes, in: memories, allowFallbackMarkdown: false).isEmpty {
+                return memories
+            }
+            return dir
+        }
+    }
+
+    private static func collectFiles(for source: ExternalMemorySource,
+                                     in dir: URL,
+                                     allowFallbackMarkdown: Bool) -> [URL] {
+        let fm = FileManager.default
+        guard let topItems = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        let topMarkdown = topItems.filter {
+            $0.pathExtension.lowercased() == "md"
+                && ((try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true)
+                && isNonEmptyFile($0)
+        }
+
+        switch source {
+        case .openClaw:
+            // Primary memory files: USER.md and MEMORY.md (skip SOUL.md / AGENTS.md boilerplate)
+            let primaryNames: Set<String> = ["user.md", "memory.md"]
+            var result = topMarkdown
+                .filter { primaryNames.contains($0.lastPathComponent.lowercased()) }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+
+            // Also include daily/topic notes under <workspace>/memory/*.md
+            let memorySubdir = dir.appendingPathComponent("memory")
+            if isDirectory(memorySubdir),
+               let subItems = try? fm.contentsOfDirectory(
+                at: memorySubdir,
+                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+               ) {
+                let subMarkdown = subItems.filter {
+                    $0.pathExtension.lowercased() == "md"
+                        && ((try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true)
+                        && isNonEmptyFile($0)
+                }.sorted { modDate($0) > modDate($1) }
+                result.append(contentsOf: subMarkdown)
+            }
+
+            if result.isEmpty, allowFallbackMarkdown {
+                let boilerplate: Set<String> = [
+                    "soul.md", "agents.md", "tools.md", "heartbeat.md",
+                    "bootstrap.md", "identity.md", "readme.md",
+                ]
+                let filtered = topMarkdown.filter { !boilerplate.contains($0.lastPathComponent.lowercased()) }
+                result = (filtered.isEmpty ? topMarkdown : filtered)
+                    .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            }
+            return Array(result.prefix(maxFilesPerImport))
+
+        case .hermes:
+            // Everything in ~/.hermes/memories/*.md (USER.md, MEMORY.md, etc.) + optional users/*/USER.md
+            var result = topMarkdown.sorted {
+                let a = $0.lastPathComponent.lowercased()
+                let b = $1.lastPathComponent.lowercased()
+                if a == "user.md" { return true }
+                if b == "user.md" { return false }
+                if a == "memory.md" { return true }
+                if b == "memory.md" { return false }
+                return a < b
+            }
+            let usersDir = dir.appendingPathComponent("users")
+            if isDirectory(usersDir),
+               let userDirs = try? fm.contentsOfDirectory(at: usersDir, includingPropertiesForKeys: [.isDirectoryKey]) {
+                for uDir in userDirs where isDirectory(uDir) {
+                    let userFile = uDir.appendingPathComponent("USER.md")
+                    if isNonEmptyFile(userFile) {
+                        result.append(userFile)
+                    }
+                }
+            }
+            return Array(result.prefix(maxFilesPerImport))
+        }
+    }
+
+    /// Tolerant JSON5 extractor for `"workspace": "..."` entries in `openclaw.json`.
+    private static func extractOpenClawWorkspaces(from configURL: URL, home: URL) -> [URL] {
+        guard let raw = try? String(contentsOf: configURL, encoding: .utf8), !raw.isEmpty else { return [] }
+        // Strip single-line `//` and block `/* ... */` comments so commented-out paths are ignored.
+        var cleaned = raw.replacingOccurrences(of: #"/\*[\s\S]*?\*/"#, with: "", options: .regularExpression)
+        cleaned = cleaned.replacingOccurrences(of: #"(?m)^\s*//.*$"#, with: "", options: .regularExpression)
+
+        guard let regex = try? NSRegularExpression(pattern: #"(?:"workspace"|'workspace'|\bworkspace\b)\s*:\s*["']([^"']+)["']"#) else {
+            return []
+        }
+        let range = NSRange(cleaned.startIndex..., in: cleaned)
+        var urls: [URL] = []
+        for match in regex.matches(in: cleaned, range: range) {
+            guard match.numberOfRanges >= 2, let r = Range(match.range(at: 1), in: cleaned) else { continue }
+            let value = String(cleaned[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { continue }
+            let url: URL
+            if value.hasPrefix("~") || value.hasPrefix("/") {
+                url = expandPath(value, home: home)
+            } else {
+                url = configURL.deletingLastPathComponent().appendingPathComponent(value)
+            }
+            urls.append(url)
+        }
+        return urls
+    }
+
+    private static func expandPath(_ raw: String, home: URL) -> URL {
+        if raw == "~" { return home }
+        if raw.hasPrefix("~/") {
+            return home.appendingPathComponent(String(raw.dropFirst(2)))
+        }
+        return URL(fileURLWithPath: raw)
+    }
+
+    private static func abbreviateHome(_ url: URL) -> String {
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        if path == homePath { return "~" }
+        if path.hasPrefix(homePath + "/") {
+            return "~" + String(path.dropFirst(homePath.count))
+        }
+        return path
+    }
+
+    private static func isDirectory(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    private static func isNonEmptyFile(_ url: URL) -> Bool {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func modDate(_ url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+    }
+
+    private static func targetFileStem(for fileURL: URL, relativeTo root: URL) -> String {
+        let rootPath = root.standardizedFileURL.path + "/"
+        let filePath = fileURL.standardizedFileURL.path
+        let rel = filePath.hasPrefix(rootPath) ? String(filePath.dropFirst(rootPath.count)) : fileURL.lastPathComponent
+        let withoutExt = (rel as NSString).deletingPathExtension
+        let flattened = withoutExt.replacingOccurrences(of: "/", with: "-")
+        return sanitizeSlug(flattened)
+    }
+
+    private static func sanitizeSlug(_ raw: String) -> String {
+        let lowered = raw.lowercased()
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = lowered.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
+        let collapsed = String(cleaned).replacingOccurrences(of: "-+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return collapsed.isEmpty ? "memory" : String(collapsed.prefix(50))
+    }
+
+    private static func truncateToLimit(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        let prefix = String(text.prefix(limit))
+        if let lastNewline = prefix.lastIndex(of: "\n") {
+            return String(prefix[..<lastNewline])
+        }
+        return prefix
     }
 }

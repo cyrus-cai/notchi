@@ -139,15 +139,17 @@ private struct ModelMenuPresenter: NSViewRepresentable {
                 self.screenHeight = (view.window?.screen ?? NSScreen.main)?
                     .visibleFrame.height ?? 800
                 let menu = self.buildMenu()
-                // The anchor's bottom edge in its own coordinates, whichever way the
-                // view is flipped — the menu drops from there.
-                let bottom = view.isFlipped ? view.bounds.maxY : view.bounds.minY
-                let x = self.parent.centered
-                    ? max(0, (view.bounds.width - menu.size.width) / 2)
-                    : 0
-                // Blocks in a nested event loop until the menu closes.
-                menu.popUp(positioning: nil, at: NSPoint(x: x, y: bottom), in: view)
-                self.finish()
+                let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                MainActor.assumeIsolated {
+                    LiquidGlassNSMenuPanel.show(
+                        menu: menu,
+                        anchoredTo: view,
+                        centered: self.parent.centered,
+                        isDark: isDark
+                    ) {
+                        self.finish()
+                    }
+                }
             }
         }
 
@@ -2744,6 +2746,9 @@ struct AskRecentModelPickerView: View {
         var folded: Bool = false
         /// A tag after the title: whose models these are ("Notchi").
         var tag: String? = nil
+        /// Optional group caption shown once above consecutive folded sections
+        /// that share the same group (e.g. "Your own keys" above BYOK providers).
+        var group: String? = nil
     }
 
     /// In display order. Empty sections are not drawn.
@@ -2814,7 +2819,7 @@ struct AskRecentModelPickerView: View {
 
     private static func collapse(_ sections: [Section]) -> [Section] {
         sections.map {
-            $0.folded ? Section(title: $0.title, rows: [], folded: true, tag: $0.tag) : $0
+            $0.folded ? Section(title: $0.title, rows: [], folded: true, tag: $0.tag, group: $0.group) : $0
         }
     }
 
@@ -2840,7 +2845,7 @@ struct AskRecentModelPickerView: View {
             return terms.allSatisfy { hay.contains($0) }
         }
         let result = sections
-            .map { Section(title: $0.title, rows: $0.rows.filter(matches), folded: $0.folded, tag: $0.tag) }
+            .map { Section(title: $0.title, rows: $0.rows.filter(matches), folded: $0.folded, tag: $0.tag, group: $0.group) }
             .filter { !$0.rows.isEmpty }
         search.key = (query, sections)
         search.result = result
@@ -2870,9 +2875,19 @@ struct AskRecentModelPickerView: View {
     private static func height(_ sections: [Section]) -> CGFloat {
         guard !sections.isEmpty else { return rowHeight }
         var h: CGFloat = 0
-        for (i, section) in sections.enumerated() {
-            h += section.folded ? rowStride : captionHeight + MenuCard.rowSpacing
-            h += CGFloat(section.rows.count) * rowStride
+        var prevGroup: String? = nil
+        for section in sections {
+            if section.folded {
+                if let g = section.group, g != prevGroup {
+                    h += captionHeight + MenuCard.rowSpacing
+                }
+                prevGroup = section.group
+                h += rowStride
+            } else {
+                prevGroup = nil
+                h += captionHeight + MenuCard.rowSpacing
+                h += CGFloat(section.rows.count) * rowStride
+            }
         }
         return h - MenuCard.rowSpacing
     }
@@ -2919,8 +2934,12 @@ struct AskRecentModelPickerView: View {
                     // window's ten are on screen.
                     LazyVStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
                         let shown = shownSections
-                        ForEach(shown, id: \.title) { section in
+                        ForEach(Array(shown.enumerated()), id: \.element.title) { idx, section in
                             if section.folded {
+                                if let group = section.group,
+                                   idx == 0 || shown[idx - 1].group != group {
+                                    caption(group)
+                                }
                                 foldRow(section)
                             } else {
                                 caption(section.title)
@@ -3038,6 +3057,7 @@ struct AskRecentModelPickerView: View {
                     AnyView(AskModelSubmenuCard(
                         rows: rows,
                         selected: current,
+                        hideProviderAccessory: section.group != nil,
                         onPick: { r in
                             if Self.showsNewTag(r) { ModelNewMarks.markSeen(r.id) }
                             arm(r)
@@ -3053,7 +3073,10 @@ struct AskRecentModelPickerView: View {
 
     /// The search row. Typing goes here from the key monitor while the card is
     /// open; Delete erases, Esc clears it before it closes the card.
-    private var searchRow: some View { ModelSearchRow(query: query) }
+    private var searchRow: some View {
+        ModelSearchRow(query: query, onClear: { query = "" })
+            .padding(.bottom, 6)
+    }
 
     /// A section's name over its rows, inset like the rows' words.
     private func caption(_ title: String) -> some View {
@@ -3100,12 +3123,15 @@ struct AskRecentModelPickerView: View {
     /// The newly listed models (`ModelNewMarks`), newest first, then GLM.
     static var featuredNotchiIDs: [String] { ModelNewMarks.newIDs + ["glm-5.3-flash"] }
 
-    /// The row's tag: "New" on the featured model, else the percent off (or
-    /// "FREE") on a Notchi model sold below its list price.
+    /// The row's tag: "New" on the featured model, else the percent off on a
+    /// paid Notchi model sold below its list price. Free models live under the
+    /// "Free models" section and need no per-row "Free" pill.
     static func tag(for r: Row) -> String? {
         if showsNewTag(r) { return L("tag.new") }
-        guard r.provider.isFirstParty else { return nil }
-        return detailModel(for: r).info.notchiPricing?.discountLabel
+        guard r.provider.isFirstParty,
+              let pricing = detailModel(for: r).info.notchiPricing,
+              !pricing.isFullyDiscounted else { return nil }
+        return pricing.discountLabel
     }
 
     /// The featured Notchi model, inside its seven days and not yet clicked.
@@ -3172,7 +3198,7 @@ struct AskRecentModelPickerView: View {
     /// no-credit footer.
     private var cardHeight: CGFloat {
         var h = listHeight + MenuCard.cardPad * 2
-        h += Self.rowHeight                                 // search row
+        h += ModelSearchRow.height + 6                      // search capsule + gap
         if showsNoCreditFooter { h += ModelNoCreditFooter.height }
         return h
     }
@@ -3214,7 +3240,18 @@ struct AskRecentModelPickerView: View {
                 if query.isEmpty { onDone() } else { query = "" }
                 return nil
             case 51:                                     // Delete
-                if !query.isEmpty { query.removeLast() }
+                if event.modifierFlags.contains(.command) {
+                    query = ""
+                } else if !query.isEmpty {
+                    query.removeLast()
+                }
+                return nil
+            case 9 where event.modifierFlags.contains(.command): // ⌘V paste
+                if let pasted = NSPasteboard.general.string(forType: .string) {
+                    let clean = pasted.replacingOccurrences(of: "\n", with: " ")
+                        .replacingOccurrences(of: "\r", with: " ")
+                    query += clean
+                }
                 return nil
             default:
                 guard let chars = ModelSearch.typed(event) else { return event }
@@ -3243,6 +3280,7 @@ private struct AskModelSubmenuCard: View {
     typealias Row = AskRecentModelPickerView.Row
     let rows: [Row]
     let selected: Row
+    var hideProviderAccessory: Bool = false
     let onPick: (Row) -> Void
     let onAddCredit: () -> Void
 
@@ -3308,7 +3346,7 @@ private struct AskModelSubmenuCard: View {
         let unavailable = V.unavailable(r)
         return MenuCardRow(
             title: ModelRatings.prettyName(for: r.id, provider: r.provider),
-            accessory: V.accessory(for: r),
+            accessory: hideProviderAccessory ? nil : V.accessory(for: r),
             tag: V.tag(for: r),
             tagTint: V.showsNewTag(r) ? Tokens.accent : Tokens.sale,
             brandTitle: V.isHouse(r),
@@ -3396,24 +3434,46 @@ enum ModelSearch {
     }
 }
 
-/// The search row on top of the model menus. The menus' panels cannot become
-/// key, so their key monitors type into it rather than into a text field.
+/// The search row on top of the model menus. Uses the same capsule chrome as
+/// Settings' search field (`LiquidGlassFieldChrome` / `.glassCapsule`). The
+/// menus' panels cannot become key, so their key monitors type into it.
 struct ModelSearchRow: View {
+    static let height: CGFloat = 30
+
     let query: String
+    var onClear: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: 1) {
-            if query.isEmpty { Caret(height: MenuCard.pickerFontSize + 3) }
-            Text(query.isEmpty ? L("model.picker.search") : query)
-                .font(.sf(MenuCard.pickerFontSize, weight: .regular))
-                .foregroundStyle(query.isEmpty ? Tokens.text4 : Tokens.text1)
-                .lineLimit(1)
-                .truncationMode(.head)
-            if !query.isEmpty { Caret(height: MenuCard.pickerFontSize + 3) }
+        let content = HStack(spacing: 6) {
+            PhosphorIcon(mark: PhosphorIcons.magnifyingGlass, size: 13)
+                .foregroundStyle(Tokens.text3)
+            HStack(spacing: 1) {
+                if query.isEmpty { Caret(height: MenuCard.pickerFontSize + 2) }
+                Text(query.isEmpty ? L("model.picker.search") : query)
+                    .font(.sf(MenuCard.pickerFontSize, weight: .regular))
+                    .foregroundStyle(query.isEmpty ? Tokens.text4 : Tokens.text1)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                if !query.isEmpty { Caret(height: MenuCard.pickerFontSize + 2) }
+            }
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, MenuCard.pickerRowPad)
-        .frame(height: MenuCard.pickerRowHeight)
-        .frame(maxWidth: .infinity, alignment: .leading)
+
+        ZStack(alignment: .leading) {
+            LiquidGlassFieldChrome(
+                hasText: !query.isEmpty,
+                isFocused: true,
+                invalid: false,
+                height: Double(Self.height),
+                showClearButton: onClear != nil,
+                onClear: { onClear?() }
+            )
+            content
+                .padding(.leading, 10)
+                .padding(.trailing, (!query.isEmpty && onClear != nil) ? 35 : 10)
+        }
+        .frame(height: Self.height)
+        .padding(.horizontal, 2)
     }
 
     /// The text cursor: a 1pt bar blinking at the system field's rate. Its own
@@ -3934,7 +3994,8 @@ struct AgentModelPickerView: View {
         // it's the rarest change and it re-fills everything above it.
         let rows = shown
         VStack(alignment: .leading, spacing: 0) {
-            ModelSearchRow(query: query)
+            ModelSearchRow(query: query, onClear: { query = "" })
+                .padding(.bottom, 4)
             hairline
             ScrollViewReader { proxy in
                 NotchScrollView(
@@ -4315,7 +4376,18 @@ struct AgentModelPickerView: View {
                 if query.isEmpty { onDone() } else { query = "" }
                 return nil
             case 51:                                     // Delete
-                if !query.isEmpty { query.removeLast() }
+                if event.modifierFlags.contains(.command) {
+                    query = ""
+                } else if !query.isEmpty {
+                    query.removeLast()
+                }
+                return nil
+            case 9 where event.modifierFlags.contains(.command): // ⌘V paste
+                if let pasted = NSPasteboard.general.string(forType: .string) {
+                    let clean = pasted.replacingOccurrences(of: "\n", with: " ")
+                        .replacingOccurrences(of: "\r", with: " ")
+                    query += clean
+                }
                 return nil
             default:
                 guard let chars = ModelSearch.typed(event) else { return event }

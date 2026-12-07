@@ -1476,10 +1476,11 @@ struct MCPConnector: Identifiable, Sendable {
     }
 
     /// Top everyday connectors surfaced first under the Recommended tab (each
-    /// still lives in its own domain category too).
+    /// still lives in its own domain category too). Ordered strictly by real-world
+    /// everyday frequency: mail & calendar, notes & files, team chat, then dev.
     static let recommendedIDs: [String] = [
-        "notion", "gmail", "googlecalendar", "googledrive", "googledocs",
-        "googlesheets", "slack", "linear", "github", "figma",
+        "gmail", "googlecalendar", "notion", "googledrive",
+        "googledocs", "slack", "outlook", "github",
     ]
 
     static func connectors(in category: Category) -> [MCPConnector] {
@@ -1565,7 +1566,7 @@ struct MCPConnector: Identifiable, Sendable {
     }
 
     private static let listed: [MCPConnector] = [
-        // Docs & files
+        // Docs & files — core docs & drives, knowledge bases, then meeting notes
         MCPConnector("notion", "Notion", "https://mcp.notion.com/mcp",
                      summary: "Search, read, and edit Notion pages and databases.",
                      defaultTools: ["notion-search", "notion-fetch", "notion-create-pages", "notion-update-page"], category: .docs),
@@ -1576,23 +1577,23 @@ struct MCPConnector: Identifiable, Sendable {
         MCPConnector("dropbox", "Dropbox", "https://mcp.dropbox.com/mcp",
                      summary: "Search and access files in Dropbox.", category: .docs),
         composioConnector("one_drive", "OneDrive", "Search, read, and upload OneDrive files.", category: .docs),
+        composioConnector("notebook_lm", "NotebookLM", "Query and manage NotebookLM notebooks.", category: .docs),
         composioConnector("airtable", "Airtable", "Query and update Airtable bases and records.", category: .docs),
         composioConnector("confluence", "Confluence", "Search, read, and update Confluence pages.", category: .docs),
-        composioConnector("notebook_lm", "NotebookLM", "Query and manage NotebookLM notebooks.", category: .docs),
         MCPConnector("granola", "Granola", "https://mcp.granola.ai/mcp",
                      summary: "Search and read Granola meeting notes.", category: .docs),
         composioConnector("fathom", "Fathom", "Search and read Fathom meeting transcripts.", category: .docs),
 
-        // Mail & meetings
+        // Mail & calendar — email, calendar, video meetings, then scheduling
         composioConnector("gmail", "Gmail", "Search, read, draft, and send emails.", category: .mail),
-        composioConnector("googlecalendar", "Google Calendar", "Check availability and manage calendar events.", category: .mail),
         composioConnector("outlook", "Outlook", "Read, search, and draft Outlook emails.", category: .mail),
-        composioConnector("zoom", "Zoom", "Schedule and manage Zoom meetings.", category: .mail),
+        composioConnector("googlecalendar", "Google Calendar", "Check availability and manage calendar events.", category: .mail),
         composioConnector("googlemeet", "Google Meet", "Create and check Google Meet calls.", category: .mail),
-        composioConnector("calendly", "Calendly", "Check bookings and scheduling links.", category: .mail),
+        composioConnector("zoom", "Zoom", "Schedule and manage Zoom meetings.", category: .mail),
         composioConnector("cal", "Cal.com", "Manage Cal.com bookings and availability.", category: .mail),
+        composioConnector("calendly", "Calendly", "Check bookings and scheduling links.", category: .mail),
 
-        // Chat & social
+        // Chat & social — team chat, messaging, then social & video
         composioConnector("slack", "Slack", "Search channels, read threads, and post messages.", category: .social),
         composioConnector("discord", "Discord", "Read channels and send Discord messages.", category: .social),
         composioConnector("microsoft_teams", "Microsoft Teams", "Read chats and post updates in Teams.", category: .social),
@@ -1600,20 +1601,11 @@ struct MCPConnector: Identifiable, Sendable {
         composioConnector("youtube", "YouTube", "Search videos, channels, and playlists.", category: .social),
         composioConnector("reddit", "Reddit", "Search posts, threads, and subreddits.", category: .social),
 
-        // Projects & tasks
+        // Projects — issue & project tracking, personal tasks, then design & boards
         MCPConnector("linear", "Linear", "https://mcp.linear.app/mcp",
                      summary: "Search, create, and update Linear issues and projects.",
                      defaultTools: ["list_issues", "get_issue", "create_issue", "update_issue",
                                     "list_projects", "list_teams", "create_comment"], category: .projects),
-        MCPConnector("github", "GitHub", "https://api.githubcopilot.com/mcp/",
-                     summary: "Read repos, search code, and manage issues and PRs.",
-                     scopes: ["repo", "read:org", "read:user", "user:email", "notifications", "gist", "read:project"],
-                     githubClientID: "Ov23lixrOXQWEKxIYhBX",
-                     defaultTools: ["get_me", "search_repositories", "get_file_contents", "search_code",
-                                    "search_issues", "issue_read", "issue_write", "search_pull_requests",
-                                    "pull_request_read", "list_issues"], category: .projects),
-        composioConnector("figma", "Figma", "Inspect Figma designs, comments, and components.", category: .projects),
-        composioConnector("canva", "Canva", "Browse and export Canva designs.", category: .projects),
         composioConnector("jira", "Jira", "Search, create, and update Jira issues.", category: .projects),
         composioConnector("asana", "Asana", "Track and update Asana tasks and projects.", category: .projects),
         composioConnector("clickup", "ClickUp", "Manage ClickUp tasks, lists, and docs.", category: .projects),
@@ -1622,10 +1614,21 @@ struct MCPConnector: Identifiable, Sendable {
         composioConnector("todoist", "Todoist", "View, add, and complete Todoist tasks.", category: .projects),
         composioConnector("ticktick", "TickTick", "View, add, and complete TickTick tasks.", category: .projects),
         composioConnector("googletasks", "Google Tasks", "View and manage Google Tasks lists.", category: .projects),
+        composioConnector("figma", "Figma", "Inspect Figma designs, comments, and components.", category: .projects),
         MCPConnector("miro", "Miro", "https://mcp.miro.com/",
                      summary: "Read and collaborate on Miro boards.", category: .projects),
+        composioConnector("canva", "Canva", "Browse and export Canva designs.", category: .projects),
 
-        // Developer & analytics
+        // Developer — git & code, hosting & backend, payments & AI, then monitoring & analytics
+        MCPConnector("github", "GitHub", "https://api.githubcopilot.com/mcp/",
+                     summary: "Read repos, search code, and manage issues and PRs.",
+                     scopes: ["repo", "read:org", "read:user", "user:email", "notifications", "gist", "read:project"],
+                     githubClientID: "Ov23lixrOXQWEKxIYhBX",
+                     defaultTools: ["get_me", "search_repositories", "get_file_contents", "search_code",
+                                    "search_issues", "issue_read", "issue_write", "search_pull_requests",
+                                    "pull_request_read", "list_issues"], category: .developer),
+        composioConnector("gitlab", "GitLab", "Inspect GitLab repos, issues, and merge requests.", category: .developer),
+        composioConnector("bitbucket", "Bitbucket", "Read Bitbucket repos and pull requests.", category: .developer),
         MCPConnector("vercel", "Vercel", "https://mcp.vercel.com",
                      summary: "Inspect Vercel deployments, logs, and projects."),
         MCPConnector("cloudflare", "Cloudflare", "https://mcp.cloudflare.com/mcp",
@@ -1633,16 +1636,14 @@ struct MCPConnector: Identifiable, Sendable {
         MCPConnector("supabase", "Supabase", "https://mcp.supabase.com/mcp",
                      summary: "Query Supabase tables, logs, and projects.",
                      defaultTools: ["list_projects", "list_tables", "execute_sql", "get_logs", "search_docs"]),
-        MCPConnector("stripe", "Stripe", "https://mcp.stripe.com",
-                     summary: "Inspect Stripe payments, customers, and subscriptions."),
         // Netlify lists a scope of its own for Claude; ask only for the general ones.
         MCPConnector("netlify", "Netlify", "https://netlify-mcp.netlify.app/mcp",
                      summary: "Manage Netlify sites and deployments.",
                      scopes: ["offline_access", "read", "write"]),
+        MCPConnector("stripe", "Stripe", "https://mcp.stripe.com",
+                     summary: "Inspect Stripe payments, customers, and subscriptions."),
         MCPConnector("huggingface", "Hugging Face", "https://huggingface.co/mcp",
                      summary: "Search Hugging Face models, datasets, and Spaces."),
-        composioConnector("gitlab", "GitLab", "Inspect GitLab repos, issues, and merge requests.", category: .developer),
-        composioConnector("bitbucket", "Bitbucket", "Read Bitbucket repos and pull requests.", category: .developer),
         composioConnector("sentry", "Sentry", "Inspect Sentry errors, traces, and issues.", category: .developer),
         composioConnector("google_analytics", "Google Analytics", "Query website traffic and analytics reports.", category: .developer),
         composioConnector("google_search_console", "Google Search Console", "Check search performance and indexing data.", category: .developer),

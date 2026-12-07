@@ -359,6 +359,7 @@ final class NotchiLicense: ObservableObject {
         let tick = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.clock = Date() }
         }
+        tick.tolerance = 10
         RunLoop.main.add(tick, forMode: .common)
         clockTimer = tick
         let timer = Timer(fire: ends.addingTimeInterval(1), interval: 0, repeats: false) { [weak self] _ in

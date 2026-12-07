@@ -123,6 +123,14 @@ jobs:
             CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
             build
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/modal-helper/go.mod
+
+      - name: Build Modal helper
+        run: ./scripts/build-modal-helper.sh build/Build/Products/Release/Notchi.app/Contents/Helpers/notchi-modal-helper
+
       - name: Check for test-only code
         run: ./scripts/check-release-binary.sh build/Build/Products/Release/Notchi.app
 

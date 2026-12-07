@@ -125,6 +125,25 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.56",
+            date: "2026-12-07",
+            headline: "Liquid Glass, everywhere in Notchi.",
+            heroAssetName: "WhatsNew0956Promo",
+            blurb: "Switches, sliders, buttons, tabs, menus, popovers, and inputs across Notchi now use a new Liquid Glass interface with real-time refraction, spring physics, and specular highlights that respond as you hover, press, and drag.",
+            features: [
+                "Rebuilt switches, sliders, buttons, segmented tabs, checkboxes, menus, popovers, accordions, and input fields with a new Liquid Glass design featuring real-time optical refraction and tactile spring physics.",
+                "Added Daytona and Modal as cloud machine providers alongside InstaBox, plus an option to route cloud browser traffic through your Mac's network.",
+                "Import existing memories from OpenClaw and Hermes folders without modifying original files, or paste memories exported from ChatGPT, Claude, or Grok with a guided prompt.",
+            ],
+            improvements: [
+                "Messages now arrive with a smooth staggered fly-in animation from the composer before the reply appears.",
+                "Refreshed the welcome tour with interactive cards for connectors, background tasks, and Telegram/Signal channels.",
+            ],
+            others: [
+                "Special thanks to bilalgursen/liquid-glass, whose open-source Liquid Glass physics and optics inspired this release.",
+            ]
+        ),
+        Entry(
             version: "0.9.55",
             date: "2026-12-06",
             features: [

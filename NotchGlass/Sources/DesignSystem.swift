@@ -100,7 +100,7 @@ enum Tokens {
         /// Floating menus and in-pane cards of the same family.
         static let menu: CGFloat = 18
         /// Modal glass slabs: confirmations, pickers, overlays.
-        static let modal: CGFloat = 22
+        static let modal: CGFloat = 28
         /// Island and detached-window shells.
         static let shell: CGFloat = 30
     }
@@ -414,19 +414,15 @@ struct RecessedSurface<S: InsettableShape>: ViewModifier {
     /// The louder rung, for a screen's primary action. Same recipe, brighter pair.
     var prominent: Bool = false
 
-    private var fill: Color {
-        if prominent { return lit ? Tokens.prominentFillLit : Tokens.prominentFill }
-        return lit ? Tokens.recessFillLit : Tokens.recessFill
-    }
-    private var rim: Color {
-        if prominent { return lit ? Tokens.prominentRimLit : Tokens.prominentRim }
-        return lit ? Tokens.recessRimLit : Tokens.recessRim
-    }
-
     func body(content: Content) -> some View {
+        let explicitRadius: Double? = (shape as? RoundedRectangle).map { Double($0.cornerSize.width) }
         content
-            .background(shape.fill(fill))
-            .overlay(shape.strokeBorder(rim, lineWidth: 0.5))
+            .background {
+                LiquidGlassButtonGroup(orientation: .horizontal, hovered: lit, cornerRadius: explicitRadius) {
+                    Color.clear
+                }
+                .allowsHitTesting(false)
+            }
     }
 }
 
@@ -1486,9 +1482,17 @@ enum TooltipOverlayGate {
 enum InfoPopoverGate {
     private(set) static var depth = 0
     static var open: Bool { depth > 0 }
+    /// Fired when `depth` returns to zero so a held leave-collapse can resume.
+    static var onAllClosed: (() -> Void)?
 
     static func enter() { depth += 1 }
-    static func exit() { depth = max(0, depth - 1) }
+    static func exit() {
+        let wasOpen = depth > 0
+        depth = max(0, depth - 1)
+        if wasOpen, depth == 0 {
+            onAllClosed?()
+        }
+    }
 }
 
 extension Notification.Name {

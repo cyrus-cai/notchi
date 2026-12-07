@@ -639,6 +639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Before SwiftUI commits the open animation's first frame, so
                 // a corner panel is on screen for it.
                 self.updateCornerVisibility(isOpen: isOpen, active: active)
+                self.syncFullScreenPoll(isOpen: isOpen)
                 if isOpen {
                     // An open for a reply leaves the keyboard with the app
                     // the user is in.
@@ -1176,13 +1177,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // `scheduleFullScreenHidingUpdate`).
         // An app that goes full screen inside its own window (a browser's page
         // full screen) fires neither event, so the resting island also checks
-        // every 1.5s. Skipped while the panel is open.
-        fullScreenPoll = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, !self.model.open else { return }
-                self.updateFullScreenHiding()
-            }
-        }
+        // every 1.5s — only when the toggle is on, a virtual-notch screen is
+        // present, and the panel is closed (see `syncFullScreenPoll`).
+        syncFullScreenPoll(isOpen: model.open)
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         workspaceCenter.addObserver(
             self,
@@ -1201,7 +1198,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.updateFullScreenHiding()
+                guard let self else { return }
+                self.updateFullScreenHiding()
+                self.syncFullScreenPoll(isOpen: self.model.open)
             }
         }
 
@@ -1273,6 +1272,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.model.resumeLeaveAfterPrompt() }
+        }
+        // An ⓘ popover closed: if the pointer already left the island while it
+        // was up, resume leave-folding.
+        InfoPopoverGate.onAllClosed = { [weak self] in
+            self?.model.resumeLeaveIfOutside()
         }
 
         // The installed update is about to quit and reopen the app. Close the
@@ -2166,6 +2170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A rebuild orders every (re)created panel to the front, so re-apply the
         // full-screen hiding on top of the fresh layout.
         updateFullScreenHiding()
+        syncFullScreenPoll(isOpen: model.open)
         // A corner display needs the menu bar item to be reachable at all.
         menuBar?.apply()
     }
@@ -2326,6 +2331,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// notch on external / non-notched screens, which would otherwise float over
     /// full-screen video like a smudge, steps aside. Idempotent — it only touches a
     /// panel whose visibility actually needs to change.
+    /// Run the 1.5s page-fullscreen fallback poll only when there is actual
+    /// demand: the setting is enabled, the panel is closed, and at least one
+    /// virtual-notch display exists. Stops the timer completely otherwise so
+    /// resting on a built-in notched MacBook incurs zero WindowServer IPC.
+    private func syncFullScreenPoll(isOpen: Bool) {
+        let hasVirtualNotch = panels.keys.contains { id in
+            guard !cornerDisplays.contains(id),
+                  let screen = NSScreen.screens.first(where: { $0.displayID == id })
+            else { return false }
+            return screen.safeAreaInsets.top <= 0
+        }
+        let needed = HideNotchInFullscreen.isEnabled && !isOpen && hasVirtualNotch
+        if needed {
+            guard fullScreenPoll == nil else { return }
+            let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.model.open else { return }
+                    self.updateFullScreenHiding()
+                }
+            }
+            t.tolerance = 0.5
+            RunLoop.main.add(t, forMode: .common)
+            fullScreenPoll = t
+        } else if let t = fullScreenPoll {
+            t.invalidate()
+            fullScreenPoll = nil
+        }
+    }
+
     private func updateFullScreenHiding() {
         let enabled = HideNotchInFullscreen.isEnabled
         for (id, panel) in panels where !cornerDisplays.contains(id) {
@@ -2488,6 +2522,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.focusPanelForClick(on: id)
         }
         panel.onDoubleClickInside = { [weak self] in self?.pinPanelOnDoubleClick(on: id) }
+        panel.onResignKey = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.model.open, self.model.activeDisplay == id else { return }
+                guard !self.panels.values.contains(where: \.isKeyWindow) else { return }
+                self.model.collapseOnResignKey(from: id)
+            }
+        }
 
         position(panel, on: screen, id: id)
         panel.orderFrontRegardless()

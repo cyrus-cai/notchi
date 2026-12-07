@@ -386,12 +386,6 @@ final class NotchModel: ObservableObject {
         var thinkingStartedAt: Date? = nil
         var lastProgressAt: Date? = nil
         var pendingQuestion: PendingUserQuestion? = nil
-        /// Runtime-only: true on a follow-up user turn (and its unstarted assistant
-        /// slot) that is waiting for an earlier round on the same thread to finish.
-        /// Never persisted; the UI renders the user bubble with a quiet "Queued"
-        /// footer and hides the unstarted assistant slot so only one Thinking row
-        /// ever appears per thread.
-        var queued: Bool = false
         /// Web sources behind this assistant answer, when it was grounded by a
         /// search tool (GLM today). Drives the clickable source badge under the
         /// answer. Persisted, so reopening a recent item keeps its sources.
@@ -651,6 +645,12 @@ final class NotchModel: ObservableObject {
         /// The first-run guide's license card this *assistant* turn draws in
         /// place of text (`WelcomeLicenseCard`). Persisted, like `example`.
         var licenseCard: Bool = false
+        /// The first-run guide's settings card this *assistant* turn draws in
+        /// place of text (`WelcomeSettingsLinkCard`). Persisted, like `example`.
+        var settingsCard: WelcomeSettingsCard? = nil
+        /// The first-run guide's looping media clip this *assistant* turn draws
+        /// in place of text (`WelcomeMediaCard`). Persisted, like `example`.
+        var media: WelcomeMedia? = nil
         /// When the user sent this *user* turn. `wireContext` writes it on the
         /// message, so a model reading a thread that spans days can tell an old
         /// "明天" from today's. Nil on assistant turns and on turns saved before
@@ -705,11 +705,10 @@ final class NotchModel: ObservableObject {
         var isDrawn: Bool {
             if hidesUserBubble { return false }
             if isScheduledRoundInFlight { return false }
-            if role == "assistant" && queued { return false }
             guard role == "assistant", !streaming, !isError else { return true }
             return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !sources.isEmpty || !sharedLinks.isEmpty
-                || !(agentLog ?? []).isEmpty || !captures.isEmpty || example != nil || licenseCard
+                || !(agentLog ?? []).isEmpty || !captures.isEmpty || example != nil || licenseCard || settingsCard != nil || media != nil
         }
 
         /// The answer of a scheduled loop round (round 2 on) still running.
@@ -734,7 +733,7 @@ final class NotchModel: ObservableObject {
         // its whole thread down with it. `decodeIfPresent` + defaults is what keeps old saved conversations
         // loadable. `role`/`text` are required — every saved turn has them.
         // `toolActivity` is deliberately absent: it's runtime-only UI state.
-        enum CodingKeys: String, CodingKey { case id, role, text, streaming, hidesUserBubble, usedClipboard, sources, isError, regenModel, answerModel, imageFiles, isAgent, agentLog, reasoning, loopRound, loopID, reaction, fromTelegram, fromSignal, sharedLinks, isLocal, localizedParts, captures, sentAt, interrupted, example, licenseCard, toolTrail, folders, proactive, savedOnly, threadLink, threadReport }
+        enum CodingKeys: String, CodingKey { case id, role, text, streaming, hidesUserBubble, usedClipboard, sources, isError, regenModel, answerModel, imageFiles, isAgent, agentLog, reasoning, loopRound, loopID, reaction, fromTelegram, fromSignal, sharedLinks, isLocal, localizedParts, captures, sentAt, interrupted, example, licenseCard, settingsCard, media, toolTrail, folders, proactive, savedOnly, threadLink, threadReport }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -767,6 +766,8 @@ final class NotchModel: ObservableObject {
             interrupted  = try c.decodeIfPresent(Bool.self, forKey: .interrupted) ?? false
             example      = try? c.decodeIfPresent(WelcomeExample.self, forKey: .example)
             licenseCard  = (try? c.decodeIfPresent(Bool.self, forKey: .licenseCard)) ?? false
+            settingsCard = try? c.decodeIfPresent(WelcomeSettingsCard.self, forKey: .settingsCard)
+            media        = try? c.decodeIfPresent(WelcomeMedia.self, forKey: .media)
             toolTrail    = try c.decodeIfPresent([String].self, forKey: .toolTrail) ?? []
             folders      = (try? c.decodeIfPresent([String].self, forKey: .folders)) ?? []
             proactive    = try c.decodeIfPresent(Bool.self, forKey: .proactive) ?? false
@@ -1096,8 +1097,11 @@ final class NotchModel: ObservableObject {
     // Open / closed drives the grow-out-of-the-notch animation.
     @Published var open = false {
         didSet {
-            if open != oldValue { ClickOpenProbe.shared.note("open=\(open)") }
-            if open != oldValue { noteLicenseThanks(open: open) }
+            if open != oldValue {
+                ClickOpenProbe.shared.note("open=\(open)")
+                noteLicenseThanks(open: open)
+                syncClipboardSenseTimer()
+            }
             if open {
                 // A bucket that came back armed from the last launch still has to be
                 // re-seeded (folder, live engine) — see `rearmPersistedAgentBucket`.
@@ -1210,7 +1214,9 @@ final class NotchModel: ObservableObject {
     /// popover is a separate window outside the island's tracking area, so moving the
     /// pointer into it reads as "left the island" and would otherwise fold the panel
     /// out from under the open picker. Set true while the popover shows, false on close.
-    @Published var isModelPickerOpen = false
+    @Published var isModelPickerOpen = false {
+        didSet { if oldValue && !isModelPickerOpen { resumeLeaveIfOutside() } }
+    }
 
     /// The cross-provider model-config card, summoned straight from the panel instead of
     /// from inside Settings. Opened by the settings chip, and by ⌘⇧I only as the fallback
@@ -1261,15 +1267,23 @@ final class NotchModel: ObservableObject {
     /// Agent follow-up row's command menu. Both live in a separate child window,
     /// so leaving the island to reach one must not fold the result page out from
     /// under the pointer.
-    @Published var isResultMetadataMenuOpen = false
+    @Published var isResultMetadataMenuOpen = false {
+        didSet { if oldValue && !isResultMetadataMenuOpen { resumeLeaveIfOutside() } }
+    }
     /// The prompt's + menu (files / folder). A child-window card like the
     /// metadata menu, so reaching it must not fold the island.
-    @Published var isAttachMenuOpen = false
+    @Published var isAttachMenuOpen = false {
+        didSet { if oldValue && !isAttachMenuOpen { resumeLeaveIfOutside() } }
+    }
     /// The top-right card's header ⋯ menu (the cloud machine's status).
-    @Published var isCardMoreMenuOpen = false
+    @Published var isCardMoreMenuOpen = false {
+        didSet { if oldValue && !isCardMoreMenuOpen { resumeLeaveIfOutside() } }
+    }
     /// The result header's more menu (detach lives here). Same child-window
     /// problem as the metadata card: the pointer leaves the island to use it.
-    @Published var isResultMoreMenuOpen = false
+    @Published var isResultMoreMenuOpen = false {
+        didSet { if oldValue && !isResultMoreMenuOpen { resumeLeaveIfOutside() } }
+    }
     /// Side-page drawer state, isolated from `NotchModel.objectWillChange` so
     /// opening or closing a sub-thread / routines drawer never invalidates
     /// `ContentView`, `NotchBody`, or the main thread's turn list.
@@ -1482,12 +1496,16 @@ final class NotchModel: ObservableObject {
     /// The NSOpenPanel for picking a agent folder is up. Gates `collapseOnLeave`
     /// exactly like `isModelPickerOpen`: the open panel is a separate window, so
     /// the pointer moving into it must not fold the island behind it.
-    @Published var isFolderPickerOpen = false
+    @Published var isFolderPickerOpen = false {
+        didSet { if oldValue && !isFolderPickerOpen { resumeLeaveIfOutside() } }
+    }
 
     /// True while `/usr/sbin/screencapture -i` is active. Holds panel state
     /// across the temporary hide/restore so `orderOut` and pointer travel do
     /// not fold the panel or discard drafts.
-    @Published var isScreenCaptureOpen = false
+    @Published var isScreenCaptureOpen = false {
+        didSet { if oldValue && !isScreenCaptureOpen { resumeLeaveIfOutside() } }
+    }
 
     /// A captured screenshot routed to the active in-panel follow-up composer
     /// (`agentDetailFollowUpImages` or `splitFollowUpImages`) when one is up.
@@ -1814,6 +1832,9 @@ final class NotchModel: ObservableObject {
             // (the one exception to leave-collapses). Empty writes don't count —
             // submit/clear set "" programmatically and mustn't read as typing.
             if !isRecallingText, !text.isEmpty { noteUserTyping() }
+            if empty, !oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hasUnsentInput {
+                resumeLeaveIfOutside()
+            }
             scheduleDueDetection()
         }
     }
@@ -6009,6 +6030,7 @@ final class NotchModel: ObservableObject {
         didSet {
             UserDefaults.standard.set(copySenseEnabled, forKey: NotchModel.copySenseKey)
             if !copySenseEnabled { senseReset() }
+            syncClipboardSenseTimer()
         }
     }
     private static let copySenseKey = "copySenseEnabled"
@@ -6503,10 +6525,45 @@ final class NotchModel: ObservableObject {
         var done: String { L(doneKey) }
     }
 
+    /// A bundled silent looping demo clip shown in the first-run guide (`WelcomeMediaCard`).
+    enum WelcomeMedia: String, Codable, Equatable {
+        case menuBar
+
+        var resourceName: String {
+            switch self {
+            case .menuBar: return "welcome-menubar"
+            }
+        }
+
+        var aspectRatio: CGFloat {
+            switch self {
+            case .menuBar: return 716.0 / 700.0
+            }
+        }
+    }
+
+    /// A tappable Settings card placed in the first-run guide (`WelcomeSettingsLinkCard`).
+    enum WelcomeSettingsCard: String, Codable, Equatable {
+        case connect, channels
+
+        var titleKey: String { "welcome.card.\(rawValue).title" }
+        var subtitleKey: String { "welcome.card.\(rawValue).subtitle" }
+        var section: InlineSettingsView.Section {
+            switch self {
+            case .connect:  return .connect
+            case .channels: return .channels
+            }
+        }
+    }
+
     /// What the guide shows Notchi doing, each as a question and the answer it
     /// would get, drawn with the answer's own marks (`WelcomeExampleCard`).
+    /// Legacy cases (`search`, `commands`) stay decodable for saved threads;
+    /// `guideCases` is the ordered set new guides present.
     enum WelcomeExample: String, Codable, CaseIterable {
-        case search, memory, commands
+        case search, memory, commands, connectors, background
+
+        static let guideCases: [WelcomeExample] = [.memory, .connectors, .background]
 
         var introKey: String { "welcome.b.\(rawValue)" }
         var intro: String { L(introKey) }
@@ -6526,6 +6583,17 @@ final class NotchModel: ObservableObject {
 
         var captures: [Turn.Capture] {
             self == .memory ? [Turn.Capture(kind: .memory, link: nil)] : []
+        }
+
+        /// Emoji reaction displayed on the example's user bubble once the answer lands.
+        var reaction: String {
+            switch self {
+            case .memory:     return "🎵"
+            case .connectors: return "👀"
+            case .background: return "🫡"
+            case .search:     return "🌸"
+            case .commands:   return "💻"
+            }
         }
     }
 
@@ -6627,13 +6695,28 @@ final class NotchModel: ObservableObject {
             messages.append((turn, delay))
         }
         next(Turn.local(role: "assistant", parts: [.key("welcome.b.open")]))
-        for example in WelcomeExample.allCases {
+        var menuBarClip = Turn(role: "assistant", text: "")
+        menuBarClip.isLocal = true
+        menuBarClip.media = .menuBar
+        next(menuBarClip, sameTopic: true)
+        for example in WelcomeExample.guideCases {
             next(Turn.local(role: "assistant", parts: [.key(example.introKey)]))
             var card = Turn(role: "assistant", text: "")
             card.isLocal = true
             card.example = example
             next(card, sameTopic: true)
+            if example == .connectors {
+                var link = Turn(role: "assistant", text: "")
+                link.isLocal = true
+                link.settingsCard = .connect
+                next(link, sameTopic: true)
+            }
         }
+        next(Turn.local(role: "assistant", parts: [.key("welcome.b.channels")]))
+        var channelsCard = Turn(role: "assistant", text: "")
+        channelsCard.isLocal = true
+        channelsCard.settingsCard = .channels
+        next(channelsCard, sameTopic: true)
         next(Turn.local(role: "assistant", parts: [.key("welcome.b.audit")]))
         // In the trial: that it is running, then the purchase, as the
         // passport's right page has it (`WelcomeLicenseCard`).
@@ -6662,6 +6745,8 @@ final class NotchModel: ObservableObject {
     private static func welcomeReadingTime(_ turn: Turn) -> TimeInterval {
         // The card: a title, four short lines, the price.
         if turn.licenseCard { return 3 }
+        if turn.media != nil { return 2.4 }
+        if turn.settingsCard != nil { return 1.6 }
         guard let example = turn.example else { return unifiedIntroReadingTime(turn.text) * welcomePace }
         // An example is read whole: its question, then its answer.
         let read = unifiedIntroReadingTime(example.question + " " + example.answer) * welcomePace
@@ -6819,7 +6904,10 @@ final class NotchModel: ObservableObject {
         }
         history.insert(item, at: 0)
         saveHistory()
-        if mode == .result, threadHistoryID == item.id { turns.append(note) }
+        if mode == .result, threadHistoryID == item.id {
+            MessageArrivalPacer.shared.markArrived(note.id, role: .assistant)
+            turns.append(note)
+        }
     }
 
     // MARK: - Paid cutoff notice
@@ -6878,6 +6966,7 @@ final class NotchModel: ObservableObject {
         mainThreadPeekRevision += 1
 
         if mode == .result, threadHistoryID == item.id {
+            MessageArrivalPacer.shared.markArrived(note.id, role: .assistant)
             turns.append(note)
         } else if open, mode == .idle, turns.isEmpty, !promptHasDraft,
                   !showSettings, !showWhatsNew, !showHistory,
@@ -7528,17 +7617,21 @@ final class NotchModel: ObservableObject {
             && threadScrolledToBottom
     }
 
-    /// Whether an upward swipe closes the panel: a result page, scrolled to its
-    /// bottom, that has no fold back into the peek (a pinned answer, another
-    /// thread, a page the collapse won't take), with no menu hung off it and no
-    /// side page open — the side page's lists scroll, and a swipe up there is
-    /// theirs, as it already is for the pull (`threadPullAvailable`).
+    /// Whether an upward swipe closes the panel: either a result page scrolled
+    /// to its bottom that has no fold back into the peek (a pinned answer,
+    /// another thread, a page the collapse won't take), or the idle page itself
+    /// (with or without the main-thread peek — matching `MenuBarChat`'s swipe-up
+    /// dismiss at short height), with no menu hung off it and no side page open.
     private var threadDismissAvailable: Bool {
-        guard open, mode == .result, !turns.isEmpty, threadPullProgress == nil else { return false }
-        return !showSettings && !showWhatsNew && !showHistory && !showRoutines
+        guard open, threadPullProgress == nil else { return false }
+        guard !showSettings && !showWhatsNew && !showHistory && !showRoutines
             && agentDetailTaskID == nil && !isFloatingCardOpen
             && !InfoPopoverGate.open && detachDrag == nil
-            && threadScrolledToBottom
+        else { return false }
+        if mode == .result, !turns.isEmpty {
+            return threadScrolledToBottom
+        }
+        return mode == .idle
     }
 
     /// Tracks downward jitter during `.pendingCollapse` so a tiny initial
@@ -7629,6 +7722,11 @@ final class NotchModel: ObservableObject {
         case .changed:
             switch threadPullGesture {
             case .pending:
+                // Up, on the idle page, closes the panel (matching MenuBarChat).
+                if dy < 0, abs(event.scrollingDeltaX) <= 2 * abs(dy), threadDismissAvailable {
+                    threadPullGesture = .pendingDismiss
+                    return trackThreadDismiss(dy)
+                }
                 // Up, or mostly sideways, isn't a pull.
                 if dy < 0 || abs(event.scrollingDeltaX) > abs(dy) {
                     threadPullGesture = .ignoring
@@ -7640,6 +7738,11 @@ final class NotchModel: ObservableObject {
                 trackThreadPull(dy)
                 return true
             case .pendingAttach:
+                // Up, on the idle page, closes the panel (matching MenuBarChat).
+                if dy < 0, abs(event.scrollingDeltaX) <= 2 * abs(dy), threadDismissAvailable {
+                    threadPullGesture = .pendingDismiss
+                    return trackThreadDismiss(dy)
+                }
                 if dy < 0 || abs(event.scrollingDeltaX) > abs(dy) {
                     threadPullGesture = .ignoring
                     return false
@@ -7677,14 +7780,7 @@ final class NotchModel: ObservableObject {
                     return false
                 }
                 guard dy < 0 else { return false }
-                threadPullDistance += -dy
-                guard threadPullDistance >= Self.threadDismissDistance else { return true }
-                threadPullGesture = .coasting
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.threadDismissAvailable else { return }
-                    self.fullClose()
-                }
-                return true
+                return trackThreadDismiss(dy)
             case .tracking:
                 trackThreadPull(dy)
                 return true
@@ -7718,6 +7814,17 @@ final class NotchModel: ObservableObject {
     private func pullTargetsPanel(_ event: NSEvent) -> Bool {
         guard event.window is NotchPanel else { return false }
         return pointerInsideIsland(on: activeDisplay, slop: 2) ?? pointerInside
+    }
+
+    private func trackThreadDismiss(_ dy: CGFloat) -> Bool {
+        threadPullDistance += -dy
+        guard threadPullDistance >= Self.threadDismissDistance else { return true }
+        threadPullGesture = .coasting
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.threadDismissAvailable else { return }
+            self.fullClose()
+        }
+        return true
     }
 
     /// Coalesced target progress for `trackThreadPull`, flushed at most once
@@ -8067,9 +8174,10 @@ final class NotchModel: ObservableObject {
 
     /// Poll cadence for the resting watcher. Each tick is one `changeCount` read
     /// (an Int, no content access) unless the count actually moved.
-    private static let senseTickInterval: TimeInterval = 0.3
+    private static let senseTickInterval: TimeInterval = 0.5
 
     private var senseTimer: Timer?
+    private var senseDemandWatches: [AnyCancellable] = []
     /// The last `changeCount` the watcher has accounted for. While the panel is
     /// open every tick just re-syncs this, so copies made in-session (including
     /// Notch's own pasteboard writes) can never read as new once the panel closes.
@@ -8091,18 +8199,48 @@ final class NotchModel: ObservableObject {
     private var senseClassifyTask: Task<Void, Never>?
     private var senseDismissTask: Task<Void, Never>?
 
-    /// Start the resting watcher (called once from `init`). `.common` mode so a
-    /// tracked menu or drag doesn't starve the tick; generous tolerance because
-    /// nothing here needs frame accuracy.
+    /// Arm the resting watcher (called once from `init`) and re-evaluate its
+    /// timer whenever demand changes (panel open/closed, Copy Sense, Clipboard
+    /// History, or Memory toggled). Stops the timer completely when nothing
+    /// needs clipboard polling.
     private func startClipboardSense() {
-        let t = Timer(timeInterval: Self.senseTickInterval, repeats: true) { [weak self] _ in
-            // Scheduled on RunLoop.main, so the fire is always on the main
-            // thread — assume (not hop to) the actor to keep the tick synchronous.
-            MainActor.assumeIsolated { self?.senseTick() }
+        senseDemandWatches = [
+            ClipboardHistory.shared.$enabled
+                .dropFirst()
+                .sink { [weak self] _ in
+                    DispatchQueue.main.async { self?.syncClipboardSenseTimer() }
+                },
+            UserMemory.shared.$enabled
+                .dropFirst()
+                .sink { [weak self] _ in
+                    DispatchQueue.main.async { self?.syncClipboardSenseTimer() }
+                },
+        ]
+        syncClipboardSenseTimer()
+    }
+
+    private func syncClipboardSenseTimer() {
+        let wantsHistory = ClipboardHistory.available && ClipboardHistory.shared.recording
+        let wantsSense = copySenseEnabled && ClipboardHistory.shared.feedsMemory
+        let needed = !open && (wantsHistory || wantsSense)
+        if needed {
+            guard senseTimer == nil else { return }
+            // Re-baseline before resuming so copies made while open or disabled
+            // cannot fire retroactively.
+            senseLastChangeCount = NSPasteboard.general.changeCount
+            let t = Timer(timeInterval: Self.senseTickInterval, repeats: true) { [weak self] _ in
+                // Scheduled on RunLoop.main, so the fire is always on the main
+                // thread — assume (not hop to) the actor to keep the tick synchronous.
+                MainActor.assumeIsolated { self?.senseTick() }
+            }
+            t.tolerance = Self.senseTickInterval / 2
+            RunLoop.main.add(t, forMode: .common)
+            senseTimer = t
+        } else if let t = senseTimer {
+            t.invalidate()
+            senseTimer = nil
+            senseLastChangeCount = NSPasteboard.general.changeCount
         }
-        t.tolerance = Self.senseTickInterval / 2
-        RunLoop.main.add(t, forMode: .common)
-        senseTimer = t
     }
 
     private func senseTick() {
@@ -9077,6 +9215,47 @@ final class NotchModel: ObservableObject {
         collapseOnLeave(from: activeDisplay)
     }
 
+    /// True while any non-permission hold gate is suppressing leave-collapse.
+    private var isLeaveHeldByGate: Bool {
+        replyOnly
+            || isAnswerPinned || isFloatingCardOpen || InfoPopoverGate.open || detachDrag != nil
+            || hasUnsentInput
+            || cardPinPendingID != nil
+            || TelegramBridge.shared.holdsPanel || SignalBridge.shared.holdsPanel || MCPConnectorAuth.shared.holdsPanel
+            || UpdaterService.shared.phase == .updating
+    }
+
+    /// A gate that held the panel open (floating menu, popover, unsent draft)
+    /// just cleared. If the pointer is already off the island, re-run the leave
+    /// check on the next runloop turn — AppKit won't send another `mouseExited`
+    /// for a cursor that left while the gate was up.
+    func resumeLeaveIfOutside() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.open, !self.isLeaveHeldByGate, !PermissionPromptGate.open else { return }
+            guard self.pointerInsideIsland(on: self.activeDisplay, slop: 2) == false else { return }
+            self.collapseOnLeave(from: self.activeDisplay)
+        }
+    }
+
+    /// The active panel lost keyboard focus (e.g. the user clicked another app).
+    /// When the pointer is already off the island and nothing is holding the
+    /// panel open, fold it immediately — covers keyboard summons (where the
+    /// pointer never entered the island, so `.onHover(false)` never fired) and
+    /// leaves whose watch was cancelled or still waiting for displacement.
+    func collapseOnResignKey(from display: CGDirectDisplayID?) {
+        guard open else { return }
+        if let display, let active = activeDisplay, display != active { return }
+        guard !isLeaveHeldByGate else { return }
+        if PermissionPromptGate.open {
+            cancelLeaveWatch()
+            leaveHeldByPrompt = true
+            return
+        }
+        guard pointerInsideIsland(on: display ?? activeDisplay, slop: 2) == false else { return }
+        cancelLeaveWatch()
+        beginClose()
+    }
+
     /// Auto-retract once the pointer leaves — for EVERY page (the rule the user
     /// settled on: leave = fold, always). Closing is cheap now: the page is
     /// parked by `fullClose` and a hover within `parkedSessionTTL` restores it
@@ -9348,7 +9527,9 @@ final class NotchModel: ObservableObject {
     @Published var cardRetracting = false
 
     /// The card's position menu is up (see `isFloatingCardOpen`).
-    @Published var isCardPositionMenuOpen = false
+    @Published var isCardPositionMenuOpen = false {
+        didSet { if oldValue && !isCardPositionMenuOpen { resumeLeaveIfOutside() } }
+    }
 
     func dragCard(ended: Bool) { onCardDrag?(ended) }
 
@@ -11253,6 +11434,12 @@ final class NotchModel: ObservableObject {
         text = ""
         askComposeImages = []
         MessageTone.play(MessageTone.sent)
+        MessageArrivalPacer.shared.markArrived(turn.id, role: .user)
+        if files.isEmpty {
+            MessageArrivalPacer.shared.launchFlyingUserMessage(.init(
+                id: turn.id, text: turn.displayText, isAgent: turn.isAgent,
+                savedOnly: true))
+        }
         withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
             turns.append(turn)
         }
@@ -12013,6 +12200,7 @@ final class NotchModel: ObservableObject {
             steerTurn.sentAt = Date()
             if steer(threadID: threadHistoryID, text: q, tag: 0, hasOwnBubble: true) {
                 let activeID = activeRound.answerID
+                MessageArrivalPacer.shared.markArrived(steerTurn.id, role: .user)
                 if let ai = turns.firstIndex(where: { $0.id == activeID }) {
                     turns.insert(steerTurn, at: ai)
                 } else {
@@ -12044,11 +12232,18 @@ final class NotchModel: ObservableObject {
             }
         }
 
-        // A follow-up sent while the previous answer is still streaming waits
-        // for it: its round starts when the earlier one on this thread ends,
-        // and reads the thread with that answer in it (`waitsForEarlierRound` below).
-        let willWaitForEarlier = !firstTurn
-            && inFlightRounds.contains(where: { $0.threadID == threadHistoryID })
+        // Never queue behind an earlier streaming round on the same thread:
+        // stop any in-flight round on this thread immediately (settling partial
+        // text if any, or dropping its empty assistant slot) so the new message
+        // sends right away.
+        if !firstTurn {
+            let earlier = inFlightRounds
+                .filter { $0.threadID == threadHistoryID }
+                .map(\.answerID)
+            for id in earlier {
+                stopAnswer(answerID: id, dropUserBubbleIfEmpty: false)
+            }
+        }
 
         // Append this question and an empty assistant turn it'll stream into. On a
         // first question `turns` is empty (fresh thread); on a follow-up the prior
@@ -12060,7 +12255,6 @@ final class NotchModel: ObservableObject {
         questionTurn.fromTelegram = nonoContext.surface == NoNoRequestContext.telegram
         questionTurn.fromSignal = nonoContext.surface == NoNoRequestContext.signal
         questionTurn.sentAt = Date()
-        questionTurn.queued = willWaitForEarlier
         if !pastedImages.isEmpty { questionTurn.usedClipboard = true }
         // Held so the deferred image encode below can find this exact turn again —
         // by id, never by index, since the thread on screen may have moved on (a new
@@ -12068,7 +12262,6 @@ final class NotchModel: ObservableObject {
         let questionID = questionTurn.id
         let answerID = UUID()
         var answerTurn = Turn(id: answerID, role: "assistant", text: "", streaming: true)
-        answerTurn.queued = willWaitForEarlier
         answerTurn.loopRound = loopRound
         answerTurn.loopID = loopID
         // A /loop round lands its bubbles without the reply tone, like its first.
@@ -12078,6 +12271,19 @@ final class NotchModel: ObservableObject {
         answerTurn.regenModel = overrideModel
         // One mutation to `turns` instead of separate appends + clipboard flag
         // write so SwiftUI diffs the thread once on Enter.
+        // Hold the assistant's "Thinking…" bubble for a brief IM beat when a
+        // visible user bubble was just sent, so the question lands first and
+        // Notchi's reply rises underneath it instead of both jumping together.
+        let staggerAnswer = !hideUserBubble && loopRound == nil && !taskRound
+        let flyingUser: MessageArrivalPacer.FlyingUserMessage? = (!hideUserBubble && pastedImages.isEmpty)
+            ? .init(id: questionID, text: questionTurn.displayText, isAgent: questionTurn.isAgent,
+                    savedOnly: questionTurn.savedOnly)
+            : nil
+        MessageArrivalPacer.shared.recordExchange(
+            questionID: hideUserBubble ? nil : questionID,
+            answerID: answerID,
+            staggerAnswer: staggerAnswer,
+            flyingUser: flyingUser)
         turns.append(contentsOf: [questionTurn, answerTurn])
         if !hideUserBubble, loopRound == nil, !taskRound {
             let previous = turns.dropLast(2)
@@ -12143,21 +12349,16 @@ final class NotchModel: ObservableObject {
         // while we wait so a long search/compose round doesn't freeze on one word.
         // Light the thinking dots for this round (cleared on the first token or when
         // the round ends) — they ride beside the notch even if the panel folds away.
-        // When queued behind an earlier round on the same thread, defer taking over
-        // the panel wait state until that earlier round finishes so the active turn's
-        // timer and activity stay untouched.
         let initialActivity = Self.initialSearchTopic(for: q).map { _ in
             (label: L("agent.activity.planningSearch"), orb: OrbState.searching)
         }
-        if !willWaitForEarlier {
-            thinking = true
-            thinkingAnswerID = answerID
-            startThinkingWordRotation(for: q, answerID: answerID)
-            if let initialActivity {
-                setThinkingActivity(initialActivity.label, orb: initialActivity.orb)
-            }
-            mode = .load
+        thinking = true
+        thinkingAnswerID = answerID
+        startThinkingWordRotation(for: q, answerID: answerID)
+        if let initialActivity {
+            setThinkingActivity(initialActivity.label, orb: initialActivity.orb)
         }
+        mode = .load
 
         // The task owns a value-type snapshot of the thread it's answering, plus
         // the thread id captured here. Backing out (`newChat`) or closing the panel
@@ -12237,54 +12438,7 @@ final class NotchModel: ObservableObject {
                     self.resolveUserQuestion(q.id, with: .failure(CancellationError()))
                 }
             }
-            // One round at a time per thread: a round sent while an earlier one
-            // on the same thread is still running waits for it, then reads the
-            // thread with that answer in it. Two rounds answering side by side
-            // each saw the other's question as unanswered and did its work too.
-            var roundSeed = seedThread
-            if self.waitsForEarlierRound(answerID: answerID, threadID: threadID) {
-                while self.waitsForEarlierRound(answerID: answerID, threadID: threadID) {
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                    if Task.isCancelled { return }
-                }
-                if Task.isCancelled { return }
-                roundSeed = self.threadAfterEarlierRound(threadID: threadID, seed: seedThread,
-                                                         answerID: answerID)
-                // Promote this queued pair to the single active round now.
-                for i in roundSeed.indices where roundSeed[i].id == questionID || roundSeed[i].id == answerID {
-                    roundSeed[i].queued = false
-                }
-                if self.threadHistoryID == threadID {
-                    for i in self.turns.indices where self.turns[i].id == questionID || self.turns[i].id == answerID {
-                        self.turns[i].queued = false
-                    }
-                }
-                self.syncInFlight(answerID, roundSeed)
-                self.thinking = true
-                self.thinkingAnswerID = answerID
-                self.startThinkingWordRotation(for: q, answerID: answerID)
-                if let initialActivity {
-                    self.setThinkingActivity(initialActivity.label, orb: initialActivity.orb, for: answerID)
-                }
-                if self.isOnScreen(answerID: answerID), self.mode == .idle { self.mode = .result }
-            } else if willWaitForEarlier {
-                // Earlier round finished before our task started polling.
-                for i in roundSeed.indices where roundSeed[i].id == questionID || roundSeed[i].id == answerID {
-                    roundSeed[i].queued = false
-                }
-                if self.threadHistoryID == threadID {
-                    for i in self.turns.indices where self.turns[i].id == questionID || self.turns[i].id == answerID {
-                        self.turns[i].queued = false
-                    }
-                }
-                self.syncInFlight(answerID, roundSeed)
-                self.thinking = true
-                self.thinkingAnswerID = answerID
-                self.startThinkingWordRotation(for: q, answerID: answerID)
-                if let initialActivity {
-                    self.setThinkingActivity(initialActivity.label, orb: initialActivity.orb, for: answerID)
-                }
-            }
+            let roundSeed = seedThread
             let builtWire = await buildWireAsync(roundSeed)
             var context: [ChatMessage] = builtWire.messages
             let roundOffWire = builtWire.offWire
@@ -12707,7 +12861,7 @@ final class NotchModel: ObservableObject {
                 })
                 // Last, so the list before it is the same with or without an
                 // account.
-                if InstaBoxAccount.isAvailable {
+                if CloudMachineAccount.isAvailable {
                     let egress = EgressContext(threadID: threadID, unattended: !userPresent)
                     agentTools.append(CloudMachineTool(egress: egress))
                     // This thread's own record, for a site that asks for the
@@ -13512,8 +13666,8 @@ final class NotchModel: ObservableObject {
     }
 
     /// Stop one specific streaming round (used by the stalled-wait escape hatch
-    /// and by "Send now" on a queued follow-up). Settles partial text if any;
-    /// otherwise drops the empty assistant slot cleanly.
+    /// and when a new follow-up supersedes an in-flight round on the same thread).
+    /// Settles partial text if any; otherwise drops the empty assistant slot cleanly.
     func stopAnswer(answerID: UUID, dropUserBubbleIfEmpty: Bool = false) {
         answerTasks[answerID]?.cancel()
         answerTasks[answerID] = nil
@@ -13525,7 +13679,6 @@ final class NotchModel: ObservableObject {
         guard threadHistoryID == roundThreadID,
               let ai = turns.firstIndex(where: { $0.id == answerID }) else { return }
         turns[ai].streaming = false
-        turns[ai].queued = false
         turns[ai].toolActivity = nil
         let partial = turns[ai].text.trimmingCharacters(in: .whitespacesAndNewlines)
         if partial.isEmpty {
@@ -13546,38 +13699,6 @@ final class NotchModel: ObservableObject {
             if turns[ai].sentAt == nil { turns[ai].sentAt = Date() }
             mode = .result
             persistThread(turns, threadID: threadHistoryID, answer: partial)
-        }
-    }
-
-    /// Cancel a queued follow-up bubble before it starts: drops both the queued
-    /// user turn and its unstarted assistant slot, cancelling the waiting task.
-    func cancelQueuedTurn(questionID: UUID) {
-        guard let qi = turns.firstIndex(where: { $0.id == questionID && $0.queued }) else { return }
-        var idsToDrop: Set<UUID> = [questionID]
-        if qi + 1 < turns.count, turns[qi + 1].role == "assistant", turns[qi + 1].queued {
-            let answerID = turns[qi + 1].id
-            idsToDrop.insert(answerID)
-            answerTasks[answerID]?.cancel()
-            answerTasks[answerID] = nil
-            inFlightRounds.removeAll { $0.answerID == answerID }
-            AskRoundJournal.clear(answerID)
-        }
-        turns.removeAll { idsToDrop.contains($0.id) }
-    }
-
-    /// Stop whatever earlier round is currently blocking `questionID` on this
-    /// thread so the queued follow-up promotes and starts immediately.
-    func sendQueuedTurnNow(questionID: UUID) {
-        guard let qi = turns.firstIndex(where: { $0.id == questionID && $0.queued }),
-              qi + 1 < turns.count, turns[qi + 1].role == "assistant", turns[qi + 1].queued else { return }
-        let queuedAnswerID = turns[qi + 1].id
-        let threadID = threadHistoryID
-        guard let myIndex = inFlightRounds.firstIndex(where: { $0.answerID == queuedAnswerID }) else { return }
-        let blocking = inFlightRounds[..<myIndex]
-            .filter { $0.threadID == threadID }
-            .map(\.answerID)
-        for id in blocking {
-            stopAnswer(answerID: id, dropUserBubbleIfEmpty: false)
         }
     }
 
@@ -17433,8 +17554,19 @@ extension NotchModel {
     /// stopped and what they can do.
     private func reportLoopFailure(_ loop: ChatLoopManager.ChatLoop, failure: LoopFailure,
                                    error: String, next: Date?) {
-        guard let main = history.first(where: { $0.mainThread && $0.source == .ask }),
-              main.id != loop.threadID else { return }
+        // When no model round can be run in the main thread (none yet, the
+        // welcome guide is landing its messages there, or the borrow is
+        // refused), the failure still reaches the user as the loop's report.
+        func reportVerbatim() {
+            var answer = Turn(role: "assistant", text: L("task.failed", String(error.prefix(300))))
+            answer.sentAt = Date()
+            postSubThreadReport(threadID: loop.threadID, answer: answer, mustReport: true, verbatim: true)
+        }
+        guard let main = history.first(where: { $0.mainThread && $0.source == .ask }) else {
+            reportVerbatim()
+            return
+        }
+        guard main.id != loop.threadID else { return }
         let at = Self.taskIndexFormatter.string(from: Date())
         let state = next.map { "will retry at \(Self.taskIndexFormatter.string(from: $0))" }
             ?? "is paused until the user continues it"
@@ -17448,9 +17580,12 @@ extension NotchModel {
             seed[i].streaming = false
             seed[i].toolActivity = nil
         }
-        _ = runDetachedRound(threadID: main.id, seed: seed, question: note,
-                             hideUserBubble: true, trackCompactTask: true,
-                             surface: NoNoRequestContext.ask, mintsMirror: false)
+        let guideLanding = welcomeGuide?.threadID == main.id
+        if guideLanding || runDetachedRound(threadID: main.id, seed: seed, question: note,
+                                            hideUserBubble: true, trackCompactTask: true,
+                                            surface: NoNoRequestContext.ask, mintsMirror: false) == nil {
+            reportVerbatim()
+        }
     }
 
     private func reportTaskInMainThread(threadID: UUID, output: String, failed: Bool,
@@ -17569,36 +17704,6 @@ extension NotchModel {
     /// A task that ended without a report: one line in the main thread.
     private func postTaskFailure(threadID: UUID, reason: String) {
         reportTaskInMainThread(threadID: threadID, output: reason, failed: true)
-    }
-
-    /// Whether a round waits for an earlier round on its thread to end.
-    private func waitsForEarlierRound(answerID: UUID, threadID: UUID) -> Bool {
-        guard let mine = inFlightRounds.firstIndex(where: { $0.answerID == answerID }) else { return false }
-        return inFlightRounds[..<mine].contains { $0.threadID == threadID }
-    }
-
-    /// The thread a waiting round starts from once the earlier round ended:
-    /// the thread as it is now, up to this round's own question and answer.
-    private func threadAfterEarlierRound(threadID: UUID, seed: [Turn], answerID: UUID) -> [Turn] {
-        guard let a = seed.firstIndex(where: { $0.id == answerID }) else { return seed }
-        let mine = Array(seed[(a > 0 && seed[a - 1].role == "user" ? a - 1 : a)...a])
-        var base: [Turn]
-        if threadHistoryID == threadID, let i = turns.firstIndex(where: { $0.id == answerID }) {
-            base = Array(turns[...i])
-        } else {
-            base = history.first(where: { $0.id == threadID })?.conversation ?? Array(seed[..<a])
-            base.removeAll { turn in mine.contains { $0.id == turn.id } }
-            base += mine
-        }
-        for turn in mine {
-            if let i = base.firstIndex(where: { $0.id == turn.id }) { base[i] = turn }
-        }
-        // An earlier round's turn the screen still marks live has ended.
-        for i in base.indices where base[i].streaming && base[i].id != answerID {
-            base[i].streaming = false
-            base[i].toolActivity = nil
-        }
-        return base
     }
 
     private func isMainThreadForRouting(_ threadID: UUID) -> Bool {

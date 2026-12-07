@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A1B2C3D4E5F6000100000005 /* LiquidGlassTier3Controls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000200000005 /* LiquidGlassTier3Controls.swift */; };
+		A1B2C3D4E5F6000100000004 /* LiquidGlassTier2Controls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000200000004 /* LiquidGlassTier2Controls.swift */; };
+		A1B2C3D4E5F6000100000003 /* LiquidGlassTier1Controls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000200000003 /* LiquidGlassTier1Controls.swift */; };
+		A1B2C3D4E5F6000100000002 /* LiquidGlassEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6000200000002 /* LiquidGlassEngine.swift */; };
 		A1000010 /* NotchGlassApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000001 /* NotchGlassApp.swift */; };
 		A1000011 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000002 /* AppDelegate.swift */; };
 		A1000012 /* NotchPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000003 /* NotchPanel.swift */; };
@@ -77,6 +81,7 @@
 		A10007A0 /* AgentTaskService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10007A1 /* AgentTaskService.swift */; };
 		A10007B0 /* ClaudeCLIService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10007B1 /* ClaudeCLIService.swift */; };
 		A10007C0 /* ProxyConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10007C1 /* ProxyConfig.swift */; };
+		A1000FA8 /* CloudBrowserRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000FA9 /* CloudBrowserRelay.swift */; };
 		A10007D0 /* DetachedSessionWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10007D1 /* DetachedSessionWindow.swift */; };
 		A1000078 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000079 /* Localization.swift */; };
 		A1000080 /* WhatsNewService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000081 /* WhatsNewService.swift */; };
@@ -109,12 +114,17 @@
 		A1000071 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1000070 /* Assets.xcassets */; };
 		A10004A1 /* Fonts in Resources */ = {isa = PBXBuildFile; fileRef = A10004A0 /* Fonts */; };
 		A10004B1 /* intro-sunrise.m4a in Resources */ = {isa = PBXBuildFile; fileRef = A10004B0 /* intro-sunrise.m4a */; };
+		A10004F1 /* welcome-menubar.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = A10004F0 /* welcome-menubar.mp4 */; };
 		A1000710 /* AgentHarness.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000720 /* AgentHarness.swift */; };
 		A1000711 /* AgentTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000721 /* AgentTools.swift */; };
 		A1000912 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A1000913 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A1B2C3D4E5F6000200000005 /* LiquidGlassTier3Controls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassTier3Controls.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6000200000004 /* LiquidGlassTier2Controls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassTier2Controls.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6000200000003 /* LiquidGlassTier1Controls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassTier1Controls.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6000200000002 /* LiquidGlassEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassEngine.swift; sourceTree = "<group>"; };
 		A1000001 /* NotchGlassApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchGlassApp.swift; sourceTree = "<group>"; };
 		A1000002 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		A1000003 /* NotchPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchPanel.swift; sourceTree = "<group>"; };
@@ -161,6 +171,7 @@
 		A10007A1 /* AgentTaskService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentTaskService.swift; sourceTree = "<group>"; };
 		A10007B1 /* ClaudeCLIService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeCLIService.swift; sourceTree = "<group>"; };
 		A10007C1 /* ProxyConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProxyConfig.swift; sourceTree = "<group>"; };
+		A1000FA9 /* CloudBrowserRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudBrowserRelay.swift; sourceTree = "<group>"; };
 		A10007D1 /* DetachedSessionWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetachedSessionWindow.swift; sourceTree = "<group>"; };
 		A1000079 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
 		A1000081 /* WhatsNewService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhatsNewService.swift; sourceTree = "<group>"; };
@@ -221,6 +232,7 @@
 		A1000070 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10004A0 /* Fonts */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Fonts; sourceTree = "<group>"; };
 		A10004B0 /* intro-sunrise.m4a */ = {isa = PBXFileReference; lastKnownFileType = file; path = "intro-sunrise.m4a"; sourceTree = "<group>"; };
+		A10004F0 /* welcome-menubar.mp4 */ = {isa = PBXFileReference; lastKnownFileType = file; path = "welcome-menubar.mp4"; sourceTree = "<group>"; };
 		A1000100 /* NotchGlass.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NotchGlass.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -300,6 +312,7 @@
 				A10007A1 /* AgentTaskService.swift */,
 				A10007B1 /* ClaudeCLIService.swift */,
 				A10007C1 /* ProxyConfig.swift */,
+				A1000FA9 /* CloudBrowserRelay.swift */,
 				A10007D1 /* DetachedSessionWindow.swift */,
 				A1000079 /* Localization.swift */,
 				A1000081 /* WhatsNewService.swift */,
@@ -331,6 +344,10 @@
 				A1000065 /* IntentEngine.swift */,
 				A1000067 /* IntentExamples.swift */,
 				A1000007 /* GlassBackground.swift */,
+				A1B2C3D4E5F6000200000003 /* LiquidGlassTier1Controls.swift */,
+				A1B2C3D4E5F6000200000004 /* LiquidGlassTier2Controls.swift */,
+				A1B2C3D4E5F6000200000005 /* LiquidGlassTier3Controls.swift */,
+				A1B2C3D4E5F6000200000002 /* LiquidGlassEngine.swift */,
 				A1000008 /* NotchBody.swift */,
 				A1000009 /* Components.swift */,
 				A100000A /* ContentView.swift */,
@@ -367,6 +384,7 @@
 				A1000070 /* Assets.xcassets */,
 				A10004A0 /* Fonts */,
 				A10004B0 /* intro-sunrise.m4a */,
+				A10004F0 /* welcome-menubar.mp4 */,
 				A1000913 /* PrivacyInfo.xcprivacy */,
 			);
 			path = Resources;
@@ -442,6 +460,7 @@
 				A1000071 /* Assets.xcassets in Resources */,
 				A10004A1 /* Fonts in Resources */,
 				A10004B1 /* intro-sunrise.m4a in Resources */,
+				A10004F1 /* welcome-menubar.mp4 in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -497,6 +516,7 @@
 				A10007A0 /* AgentTaskService.swift in Sources */,
 				A10007B0 /* ClaudeCLIService.swift in Sources */,
 				A10007C0 /* ProxyConfig.swift in Sources */,
+				A1000FA8 /* CloudBrowserRelay.swift in Sources */,
 				A10007D0 /* DetachedSessionWindow.swift in Sources */,
 				A1000078 /* Localization.swift in Sources */,
 				A1000080 /* WhatsNewService.swift in Sources */,
@@ -528,6 +548,10 @@
 				A1000064 /* IntentEngine.swift in Sources */,
 				A1000066 /* IntentExamples.swift in Sources */,
 				A1000016 /* GlassBackground.swift in Sources */,
+				A1B2C3D4E5F6000100000003 /* LiquidGlassTier1Controls.swift in Sources */,
+				A1B2C3D4E5F6000100000004 /* LiquidGlassTier2Controls.swift in Sources */,
+				A1B2C3D4E5F6000100000005 /* LiquidGlassTier3Controls.swift in Sources */,
+				A1B2C3D4E5F6000100000002 /* LiquidGlassEngine.swift in Sources */,
 				A1000017 /* NotchBody.swift in Sources */,
 				A1000018 /* Components.swift in Sources */,
 				A100001A /* ContentView.swift in Sources */,
@@ -625,7 +649,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.55;
+				MARKETING_VERSION = 0.9.56;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -648,7 +672,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.55;
+				MARKETING_VERSION = 0.9.56;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;

@@ -73,26 +73,64 @@ struct SettingsButton: View {
     var action: () -> Void
 
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
 
     private var shape: Capsule { Capsule(style: .continuous) }
 
     var body: some View {
-        Button(action: action) {
-            content
-                .fixedSize(horizontal: !fullWidth, vertical: false)
-                .padding(.horizontal, variant == .link ? 0 : size.horizontalPadding)
-                .frame(width: size == .icon ? size.height : nil,
-                       height: variant == .link ? nil : size.height)
-                .frame(maxWidth: fullWidth ? .infinity : nil)
-                .background(backgroundView)
-                .overlay(borderView)
-                .contentShape(shape)
+        if variant == .primary && !fullWidth {
+            LiquidGlassButton(
+                height: Double(size.height),
+                tintColor: lgHexColor(0x3291FF),
+                borderColor: NSColor.white,
+                borderAlpha: 0.24,
+                action: action
+            ) {
+                content
+                    .foregroundStyle(Color.white)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, size.horizontalPadding)
+                    .frame(width: size == .icon ? size.height : nil, height: size.height)
+            }
+            .opacity(isEnabled ? 1 : 0.45)
+        } else if (variant == .secondary || variant == .outline || variant == .destructive) && !fullWidth {
+            let destructiveTint = colorScheme == .dark ? lgHexColor(0x4A1E22) : lgHexColor(0xFCE8E8)
+            let destructiveBorder = colorScheme == .dark ? lgHexColor(0xFF4245) : lgHexColor(0xFF383C)
+            LiquidGlassButton(
+                height: Double(size.height),
+                tintColor: variant == .destructive ? destructiveTint : nil,
+                borderColor: variant == .destructive ? destructiveBorder : nil,
+                borderAlpha: variant == .destructive ? 0.30 : (variant == .outline ? 0.22 : 0.16),
+                action: action
+            ) {
+                content
+                    .foregroundStyle(
+                        variant == .destructive
+                            ? (colorScheme == .dark ? Color(red: 1.0, green: 0.259, blue: 0.271) : Color(red: 1.0, green: 0.220, blue: 0.235))
+                            : Tokens.text1
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, size.horizontalPadding)
+                    .frame(width: size == .icon ? size.height : nil, height: size.height)
+            }
+        } else {
+            Button(action: action) {
+                content
+                    .fixedSize(horizontal: !fullWidth, vertical: false)
+                    .padding(.horizontal, variant == .link ? 0 : size.horizontalPadding)
+                    .frame(width: size == .icon ? size.height : nil,
+                           height: variant == .link ? nil : size.height)
+                    .frame(maxWidth: fullWidth ? .infinity : nil)
+                    .background(backgroundView)
+                    .overlay(borderView)
+                    .contentShape(shape)
+            }
+            .buttonStyle(.plain).exemptsDoubleClickPin()
+            .opacity(isEnabled ? 1 : 0.45)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         }
-        .buttonStyle(.plain).exemptsDoubleClickPin()
-        .opacity(isEnabled ? 1 : 0.45)
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
     }
 
     @ViewBuilder
@@ -124,7 +162,7 @@ struct SettingsButton: View {
     private var foregroundColor: Color {
         switch variant {
         case .primary:
-            return Tokens.text1
+            return Color.white
         case .secondary:
             return hovering ? Tokens.text1 : Tokens.text1.opacity(0.92)
         case .outline:
@@ -188,6 +226,7 @@ struct SettingsBadge: View {
 
     var text: String
     var variant: Variant = .secondary
+    var height: CGFloat = 20
 
     private var shape: Capsule { Capsule(style: .continuous) }
 
@@ -198,8 +237,8 @@ struct SettingsBadge: View {
             .foregroundStyle(foregroundColor)
             .lineLimit(1)
             .fixedSize()
-            .padding(.horizontal, 7)
-            .frame(height: 20)
+            .padding(.horizontal, height > 20 ? 11 : 7)
+            .frame(height: height)
             .background(fillColor, in: shape)
             .overlay(borderView)
     }
@@ -244,32 +283,59 @@ struct SettingsBadge: View {
 // MARK: - SettingsInputBox & SettingsTextField
 
 /// Clean recessed text field surface with a crisp focus border (no outer halo).
+/// Single-line fields wear the same continuous capsule curvature as Settings
+/// buttons and the search field; multi-line fields use `Tokens.Radius.menu`
+/// (18pt) so they nest naturally inside `SettingsMetrics.cardRadius` (32pt) cards.
 struct SettingsInputBox: ViewModifier {
     var focused: Bool
     var invalid: Bool = false
     var height: CGFloat? = 34
+    var multiline: Bool = false
 
-    private var shape: RoundedRectangle { RoundedRectangle.control }
+    private var shape: RoundedRectangle {
+        let radius: CGFloat = multiline ? Tokens.Radius.menu : (height ?? 34) / 2
+        return RoundedRectangle(cornerRadius: radius, style: .continuous)
+    }
 
     func body(content: Content) -> some View {
-        let borderColor: Color = invalid
-            ? Tokens.danger.opacity(focused ? 0.70 : 0.45)
-            : (focused ? SettingsUI.focusBorder : Tokens.ink.opacity(0.10))
+        if !multiline {
+            let h = Double(height ?? 34)
+            content
+                .padding(.horizontal, 14)
+                .frame(minHeight: height)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .background {
+                    LiquidGlassFieldChrome(
+                        hasText: false,
+                        isFocused: focused,
+                        invalid: invalid,
+                        height: h,
+                        onClear: {}
+                    )
+                    .allowsHitTesting(false)
+                }
+                .contentShape(shape)
+        } else {
+            let borderColor: Color = invalid
+                ? Tokens.danger.opacity(focused ? 0.70 : 0.45)
+                : (focused ? SettingsUI.focusBorder : Tokens.ink.opacity(0.10))
 
-        return content
-            .padding(.horizontal, 12)
-            .frame(minHeight: height)
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-            .background(shape.fill(Tokens.ink.opacity(focused ? 0.08 : 0.045)))
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(borderColor, lineWidth: 0.5))
-            .animation(.easeOut(duration: 0.14), value: focused)
+            content
+                .padding(.horizontal, 14)
+                .frame(minHeight: height)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .background(shape.fill(Tokens.ink.opacity(focused ? 0.08 : 0.045)))
+                .clipShape(shape)
+                .contentShape(shape)
+                .overlay(shape.strokeBorder(borderColor, lineWidth: 0.5))
+                .animation(.easeOut(duration: 0.14), value: focused)
+        }
     }
 }
 
 extension View {
-    func settingsInputBox(focused: Bool, invalid: Bool = false, height: CGFloat? = 34) -> some View {
-        modifier(SettingsInputBox(focused: focused, invalid: invalid, height: height))
+    func settingsInputBox(focused: Bool, invalid: Bool = false, height: CGFloat? = 34, multiline: Bool = false) -> some View {
+        modifier(SettingsInputBox(focused: focused, invalid: invalid, height: height, multiline: multiline))
     }
 }
 
@@ -286,44 +352,217 @@ struct SettingsTextField: View {
     var onChange: ((String) -> Void)? = nil
 
     @FocusState private var isFocused: Bool
+    @State private var multilineFocused = false
+
+    private var effectiveFocused: Bool {
+        lines == nil ? isFocused : multilineFocused
+    }
 
     var body: some View {
-        ZStack(alignment: lines == nil ? .leading : .topLeading) {
-            if text.isEmpty {
-                Text(placeholder)
-                    .font(fieldFont)
-                    .foregroundStyle(Tokens.placeholder)
-                    .lineLimit(1)
-                    .allowsHitTesting(false)
-                    .padding(.vertical, lines == nil ? 0 : 8)
-            }
-            Group {
-                if secure {
-                    SecureField("", text: $text)
-                } else if let lines {
-                    TextField("", text: $text, axis: .vertical)
-                        .lineLimit(lines)
-                        .padding(.vertical, 8)
-                } else {
-                    TextField("", text: $text)
+        if lines == nil {
+            ZStack(alignment: .leading) {
+                LiquidGlassFieldChrome(
+                    hasText: !text.isEmpty && !disabled,
+                    isFocused: effectiveFocused,
+                    invalid: invalid,
+                    height: 34,
+                    onClear: {
+                        text = ""
+                        onChange?("")
+                    }
+                )
+                HStack(spacing: 0) {
+                    ZStack(alignment: .leading) {
+                        if text.isEmpty {
+                            Text(placeholder)
+                                .font(fieldFont)
+                                .foregroundStyle(Tokens.placeholder)
+                                .lineLimit(1)
+                                .allowsHitTesting(false)
+                        }
+                        Group {
+                            if secure {
+                                SecureField("", text: $text)
+                            } else {
+                                TextField("", text: $text)
+                            }
+                        }
+                        .textFieldStyle(.plain)
+                        .font(fieldFont)
+                        .foregroundStyle(Tokens.text1)
+                        .disabled(disabled)
+                        .focused($isFocused)
+                        .onSubmit { onSubmit?() }
+                        .onChange(of: text) { _, newValue in onChange?(newValue) }
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, (!text.isEmpty && !disabled) ? 56 : 14)
                 }
             }
-            .textFieldStyle(.plain)
-            .font(fieldFont)
-            .foregroundStyle(Tokens.text1)
-            .disabled(disabled)
-            .focused($isFocused)
-            .onSubmit { onSubmit?() }
-            .onChange(of: text) { _, newValue in onChange?(newValue) }
+            .frame(height: 34)
+            .opacity(disabled ? 0.5 : 1)
+        } else {
+            ZStack(alignment: lines == nil ? .leading : .topLeading) {
+                if text.isEmpty {
+                    Text(placeholder)
+                        .font(fieldFont)
+                        .foregroundStyle(Tokens.placeholder)
+                        .lineLimit(1)
+                        .allowsHitTesting(false)
+                        .padding(.vertical, lines == nil ? 0 : 10)
+                }
+                if let lines {
+                    let displayLines = lines.upperBound <= 3 ? lines.upperBound : min(lines.upperBound, 6)
+                    let editorHeight = CGFloat(displayLines) * 18 + 20
+                    SettingsMultilineTextView(
+                        text: $text,
+                        isFocused: $multilineFocused,
+                        font: nsFieldFont,
+                        disabled: disabled,
+                        onChange: onChange
+                    )
+                    .frame(height: editorHeight)
+                } else {
+                    Group {
+                        if secure {
+                            SecureField("", text: $text)
+                        } else {
+                            TextField("", text: $text)
+                        }
+                    }
+                    .textFieldStyle(.plain)
+                    .font(fieldFont)
+                    .foregroundStyle(Tokens.text1)
+                    .disabled(disabled)
+                    .focused($isFocused)
+                    .onSubmit { onSubmit?() }
+                    .onChange(of: text) { _, newValue in onChange?(newValue) }
+                }
+            }
+            .settingsInputBox(
+                focused: effectiveFocused,
+                invalid: invalid,
+                height: lines == nil ? 34 : nil,
+                multiline: lines != nil
+            )
+            .opacity(disabled ? 0.5 : 1)
         }
-        .settingsInputBox(focused: isFocused, invalid: invalid, height: lines == nil ? 34 : nil)
-        .opacity(disabled ? 0.5 : 1)
     }
 
     private var fieldFont: Font {
         monospaced
             ? .system(size: Tokens.TypeSize.label, design: .monospaced)
             : .sf(Tokens.TypeSize.form)
+    }
+
+    private var nsFieldFont: NSFont {
+        monospaced
+            ? .monospacedSystemFont(ofSize: Tokens.TypeSize.label, weight: .regular)
+            : .systemFont(ofSize: Tokens.TypeSize.form, weight: .regular)
+    }
+}
+
+/// Scrollable AppKit `NSTextView` backing multi-line `SettingsTextField`.
+/// Keeps long pasted text strictly inside its scroll view bounds so it can
+/// scroll cleanly and never overflows to intercept clicks on sibling controls.
+private struct SettingsMultilineTextView: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    var font: NSFont
+    var disabled: Bool
+    var onChange: ((String) -> Void)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+
+        let textView = NSTextView()
+        textView.delegate = context.coordinator
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.textContainerInset = NSSize(width: 0, height: 10)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(
+            width: 0,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.font = font
+        textView.textColor = NSColor(Tokens.text1)
+        textView.insertionPointColor = NSColor(Tokens.text1)
+        textView.isEditable = !disabled
+        textView.isSelectable = !disabled
+        textView.string = text
+
+        scroll.documentView = textView
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scroll.documentView as? NSTextView else { return }
+        if textView.string != text && !textView.hasMarkedText() {
+            textView.string = text
+        }
+        if textView.font != font {
+            textView.font = font
+        }
+        textView.textColor = NSColor(Tokens.text1)
+        textView.insertionPointColor = NSColor(Tokens.text1)
+        textView.isEditable = !disabled
+        textView.isSelectable = !disabled
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: SettingsMultilineTextView
+
+        init(_ parent: SettingsMultilineTextView) {
+            self.parent = parent
+        }
+
+        func textDidBeginEditing(_ notification: Notification) {
+            DispatchQueue.main.async {
+                self.parent.isFocused = true
+            }
+        }
+
+        func textDidEndEditing(_ notification: Notification) {
+            DispatchQueue.main.async {
+                self.parent.isFocused = false
+            }
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            let value = textView.string
+            if parent.text != value {
+                parent.text = value
+                parent.onChange?(value)
+            }
+        }
     }
 }
 
@@ -341,35 +580,16 @@ struct SettingsCollapsible<Content: View>: View {
     @State private var hovering = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Button {
-                    NotchPanel.exemptNextDoubleClick()
-                    if let onToggle {
-                        onToggle()
-                    } else {
-                        withAnimation(.easeOut(duration: 0.16)) { isOpen.toggle() }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(icon: "chevron.right")
-                            .font(.sf(Tokens.TypeSize.badge, weight: .regular))
-                            .foregroundStyle(hovering ? Tokens.text1 : Tokens.text2)
-                            .rotationEffect(.degrees(isOpen ? 90 : 0))
-                        Text(title)
-                            .font(.sf(Tokens.TypeSize.label, weight: .regular))
-                            .foregroundStyle(Tokens.text1)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 11)
-                    .frame(height: SettingsUI.heightSM)
-                    .recessedSurface(in: Capsule(style: .continuous), lit: hovering)
-                    .contentShape(Capsule(style: .continuous))
-                }
-                .buttonStyle(.plain).exemptsDoubleClickPin()
-                .onHover { hovering = $0 }
-                .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-
+        LiquidGlassAccordion(variant: .pills, borderless: true, isOpen: $isOpen, onToggle: onToggle) {
+            HStack(spacing: 8) {
+                Image(icon: "chevron.right")
+                    .font(.sf(11, weight: .semibold))
+                    .foregroundStyle(hovering || isOpen ? Tokens.text1 : Tokens.text3)
+                    .rotationEffect(.degrees(isOpen ? 90 : 0))
+                Text(title)
+                    .font(.sf(Tokens.TypeSize.label, weight: .medium))
+                    .foregroundStyle(Tokens.text1)
+                    .lineLimit(1)
                 Spacer(minLength: 8)
                 if let summary, !summary.isEmpty {
                     Text(summary)
@@ -378,16 +598,13 @@ struct SettingsCollapsible<Content: View>: View {
                         .lineLimit(1)
                 }
             }
-
-            if isOpen {
-                VStack(alignment: .leading, spacing: 12) {
-                    content()
-                }
-                .transition(.opacity)
+            .onHover { hovering = $0 }
+        } content: {
+            VStack(alignment: .leading, spacing: 12) {
+                content()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .animation(.easeOut(duration: 0.16), value: isOpen)
     }
 }
 
@@ -406,40 +623,26 @@ struct SettingsPlanSteps<Content: View>: View {
     @State private var hoveringHeader = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                NotchPanel.exemptNextDoubleClick()
-                withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(icon: "chevron.right")
-                        .font(.sf(Tokens.TypeSize.badge, weight: .regular))
-                        .foregroundStyle(hoveringHeader ? Tokens.text2 : Tokens.text4)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .frame(width: 10)
-                    Text(title)
-                        .font(.sf(Tokens.TypeSize.meta, weight: .regular))
-                        .foregroundStyle(Tokens.text2)
-                        .lineLimit(1)
-                    Text("\(completedCount) / \(totalCount)")
-                        .font(.sf(Tokens.TypeSize.caption, weight: .regular).monospacedDigit())
-                        .foregroundStyle(Tokens.text4)
-                    Spacer(minLength: 8)
-                }
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
+        LiquidGlassAccordion(variant: .pills, isOpen: $expanded) {
+            HStack(spacing: 8) {
+                Image(icon: "chevron.right")
+                    .font(.sf(11, weight: .semibold))
+                    .foregroundStyle(hoveringHeader || expanded ? Tokens.text1 : Tokens.text3)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                Text(title)
+                    .font(.sf(Tokens.TypeSize.label, weight: .medium))
+                    .foregroundStyle(Tokens.text1)
+                    .lineLimit(1)
+                Text("\(completedCount) / \(totalCount)")
+                    .font(.sf(Tokens.TypeSize.caption, weight: .regular).monospacedDigit())
+                    .foregroundStyle(Tokens.text3)
+                Spacer(minLength: 8)
             }
-            .buttonStyle(.plain).exemptsDoubleClickPin()
-            .onHover { hoveringHeader = $0 }
-            .animation(.easeOut(duration: Tokens.rowFade), value: hoveringHeader)
-
-            if expanded {
-                VStack(alignment: .leading, spacing: 10) {
-                    content()
-                }
-                .padding(.leading, 2)
-                .transition(.opacity)
+        } content: {
+            VStack(alignment: .leading, spacing: 10) {
+                content()
             }
+            .padding(.leading, 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -543,21 +746,28 @@ struct SettingsTabs<Item: Hashable>: View {
     /// Off for a short fixed set beside a heading: the tabs take their own
     /// width instead of a horizontal scroll view's.
     var scrolls: Bool = true
+    /// Optional compact secondary label (such as a `connected/total` count)
+    /// rendered beside the tab title.
+    var badge: (Item) -> String? = { _ in nil }
 
-    @Namespace private var activeTab
-    @State private var hovered: Item?
-
-    private var capsule: Capsule { Capsule(style: .continuous) }
     private static var bleed: CGFloat { 8 }
 
     var body: some View {
+        let contentTrack = LiquidGlassTabs(
+            items: items,
+            selection: selection,
+            title: title,
+            badge: badge,
+            onSelect: onSelect
+        )
         if scrolls {
             // The scroll view clips at its bounds, which cut the track's
             // rounded ends and glass edge. It reaches `bleed` past the column
             // on each side and the track is inset by the same amount, so the
             // track stays aligned with the rows and draws whole.
             NotchScrollView(.horizontal) {
-                track
+                contentTrack
+                    .fixedSize()
                     .padding(.horizontal, Self.bleed)
                     .padding(.vertical, Self.bleed)
             }
@@ -566,60 +776,9 @@ struct SettingsTabs<Item: Hashable>: View {
         } else {
             // Its own width, always: beside a label that takes the row's
             // spare room, a squeezed track drops its titles.
-            track
+            contentTrack
                 .fixedSize()
         }
-    }
-
-    /// The selected pill's slide, whatever changed the selection.
-    private static var slide: Animation { .spring(response: 0.32, dampingFraction: 0.82) }
-
-    @ViewBuilder
-    private var track: some View {
-        // Painted translucent capsule track + sliding pill rather than nested
-        // `.glassEffect` layers: `SettingsTabs` lives inside scrolling Settings
-        // cards over the panel's own Liquid Glass, and nesting live backdrop
-        // glass inside a masked ScrollView stalls WindowServer on scroll/swap.
-        HStack(spacing: 2) {
-            ForEach(items, id: \.self) { item in
-                let active = item == selection
-                let isHover = hovered == item
-                Button {
-                    NotchPanel.exemptNextDoubleClick()
-                    onSelect(item)
-                } label: {
-                    Text(title(item))
-                        .font(.sf(Tokens.TypeSize.meta, weight: active ? .medium : .regular))
-                        .foregroundStyle(active ? Tokens.text1 : (isHover ? Tokens.text1 : Tokens.text3))
-                        .lineLimit(1)
-                        .padding(.horizontal, 11)
-                        .frame(height: 24)
-                        .matchedGeometryEffect(id: item, in: activeTab, isSource: true)
-                        .contentShape(capsule)
-                }
-                .buttonStyle(.plain).exemptsDoubleClickPin()
-                .onHover { inside in
-                    if inside { hovered = item }
-                    else if hovered == item { hovered = nil }
-                }
-            }
-        }
-        .background {
-            capsule
-                .fill(Tokens.ink.opacity(0.14))
-                .overlay(capsule.strokeBorder(Tokens.ink.opacity(0.16), lineWidth: 0.5))
-                .matchedGeometryEffect(id: selection, in: activeTab, isSource: false)
-        }
-        .animation(Self.slide, value: selection)
-        .padding(3)
-        .background(capsule.fill(Tokens.ink.opacity(0.05)))
-        .overlay(capsule.strokeBorder(Tokens.ink.opacity(0.09), lineWidth: 0.5))
-        // Page switches run inside a spring transaction. Strip incoming parent
-        // animations so `matchedGeometryEffect` lands in place silently on
-        // mount instead of wobbling from the track's bounds, while the inner
-        // `.animation(Self.slide, value: selection)` still animates genuine tab
-        // changes.
-        .transaction { $0.animation = nil }
     }
 }
 
@@ -636,62 +795,47 @@ struct SettingsChoiceChip: View {
 
     @State private var hovering = false
 
-    private var shape: Capsule { Capsule(style: .continuous) }
-
     var body: some View {
-        Button {
-            NotchPanel.exemptNextDoubleClick()
-            action()
-        } label: {
-            HStack(spacing: 6) {
-                indicator
-                Text(title)
-                    .font(.sf(Tokens.TypeSize.meta, weight: .regular))
-                    .foregroundStyle(active ? Tokens.text1 : (hovering ? Tokens.text1 : Tokens.text2))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 11)
-            .frame(height: SettingsUI.heightSM)
-            .background(shape.fill(Tokens.ink.opacity(active ? 0.14 : (hovering ? 0.09 : 0.05))))
-            .overlay(shape.strokeBorder(Tokens.ink.opacity(active ? 0.28 : (hovering ? 0.18 : 0.11)),
-                                        lineWidth: active ? 0.8 : 0.5))
-            .contentShape(shape)
+        let chipLabel = HStack(spacing: 6) {
+            indicator
+            Text(title)
+                .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                .foregroundStyle(active ? Tokens.text1 : (hovering ? Tokens.text1 : Tokens.text2))
+                .lineLimit(1)
         }
-        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .padding(.horizontal, 11)
+        .frame(height: SettingsUI.heightSM)
+
+        LiquidGlassButton(
+            height: Double(SettingsUI.heightSM),
+            borderAlpha: active ? 0.30 : (hovering ? 0.22 : 0.14),
+            action: {
+                NotchPanel.exemptNextDoubleClick()
+                action()
+            }
+        ) {
+            chipLabel
+        }
         .onHover { hovering = $0 }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        .animation(.easeOut(duration: 0.14), value: active)
     }
 
     @ViewBuilder
     private var indicator: some View {
         switch mode {
         case .radio:
-            ZStack {
-                Circle()
-                    .strokeBorder(active ? Tokens.text1 : Tokens.text3.opacity(0.7), lineWidth: 1.1)
-                    .frame(width: 11, height: 11)
-                if active {
-                    Circle()
-                        .fill(Tokens.text1)
-                        .frame(width: 5, height: 5)
-                }
-            }
+            LiquidGlassCheckbox(
+                isOn: Binding(get: { active }, set: { _ in action() }),
+                boxSize: 15,
+                shape: .circle
+            )
+            .allowsHitTesting(false)
         case .checkbox:
-            ZStack {
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(active ? Tokens.text1 : Color.clear)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(active ? Color.clear : Tokens.text3.opacity(0.7), lineWidth: 1.1)
-                    )
-                    .frame(width: 11, height: 11)
-                if active {
-                    Image(icon: "checkmark")
-                        .font(.system(size: 7.5, weight: .bold))
-                        .foregroundStyle(Tokens.adaptive(dark: .black, light: .white))
-                }
-            }
+            LiquidGlassCheckbox(
+                isOn: Binding(get: { active }, set: { _ in action() }),
+                boxSize: 15,
+                shape: .rounded
+            )
+            .allowsHitTesting(false)
         }
     }
 }
@@ -706,6 +850,7 @@ struct SettingsAlertDialog<Extra: View>: View {
     var confirmTitle: String
     var cancelTitle: String
     var destructive: Bool = true
+    var caution: Bool = false
     var onCancel: () -> Void
     var onConfirm: () -> Void
     @ViewBuilder var extra: () -> Extra
@@ -725,15 +870,31 @@ struct SettingsAlertDialog<Extra: View>: View {
                 }
             }
             extra()
-            HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                SettingsButton(title: cancelTitle, variant: .outline, size: .md, action: onCancel)
-                SettingsButton(title: confirmTitle,
-                               variant: destructive ? .destructive : .primary,
-                               size: .md,
-                               action: onConfirm)
+            if destructive {
+                VStack(spacing: 8) {
+                    LiquidGlassSlideToConfirm(
+                        title: confirmTitle,
+                        fillColor: lgHexColor(0xE5484D),
+                        height: 48,
+                        onConfirm: onConfirm
+                    )
+                    HStack {
+                        Spacer(minLength: 0)
+                        SettingsButton(title: cancelTitle, variant: .outline, size: .md, action: onCancel)
+                    }
+                }
+                .padding(.top, 4)
+            } else {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    SettingsButton(title: cancelTitle, variant: .outline, size: .md, action: onCancel)
+                    SettingsButton(title: confirmTitle,
+                                   variant: (destructive || caution) ? .destructive : .primary,
+                                   size: .md,
+                                   action: onConfirm)
+                }
+                .padding(.top, 4)
             }
-            .padding(.top, 4)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 18)

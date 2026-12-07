@@ -80,6 +80,11 @@ final class NotchPanel: NSPanel {
     /// menu, an input or selectable text. The AppDelegate pins the
     /// open panel in answer.
     var onDoubleClickInside: (() -> Void)?
+    /// Called when this panel loses key-window status (for example, the user
+    /// clicked another app). `AppDelegate` routes this to `NotchModel` so an
+    /// open panel with the pointer already outside folds reliably even when no
+    /// hover-exit event fired (keyboard summon, cancelled leave watch, etc.).
+    var onResignKey: (() -> Void)?
 
     /// When a control that should not pin on a double-click last fired. A
     /// SwiftUI button has no AppKit view of its own for `sendEvent` to hit-test,
@@ -204,6 +209,7 @@ final class NotchPanel: NSPanel {
         if composing || restAfterComposition != nil || level != restLevel {
             restRestingLevel()
         }
+        onResignKey?()
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

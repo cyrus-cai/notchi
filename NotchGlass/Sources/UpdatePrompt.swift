@@ -117,9 +117,11 @@ final class UpdatePrompt: ObservableObject {
         NotificationCenter.default.publisher(for: .updateWillRelaunch)
             .sink { [weak self] _ in self?.hide() }
             .store(in: &subscriptions)
-        timer = Timer.scheduledTimer(withTimeInterval: Self.tickInterval, repeats: true) { _ in
+        let t = Timer.scheduledTimer(withTimeInterval: Self.tickInterval, repeats: true) { _ in
             Task { @MainActor in UpdatePrompt.shared.tick() }
         }
+        t.tolerance = 10
+        timer = t
         tick()
     }
 

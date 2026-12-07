@@ -221,15 +221,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// the same image can show any frame of a `NotchiDirector` run; the canvas
     /// is 26×22pt so side-looking forms (`glance`, `ponder`, `roll`, up to
     /// ±12.25pt) never clip horizontally and the item keeps a constant width.
-    /// The origin sits 1pt below geometric center to match macOS menu bar
-    /// icons optically and balance upward-biased forms.
     private static func faceIcon(_ blobs: [NotchiBlob] = NotchiForm.restingEyes) -> NSImage {
         let unit: CGFloat = 10
         let width: CGFloat = 26
         let height: CGFloat = 22
         let icon = NSImage(size: NSSize(width: width, height: height), flipped: true) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            let c = CGPoint(x: rect.midX, y: rect.midY + 1)
+            let c = CGPoint(x: rect.midX, y: rect.midY)
             for b in blobs.sorted(by: { $0.z < $1.z }) {
                 let w = CGFloat(b.w) * unit, h = CGFloat(b.h) * unit
                 guard w > 0.05, h * CGFloat(b.squash) > 0.05, b.alpha > 0.01 else { continue }

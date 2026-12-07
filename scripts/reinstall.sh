@@ -69,6 +69,11 @@ built_dir="$(xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration "$C
 src="$built_dir/$APP_NAME"
 [ -d "$src" ] || die "Built app not found at $src."
 
+# --- bundle Modal helper binary --------------------------------------------
+info "Building notchi-modal-helper…"
+./scripts/build-modal-helper.sh "$src/Contents/Helpers/notchi-modal-helper"
+ok "Bundled notchi-modal-helper."
+
 # --- settings registry round-trip check (Debug) ----------------------------
 if [ "$CONFIG" = "Debug" ]; then
   "$src/Contents/MacOS/Notchi" --verify-settings-registry \

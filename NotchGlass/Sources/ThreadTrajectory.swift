@@ -511,11 +511,12 @@ struct ExportThreadTool: NotchTool {
             return "Nothing to export: this session has no recorded model call yet."
         }
         let short = String(thread.uuidString.lowercased().prefix(8))
-        let folder = "/data/home/notchi-exports/\(short)"
-        try await InstaBoxMachine.shared.write(files.trajectory, to: folder + "/trajectory.json")
-        try await InstaBoxMachine.shared.write(Data(files.systemPrompt.utf8), to: folder + "/system-prompt.txt")
+        let folder = "\(CloudMachineAccount.activeHomeDirectory)/notchi-exports/\(short)"
+        let machine = CloudMachineAccount.activeMachine
+        try await machine.write(files.trajectory, to: folder + "/trajectory.json")
+        try await machine.write(Data(files.systemPrompt.utf8), to: folder + "/system-prompt.txt")
         if !files.prompt.isEmpty {
-            try await InstaBoxMachine.shared.write(Data(files.prompt.utf8), to: folder + "/prompt.txt")
+            try await machine.write(Data(files.prompt.utf8), to: folder + "/prompt.txt")
         }
         let purpose = (input["purpose"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         EgressGate.record(.exportThread, context: context, source: L("egress.source.thread"),

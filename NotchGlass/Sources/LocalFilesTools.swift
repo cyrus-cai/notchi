@@ -172,9 +172,9 @@ struct ListFilesTool: NotchTool {
 /// Paths the file tools resolve: `~`, `..` and symlinks resolved; nil for a
 /// credential store (`ShellRisk.credentialPaths`).
 enum FilePaths {
-    /// The cloud machine's home (`CloudMachineTool`). Paths under it name files
-    /// on that machine, which the file tools here cannot reach.
-    static let cloudHome = "/data/home"
+    /// The cloud machine's home directories (`CloudMachineTool`). Paths under
+    /// them name files on that machine, which the file tools here cannot reach.
+    static let cloudHomes = ["/data/home", "/home/daytona"]
 
     /// An error for a path that is on the cloud machine and not on this Mac,
     /// naming the action that handles it there; nil for any other path. On
@@ -183,7 +183,7 @@ enum FilePaths {
     /// the whole file on the machine instead.
     static func cloudPathError(_ raw: String, action: String) -> String? {
         let path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard path == cloudHome || path.hasPrefix(cloudHome + "/"),
+        guard cloudHomes.contains(where: { path == $0 || path.hasPrefix($0 + "/") }),
               !FileManager.default.fileExists(atPath: path) else { return nil }
         return "Error: \(path) is on the cloud machine, not this Mac. Use cloud_machine action=\(action) "
             + "with the same path."

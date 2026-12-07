@@ -445,6 +445,64 @@ final class PagesService: ObservableObject {
     }
 }
 
+// MARK: - PageMediumPolicy
+
+/// Single source of truth for deciding when Notchi should publish a standalone
+/// web page (`*.notch.website`) versus keeping a reply in the chat bubble.
+///
+/// Architecture split:
+/// - Taste (chat vs page) lives here as one concise policy + boundary pairs.
+/// - Hard invariants (one page per bound loop, at most one `create` per turn,
+///   public-page write authorization) are enforced in `PageTool.execute`.
+enum PageMediumPolicy {
+    /// System-prompt guidance for the `page` tool stance.
+    static let promptGuidance = """
+    - `page` (action=create, append, update, get, list) publishes minimalist web \
+    pages at `https://<slug>.notch.website`. Chat is for talking through something; \
+    a page is for laying out a finished piece to read, jump around in, revisit, or \
+    keep updating.
+      - Create a page when the output naturally wants a real reading surface: too \
+    dense or multi-part for a narrow chat bubble, or meant to be opened, scanned \
+    by headings/tabs/multiple charts, revisited later, shared, or updated over time \
+    (research write-ups, multi-option comparisons, travel itineraries, structured \
+    plans/checklists, living trackers, recurring digests/briefs, or any page the \
+    user asks for).
+      - Keep it in chat when the user is reading straight through and continuing \
+    the conversation: quick answers, explanations/debugging/code walkthroughs they \
+    will follow up on, copy-ready drafts/rewrites, single-chart or single-card \
+    replies (use one inline `viz`/`card` block), or one-line alerts.
+      - Boundary examples: long Swift concurrency explanation → chat, but 6-vendor \
+    TTS comparison with recommendation → page; rewrite an email → chat, but 3-day \
+    travel itinerary → page; "ping me if the site goes down" loop → chat, but daily \
+    digest or ongoing price/news tracker → page.
+      - Carrier boundaries: internal facts for you to recall go in `memory` (not a \
+    page); local docs the user asked to save to Notes/files go there. For an ongoing \
+    topic or tracker, check `action=list` first to reuse an existing page (folding \
+    in any prior records kept in `memory`), keep `body` as the current state, and \
+    `append` each new update.
+      - Whenever you create or update a page, give the key takeaway in 1–2 concise \
+    sentences in chat and put the page URL on its own line so the user gets the \
+    answer immediately and can open the page for the full view. Never promise to \
+    make a page public — only the user can share it.
+    """
+
+    /// Short tool-level description aligned with `promptGuidance`.
+    static let toolLead = """
+    Create and update minimalist web pages at https://<slug>.notch.website. \
+    Pages are private to the user by default (you cannot make a page public; \
+    the user shares it themselves if they want). \
+    Use a page for finished pieces that read better as a standalone document than \
+    a chat bubble — dense reports, multi-option comparisons, itineraries, structured \
+    plans, living trackers, recurring digests, or when the user asks for a page. \
+    Keep conversational back-and-forth, explanations, debugging, copy-ready drafts, \
+    single-chart replies, and one-line alerts in chat. \
+    Change an existing page only when the user asks, or when it is the page of the \
+    job you are running. \
+    After creating or updating a page, give the key takeaway in 1–2 brief sentences \
+    and put its URL on its own line.
+    """
+}
+
 // MARK: - PageTool
 
 /// Gives the model a `page` tool to create and continuously update minimalist
@@ -454,17 +512,29 @@ struct PageTool: NotchTool {
     static let toolName = "page"
     let name = toolName
 
+    /// Per-turn state for runtime guardrails (e.g. preventing a single turn from
+    /// fragmenting one answer across multiple newly created pages).
+    final class TurnState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var created: (slug: String, url: String)?
+
+        func createdPage() -> (slug: String, url: String)? {
+            lock.lock()
+            defer { lock.unlock() }
+            return created
+        }
+
+        func recordCreate(slug: String, url: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            if created == nil {
+                created = (slug, url)
+            }
+        }
+    }
+
     let description = """
-    Create and update minimalist web pages at https://<slug>.notch.website. \
-    Pages are private to the user by default (you cannot make a page public; \
-    the user shares it themselves if they want). \
-    Create a page only when the user asks for a page, a write-up or a report, or for \
-    an ongoing or recurring job (a loop tracking prices, news, metrics or status over \
-    time). Answering a question is not a reason to make one, however long the answer. \
-    Change an existing page only \
-    when the user asks, or when it is the page of the job you are running. \
-    After creating or updating a page, put its URL on its own line in \
-    your reply and keep the chat text brief. \
+    \(PageMediumPolicy.toolLead) \
     Content is Markdown; do not write raw HTML. Besides headings, lists, tables and code, \
     pages support: callouts (`> [!NOTE]`, `> [!TIP]`, `> [!WARNING]`, `> [!CAUTION]`, or \
     `:::tip Title` … `:::`), folded sections (`:::details Title` … `:::`), tabs \
@@ -528,6 +598,8 @@ struct PageTool: NotchTool {
     /// Whether this round may write to the public page `slug`: a round the
     /// user is present for may; any other only to a page its thread created.
     let mayWritePublic: @Sendable (_ slug: String) async -> Bool
+    /// Per-turn guardrail state (limits `create` to at most one new page per turn).
+    private let turnState: TurnState
 
     init(isLoopRound: Bool = false,
          boundLoopSlug: String? = nil,
@@ -537,6 +609,7 @@ struct PageTool: NotchTool {
         self.boundLoopSlug = boundLoopSlug
         self.mayWritePublic = mayWritePublic
         self.onTouch = onTouch
+        self.turnState = TurnState()
     }
 
     /// Blocks prompt injection from silently exfiltrating private data into a
@@ -564,6 +637,12 @@ struct PageTool: NotchTool {
 
         switch action {
         case "create":
+            if isLoopRound, let boundSlug = boundLoopSlug {
+                return "Not created: this recurring task already has its own page (\(boundSlug), https://\(boundSlug).\(PagesService.domain)). Use action=append or action=update with page_id=\"\(boundSlug)\" instead."
+            }
+            if let existing = turnState.createdPage() {
+                return "Not created: this turn already created page \(existing.slug) (\(existing.url)). Put any additional sections into that page with action=update (using headings or tabs) instead of splitting into multiple pages."
+            }
             guard let title = (input["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !title.isEmpty else {
                 return "Error: action=create requires a non-empty title."
@@ -571,6 +650,7 @@ struct PageTool: NotchTool {
             let body = (input["body"] as? String) ?? ""
             let hint = input["slug_hint"] as? String
             let result = try await service.create(title: title, body: body, slugHint: hint)
+            turnState.recordCreate(slug: result.slug, url: result.url)
             if let url = URL(string: result.url) {
                 await onTouch(result.slug, result.title ?? title, url, true)
             }

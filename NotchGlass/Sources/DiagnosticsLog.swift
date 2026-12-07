@@ -217,40 +217,56 @@ final class ClickOpenProbe {
         startWatch()
     }
 
-    /// A 10Hz watch that prints ONLY when the model's answer changes — is the
-    /// pointer inside the resting notch, is the peek up, is the panel open. A
-    /// press trace can't explain "I moved to the very top and it went dead",
-    /// because that case never produces a press; this can, and it costs one rect
-    /// test per tick.
-    private var watchTask: Task<Void, Never>?
+    /// Event-driven watch (throttled to 10Hz while the pointer moves) that
+    /// prints ONLY when the model's answer changes — is the pointer inside the
+    /// resting notch, is the peek up, is the panel open. Using mouse-move
+    /// monitors instead of an unconditional polling loop keeps idle wakeups at
+    /// zero when the pointer is still.
+    private var moveGlobalMonitor: Any?
+    private var moveLocalMonitor: Any?
+    private var lastWatchCheck: TimeInterval = 0
     private var lastWatch = ""
 
     private func startWatch() {
-        watchTask?.cancel()
-        watchTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                guard let self, let model = self.model else { return }
-                let state = model.clickProbeState()
-                // Only the pointer's own vertical band matters here; anything
-                // further away than the press catch is not this investigation.
-                guard let dy = state.dy, let dx = state.dx,
-                      abs(dy) <= Self.catchSlop, abs(dx) <= Self.catchSlop else {
-                    self.lastWatch = ""
-                    continue
-                }
-                let key = "\(Self.b(state.insideRestingNotch))/\(state.peeking)/\(state.open)"
-                guard key != self.lastWatch else { continue }
-                self.lastWatch = key
-                self.write("   watch \(Self.stamp(Date()))  \(Self.geometry(state)) "
-                           + "peeking=\(state.peeking) open=\(state.open) armed=\(state.gestureArmed)")
-            }
+        stopWatch()
+        moveGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { _ in
+            MainActor.assumeIsolated { ClickOpenProbe.shared.checkWatchIfDue() }
+        }
+        moveLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { event in
+            MainActor.assumeIsolated { ClickOpenProbe.shared.checkWatchIfDue() }
+            return event
         }
     }
 
+    private func stopWatch() {
+        if let moveGlobalMonitor { NSEvent.removeMonitor(moveGlobalMonitor) }
+        if let moveLocalMonitor { NSEvent.removeMonitor(moveLocalMonitor) }
+        moveGlobalMonitor = nil
+        moveLocalMonitor = nil
+    }
+
+    private func checkWatchIfDue() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastWatchCheck >= 0.1 else { return }
+        lastWatchCheck = now
+        guard let model = self.model else { return }
+        let state = model.clickProbeState()
+        // Only the pointer's own vertical band matters here; anything
+        // further away than the press catch is not this investigation.
+        guard let dy = state.dy, let dx = state.dx,
+              abs(dy) <= Self.catchSlop, abs(dx) <= Self.catchSlop else {
+            self.lastWatch = ""
+            return
+        }
+        let key = "\(Self.b(state.insideRestingNotch))/\(state.peeking)/\(state.open)"
+        guard key != self.lastWatch else { return }
+        self.lastWatch = key
+        self.write("   watch \(Self.stamp(Date()))  \(Self.geometry(state)) "
+                   + "peeking=\(state.peeking) open=\(state.open) armed=\(state.gestureArmed)")
+    }
+
     func stop() {
-        watchTask?.cancel()
-        watchTask = nil
+        stopWatch()
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
         localMonitor = nil

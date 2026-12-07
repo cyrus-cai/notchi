@@ -175,19 +175,30 @@ struct ContentView: View {
                 model.toggleAgentBucket()
                 return true
             }
-            // ⌘F summons the recent-list filter — the only way in. Only meaningful when there's a list worth filtering (matches the
-            // field's own > 6 render gate). If the list is collapsed, open it first so
-            // the field has somewhere to land; if the filter's already up, ⌘F is a
-            // no-op rather than a toggle (Esc clears/closes it — see below).
+            // ⌘F opens the standalone History window with its search field
+            // focused (same as the menu bar card). The legacy in-notch
+            // immersive Recent list has no filter field, so opening `showHistory`
+            // here only stranded the user in the old list view. The debug
+            // split-history experiment still hosts its own inline search field.
             if AppShortcutStore.matches(.filter, event: event),
-               !model.showSettings,
-               (DebugFeatureFlags.historySplitView
-                    ? model.unifiedHistoryCount : model.recentScopeHistoryCount) > 6 {
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                    if !model.showHistory { model.showHistory = true }
-                    model.showHistoryFilter = true
+               !model.showSettings, !model.showWhatsNew {
+                if DebugFeatureFlags.historySplitView {
+                    if model.unifiedHistoryCount > 6 {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                            if !model.showHistory { model.showHistory = true }
+                            model.showHistoryFilter = true
+                        }
+                        return true
+                    }
+                } else {
+                    if model.showHistory {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                            _ = model.collapseHistory()
+                        }
+                    }
+                    HistoryArchiveWindowController.shared.present(model: model, focusSearch: true)
+                    return true
                 }
-                return true
             }
             // ⌘⇧I summons the agent's quick picker — model + reasoning effort, the
             // compose chip's menu unfolded into a card. It is *not* the model-config

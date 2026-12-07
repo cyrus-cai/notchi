@@ -28,6 +28,9 @@ import Foundation
 /// on disk in the clear.
 enum APIKeyStore {
     private static let instaBoxDefaultsKey = "api_key.instabox"
+    private static let daytonaDefaultsKey = "api_key.daytona"
+    private static let modalTokenIDDefaultsKey = "api_key.modal_token_id"
+    private static let modalTokenSecretDefaultsKey = "api_key.modal_token_secret"
 
     /// The InstaBox key: `INSTABOX_API_KEY`, then what connecting stored.
     static func currentInstaBoxKey() -> String? {
@@ -43,6 +46,68 @@ enum APIKeyStore {
             UserDefaults.standard.removeObject(forKey: instaBoxDefaultsKey)
         } else {
             UserDefaults.standard.set(key, forKey: instaBoxDefaultsKey)
+        }
+    }
+
+    /// The Daytona key: `DAYTONA_API_KEY`, then what the user saved in Settings.
+    static func currentDaytonaKey() -> String? {
+        if let env = ProcessInfo.processInfo.environment["DAYTONA_API_KEY"],
+           !env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return env
+        }
+        let stored = UserDefaults.standard.string(forKey: daytonaDefaultsKey)? // internal-state: user-supplied Daytona API key
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (stored?.isEmpty == false) ? stored : nil
+    }
+
+    static func saveDaytonaKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: daytonaDefaultsKey) // internal-state: user-supplied Daytona API key
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: daytonaDefaultsKey) // internal-state: user-supplied Daytona API key
+        }
+    }
+
+    /// The Modal Token ID: `MODAL_TOKEN_ID`, then what the user saved in Settings.
+    static func currentModalTokenID() -> String? {
+        if let env = ProcessInfo.processInfo.environment["MODAL_TOKEN_ID"],
+           !env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return env.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let stored = UserDefaults.standard.string(forKey: modalTokenIDDefaultsKey)? // internal-state: user-supplied Modal token ID
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (stored?.isEmpty == false) ? stored : nil
+    }
+
+    /// The Modal Token Secret: `MODAL_TOKEN_SECRET`, then what the user saved in Settings.
+    static func currentModalTokenSecret() -> String? {
+        if let env = ProcessInfo.processInfo.environment["MODAL_TOKEN_SECRET"],
+           !env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return env.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let stored = UserDefaults.standard.string(forKey: modalTokenSecretDefaultsKey)? // internal-state: user-supplied Modal token secret
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (stored?.isEmpty == false) ? stored : nil
+    }
+
+    static func currentModalCredentials() -> (tokenID: String, tokenSecret: String)? {
+        guard let id = currentModalTokenID(), let secret = currentModalTokenSecret() else { return nil }
+        return (id, secret)
+    }
+
+    static func saveModalCredentials(tokenID: String, tokenSecret: String) {
+        let id = tokenID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = tokenSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if id.isEmpty {
+            UserDefaults.standard.removeObject(forKey: modalTokenIDDefaultsKey) // internal-state: user-supplied Modal token ID
+        } else {
+            UserDefaults.standard.set(id, forKey: modalTokenIDDefaultsKey) // internal-state: user-supplied Modal token ID
+        }
+        if secret.isEmpty {
+            UserDefaults.standard.removeObject(forKey: modalTokenSecretDefaultsKey) // internal-state: user-supplied Modal token secret
+        } else {
+            UserDefaults.standard.set(secret, forKey: modalTokenSecretDefaultsKey) // internal-state: user-supplied Modal token secret
         }
     }
 

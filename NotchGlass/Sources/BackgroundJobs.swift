@@ -72,6 +72,65 @@ final class BackgroundJobs: @unchecked Sendable {
         return jobs.values.filter { $0.owner == owner && $0.ended == nil }.map(\.pid).sorted()
     }
 
+    // MARK: Cloud machine jobs
+
+    /// A job `cloud_machine` started with background=true. Its pid is a
+    /// process on the cloud machine, not on this Mac, so it is kept apart from
+    /// `jobs`: on 2026-12-06 `wait_job` checked cloud pids with `kill` on the
+    /// Mac, answered "has ended" at once for jobs still running, and the round
+    /// read empty logs and started the same script again, 35 times in 30 minutes.
+    struct CloudJob {
+        let pid: Int32
+        let log: String
+        let command: String
+        let started: Date
+        let owner: UUID?
+        var exitCode: Int32?
+        var ended: Date?
+        var tail: String = ""
+    }
+
+    private var cloudJobs: [Int32: CloudJob] = [:]
+
+    func registerCloud(pid: Int32, log: String, command: String) {
+        lock.lock(); defer { lock.unlock() }
+        cloudJobs[pid] = CloudJob(pid: pid, log: log, command: command, started: Date(), owner: Self.owner)
+    }
+
+    func cloudJob(_ pid: Int32) -> CloudJob? {
+        lock.lock(); defer { lock.unlock() }
+        return cloudJobs[pid]
+    }
+
+    func finishCloud(pid: Int32, exitCode: Int32?, tail: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard var job = cloudJobs[pid] else { return }
+        job.exitCode = exitCode
+        job.ended = job.ended ?? Date()
+        job.tail = tail
+        cloudJobs[pid] = job
+    }
+
+    func updateCloudTail(pid: Int32, tail: String) {
+        lock.lock(); defer { lock.unlock() }
+        cloudJobs[pid]?.tail = tail
+    }
+
+    /// Cloud jobs of `owner` that have not been seen to end.
+    func runningCloud(owner: UUID?) -> [Int32] {
+        lock.lock(); defer { lock.unlock() }
+        return cloudJobs.values.filter { $0.owner == owner && $0.ended == nil }.map(\.pid).sorted()
+    }
+
+    static func summary(_ job: CloudJob) -> String {
+        let seconds = Int((job.ended ?? Date()).timeIntervalSince(job.started))
+        let head = job.ended == nil
+            ? "cloud machine pid \(job.pid) still running after \(seconds)s"
+            : "cloud machine pid \(job.pid) ended with exit code \(job.exitCode.map(String.init) ?? "unknown") after \(seconds)s"
+        let body = job.tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return head + " (log \(job.log) on the cloud machine):\n" + (body.isEmpty ? "(no output yet)" : body)
+    }
+
     /// Jobs of `owner` that ended since the last note, as one line each with
     /// the log's last lines. Marks them reported.
     func finishedNote(owner: UUID) -> String? {
@@ -108,9 +167,10 @@ struct WaitJobTool: NotchTool {
     let description = """
     Waits until background commands end and returns each one's exit code and \
     the end of its log. Without pids it waits for every job this run started \
-    with run_shell background=true. Also takes the pid of any other process. \
-    Use it instead of sleep to wait for a job; a job that ends while you do \
-    other work is reported in your next tool result anyway.
+    with run_shell background=true or cloud_machine background=true. Takes the \
+    pid that either one returned, or the pid of any other process on this Mac. \
+    Use it instead of sleep to wait for a job; a job on this Mac that ends while \
+    you do other work is reported in your next tool result anyway.
     """
     let schema: [String: Any] = [
         "type": "object",
@@ -123,23 +183,47 @@ struct WaitJobTool: NotchTool {
 
     func execute(_ input: [String: Any]) async throws -> String {
         let jobs = BackgroundJobs.shared
-        var pids = ((input["pids"] as? [Any]) ?? []).compactMap { ($0 as? NSNumber)?.int32Value }
-        if pids.isEmpty { pids = jobs.running(owner: BackgroundJobs.owner) }
+        var pids = ((input["pids"] as? [Any]) ?? []).compactMap {
+            ($0 as? NSNumber)?.int32Value ?? ($0 as? String).flatMap { Int32($0) }
+        }
+        if pids.isEmpty {
+            pids = jobs.running(owner: BackgroundJobs.owner) + jobs.runningCloud(owner: BackgroundJobs.owner)
+        }
         guard !pids.isEmpty else { return "No background job of this run is running." }
         let timeout = min(max((input["timeout_seconds"] as? NSNumber)?.doubleValue ?? 300, 1), 600)
         let deadline = Date().addingTimeInterval(timeout)
+        // A pid `cloud_machine` started is a process on the cloud machine; it is
+        // looked up there, never with `kill` on this Mac.
+        let cloud = pids.filter { jobs.job($0) == nil && jobs.cloudJob($0) != nil }
+        let local = pids.filter { !cloud.contains($0) }
+        let unknown = Set(local.filter { jobs.job($0) == nil && !(kill($0, 0) == 0 || errno == EPERM) })
         func alive(_ pid: Int32) -> Bool {
             if let job = jobs.job(pid) { return job.ended == nil }
+            if unknown.contains(pid) { return false }
             return kill(pid, 0) == 0 || errno == EPERM
         }
+        func cloudRunning() -> [Int32] { cloud.filter { jobs.cloudJob($0)?.ended == nil } }
         jobs.beginWait()
         defer { jobs.endWait() }
-        while pids.contains(where: alive), Date() < deadline {
+        var nextCloudPoll = Date()
+        while Date() < deadline {
+            if !cloudRunning().isEmpty, Date() >= nextCloudPoll {
+                await CloudMachineTool.pollJobs(cloudRunning())
+                nextCloudPoll = Date().addingTimeInterval(3)
+            }
+            if !local.contains(where: alive) && cloudRunning().isEmpty { break }
             try await Task.sleep(nanoseconds: 500_000_000)
         }
-        jobs.markReported(pids)
+        if !cloudRunning().isEmpty { await CloudMachineTool.pollJobs(cloudRunning()) }
+        jobs.markReported(local)
         return pids.map { pid -> String in
+            if let job = jobs.cloudJob(pid), cloud.contains(pid) { return BackgroundJobs.summary(job) }
             if let job = jobs.job(pid) { return BackgroundJobs.summary(job, lines: 30) }
+            if unknown.contains(pid) {
+                return "pid \(pid) is not a process on this Mac and not a job this run started with "
+                    + "cloud_machine background=true, so there is nothing to wait for. A process on the cloud "
+                    + "machine that was started another way: check it there with action=shell (kill -0 \(pid))."
+            }
             return alive(pid) ? "pid \(pid) still running after \(Int(timeout))s" : "pid \(pid) has ended"
         }.joined(separator: "\n\n")
     }

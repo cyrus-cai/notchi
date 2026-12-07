@@ -118,7 +118,15 @@ struct MenuBarChat: View {
     /// The pointer is over the composer: its bottom row shows.
     @State private var composerHovering = false
     /// Redraws the header when the cloud machine turns on or off (its ⋯).
-    @ObservedObject private var cloudAccount = InstaBoxAccount.shared
+    @ObservedObject private var cloudAccount = CloudMachineAccount.shared
+    /// Coordinates staggered IM turn arrivals so the user's bubble lands before
+    /// Notchi's thinking bubble rises underneath it.
+    @ObservedObject private var arrivalPacer = MessageArrivalPacer.shared
+    /// When the card was last opened, so arrivals from while it was closed
+    /// don't replay on unfold.
+    @State private var openedAt: Date = .distantPast
+    /// Subtle upward launch impulse on the composer when sending a message.
+    @State private var composerImpulse: CGFloat = 0
     /// The header's side-page mark has its menu down.
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -152,6 +160,7 @@ struct MenuBarChat: View {
         }
         return thread.filter { turn in
             !(turn.role == "user" && turn.hidesUserBubble)
+                && !arrivalPacer.isHeld(turn.id)
         }
     }
 
@@ -205,10 +214,25 @@ struct MenuBarChat: View {
             }
             if showsComposer {
                 composer
+                    .offset(y: composerImpulse)
                     .transition(.opacity)
             }
         }
         .frame(width: NotchMetrics.chatWidth)
+        // Unclipped composer-to-thread launch overlay (iMessage / Telegram
+        // `ChatMessageTransitionNode` pattern): the sent user bubble visibly
+        // flies out of the composer box across the gap into its landing slot
+        // while the scroll view's 120Hz spring glides older messages upward.
+        .overlay(alignment: .bottomLeading) {
+            if isOpen, !reduceMotion, showsComposer, noteFeedback == nil,
+               composerHeight > 0,
+               let flying = arrivalPacer.flyingUserMessage,
+               turns.last?.id == flying.id {
+                FlyingUserBubbleOverlay(message: flying, composerHeight: composerHeight)
+                    .id(flying.id)
+                    .allowsHitTesting(false)
+            }
+        }
         // Unified right-side translucent overlay covering BOTH messages and
         // composer underneath (without removing the composer or re-rendering
         // MenuBarChat), matching NotchBody's SidePageOverlay.
@@ -243,9 +267,20 @@ struct MenuBarChat: View {
         .environment(\.chatBubbleGlass, true)
         .environment(\.bubblesGone, model.replyOnly ? model.replyBubblesGone : 0)
         .environment(\.cardWidthFraction, Self.bubbleWidthFraction)
-        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: turns.count)
+        .animation(!reduceMotion && !overflows ? MessageArrivalPacer.pushUpSpring : nil, value: turns.count)
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: noteFeedback)
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: showsComposer)
+        .onChange(of: arrivalPacer.sendImpulse) { _, _ in
+            guard isOpen, !reduceMotion else { return }
+            withAnimation(.easeOut(duration: 0.06)) {
+                composerImpulse = -2.5
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.62)) {
+                    composerImpulse = 0
+                }
+            }
+        }
         .onChange(of: model.pointerInside) { _, inside in
             model.replyCardHovered(inside)
         }
@@ -268,6 +303,7 @@ struct MenuBarChat: View {
                     model.showRoutines = false
                     model.closeThreadSearch()
                 }
+                arrivalPacer.clearFlyingUserMessage()
                 fold.reset()
             }
         }
@@ -296,6 +332,8 @@ struct MenuBarChat: View {
     }
 
     private func opened() {
+        openedAt = Date()
+        scrollRef.resetArrivalPush()
         if model.mode == .idle, model.turns.isEmpty {
             model.attachLiveMainThreadRound()
         }
@@ -630,17 +668,48 @@ struct MenuBarChat: View {
                                 .equatable()
                                 .modifier(ThreadSearchMark(search: model.threadSearch, turnID: id))
                                 .modifier(CullsOffscreenGlass(viewport: glassViewport))
+                                .modifier(MessageFlyIn(
+                                    turnID: id,
+                                    enabled: isOpen && arrivalPacer.flyingUserMessage?.id != id,
+                                    openedAt: openedAt,
+                                    translatesUpward: !overflows))
+                                .opacity(isOpen && !reduceMotion && showsComposer && noteFeedback == nil
+                                         && composerHeight > 0 && arrivalPacer.flyingUserMessage?.id == id
+                                         ? 0 : 1)
                         }
                     }
                 }
                 .coordinateSpace(name: GlassCullViewport.space)
-                .background(EnclosingScrollViewReporter { [scrollRef] in scrollRef.view = $0 })
+                .background(EnclosingScrollViewReporter { [scrollRef] in
+                    scrollRef.canAnimateArrival = { isOpen && !reduceMotion && overflowLatched && scroll.atBottom }
+                    scrollRef.view = $0
+                })
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    let previousHeight = scroll.measured
                     scroll.measured = height
+                    let delta = height - previousHeight
+                    let freshTurnPush: Bool = {
+                        guard let lastID, lastID != scroll.lastPushedTurnID,
+                              let arrival = arrivalPacer.freshArrival(for: lastID),
+                              arrival.arrivedAt >= openedAt else { return false }
+                        return Date().timeIntervalSince(arrival.arrivedAt) < 0.6
+                    }()
+                    let pacerPush = Date() < scroll.pendingPushUntil
+                    let shouldPush = isOpen && !reduceMotion && delta > 4 && (freshTurnPush || pacerPush)
+                    if shouldPush, freshTurnPush {
+                        scroll.lastPushedTurnID = lastID
+                    }
                     // Any growth (streamed text, a settled answer's layout,
                     // cards) keeps the end in view while the reader is there.
                     if overflowLatched {
-                        if scroll.atBottom { scrollToEnd(proxy, animated: false) }
+                        if scroll.atBottom {
+                            if shouldPush {
+                                scrollRef.armArrivalPush()
+                            }
+                            if !scrollRef.isAnimatingArrival {
+                                scrollToEnd(proxy, animated: false)
+                            }
+                        }
                         return
                     }
                     if height > messagesCap {
@@ -649,7 +718,13 @@ struct MenuBarChat: View {
                         // end back in view.
                         if scroll.atBottom { endRequest += 1 }
                     } else if height != contentHeight {
-                        contentHeight = height
+                        if shouldPush {
+                            withAnimation(MessageArrivalPacer.pushUpSpring) {
+                                contentHeight = height
+                            }
+                        } else {
+                            contentHeight = height
+                        }
                     }
                 }
                 .padding(.top, overflows ? Self.topFade : 0)
@@ -674,6 +749,8 @@ struct MenuBarChat: View {
                 let start = mountedStart(in: turns)
                 guard start > 0 else { return }
                 loadOlder(proxy, keeping: turns[start].id)
+            }, userScrolled: {
+                scrollRef.cancelArrivalSpring()
             }))
             .modifier(PulledHeight(
                 pull: heightPull,
@@ -698,9 +775,15 @@ struct MenuBarChat: View {
             .background(Color.black.opacity(0.001).contextMenu { chatMenu })
             // A new message (one sent, or the answer starting) always brings
             // the end into view, even after a scroll up.
-            .onChange(of: turns.last?.id) { _, _ in
+            .onChange(of: turns.last?.id) { _, newID in
+                let isFreshArrival = isOpen && !reduceMotion && overflowLatched
+                    && (newID.flatMap { arrivalPacer.freshArrival(for: $0) }.map { $0.arrivedAt >= openedAt } ?? false)
+                if isFreshArrival {
+                    scrollRef.armArrivalPush()
+                }
                 scroll.atBottom = true
                 scroll.pinnedUntil = Date().addingTimeInterval(0.8)
+                guard !isFreshArrival else { return }
                 // Not animated. The new message's own spring (`turns.count`,
                 // on the card) already moves the list, and the end stays in
                 // view through it by the size-change anchor. An animated
@@ -711,17 +794,26 @@ struct MenuBarChat: View {
                 // estimate of its height stops the first scroll short.
                 for delay in [0.15, 0.4, 0.75] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        guard !scrollRef.isAnimatingArrival else { return }
                         scrollToEnd(proxy, animated: false)
                     }
                 }
             }
             // A streaming answer and a settled one that changed keep the end
             // in view, unless the reader has scrolled up.
+            .onReceive(BubblePacer.shared.$revision.dropFirst()) { _ in
+                if scroll.atBottom {
+                    scroll.pendingPushUntil = Date().addingTimeInterval(0.45)
+                    if isOpen, !reduceMotion, overflowLatched {
+                        scrollRef.armArrivalPush()
+                    }
+                }
+            }
             .onReceive(model.liveAnswer.$text) { _ in
-                if scroll.atBottom { scrollToEnd(proxy, animated: false) }
+                if scroll.atBottom, !scrollRef.isAnimatingArrival { scrollToEnd(proxy, animated: false) }
             }
             .onChange(of: turns.last?.text) { _, _ in
-                if scroll.atBottom { scrollToEnd(proxy, animated: false) }
+                if scroll.atBottom, !scrollRef.isAnimatingArrival { scrollToEnd(proxy, animated: false) }
             }
             .onChange(of: endRequest) { _, _ in scrollToEnd(proxy, animated: false) }
             // ⌘F: bring the current match into view, mounting older
@@ -746,6 +838,10 @@ struct MenuBarChat: View {
             // height, and a zero would then stick and hide every message.
             // Re-judged on the next turn of the run loop, from the last report.
             .onChange(of: turns.first?.id) { _, _ in
+                arrivalPacer.clearFlyingUserMessage()
+                scrollRef.resetArrivalPush()
+                scroll.pendingPushUntil = .distantPast
+                scroll.lastPushedTurnID = nil
                 DispatchQueue.main.async {
                     overflowLatched = scroll.measured > messagesCap
                     contentHeight = scroll.measured
@@ -931,10 +1027,10 @@ struct MenuBarChat: View {
                 previousWasUser = false
             } else {
                 ids.append(turn.id)
-                let isUser = turn.role == "user" && turn.example == nil && !turn.licenseCard
+                let isUser = turn.role == "user" && turn.example == nil && !turn.licenseCard && turn.settingsCard == nil && turn.media == nil
                 if isUser && previousWasUser { tightTop.insert(turn.id) }
                 previousWasUser = isUser
-                lastHostID = (turn.role != "user" && turn.example == nil && !turn.licenseCard)
+                lastHostID = (turn.role != "user" && turn.example == nil && !turn.licenseCard && turn.settingsCard == nil && turn.media == nil)
                     ? turn.id : nil
             }
         }
@@ -994,6 +1090,36 @@ extension MenuBarChat {
 
 // MARK: - Pieces
 
+/// Unclipped overlay that flies a freshly sent user bubble straight out of the
+/// composer box across the 10pt gap into its exact landing slot at the bottom
+/// of the message list, matching iMessage and Telegram's send trajectory.
+private struct FlyingUserBubbleOverlay: View {
+    let message: MessageArrivalPacer.FlyingUserMessage
+    let composerHeight: CGFloat
+    @State private var landed = false
+
+    var body: some View {
+        UserQuestionBubble(
+            text: message.text,
+            baseFont: MenuBarChat.baseFont,
+            isAgent: message.isAgent,
+            savedOnly: message.savedOnly
+        )
+        .frame(width: NotchMetrics.chatWidth, alignment: .leading)
+        .scaleEffect(x: landed ? 1.0 : 0.94,
+                     y: landed ? 1.0 : 0.88,
+                     anchor: .bottomLeading)
+        .offset(y: landed ? -(composerHeight + 10) : -8)
+        .onAppear {
+            DispatchQueue.main.async {
+                withAnimation(.spring(response: 0.40, dampingFraction: 0.76)) {
+                    landed = true
+                }
+            }
+        }
+    }
+}
+
 /// One message. Equatable on what it draws, so a model update elsewhere (the
 /// pointer entering, a clipboard read) does not rebuild every answer's text,
 /// which is what stalled the first frame of a scroll. Its closures reach the
@@ -1047,6 +1173,10 @@ private struct ChatRow: View, Equatable {
             WelcomeExampleCard(example: example, showsAnswer: !holdsAnswer, showsLink: !holdsLink)
         } else if turn.licenseCard {
             WelcomeLicenseCard(model: model)
+        } else if let settingsCard = turn.settingsCard {
+            WelcomeSettingsLinkCard(model: model, card: settingsCard)
+        } else if let media = turn.media {
+            WelcomeMediaCard(media: media)
         } else if turn.role == "user" {
             VStack(alignment: .leading, spacing: 5) {
                 if !turn.imageFiles.isEmpty {
@@ -1063,13 +1193,11 @@ private struct ChatRow: View, Equatable {
                                    isAgent: turn.isAgent,
                                    reaction: turn.reaction, fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
                                    savedOnly: turn.savedOnly,
-                                   queued: turn.queued,
-                                   onSendQueuedNow: turn.queued && editable
-                                       ? { model.sendQueuedTurnNow(questionID: turn.id) } : nil,
-                                   onCancelQueued: turn.queued && editable
-                                       ? { model.cancelQueuedTurn(questionID: turn.id) } : nil,
                                    sentAt: timestamp)
-                    .contextMenu { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
+                    .liquidGlassContextMenu(
+                        entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete) },
+                        fallback: { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
+                    )
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, tightTop ? -2 : 0)
@@ -1324,12 +1452,18 @@ private struct LiveText<Content: View>: View {
 /// keep the top in place instead, so a scroll up is not pushed back. macOS 14
 /// has no per-role anchor.
 /// The menu bar chat's message scroll view, for `ChatHeightPull`.
+@MainActor
 final class MessagesScrollRef {
     weak var view: NSScrollView? {
         didSet {
             guard view !== oldValue else { return }
             if let frameObserver { NotificationCenter.default.removeObserver(frameObserver) }
+            if let docFrameObserver { NotificationCenter.default.removeObserver(docFrameObserver) }
+            if let clipBoundsObserver { NotificationCenter.default.removeObserver(clipBoundsObserver) }
             frameObserver = nil
+            docFrameObserver = nil
+            clipBoundsObserver = nil
+            cancelArrivalSpring()
             guard let view else { return }
             view.postsFrameChangedNotifications = true
             // In the layout pass that resizes the scroll view, before it
@@ -1337,18 +1471,222 @@ final class MessagesScrollRef {
             frameObserver = NotificationCenter.default.addObserver(
                 forName: NSView.frameDidChangeNotification, object: view, queue: nil
             ) { [weak self] _ in
-                guard let self, self.holdsEnd else { return }
-                self.scrollToEnd()
+                MainActor.assumeIsolated {
+                    guard let self, self.holdsEnd else { return }
+                    self.scrollToEnd()
+                }
+            }
+            let clip = view.contentView
+            clip.postsBoundsChangedNotifications = true
+            lastRestingClipY = clip.bounds.minY
+            clipBoundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification, object: clip, queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.isAnimatingArrival {
+                        // Prevent SwiftUI's `defaultScrollAnchor(.bottom, for: .sizeChanges)`
+                        // from snapping the clip origin to the bottom for 1 frame mid-spring.
+                        guard !self.isApplyingSpringBounds else { return }
+                        let expected = CGFloat(self.arrivalExpectedY)
+                        if abs(clip.bounds.minY - expected) > 0.5 {
+                            self.applyClipY(expected, in: view)
+                        }
+                        return
+                    }
+                    // Track the idle/user scroll position only when no fresh arrival
+                    // is in the middle of laying out, so `defaultScrollAnchor` cannot
+                    // overwrite `lastRestingClipY` before `documentFrameChanged` runs.
+                    if !self.hasPendingArrival {
+                        self.lastRestingClipY = clip.bounds.minY
+                    }
+                }
+            }
+            if let doc = view.documentView {
+                doc.postsFrameChangedNotifications = true
+                lastDocHeight = doc.frame.height
+                // Runs synchronously in the exact AppKit layout pass that grows
+                // `documentView.frame.height` when a new bubble arrives, so we
+                // animate `NSClipView.bounds.origin.y` directly at 120Hz with a
+                // real Spring (Telegram `TableAnimationInterface` pattern).
+                docFrameObserver = NotificationCenter.default.addObserver(
+                    forName: NSView.frameDidChangeNotification, object: doc, queue: nil
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.documentFrameChanged()
+                    }
+                }
             }
         }
     }
+    var canAnimateArrival: () -> Bool = { true }
     private var frameObserver: NSObjectProtocol?
+    private var docFrameObserver: NSObjectProtocol?
+    private var clipBoundsObserver: NSObjectProtocol?
     private var release: DispatchWorkItem?
+    private var lastDocHeight: CGFloat = 0
+    private var lastRestingClipY: CGFloat = 0
+    private var pushArmedUntil: Date = .distantPast
+    private var lastConsumedArrivalToken: Int = 0
+    private var arrivalTicker: Timer?
+    private var arrivalGeneration = 0
+    private var arrivalFromY: Double = 0
+    private var arrivalToY: Double = 0
+    private var arrivalVelocity: Double = 0
+    private var arrivalStartTime: CFTimeInterval = 0
+    private var arrivalExpectedY: Double = 0
+    private var arrivalSpring = Spring(duration: 0.42, bounce: 0.18)
+    private var isApplyingSpringBounds = false
+    /// True while the 120Hz NSClipView spring is gliding to the new bottom.
+    private(set) var isAnimatingArrival = false
     /// The height is moving: every resize puts the list back at its end.
     private(set) var holdsEnd = false
 
+    private var hasPendingArrival: Bool {
+        let pacer = MessageArrivalPacer.shared
+        let hasFreshToken = pacer.lastArrivalToken != lastConsumedArrivalToken
+            && Date().timeIntervalSince(pacer.lastArrivalTime) < 0.6
+        return hasFreshToken || Date() < pushArmedUntil
+    }
+
+    /// Arms the next discrete document-height growth (a newly arrived bubble)
+    /// to glide `NSClipView.bounds.origin.y` smoothly to the new bottom.
+    func armArrivalPush() {
+        if !isAnimatingArrival, !hasPendingArrival, let clip = view?.contentView {
+            lastRestingClipY = clip.bounds.minY
+        }
+        pushArmedUntil = Date().addingTimeInterval(0.45)
+    }
+
+    func resetArrivalPush() {
+        cancelArrivalSpring()
+        pushArmedUntil = .distantPast
+        lastConsumedArrivalToken = MessageArrivalPacer.shared.lastArrivalToken
+        lastDocHeight = view?.documentView?.frame.height ?? 0
+        lastRestingClipY = view?.contentView.bounds.minY ?? 0
+    }
+
+    func cancelArrivalSpring() {
+        arrivalGeneration += 1
+        arrivalTicker?.invalidate()
+        arrivalTicker = nil
+        isAnimatingArrival = false
+        arrivalVelocity = 0
+        if let clip = view?.contentView {
+            lastRestingClipY = clip.bounds.minY
+        }
+    }
+
+    private func applyClipY(_ y: CGFloat, in view: NSScrollView) {
+        let clip = view.contentView
+        isApplyingSpringBounds = true
+        clip.setBoundsOrigin(NSPoint(x: clip.bounds.minX, y: y))
+        view.reflectScrolledClipView(clip)
+        isApplyingSpringBounds = false
+    }
+
+    private func documentFrameChanged() {
+        guard let view, let doc = view.documentView else { return }
+        let newHeight = doc.frame.height
+        let delta = newHeight - lastDocHeight
+        lastDocHeight = newHeight
+        guard doc.isFlipped else { return }
+        let clip = view.contentView
+        let targetY = max(0, newHeight - clip.bounds.height)
+        let pacer = MessageArrivalPacer.shared
+
+        // If an arrival spring is already running and another bubble arrives
+        // (or the bubble finishes laying out), smoothly retarget from the live
+        // position and velocity without restarting or jumping.
+        if isAnimatingArrival {
+            lastConsumedArrivalToken = pacer.lastArrivalToken
+            let now = CACurrentMediaTime()
+            let elapsed = now - arrivalStartTime
+            let currentY = arrivalSpring.value(fromValue: arrivalFromY, toValue: arrivalToY,
+                                               initialVelocity: arrivalVelocity, time: elapsed)
+            let currentV = arrivalSpring.velocity(fromValue: arrivalFromY, toValue: arrivalToY,
+                                                  initialVelocity: arrivalVelocity, time: elapsed)
+            let nextSpring = pacer.lastArrivalRole == .user
+                ? Spring(duration: 0.40, bounce: 0.14)
+                : Spring(duration: 0.46, bounce: 0.0)
+            startArrivalSpring(from: currentY, to: Double(targetY),
+                               initialVelocity: currentV, spring: nextSpring)
+            return
+        }
+
+        guard hasPendingArrival, canAnimateArrival(), delta > 4, delta < 260 else {
+            lastRestingClipY = clip.bounds.minY
+            return
+        }
+        lastConsumedArrivalToken = pacer.lastArrivalToken
+        pushArmedUntil = .distantPast
+        let startY = Double(lastRestingClipY)
+        guard Double(targetY) - startY > 2 else {
+            lastRestingClipY = clip.bounds.minY
+            return
+        }
+        let spring = pacer.lastArrivalRole == .user
+            ? Spring(duration: 0.40, bounce: 0.14)
+            : Spring(duration: 0.46, bounce: 0.0)
+        // Hold the exact previous scroll origin on frame 0 before paint so
+        // `defaultScrollAnchor` never flashes the new bottom for a frame.
+        arrivalExpectedY = startY
+        applyClipY(CGFloat(startY), in: view)
+        startArrivalSpring(from: startY, to: Double(targetY), initialVelocity: 0, spring: spring)
+    }
+
+    private func startArrivalSpring(from: Double, to: Double, initialVelocity: Double, spring: Spring) {
+        arrivalGeneration += 1
+        let gen = arrivalGeneration
+        arrivalTicker?.invalidate()
+        arrivalFromY = from
+        arrivalToY = to
+        arrivalVelocity = initialVelocity
+        arrivalExpectedY = from
+        arrivalSpring = spring
+        arrivalStartTime = CACurrentMediaTime()
+        isAnimatingArrival = true
+
+        let duration = spring.settlingDuration(fromValue: from, toValue: to,
+                                               initialVelocity: initialVelocity, epsilon: 0.25)
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, self.arrivalGeneration == gen,
+                      let view = self.view, let doc = view.documentView else {
+                    timer.invalidate()
+                    return
+                }
+                let clip = view.contentView
+                let t = CACurrentMediaTime() - self.arrivalStartTime
+                let liveTarget = Double(max(0, doc.frame.height - clip.bounds.height))
+                let y = self.arrivalSpring.value(fromValue: self.arrivalFromY, toValue: liveTarget,
+                                                 initialVelocity: self.arrivalVelocity, time: t)
+                self.arrivalExpectedY = y
+                if t >= duration || (abs(y - liveTarget) < 0.35 && t > 0.24) {
+                    timer.invalidate()
+                    self.arrivalTicker = nil
+                    self.isAnimatingArrival = false
+                    self.arrivalVelocity = 0
+                    self.isApplyingSpringBounds = true
+                    clip.scroll(to: NSPoint(x: clip.bounds.minX, y: CGFloat(liveTarget)))
+                    view.reflectScrolledClipView(clip)
+                    self.isApplyingSpringBounds = false
+                    self.lastRestingClipY = CGFloat(liveTarget)
+                    return
+                }
+                // `setBoundsOrigin` (unlike `scroll(to:)`) lets the spring carry
+                // its subtle ~2-3pt iMessage/Telegram bounce past `liveTarget`
+                // and settle cleanly back to rest.
+                self.applyClipY(CGFloat(y), in: view)
+            }
+        }
+        arrivalTicker = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     /// Holds the end through the resizes of the next moment.
     func holdEnd() {
+        cancelArrivalSpring()
         holdsEnd = true
         scrollToEnd()
         release?.cancel()
@@ -1359,6 +1697,9 @@ final class MessagesScrollRef {
 
     deinit {
         if let frameObserver { NotificationCenter.default.removeObserver(frameObserver) }
+        if let docFrameObserver { NotificationCenter.default.removeObserver(docFrameObserver) }
+        if let clipBoundsObserver { NotificationCenter.default.removeObserver(clipBoundsObserver) }
+        arrivalTicker?.invalidate()
     }
 
     /// Whether the scroll view is physically at its bottom right now.
@@ -1795,6 +2136,12 @@ private final class ChatScrollEnd {
     var pinned: Bool { Date() < pinnedUntil }
     /// The reader's finger or wheel is moving the messages.
     var userScrolling = false
+    /// Window during which a height increase comes from a discrete bubble
+    /// landing (`BubblePacer`) and should animate as a physical push-up.
+    var pendingPushUntil = Date.distantPast
+    /// Last freshly arrived turn ID that already triggered a push-up, so
+    /// subsequent token streaming in that same turn does not bounce per flush.
+    var lastPushedTurnID: UUID? = nil
 }
 
 private struct ScrollSample: Equatable {
@@ -1810,6 +2157,8 @@ private struct TrackScrollEnd: ViewModifier {
     var changed: (Bool) -> Void = { _ in }
     /// The reader scrolled to within `topReach` of the top.
     var reachedTop: () -> Void = {}
+    /// The reader began an active scroll gesture.
+    var userScrolled: () -> Void = {}
     static let topReach: CGFloat = 240
 
     func body(content: Content) -> some View {
@@ -1845,6 +2194,7 @@ private struct TrackScrollEnd: ViewModifier {
             .onScrollPhaseChange { _, phase in
                 position.userScrolling = phase == .interacting || phase == .decelerating
                     || phase == .tracking
+                if position.userScrolling { userScrolled() }
             }
         } else {
             content
