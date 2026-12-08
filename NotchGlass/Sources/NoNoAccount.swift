@@ -831,6 +831,46 @@ final class NoNoAccount: ObservableObject {
         }
     }
 
+    // MARK: - Social search
+
+    /// One result of `POST /v1/social`.
+    struct SocialResult: Decodable, Sendable {
+        var title: String
+        var url: String
+        var text: String
+        var author: String?
+        var date: String?
+        var stats: [String: Double]
+    }
+
+    private struct SocialResults: Decodable {
+        var results: [SocialResult]
+    }
+
+    struct SocialSearchFailure: Error, Sendable {
+        let status: Int?
+        let message: String
+    }
+
+    /// Search posts and videos on one platform through the gateway
+    /// (`POST /v1/social`). Free to the user. Throws `SocialSearchFailure`.
+    func socialSearch(platform: String, query: String) async throws -> [SocialResult] {
+        if !hasToken { await register() }
+        guard hasToken else { throw SocialSearchFailure(status: nil, message: L("nono.error.unreachable")) }
+        var request = try jsonRequest("/social", body: ["platform": platform, "query": query], authorized: true)
+        // Monid runs take 6 to 60 seconds.
+        request.timeoutInterval = 90
+        for (field, value) in NoNoRequestContext.headers { request.setValue(value, forHTTPHeaderField: field) }
+        do {
+            let decoded: SocialResults = try await send(request)
+            return decoded.results
+        } catch Failed.api(let status, _, let message) {
+            throw SocialSearchFailure(status: status, message: message.isEmpty ? "HTTP \(status)" : message)
+        } catch {
+            throw SocialSearchFailure(status: nil, message: error.localizedDescription)
+        }
+    }
+
     // MARK: - Transport
 
     /// The gateway's API root — the chat endpoint minus its method path, so the

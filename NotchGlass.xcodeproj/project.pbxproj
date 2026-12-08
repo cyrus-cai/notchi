@@ -29,6 +29,7 @@
 		A1000741 /* VendorLogos.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000740 /* VendorLogos.swift */; };
 		A1000DA1 /* WalletPocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000DA0 /* WalletPocket.swift */; };
 		A1000961 /* NoNoAccount.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000960 /* NoNoAccount.swift */; };
+		A1D50C01 /* SocialSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D50C00 /* SocialSearch.swift */; };
 		A1000C71 /* ClipPrivacy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000C70 /* ClipPrivacy.swift */; };
 		A1000C73 /* ClipboardStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000C72 /* ClipboardStore.swift */; };
 		A1000D91 /* LinkGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000D90 /* LinkGate.swift */; };
@@ -213,6 +214,7 @@
 		A1000740 /* VendorLogos.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VendorLogos.swift; sourceTree = "<group>"; };
 		A1000DA0 /* WalletPocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalletPocket.swift; sourceTree = "<group>"; };
 		A1000960 /* NoNoAccount.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoNoAccount.swift; sourceTree = "<group>"; };
+		A1D50C00 /* SocialSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SocialSearch.swift; sourceTree = "<group>"; };
 		A1000C70 /* ClipPrivacy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipPrivacy.swift; sourceTree = "<group>"; };
 		A1000C72 /* ClipboardStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardStore.swift; sourceTree = "<group>"; };
 		A1000D90 /* LinkGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkGate.swift; sourceTree = "<group>"; };
@@ -359,6 +361,7 @@
 				A1000740 /* VendorLogos.swift */,
 				A1000DA0 /* WalletPocket.swift */,
 				A1000960 /* NoNoAccount.swift */,
+				A1D50C00 /* SocialSearch.swift */,
 				A1000C70 /* ClipPrivacy.swift */,
 				A1000C72 /* ClipboardStore.swift */,
 				A1000D90 /* LinkGate.swift */,
@@ -563,6 +566,7 @@
 				A1000741 /* VendorLogos.swift in Sources */,
 				A1000DA1 /* WalletPocket.swift in Sources */,
 				A1000961 /* NoNoAccount.swift in Sources */,
+				A1D50C01 /* SocialSearch.swift in Sources */,
 				A1000C71 /* ClipPrivacy.swift in Sources */,
 				A1000C73 /* ClipboardStore.swift in Sources */,
 				A1000D91 /* LinkGate.swift in Sources */,
