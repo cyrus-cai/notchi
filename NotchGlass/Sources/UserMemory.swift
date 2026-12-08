@@ -613,17 +613,6 @@ enum ExternalMemoryImporter {
         return "imported/from-ai.md"
     }
 
-    /// Detect local memory folders for all supported personal agents off the main actor.
-    static func detectAll() async -> [ExternalMemorySource: [ExternalMemoryCandidate]] {
-        await Task.detached(priority: .userInitiated) {
-            var map: [ExternalMemorySource: [ExternalMemoryCandidate]] = [:]
-            for source in ExternalMemorySource.allCases {
-                map[source] = detectSync(source: source)
-            }
-            return map
-        }.value
-    }
-
     /// Build a candidate from a user-selected folder (e.g. via `NSOpenPanel`).
     /// If the user picks a parent folder like `~/.openclaw` or `~/.hermes`,
     /// automatically checks its nested `workspace/` or `memories/` folder first.
@@ -681,141 +670,6 @@ enum ExternalMemoryImporter {
         }
         return ExternalMemoryImportResult(source: candidate.source, importedCount: imported, skippedCount: skipped)
     }
-
-    // MARK: - Detection
-
-    private static func detectSync(source: ExternalMemorySource) -> [ExternalMemoryCandidate] {
-        switch source {
-        case .openClaw: return detectOpenClaw()
-        case .hermes:   return detectHermes()
-        }
-    }
-
-    private static func detectOpenClaw() -> [ExternalMemoryCandidate] {
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser
-        let env = ProcessInfo.processInfo.environment
-
-        var candidates: [ExternalMemoryCandidate] = []
-        var seen = Set<String>()
-
-        func probe(_ dir: URL, label: String) {
-            let canonical = dir.resolvingSymlinksInPath().standardizedFileURL
-            guard !seen.contains(canonical.path), isDirectory(canonical) else { return }
-            let files = collectFiles(for: .openClaw, in: canonical, allowFallbackMarkdown: false)
-            guard !files.isEmpty else { return }
-            seen.insert(canonical.path)
-            candidates.append(ExternalMemoryCandidate(
-                source: .openClaw,
-                label: label,
-                directory: canonical,
-                files: files,
-                displayPath: abbreviateHome(canonical)
-            ))
-        }
-
-        func probeConfig(_ configURL: URL, defaultLabel: String) {
-            for ws in extractOpenClawWorkspaces(from: configURL, home: home) {
-                let label = defaultLabel.isEmpty ? ws.lastPathComponent : defaultLabel
-                probe(ws, label: label)
-            }
-        }
-
-        // 1. Environment overrides (when inherited by the process)
-        if let ws = env["OPENCLAW_WORKSPACE_DIR"], !ws.isEmpty {
-            probe(expandPath(ws, home: home), label: "Custom")
-        }
-        if let cfg = env["OPENCLAW_CONFIG_PATH"], !cfg.isEmpty {
-            probeConfig(expandPath(cfg, home: home), defaultLabel: "Custom")
-        }
-        if let state = env["OPENCLAW_STATE_DIR"], !state.isEmpty {
-            let stateURL = expandPath(state, home: home)
-            probeConfig(stateURL.appendingPathComponent("openclaw.json"), defaultLabel: "Custom")
-            probe(stateURL.appendingPathComponent("workspace"), label: "Custom")
-            probe(stateURL, label: "Custom")
-        }
-        if let profile = env["OPENCLAW_PROFILE"], !profile.isEmpty, profile != "default" {
-            let pDir = home.appendingPathComponent(".openclaw-\(profile)")
-            probeConfig(pDir.appendingPathComponent("openclaw.json"), defaultLabel: profile)
-            probe(pDir.appendingPathComponent("workspace"), label: profile)
-        }
-
-        // 2. Default ~/.openclaw config & workspace
-        let defaultRoot = home.appendingPathComponent(".openclaw")
-        probeConfig(defaultRoot.appendingPathComponent("openclaw.json"), defaultLabel: "Default")
-        probe(defaultRoot.appendingPathComponent("workspace"), label: "Default")
-        probe(defaultRoot, label: "Default")
-
-        // 3. Named profiles ~/.openclaw-*
-        if let homeEntries = try? fm.contentsOfDirectory(at: home, includingPropertiesForKeys: [.isDirectoryKey]) {
-            let profileDirs = homeEntries
-                .filter { $0.lastPathComponent.hasPrefix(".openclaw-") && isDirectory($0) }
-                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-            for pDir in profileDirs {
-                let profileName = String(pDir.lastPathComponent.dropFirst(".openclaw-".count))
-                probeConfig(pDir.appendingPathComponent("openclaw.json"), defaultLabel: profileName)
-                probe(pDir.appendingPathComponent("workspace"), label: profileName)
-                probe(pDir, label: profileName)
-            }
-        }
-
-        // 4. Legacy Clawdbot / Moltbot paths
-        for legacy in [("clawdbot", "Clawdbot"), ("moltbot", "Moltbot")] {
-            let root = home.appendingPathComponent(".\(legacy.0)")
-            probeConfig(root.appendingPathComponent("\(legacy.0).json"), defaultLabel: legacy.1)
-            probe(root.appendingPathComponent("workspace"), label: legacy.1)
-            probe(root, label: legacy.1)
-        }
-
-        return candidates
-    }
-
-    private static func detectHermes() -> [ExternalMemoryCandidate] {
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser
-        let env = ProcessInfo.processInfo.environment
-
-        var candidates: [ExternalMemoryCandidate] = []
-        var seen = Set<String>()
-
-        func probe(_ dir: URL, label: String) {
-            let canonical = dir.resolvingSymlinksInPath().standardizedFileURL
-            guard !seen.contains(canonical.path), isDirectory(canonical) else { return }
-            let files = collectFiles(for: .hermes, in: canonical, allowFallbackMarkdown: false)
-            guard !files.isEmpty else { return }
-            seen.insert(canonical.path)
-            candidates.append(ExternalMemoryCandidate(
-                source: .hermes,
-                label: label,
-                directory: canonical,
-                files: files,
-                displayPath: abbreviateHome(canonical)
-            ))
-        }
-
-        // 1. Environment override
-        if let hermesHome = env["HERMES_HOME"], !hermesHome.isEmpty {
-            let base = expandPath(hermesHome, home: home)
-            probe(base.appendingPathComponent("memories"), label: base.lastPathComponent)
-        }
-
-        // 2. Default ~/.hermes/memories
-        let hermesRoot = home.appendingPathComponent(".hermes")
-        probe(hermesRoot.appendingPathComponent("memories"), label: "Default")
-
-        // 3. Named profiles ~/.hermes/profiles/*/memories
-        let profilesDir = hermesRoot.appendingPathComponent("profiles")
-        if let profiles = try? fm.contentsOfDirectory(at: profilesDir, includingPropertiesForKeys: [.isDirectoryKey]) {
-            for pDir in profiles.filter({ isDirectory($0) })
-                .sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
-                probe(pDir.appendingPathComponent("memories"), label: pDir.lastPathComponent)
-            }
-        }
-
-        return candidates
-    }
-
-    // MARK: - File collection & helpers
 
     private static func resolvePickedDirectory(source: ExternalMemorySource, dir: URL) -> URL {
         switch source {
@@ -908,41 +762,6 @@ enum ExternalMemoryImporter {
             }
             return Array(result.prefix(maxFilesPerImport))
         }
-    }
-
-    /// Tolerant JSON5 extractor for `"workspace": "..."` entries in `openclaw.json`.
-    private static func extractOpenClawWorkspaces(from configURL: URL, home: URL) -> [URL] {
-        guard let raw = try? String(contentsOf: configURL, encoding: .utf8), !raw.isEmpty else { return [] }
-        // Strip single-line `//` and block `/* ... */` comments so commented-out paths are ignored.
-        var cleaned = raw.replacingOccurrences(of: #"/\*[\s\S]*?\*/"#, with: "", options: .regularExpression)
-        cleaned = cleaned.replacingOccurrences(of: #"(?m)^\s*//.*$"#, with: "", options: .regularExpression)
-
-        guard let regex = try? NSRegularExpression(pattern: #"(?:"workspace"|'workspace'|\bworkspace\b)\s*:\s*["']([^"']+)["']"#) else {
-            return []
-        }
-        let range = NSRange(cleaned.startIndex..., in: cleaned)
-        var urls: [URL] = []
-        for match in regex.matches(in: cleaned, range: range) {
-            guard match.numberOfRanges >= 2, let r = Range(match.range(at: 1), in: cleaned) else { continue }
-            let value = String(cleaned[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty else { continue }
-            let url: URL
-            if value.hasPrefix("~") || value.hasPrefix("/") {
-                url = expandPath(value, home: home)
-            } else {
-                url = configURL.deletingLastPathComponent().appendingPathComponent(value)
-            }
-            urls.append(url)
-        }
-        return urls
-    }
-
-    private static func expandPath(_ raw: String, home: URL) -> URL {
-        if raw == "~" { return home }
-        if raw.hasPrefix("~/") {
-            return home.appendingPathComponent(String(raw.dropFirst(2)))
-        }
-        return URL(fileURLWithPath: raw)
     }
 
     private static func abbreviateHome(_ url: URL) -> String {

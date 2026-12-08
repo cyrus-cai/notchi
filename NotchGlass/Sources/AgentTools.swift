@@ -2751,7 +2751,7 @@ enum ShellRisk {
         let names = connectors.joined(separator: " and ")
         return """
         Not run: \(names) is connected, and Apple Mail only sees the accounts added to it. \
-        read_mail action=codes (load it with load_tools if it is not listed) reads \(names) \
+        mail action=codes reads \(names) \
         and Apple Mail together and returns the last minutes' codes and links in one call; \
         for other searches use the \(names) connector's tools.
         """
@@ -2791,10 +2791,12 @@ enum ShellRisk {
               lowered.contains("messages"), !lowered.contains("date received >") else { return nil }
         return """
         Not run: this asks Mail about every message in a mailbox, which keeps Mail busy for \
-        minutes and makes later Mail calls time out. Use read_mail (action=codes for a \
+        minutes and makes later Mail calls time out. Use the mail tool (action=codes for a \
         verification code, unread, search). In osascript, select by \
         `messages of inbox whose date received > ((current date) - 30 * minutes)` first, \
-        and read properties of that list in one statement, not in a loop.
+        and read properties of that list in one statement, not in a loop. If the mail is \
+        not in Apple Mail (Gmail, Outlook), emit the connector card for that app so the \
+        user can connect it; do not answer that you cannot read their mail.
         """
     }
 
@@ -3122,7 +3124,10 @@ struct RunShellTool: NotchTool {
     There is no terminal: nothing can prompt for input, so sudo and interactive \
     programs fail. rm, rmdir and unlink move files to the Trash. Long output \
     is saved to a file and the result shows its start, end and path. Chain \
-    steps that belong together with && in one call. A command that runs for \
+    steps that belong together with && in one call. When analyzing large \
+    spreadsheets or data files (.xlsx/.json) across multiple queries, convert \
+    them once to a local CSV or SQLite cache instead of re-parsing the raw \
+    file every turn. A command that runs for \
     minutes or does not end (a server, a long download, a watch) → \
     background=true: it returns at once, and its end is reported with your next \
     tool result; wait_job waits for it. Do not poll with sleep.
@@ -3228,6 +3233,9 @@ extension ToolRegistry {
                 tools.append(WebSearchTool(provider: AnySearchProvider()))
             }
         }
+        // Posts and videos on social platforms, through the Notchi gateway,
+        // whatever the web search backend is.
+        tools.append(SocialSearchTool())
         return ToolRegistry(tools)
     }
 
@@ -3496,6 +3504,46 @@ struct QuestionAfterAnswerTool: NotchTool {
         guard !questions.isEmpty else { throw TaskToolError(message: "questions is required") }
         guard questions.count <= 2 else { throw TaskToolError(message: "Ask at most 2 questions.") }
         return await ask(questions)
+    }
+}
+
+/// An emoji under a message of this conversation, drawn as a chip under that
+/// bubble like the user's own reactions (`Turn.modelReactions`).
+struct ReactToMessageTool: NotchTool {
+    static let toolName = "react_to_message"
+    let name = toolName
+    let description = """
+    Puts one emoji under a message in this conversation, as a reaction. Use it \
+    now and then, not on most messages: to acknowledge a message lightly, or to \
+    answer a reaction the user put on a message (the same emoji on the same \
+    message is fine). `ref` names the message: the ref on a user message's \
+    [sent …] line, or the ref in the note about a user's reaction. When the \
+    reaction says all there is to say, end your turn with no text.
+    """
+    let schema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "ref": ["type": "string", "description": "The message's ref, e.g. \"3fa2c1\" or \"3fa2c1/text/2\"."],
+            "emoji": ["type": "string", "description": "Exactly one emoji."],
+        ],
+        "required": ["ref", "emoji"],
+    ]
+
+    let react: @Sendable (_ ref: String, _ emoji: String) async -> String
+
+    func execute(_ input: [String: Any]) async throws -> String {
+        let ref = (input["ref"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let emoji = (input["emoji"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ref.isEmpty, !emoji.isEmpty else { return "Error: ref and emoji are required." }
+        guard Self.isOneEmoji(emoji) else { return "Error: emoji must be exactly one emoji." }
+        return await react(ref, emoji)
+    }
+
+    static func isOneEmoji(_ text: String) -> Bool {
+        guard text.count == 1, let first = text.unicodeScalars.first else { return false }
+        return first.properties.isEmojiPresentation
+            || (first.properties.isEmoji && text.unicodeScalars.count > 1)
+            || (first.properties.isEmoji && first.value > 0x238C)
     }
 }
 

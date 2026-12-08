@@ -282,16 +282,6 @@ final class NotchiLicense: ObservableObject {
         return gatewayLicense?.status == "included"
     }
 
-    /// The cutoff's year, for "Downloaded before 2027".
-    var freeBeforeYear: String? {
-        guard let text = gatewayLicense?.freeBefore,
-              let date = ISO8601DateFormatter.withFraction.date(from: text)
-                ?? ISO8601DateFormatter().date(from: text) else { return nil }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC")!
-        return String(calendar.component(.year, from: date))
-    }
-
     /// The key with all but its last group hidden, for the card.
     var maskedKey: String? {
         guard let key else { return nil }

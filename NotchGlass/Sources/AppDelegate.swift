@@ -209,6 +209,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// tools can reach the prompt field; this is who gets activation back when
     /// the panel closes, so the user lands exactly where they were.
     private var appToRestoreOnClose: NSRunningApplication?
+    /// The screen whose panel last showed a page, for `recompositePanels`.
+    private var lastPageDisplay: CGDirectDisplayID?
 
     /// The panel is wider/taller than the resting notch so the glass has room to
     /// unfurl downward. The SwiftUI view draws the notch at the top-center of
@@ -640,6 +642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // a corner panel is on screen for it.
                 self.updateCornerVisibility(isOpen: isOpen, active: active)
                 self.syncFullScreenPoll(isOpen: isOpen)
+                if isOpen, let active { self.lastPageDisplay = active }
                 if isOpen {
                     // An open for a reply leaves the keyboard with the app
                     // the user is in.
@@ -744,6 +747,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if env["NOTCH_OPEN_CARD"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 self?.toggleMenuBarCard(tip: false)
+            }
+            // NOTCH_DEMO_CARD_MENU=1 opens the card's ⋯ menu after it lands;
+            // =cycle also shuts it 1.5 s later, opens it again, and shuts it
+            // half way open (the spring turning round). Screenshot aid only.
+            if let demo = env["NOTCH_DEMO_CARD_MENU"], demo == "1" || demo == "cycle" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    self?.model.isCardMoreMenuOpen = true
+                }
+                if demo == "cycle" {
+                    for (t, open) in [(4.0, false), (5.5, true), (5.62, false)] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
+                            self?.model.isCardMoreMenuOpen = open
+                        }
+                    }
+                }
             }
         }
         if env["NOTCH_OPEN"] == "1" {
@@ -851,6 +869,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                     _ = self?.model.openMainThreadFromKey()
                 }
+
             }
             // NOTCH_ASK=<line> sends one real question from the idle prompt, as
             // if typed, so a script can start a round without taking the mouse.
@@ -2443,14 +2462,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    /// Make the window server redraw every visible panel in full. A change of
-    /// window alpha is applied to the whole window surface, so the server
-    /// recomposites all of it, including areas its own damage tracking missed.
-    /// The dip has to survive 8-bit quantization (0.99, not 0.999) and has to
-    /// reach the server as its own frame: restored in the same run loop pass,
-    /// the two changes merge into none.
+    /// Make the window server redraw the panel that showed the page in full. A
+    /// change of window alpha is applied to the whole window surface, so the
+    /// server recomposites all of it, including areas its own damage tracking
+    /// missed. The dip has to survive 8-bit quantization (0.99, not 0.999) and
+    /// has to reach the server as its own frame: restored in the same run loop
+    /// pass, the two changes merge into none.
+    ///
+    /// Only the screen the page was on (now, or before a close or a move) is
+    /// dipped. The other screens' resting notches did not change, and on a
+    /// screen without a hardware notch the dip showed as the notch vanishing
+    /// for a moment.
     private func recompositePanels() {
-        for panel in panels.values where panel.isVisible {
+        let ids = Set([model.activeDisplay, lastPageDisplay].compactMap { $0 })
+        lastPageDisplay = model.activeDisplay
+        for (id, panel) in panels where ids.contains(id) && panel.isVisible {
             let alpha = panel.alphaValue
             guard alpha > 0.5 else { continue }
             let dipped = alpha - 0.01

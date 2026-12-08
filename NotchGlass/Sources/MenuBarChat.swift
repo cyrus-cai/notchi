@@ -164,6 +164,14 @@ struct MenuBarChat: View {
         }
     }
 
+    /// The thread ID currently displayed by `messages` — either the live
+    /// on-screen thread or the main thread's peek while `model.turns` is empty.
+    private var activeThreadID: UUID? {
+        if showsCopies { return nil }
+        if !model.turns.isEmpty { return model.threadHistoryID }
+        return model.mainThreadPeek?.item.id
+    }
+
     /// The thread is the one `model.turns` holds, so its messages take actions.
     private var onScreen: Bool { !showsCopies && !model.turns.isEmpty }
 
@@ -201,6 +209,8 @@ struct MenuBarChat: View {
                             }
                         }
                         .frame(width: NotchMetrics.chatWidth * Self.bubbleWidthFraction)
+                        // Toasts stand under this row (`GlassToastCenter`).
+                        .background(GlassToastAnchor())
                         .padding(.top, 10)
                     }
                     .padding(.bottom, overflows && showsComposer ? -Self.composerOverlap : 0)
@@ -216,6 +226,7 @@ struct MenuBarChat: View {
                 composer
                     .offset(y: composerImpulse)
                     .transition(.opacity)
+                    .transaction(stillWhileClosed)
             }
         }
         .frame(width: NotchMetrics.chatWidth)
@@ -402,9 +413,21 @@ struct MenuBarChat: View {
 
     /// The panel's header chips on this card: the pin and ⋯
     /// (the cloud machine's status, while it is on). Laid over the top of the messages, right-aligned with the
-    /// bubbles. One group: bare glyphs over a single soft dark blur.
+    /// bubbles. One liquid-glass capsule holds both glyphs.
     private var headerChips: some View {
         HStack(spacing: 6) {
+            // History, Release notes and Settings: one ⋯ of its own, left of the
+            // pin and sidebar. GlassMenu: its glass grows into the menu.
+            LiquidGlassGrowMenu(isOpen: $model.isCardMoreMenuOpen, triggerSize: 32) {
+                Image(icon: "ellipsis")
+                    .foregroundStyle(Tokens.ink)
+            } content: {
+                cardMoreMenu
+            }
+            // As the composer's ⋯ group did: pointing at it looks for a build,
+            // which then shows as the composer's update chip.
+            .onHover { if $0 { UpdaterService.shared.check(ifOlderThan: 60) } }
+            .zIndex(1)
             // Jev set the pin (`NotchModel.judgeCardPin`): the pin and its
             // label in one capsule, like the Recent chip's "N running".
             let jevPinned = model.isAnswerPinned && model.pinIsAuto
@@ -446,50 +469,30 @@ struct MenuBarChat: View {
                       }) {
                     SidebarGlyph(open: false, size: 12.5)
                 },
-            ], glass: false, bareChip: false, restsBright: true)
-            .modifier(MenuCardWindow(
-                open: model.isCardMoreMenuOpen,
-                lowerTrailing: true,
-                onDismiss: { _ in model.isCardMoreMenuOpen = false },
-                card: {
-                    AnyView(cardMoreMenu)
-                }))
+            ], glass: true)
         }
         .animation(.spring(response: 0.34, dampingFraction: 0.82),
                    value: model.isAnswerPinned && model.pinIsAuto)
         .padding(.horizontal, 4)
-        .background {
-            ZStack {
-                BackdropBlur(radius: 12, spot: true)
-                    .padding(-Self.chipBlurSpread)
-                // Dark behind the chips in dark mode, white in light mode,
-                // where a dark smudge turned the icons grey on grey.
-                Capsule(style: .continuous)
-                    .fill(colorScheme == .light ? Color.white.opacity(0.92)
-                                                : Color.black.opacity(0.7))
-                    .padding(-4)
-                    .blur(radius: 8)
-            }
-            .allowsHitTesting(false)
-        }
     }
-
-    /// How far the blur behind the header chips spreads past them.
-    private static let chipBlurSpread: CGFloat = 16
 
     /// Open the side page on `tab`, or close it when that tab already shows.
     /// The ⋯ menu: Routines and Sub-thread open the side page on their tab, and
     /// the cloud machine's row follows while it is on. Same rows as the
     /// notch's ⋯ menu (`ResultTrailingCluster.cloudMenu`).
+    /// The ⋯ menu's list; `LiquidGlassGrowMenu` draws the glass under it.
     private var cardMoreMenu: some View {
-        VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
-            if CloudMachineStatusMenuRow.isShown {
-                CloudMachineStatusMenuRow(compact: false, showDivider: false)
-            }
-        }
-        .padding(MenuCard.cardPad)
-        .frame(width: MenuCard.pickerCardWidth, alignment: .leading)
-        .manageMenuCardBackground()
+        LGMenuList(entries: [
+            .item(title: L("history.window.title"), systemImage: "ph.clock", action: {
+                HistoryArchiveWindowController.shared.present(model: model)
+            }),
+            .item(title: L("recent.menu.releaseNotes"), systemImage: "ph.calendar-star", action: {
+                model.showWhatsNew = true
+            }),
+            .item(title: L("recent.menu.settings"), systemImage: "ph.gear-six", action: {
+                model.openSettings()
+            }),
+        ], onClose: { model.isCardMoreMenuOpen = false })
     }
 
     private func openSidePage(_ tab: NotchModel.SidePageTab) {
@@ -589,7 +592,7 @@ struct MenuBarChat: View {
     }
 
     /// Sub-thread's name and its ×, at the top left of the messages, on the
-    /// same blur as the header chips.
+    /// soft blur.
     private var subThreadTitle: some View {
         HStack(spacing: 6) {
             Text(L("copyThread.tab")).captionLabel()
@@ -609,6 +612,9 @@ struct MenuBarChat: View {
             .allowsHitTesting(false)
         }
     }
+
+    /// How far the blur behind the sub-thread title spreads past it.
+    private static let chipBlurSpread: CGFloat = 16
 
     // MARK: - Messages
 
@@ -663,6 +669,7 @@ struct MenuBarChat: View {
                                     holdsLink: model.welcomeHeldLinks.contains(id),
                                     editable: !showsCopies && !model.turns.isEmpty,
                                     quotable: !showsCopies,
+                                    threadID: activeThreadID,
                                     attachedTaskLinks: grouped.attached[id] ?? [],
                                     tightTop: grouped.tightTop.contains(id))
                                 .equatable()
@@ -702,7 +709,7 @@ struct MenuBarChat: View {
                     // Any growth (streamed text, a settled answer's layout,
                     // cards) keeps the end in view while the reader is there.
                     if overflowLatched {
-                        if scroll.atBottom {
+                        if scroll.atBottom, turns.last?.isReactionReply != true {
                             if shouldPush {
                                 scrollRef.armArrivalPush()
                             }
@@ -739,7 +746,8 @@ struct MenuBarChat: View {
             // A new thread gets a new scroll view, so no offset from the last
             // one carries over.
             .id(turns.first?.id)
-            .modifier(OpensAtEnd(followsEnd: followsEnd))
+            // A reply to a reaction lands below without moving the list.
+            .modifier(OpensAtEnd(followsEnd: followsEnd && turns.last?.isReactionReply != true))
             .scrollDisabled(!overflows)
             .modifier(TracksGlassViewport(viewport: glassViewport))
             .modifier(TrackScrollEnd(position: scroll, changed: { end in
@@ -772,10 +780,13 @@ struct MenuBarChat: View {
             .padding(.vertical, overflows ? 0 : -Self.glassGutter)
             // The gaps between bubbles take the wheel too, instead of passing
             // it to the window underneath, and a right-click.
-            .background(Color.black.opacity(0.001).contextMenu { chatMenu })
+            .background(Color.black.opacity(0.001)
+                .liquidGlassContextMenu(entries: { chatMenuEntries }, fallback: { EmptyView() }))
             // A new message (one sent, or the answer starting) always brings
             // the end into view, even after a scroll up.
             .onChange(of: turns.last?.id) { _, newID in
+                // A reply to a reaction stays put: "Made 1 response" leads to it.
+                if turns.last?.isReactionReply == true { return }
                 let isFreshArrival = isOpen && !reduceMotion && overflowLatched
                     && (newID.flatMap { arrivalPacer.freshArrival(for: $0) }.map { $0.arrivedAt >= openedAt } ?? false)
                 if isFreshArrival {
@@ -818,6 +829,21 @@ struct MenuBarChat: View {
             .onChange(of: endRequest) { _, _ in scrollToEnd(proxy, animated: false) }
             // ⌘F: bring the current match into view, mounting older
             // messages first when it lies above the mounted ones.
+            // "Made 1 response": bring Notchi's reply into view.
+            .onReceive(model.jumpToTurn) { target in
+                guard !showsCopies, let index = turns.firstIndex(where: { $0.id == target }) else { return }
+                scroll.atBottom = false
+                scroll.pinnedUntil = .distantPast
+                let mounted = index >= mountedStart(in: turns)
+                if !mounted { mountedFromID = target }
+                DispatchQueue.main.async {
+                    if mounted {
+                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .center) }
+                    } else {
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                }
+            }
             .onReceive(model.threadSearch.position.$target.removeDuplicates()) { target in
                 guard let target, !showsCopies,
                       let index = turns.firstIndex(where: { $0.id == target }) else { return }
@@ -867,18 +893,18 @@ struct MenuBarChat: View {
     private func installHeightPull() {
         heightPull.span = { expandedCap - messagesCap }
         heightPull.accepts = { [scrollRef] event in
-            overflows && (!model.showRoutines || showsCopies) && model.pointerInside
+            overflows && (!model.showRoutines || showsCopies) && model.isPointerOverIsland()
                 && event.window != nil && event.window === scrollRef.view?.window
         }
         heightPull.atEnd = { [scrollRef] in scrollRef.isAtBottom }
         heightPull.acceptsDismiss = { [scrollRef] event in
-            (!model.showRoutines || showsCopies) && model.pointerInside
+            (!model.showRoutines || showsCopies) && model.isPointerOverIsland()
                 && !model.isFloatingCardOpen
                 && event.window != nil && event.window === scrollRef.view?.window
         }
         heightPull.dismiss = { model.fullClose() }
         heightPull.revealsThread = { [scrollRef] event in
-            model.replyOnly && model.pointerInside
+            model.replyOnly && model.isPointerOverIsland()
                 && event.window != nil && event.window === scrollRef.view?.window
         }
         heightPull.revealThread = { model.showWholeThreadFromReply() }
@@ -1074,6 +1100,32 @@ extension MenuBarChat {
         Button(L("menuBar.whatsNew")) { model.showWhatsNew = true }
     }
 
+    /// `chatMenu` for the liquid-glass context menu. The composer keeps the
+    /// native `chatMenu`: a right-click catcher over it would take the text
+    /// field's own Cut / Copy / Paste menu away.
+    var chatMenuEntries: [LGDropdownEntry] {
+        var list: [LGDropdownEntry] = [
+            .item(title: L("shortcuts.newChat"), disabled: model.turns.isEmpty) {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { model.newChat() }
+            },
+            .item(title: Self.bare(L("menuBar.history"))) { model.showHistory = true },
+        ]
+        if !model.turns.isEmpty {
+            list.append(.item(title: Self.bare(L(model.isAnswerPinned ? "result.unpin" : "result.pin"))) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                    model.toggleAnswerPin()
+                }
+            })
+            if NotchModel.detachedWindowsEnabled {
+                list.append(.item(title: Self.bare(L("detached.open"))) { model.openDetachedWindow() })
+            }
+        }
+        list.append(.separator())
+        list.append(.item(title: Self.bare(L("menuBar.settings"))) { model.openSettings() })
+        list.append(.item(title: L("menuBar.whatsNew")) { model.showWhatsNew = true })
+        return list
+    }
+
     /// A menu title without its trailing "…" or "(⌘P)" shortcut note.
     static func bare(_ title: String) -> String {
         var base = title
@@ -1150,6 +1202,9 @@ private struct ChatRow: View, Equatable {
     var editable = false
     /// Quote works on the main thread's peek too: the prompt continues it.
     var quotable = false
+    /// The thread this row belongs to — live on-screen thread or main thread
+    /// peek — so reactions and delete work even before `model.turns` is loaded.
+    var threadID: UUID? = nil
     /// Background-task links attached to this assistant message's bubble.
     var attachedTaskLinks: [AttachedTaskLink] = []
     /// True when this user bubble immediately follows another visible user bubble.
@@ -1158,6 +1213,7 @@ private struct ChatRow: View, Equatable {
     static func == (a: ChatRow, b: ChatRow) -> Bool {
         a.turn == b.turn && a.onScreen == b.onScreen && a.live == b.live
             && a.editable == b.editable && a.quotable == b.quotable
+            && a.threadID == b.threadID
             && a.holdsAnswer == b.holdsAnswer && a.holdsLink == b.holdsLink
             && a.streamingNow == b.streamingNow && a.askFailed == b.askFailed
             && a.isLast == b.isLast && a.question == b.question
@@ -1167,6 +1223,16 @@ private struct ChatRow: View, Equatable {
     }
 
     var body: some View {
+        let model = model
+        let threadID = threadID
+        content.environment(\.reactionResponse, ReactionResponseContext(
+            model: model, turnID: turn.id,
+            thread: { threadID.map { model.turnsOfThread($0) } ?? model.turns },
+            jump: { model.jumpToTurn.send($0) }))
+    }
+
+    @ViewBuilder
+    private var content: some View {
         if let target = turn.threadLink, !turn.threadReport {
             TaskLinkLine(model: model, target: target, title: turn.text)
         } else if let example = turn.example {
@@ -1180,7 +1246,11 @@ private struct ChatRow: View, Equatable {
         } else if turn.role == "user" {
             VStack(alignment: .leading, spacing: 5) {
                 if !turn.imageFiles.isEmpty {
-                    SavedTurnImages(files: turn.imageFiles)
+                    SavedTurnImages(files: turn.imageFiles, menu: { url in
+                        QuestionTurnMenu.entries(onReply: onReply, onDelete: onDelete,
+                                                 reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn),
+                                                 image: url, messageText: turn.displayText)
+                    })
                 } else if turn.usedClipboard {
                     // The notch's line over a question asked with the clipboard.
                     Text(L("result.basedOnCopied"))
@@ -1191,14 +1261,25 @@ private struct ChatRow: View, Equatable {
                 }
                 UserQuestionBubble(text: turn.displayText, baseFont: MenuBarChat.baseFont,
                                    isAgent: turn.isAgent,
-                                   reaction: turn.reaction, fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
+                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
                                    savedOnly: turn.savedOnly,
                                    sentAt: timestamp)
                     .liquidGlassContextMenu(
-                        entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete) },
+                        entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete,
+                                                            reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn)) },
                         fallback: { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
                     )
+                if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                    ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                                  userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(onReact, turn))
+                        .padding(.top, ReactionChips.gap - 5)
+                        .transition(ReactionChips.appear)
+                }
+                ReactionResponseLine(segment: "message")
             }
+            .animation(ReactionChips.spring, value: turn.userReactions)
+            .animation(ReactionChips.spring, value: turn.reaction)
+            .animation(ReactionChips.spring, value: turn.modelReactions)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, tightTop ? -2 : 0)
         } else {
@@ -1213,11 +1294,17 @@ private struct ChatRow: View, Equatable {
     private var onEdit: (() -> Void)? {
         editable && model.canEdit(turn) ? { model.beginEdit(of: turn) } : nil
     }
+    private var onReact: ReactionToggle? {
+        guard let targetID = threadID, !model.isStreaming else { return nil }
+        return { emoji, segment, excerpt in
+            model.toggleUserReaction(emoji, segment: segment, excerpt: excerpt, turnID: turn.id, threadID: targetID)
+        }
+    }
     private var onDelete: (() -> Void)? {
-        guard editable, !model.threadIsAgentRun, !model.isStreaming else { return nil }
+        guard let targetID = threadID, !model.threadIsAgentRun, !model.isStreaming else { return nil }
         return {
             withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
-                model.deleteTurn(turn.id, threadID: model.threadHistoryID)
+                model.deleteTurn(turn.id, threadID: targetID)
             }
         }
     }
@@ -1245,6 +1332,10 @@ private struct ChatRow: View, Equatable {
                 onReply: onReply,
                 onQuote: quotable ? { quote in model.beginReply(quote: quote) } : nil,
                 onDelete: onDelete,
+                userReactions: turn.userReactions,
+                modelReactions: turn.modelReactions,
+                replyQuote: turn.replyQuote,
+                onToggleReaction: onReact,
                 regenModel: turn.regenModel,
                 answerModel: turn.answerModel,
                 agentTrail: turn.isAgent
@@ -1711,9 +1802,9 @@ final class MessagesScrollRef {
     var isAtBottom: Bool {
         guard let view, view.window != nil, let doc = view.documentView else { return true }
         let clip = view.contentView
-        let tolerance: CGFloat = 4
+        let tolerance: CGFloat = 12
         if doc.isFlipped {
-            return clip.bounds.maxY >= doc.frame.height - tolerance
+            return clip.bounds.maxY >= doc.frame.maxY - tolerance
         } else {
             return clip.bounds.minY <= tolerance
         }
@@ -1886,7 +1977,7 @@ final class ChatHeightPull: ObservableObject {
         case .changed:
             switch gesture {
             case .pendingReveal:
-                if dy < 0 || abs(event.scrollingDeltaX) > abs(dy) {
+                if dy < 0 || (dy != 0 && abs(event.scrollingDeltaX) > 2 * abs(dy)) {
                     gesture = .ignoring
                     return false
                 }
@@ -1904,7 +1995,7 @@ final class ChatHeightPull: ObservableObject {
                     return trackDismiss(dy)
                 }
                 // Up, or mostly sideways, isn't a pull.
-                if dy < 0 || abs(event.scrollingDeltaX) > abs(dy) {
+                if dy < 0 || (dy != 0 && abs(event.scrollingDeltaX) > 2 * abs(dy)) {
                     gesture = .ignoring
                     return false
                 }
@@ -2464,6 +2555,8 @@ private struct MenuBarHeaderChipsHost<Content: View>: View {
 
     var body: some View {
         content()
+            // The hidden copy's ⋯ must not run its own grow menu off the shared flag.
+            .environment(\.lgGrowMenuInactive, !isShown)
             .opacity(isShown ? 1 : 0)
             .allowsHitTesting(isShown)
             .animation(nil, value: sidePage.isOpen)

@@ -156,12 +156,39 @@ private enum HistoryTurnStore {
     @discardableResult
     nonisolated static func save(_ turns: [NotchModel.Turn], for id: UUID) -> Bool {
         guard let data = try? JSONEncoder().encode(turns) else { return false }
+        traceDropped(previous: cache.object(forKey: id.uuidString as NSString)?.turns, now: turns, id: id)
         let url = fileURL(for: id)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         guard (try? data.write(to: url, options: .atomic)) != nil else { return false }
         cache.setObject(Box(turns), forKey: id.uuidString as NSString)
         remember(id.uuidString, pinned: false)
         return true
+    }
+
+    /// Logs a save that leaves out turns the previous save of the same thread
+    /// had, with the calls that led to it, to `Notchi/turn-trace.log`. On
+    /// 2026-12-07 the first message after two launches lost one turn (09:40
+    /// the user's "test", 10:03 the reply to "hello") and nothing recorded
+    /// which path wrote the shorter list.
+    private nonisolated static func traceDropped(previous: [NotchModel.Turn]?, now: [NotchModel.Turn], id: UUID) {
+        guard let previous, !previous.isEmpty else { return }
+        let kept = Set(now.map(\.id))
+        let dropped = previous.filter { !kept.contains($0.id) }
+        guard !dropped.isEmpty else { return }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let lines = dropped.prefix(4).map { "  - \($0.role) \(String($0.text.prefix(24)).replacingOccurrences(of: "\n", with: " "))" }
+        let stack = Thread.callStackSymbols.dropFirst(2).prefix(8).map { "    " + $0 }
+        let entry = (["\(stamp) thread=\(id.uuidString.prefix(8)) dropped=\(dropped.count) before=\(previous.count) after=\(now.count)"]
+            + lines + stack).joined(separator: "\n") + "\n"
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("Notchi/turn-trace.log")
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(Data(entry.utf8))
+            try? handle.close()
+        } else {
+            try? Data(entry.utf8).write(to: url)
+        }
     }
 
     nonisolated static func delete(ids: [UUID]) {
@@ -451,6 +478,65 @@ final class NotchModel: ObservableObject {
         /// bubble's corner. Nil on assistant turns and when Jev chose none.
         /// Persisted, so a reopened thread keeps it.
         var reaction: String? = nil
+        /// Emoji the user put on this message from its right-click menu, in the
+        /// order added, each on the bubble it was put on. Sent to the model as
+        /// a note on the next user message (`contextMessages`). Persisted.
+        var userReactions: [UserReaction] = []
+        /// Emoji the chat model put on a bubble of this message with
+        /// `react_to_message`, each on its bubble. Persisted.
+        var modelReactions: [UserReaction] = []
+        /// Optional quoted reference shown at the top of an assistant bubble
+        /// (e.g. which reacted message/excerpt a reaction-triggered reply answers).
+        var replyQuote: String? = nil
+        /// On a reply Notchi wrote to the user's emoji reaction: the bubbles
+        /// the reaction was on (`NotchModel.reactionKey`). Those bubbles show
+        /// "Made 1 response", which jumps here. Persisted.
+        var reactionSources: [String] = []
+        /// A reply to a reaction: arriving, it leaves the thread's scroll
+        /// position where it is ("Made 1 response" leads to it).
+        var isReactionReply: Bool { !reactionSources.isEmpty }
+
+        struct UserReaction: Codable, Equatable, Hashable {
+            var emoji: String
+            /// Which bubble of the message: "message" for a whole user message,
+            /// "lead" or a bubble key (`AssistantTurnView.keyed`) for an answer.
+            var segment: String
+            /// The start of that bubble's text, for the model's note.
+            var excerpt: String
+        }
+
+        /// The emoji on one bubble, in the order added.
+        func reactions(on segment: String) -> [String] {
+            userReactions.filter { $0.segment == segment }.map(\.emoji)
+        }
+
+        /// The emoji on a user message.
+        var messageReactions: [String] { reactions(on: "message") }
+
+        /// Notchi's emoji on one bubble: Jev's tapback (`reaction`, on a user
+        /// message) first, then the model's own, without repeats.
+        func notchiReactions(on segment: String) -> [String] {
+            var out: [String] = []
+            if segment == "message", let reaction { out.append(reaction) }
+            for r in modelReactions where r.segment == segment && !out.contains(r.emoji) {
+                out.append(r.emoji)
+            }
+            return out
+        }
+
+        /// Notchi's emoji on a user message.
+        var notchiMessageReactions: [String] { notchiReactions(on: "message") }
+
+        /// The short ref the model uses to name this message (`react_to_message`).
+        var ref: String { String(id.uuidString.replacingOccurrences(of: "-", with: "").prefix(6)).lowercased() }
+
+        /// A bubble's ref: the message ref, plus the bubble key for any bubble
+        /// but the message's first.
+        func ref(segment: String) -> String {
+            segment == "message" || segment == "lead"
+                ? ref
+                : ref + "/" + segment.replacingOccurrences(of: "\u{1e}", with: "/")
+        }
         /// A *user* turn that came in from the Notchi bot in Telegram
         /// (`TelegramBridge`), marked under its bubble. Persisted.
         var fromTelegram: Bool = false
@@ -733,7 +819,7 @@ final class NotchModel: ObservableObject {
         // its whole thread down with it. `decodeIfPresent` + defaults is what keeps old saved conversations
         // loadable. `role`/`text` are required — every saved turn has them.
         // `toolActivity` is deliberately absent: it's runtime-only UI state.
-        enum CodingKeys: String, CodingKey { case id, role, text, streaming, hidesUserBubble, usedClipboard, sources, isError, regenModel, answerModel, imageFiles, isAgent, agentLog, reasoning, loopRound, loopID, reaction, fromTelegram, fromSignal, sharedLinks, isLocal, localizedParts, captures, sentAt, interrupted, example, licenseCard, settingsCard, media, toolTrail, folders, proactive, savedOnly, threadLink, threadReport }
+        enum CodingKeys: String, CodingKey { case id, role, text, streaming, hidesUserBubble, usedClipboard, sources, isError, regenModel, answerModel, imageFiles, isAgent, agentLog, reasoning, loopRound, loopID, reaction, userReactions, modelReactions, replyQuote, reactionSources, fromTelegram, fromSignal, sharedLinks, isLocal, localizedParts, captures, sentAt, interrupted, example, licenseCard, settingsCard, media, toolTrail, folders, proactive, savedOnly, threadLink, threadReport }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -754,6 +840,10 @@ final class NotchModel: ObservableObject {
             loopRound    = try c.decodeIfPresent(Int.self, forKey: .loopRound)
             loopID       = try? c.decodeIfPresent(UUID.self, forKey: .loopID)
             reaction     = try c.decodeIfPresent(String.self, forKey: .reaction)
+            userReactions = (try? c.decodeIfPresent([UserReaction].self, forKey: .userReactions)) ?? []
+            modelReactions = (try? c.decodeIfPresent([UserReaction].self, forKey: .modelReactions)) ?? []
+            replyQuote   = try? c.decodeIfPresent(String.self, forKey: .replyQuote)
+            reactionSources = (try? c.decodeIfPresent([String].self, forKey: .reactionSources)) ?? []
             fromTelegram = try c.decodeIfPresent(Bool.self, forKey: .fromTelegram) ?? false
             fromSignal   = try c.decodeIfPresent(Bool.self, forKey: .fromSignal) ?? false
             sharedLinks  = try c.decodeIfPresent([String].self, forKey: .sharedLinks) ?? []
@@ -3718,6 +3808,7 @@ final class NotchModel: ObservableObject {
         let count = slashMatches.count
         guard count > 0 else { return false }
         slashHighlight = ((slashHighlight + delta) % count + count) % count
+        MenuHoverScope.keyboardMoved()
         return true
     }
 
@@ -5921,7 +6012,7 @@ final class NotchModel: ObservableObject {
         ProactiveEngine.shared.start(model: self)
         refreshAgentSkills()
         bindChatLoops()
-        AnswerLinks.report = { [weak self] in self?.flashSavedCue($0) }
+        AnswerLinks.report = { GlassToastCenter.shared.show(GlassToastItem(kind: .error, title: $0)) }
         // A debounced archive write may still be pending when the user quits;
         // flush it synchronously so a ⌘Q moments after an answer can't lose the
         // newest row.
@@ -7807,13 +7898,19 @@ final class NotchModel: ObservableObject {
         }
     }
 
+    /// Live pointer-in-island test, immune to stale `.onHover` exit events
+    /// after a resize or while the card is pinned.
+    func isPointerOverIsland(slop: CGFloat = 2) -> Bool {
+        pointerInsideIsland(on: activeDisplay, slop: slop) ?? pointerInside
+    }
+
     /// Judged from where the pointer is, not from `pointerInside`: when the
     /// island resizes under a resting pointer (the split list folding back to
     /// the idle prompt), AppKit sends an exit with no enter after it, and the
     /// hover flag stays false until the pointer leaves and comes back.
     private func pullTargetsPanel(_ event: NSEvent) -> Bool {
         guard event.window is NotchPanel else { return false }
-        return pointerInsideIsland(on: activeDisplay, slop: 2) ?? pointerInside
+        return isPointerOverIsland(slop: 2)
     }
 
     private func trackThreadDismiss(_ dy: CGFloat) -> Bool {
@@ -11888,6 +11985,15 @@ final class NotchModel: ObservableObject {
         var pendingProactive: [String] = []
         var seenUser = false
         for turn in kept {
+            // Reactions the user put on this message go on the next user
+            // message, like the other harness notes. They ask for no reply.
+            defer {
+                for r in turn.userReactions {
+                    let whose = turn.role == "user" ? "their own message" : "your message"
+                    pendingProactive.append("[Harness note, not from the user: the user reacted \(r.emoji) to "
+                        + "\(whose) (ref \(turn.ref(segment: r.segment))): \"\(r.excerpt)\"]")
+                }
+            }
             var text = turn.text
             // A line the app wrote into the thread itself (a guide, an
             // announcement, a feedback receipt): the user saw it.
@@ -11923,10 +12029,12 @@ final class NotchModel: ObservableObject {
             if turn.role == "user", let note = imageLocationNote(turn.imageFiles) { text += note }
             if turn.role == "user" {
                 if let sent = turn.sentAt {
-                    text = "[sent \(stampFormatter.string(from: sent))]\n" + text
+                    text = "[sent \(stampFormatter.string(from: sent)), ref \(turn.ref)]\n" + text
                 } else if !notedUndated {
                     notedUndated = true
-                    text = "[sent earlier; time not recorded]\n" + text
+                    text = "[sent earlier; time not recorded, ref \(turn.ref)]\n" + text
+                } else {
+                    text = "[ref \(turn.ref)]\n" + text
                 }
                 if !pendingTrail.isEmpty {
                     text = "[Harness note, not from the user: tools you ran for your previous answer. "
@@ -12797,6 +12905,12 @@ final class NotchModel: ObservableObject {
                                 try self.readTask(taskID, askedIn: answerID)
                             }
                         })
+                        agentTools.append(ReactToMessageTool { [weak self] ref, emoji in
+                            guard let self else { return "Not added: the conversation is gone." }
+                            return await MainActor.run {
+                                self.reactFromModel(ref: ref, emoji: emoji, answerID: answerID, threadID: threadID)
+                            }
+                        })
                         agentTools.append(QuestionAfterAnswerTool { [weak self] questions in
                             guard let self else { return "Not sent: the conversation is gone." }
                             return await MainActor.run {
@@ -12807,13 +12921,14 @@ final class NotchModel: ObservableObject {
                         })
                     } else {
                         // A task's own line into the main conversation, sent
-                        // on its judgment.
+                        // on its judgment, plus its live milestone proposal.
                         agentTools.append(TellUserTool(tell: { [weak self] message, interrupt in
                             guard let self else { throw CancellationError() }
                             return await MainActor.run {
                                 self.postTaskUpdate(threadID: threadID, text: message, interrupt: interrupt)
                             }
                         }, threadID: threadID))
+                        agentTools.append(ProposalTool(threadID: threadID))
                     }
                     agentTools.append(ManageLoopTool { [weak self] request in
                         guard let self else { throw CancellationError() }
@@ -12995,9 +13110,18 @@ final class NotchModel: ObservableObject {
                         harness.ackService = askService
                     }
                     if taskRound {
+                        TaskProposals.shared.resetStats(threadID)
                         harness.timeBudget = Self.taskTimeBudget
-                        // Most turns of a task pick the next tool call.
+                        // Routine tool steps stay fast on "low"; opening
+                        // planning, diverged replanning, and forced closing
+                        // turns step up to "medium".
                         harness.reasoningEffort = "low"
+                        harness.reasoningEffortForTurn = { iteration, forceNoTools in
+                            if forceNoTools || iteration == 0 { return "medium" }
+                            if iteration <= 2 && !TaskProposals.shared.hasProposal(threadID) { return "medium" }
+                            if TaskProposals.shared.hasDiverged(threadID) { return "medium" }
+                            return "low"
+                        }
                         harness.roundNote = { [weak self] completed in
                             TaskProposals.shared.recordStep(threadID, completed)
                             return self?.taskRoundFacts(threadID)
@@ -13362,6 +13486,30 @@ final class NotchModel: ObservableObject {
                             self.turns[i].sharedLinks.append(pageURL)
                         }
                     }
+                }
+                // The model answered with a reaction only: the round keeps no
+                // answer turn.
+                if loopRound == nil, self.reactedRounds.contains(answerID),
+                   acc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    pendingFlush?.cancel()
+                    streamSettled = true
+                    self.stopThinkingWordRotation(for: answerID)
+                    self.endThinking(for: answerID)
+                    self.markFinished(id: answerID)
+                    if let i = thread.firstIndex(where: { $0.id == answerID }) { thread[i].streaming = false }
+                    thread = self.rebased(thread, answerID: answerID, threadID: threadID)
+                    thread.removeAll { $0.id == answerID }
+                    if self.isOnScreen(answerID: answerID),
+                       let i = self.turns.firstIndex(where: { $0.id == answerID }) {
+                        self.turns.remove(at: i)
+                    }
+                    self.persistThread(thread, threadID: threadID, answer: "", answerID: answerID,
+                                       service: askService)
+                    _ = self.takeCardSend(threadID)
+                    ChatLoopManager.shared.roundFinished(
+                        threadID: threadID, loopID: loopID, loopRound: loopRound,
+                        failed: false, done: false, answer: "")
+                    return
                 }
                 // Final flush: the terminal writes below must see the complete
                 // text (pieces may still be buffered inside the throttle window,
@@ -14208,24 +14356,10 @@ final class NotchModel: ObservableObject {
                       ? L("feedback.addedFile") : L("feedback.addedNotes"))
     }
 
-    /// Briefly show "Saved to Notes" under the record input, then fade it. A new
-    /// save resets the timer so back-to-back jots don't flicker.
+    /// "Added to Notes" and the like, as a glass toast at the top end of the
+    /// window (`GlassToastCenter`).
     private func flashSavedCue(_ line: String) {
-        noteCueTask?.cancel()
-        lastSavedNote = line
-        noteCueTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_700_000_000)
-            guard !Task.isCancelled else { return }
-            // Clear the cue on the SAME spring the record view and the island both
-            // use for this state (response 0.42, damping 0.82). Driving it explicitly
-            // — rather than leaning on the implicit `.animation(value:)` modifiers —
-            // puts the inner line's fade and the outer island's height collapse on
-            // one shared transaction, so they can't be scheduled apart and the panel
-            // draws up as a single smooth motion instead of a two-step settle.
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
-                self?.lastSavedNote = nil
-            }
-        }
+        GlassToastCenter.shared.show(GlassToastItem(title: line))
     }
 
     /// Whether the round identified by its answer placeholder is still the one on
@@ -14497,6 +14631,364 @@ final class NotchModel: ObservableObject {
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             saveHistory()
         }
+        touchMainThreadPeek(threadID)
+    }
+
+    /// One newly-added user reaction queued for the debounced reaction
+    /// decision pipeline (`scheduleReactionResponse`).
+    private struct PendingReactionEvent: Equatable {
+        let turnID: UUID
+        let role: String
+        let emoji: String
+        let segment: String
+        let excerpt: String
+    }
+
+    /// Pending user reactions per thread, coalesced over a short window so
+    /// reacting to several bubbles in a row triggers one decision, not many.
+    private var pendingReactionEvents: [UUID: [PendingReactionEvent]] = [:]
+    private var reactionResponseTasks: [UUID: Task<Void, Never>] = [:]
+    /// Bubbles the user reacted to (`reactionKey`) whose response from Notchi
+    /// is still being decided. They show "Making response" until it lands.
+    @Published private(set) var reactionResponding: Set<String> = []
+    /// A turn the thread views should scroll to ("Made 1 response"). Each
+    /// view on screen that holds the turn scrolls to it.
+    let jumpToTurn = PassthroughSubject<UUID, Never>()
+
+    /// A thread's turns wherever they are held: on screen, in a detached
+    /// window, or in its saved record.
+    func turnsOfThread(_ threadID: UUID) -> [Turn] {
+        if threadHistoryID == threadID, !turns.isEmpty { return turns }
+        if let detached = detachedThreadStores[threadID] { return detached.turns }
+        return history.first(where: { $0.id == threadID })?.conversation ?? []
+    }
+
+    /// One bubble of one message: a reaction's place.
+    static func reactionKey(_ turnID: UUID, _ segment: String) -> String {
+        turnID.uuidString + "|" + segment
+    }
+    private static let reactionDebounceNs: UInt64 = 1_400_000_000
+
+    /// Add `emoji` to a message's reactions, or remove it when the message
+    /// already has it (right-click menu's emoji row, or a click on the chip).
+    /// Same reach as `deleteTurn`: the panel, a detached window following the
+    /// thread, and its saved record.
+    func toggleUserReaction(_ emoji: String, segment: String = "message", excerpt: String,
+                            turnID: UUID, threadID: UUID) {
+        guard canDeleteTurns(in: threadID) else { return }
+        let onScreen = threadHistoryID == threadID && !turns.isEmpty
+        var thread = onScreen ? turns
+            : detachedThreadStores[threadID]?.turns
+                ?? history.first(where: { $0.id == threadID })?.conversation
+                ?? []
+        guard let index = thread.firstIndex(where: { $0.id == turnID }),
+              !thread[index].streaming else { return }
+        let addedEvent: PendingReactionEvent?
+        if let at = thread[index].userReactions.firstIndex(where: { $0.emoji == emoji && $0.segment == segment }) {
+            thread[index].userReactions.remove(at: at)
+            addedEvent = nil
+            pendingReactionEvents[threadID]?.removeAll {
+                $0.turnID == turnID && $0.segment == segment && $0.emoji == emoji
+            }
+            if pendingReactionEvents[threadID]?.contains(where: { $0.turnID == turnID && $0.segment == segment }) != true {
+                reactionResponding.remove(Self.reactionKey(turnID, segment))
+            }
+            if pendingReactionEvents[threadID]?.isEmpty == true {
+                pendingReactionEvents.removeValue(forKey: threadID)
+                reactionResponseTasks.removeValue(forKey: threadID)?.cancel()
+            }
+        } else {
+            let plain = MarkdownParser.plainText(excerpt)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let short = plain.count > 80 ? String(plain.prefix(80)) + "…" : plain
+            thread[index].userReactions.append(.init(emoji: emoji, segment: segment, excerpt: short))
+            addedEvent = PendingReactionEvent(
+                turnID: turnID, role: thread[index].role,
+                emoji: emoji, segment: segment, excerpt: short
+            )
+        }
+        if onScreen { turns = thread }
+        if detachedThreadStores[threadID] != nil { detachedThreadStores[threadID]?.turns = thread }
+        if let h = history.firstIndex(where: { $0.id == threadID }) {
+            history[h].turns = thread
+            saveHistory()
+        }
+        touchMainThreadPeek(threadID)
+        if let addedEvent {
+            pendingReactionEvents[threadID, default: []].append(addedEvent)
+            reactionResponding.insert(Self.reactionKey(turnID, segment))
+            scheduleReactionResponse(for: threadID, baselineUserTurnID: thread.last(where: { $0.role == "user" })?.id)
+        }
+    }
+
+    private func scheduleReactionResponse(for threadID: UUID, baselineUserTurnID: UUID?) {
+        reactionResponseTasks[threadID]?.cancel()
+        reactionResponseTasks[threadID] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.reactionDebounceNs)
+            guard !Task.isCancelled, let self else { return }
+            await self.processPendingReactions(in: threadID, baselineUserTurnID: baselineUserTurnID)
+        }
+    }
+
+    private struct ReactionDecision: Decodable {
+        struct MemoryNote: Decodable {
+            let file: String
+            let note: String
+        }
+        let action: String
+        let reply: String?
+        let emoji: String?
+        let memory: MemoryNote?
+    }
+
+    private static let reactionDecisionPrompt = """
+    The user just reacted with an emoji to a message in an ongoing conversation with you (Notchi).
+    Decide how to respond based on the actual context and the emoji's meaning. Respond ONLY with a single JSON object (no markdown fences, no commentary):
+
+    {
+      "action": "reply" | "react",
+      "reply": "<short natural reply in the user's language, only when action is reply, else null>",
+      "emoji": "<one emoji, only when action is react, else null>",
+      "memory": { "file": "<filename.md>", "note": "<one concise bullet to remember>" } | null
+    }
+
+    Guidelines:
+    1. Choose "reply" when a brief text response genuinely helps:
+       - Dislike (👎): briefly acknowledge what missed the mark, adjust, or ask a focused 1-line follow-up if needed. Never over-apologize.
+       - Strong interest / momentum (👀, 🚀) on a specific link, option, or idea: offer a crisp next step or one-line follow-up.
+       - Warmth / celebration (❤️, 🎉, 🙏) when a short human reply fits naturally.
+       Keep replies concise (1–2 short sentences max), matching the conversation's language and tone.
+    2. Choose "react" when an emoji back on the message the user reacted to feels right and text would be noisy. The same emoji is fine.
+       Choose "react" for a simple acknowledgment / wrap-up (e.g., a casual 👍) too. Always answer with one of the two.
+    3. Memory linkage (independent of action):
+       - Set "memory" ONLY when the reaction reveals a durable preference, taste, or correction worth remembering across future conversations — especially on a dislike (👎) indicating what the user dislikes (style, topic, cadence, type of recommendation) or a clear positive preference.
+       - Reuse an existing memory file from the list below when one fits (e.g., "preferences.md"); otherwise use "preferences.md".
+       - Leave "memory": null for one-off situational reactions that are not long-term preferences.
+    """
+
+    private func processPendingReactions(in threadID: UUID, baselineUserTurnID: UUID?) async {
+        let events = pendingReactionEvents.removeValue(forKey: threadID) ?? []
+        reactionResponseTasks.removeValue(forKey: threadID)
+        guard !events.isEmpty else { return }
+        defer {
+            withAnimation(ReactionChips.spring) {
+                for event in events { reactionResponding.remove(Self.reactionKey(event.turnID, event.segment)) }
+            }
+        }
+        guard !isStreaming, inFlightRounds.isEmpty else { return }
+        guard let service = proactiveService else {
+            applyReactionTapback(events.last!.emoji, for: events, in: threadID)
+            return
+        }
+
+        let currentTurns: [Turn] = {
+            if threadHistoryID == threadID, !turns.isEmpty { return turns }
+            if let detached = detachedThreadStores[threadID] { return detached.turns }
+            return history.first(where: { $0.id == threadID })?.conversation ?? []
+        }()
+        guard !currentTurns.isEmpty else { return }
+        // If the user already sent a newer message while the debounce waited,
+        // let that message carry the reaction context instead of double-replying.
+        if currentTurns.last(where: { $0.role == "user" })?.id != baselineUserTurnID {
+            return
+        }
+
+        let recentTurns = currentTurns.filter {
+            !$0.streaming && !$0.isError
+                && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.suffix(8)
+
+        var input = "Recent conversation:\n"
+        for turn in recentTurns {
+            let who = turn.role == "user" ? "User" : "Assistant"
+            let body = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clipped = body.count > 600 ? String(body.prefix(600)) + "…" : body
+            let marker = events.contains(where: { $0.turnID == turn.id }) ? " [REACTED]" : ""
+            input += "- \(who)\(marker): \(clipped)\n"
+        }
+        input += "\nNew reaction(s) from the user:\n"
+        for event in events {
+            let whose = event.role == "user" ? "their own message" : "your message"
+            input += "- Reacted \(event.emoji) to \(whose): \"\(event.excerpt)\"\n"
+        }
+
+        var system = Self.reactionDecisionPrompt
+        let memoryEnabled = UserMemory.shared.enabled
+        if memoryEnabled {
+            let memories = await UserMemory.shared.loadPromptList()
+            if !memories.isEmpty {
+                system += "\n\nExisting user memory files:\n" + memories
+            }
+        }
+
+        var raw = ""
+        do {
+            let chunks = NoNoRequestContext.$current.withValue(
+                NoNoRequestContext(surface: NoNoRequestContext.suggest)
+            ) {
+                service.stream(
+                    system: system,
+                    messages: [ChatMessage(role: "user", content: input)]
+                )
+            }
+            for try await chunk in chunks { raw += chunk }
+        } catch {
+            raw = ""
+        }
+
+        guard let decision = Self.parseReactionDecision(raw) else {
+            // No usable decision: Notchi still answers, with the user's own emoji.
+            guard !isStreaming, inFlightRounds.isEmpty else { return }
+            applyReactionTapback(events.last!.emoji, for: events, in: threadID)
+            return
+        }
+        // Re-check that the user hasn't started a new turn while the decision ran.
+        guard !isStreaming, inFlightRounds.isEmpty else { return }
+        let latestTurns: [Turn] = {
+            if threadHistoryID == threadID, !turns.isEmpty { return turns }
+            if let detached = detachedThreadStores[threadID] { return detached.turns }
+            return history.first(where: { $0.id == threadID })?.conversation ?? []
+        }()
+        if latestTurns.last(where: { $0.role == "user" })?.id != baselineUserTurnID {
+            return
+        }
+
+        // 1. Memory linkage (runs regardless of reply / react / silent).
+        var memoryCapture: Turn.Capture? = nil
+        if memoryEnabled, let mem = decision.memory {
+            let note = mem.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !note.isEmpty {
+                let fileName = UserMemory.safeName(mem.file) ?? "preferences.md"
+                memoryCapture = applyReactionMemory(file: fileName, note: note)
+            }
+        }
+
+        // 2. Response action.
+        switch decision.action.lowercased() {
+        case "reply":
+            let replyText = (decision.reply ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !replyText.isEmpty else {
+                applyReactionTapback(events.last!.emoji, for: events, in: threadID)
+                return
+            }
+            let quote = events.map { event in
+                event.excerpt.isEmpty ? event.emoji : "\(event.emoji) \(event.excerpt)"
+            }.joined(separator: "\n")
+            var sources: [String] = []
+            for event in events {
+                let key = Self.reactionKey(event.turnID, event.segment)
+                if !sources.contains(key) { sources.append(key) }
+            }
+            appendReactionReply(replyText, replyQuote: quote, sources: sources,
+                                memoryCapture: memoryCapture, to: threadID)
+        default:
+            let emoji = (decision.emoji ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            applyReactionTapback(!emoji.isEmpty && emoji.count <= 4 ? emoji : events.last!.emoji,
+                                 for: events, in: threadID)
+        }
+    }
+
+    private static func parseReactionDecision(_ raw: String) -> ReactionDecision? {
+        var cleaned = ReasoningTags.visible(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("```") {
+            if let firstNewline = cleaned.firstIndex(of: "\n") {
+                cleaned = String(cleaned[cleaned.index(after: firstNewline)...])
+            }
+            if cleaned.hasSuffix("```") {
+                cleaned = String(cleaned.dropLast(3))
+            }
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let start = cleaned.firstIndex(of: "{"), let end = cleaned.lastIndex(of: "}") {
+            cleaned = String(cleaned[start...end])
+        }
+        guard let data = cleaned.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(ReactionDecision.self, from: data)
+    }
+
+    private func applyReactionMemory(file name: String, note: String) -> Turn.Capture? {
+        let memory = UserMemory.shared
+        let before = MemoryFileBefore(file: name, text: memory.read(name))
+        let bullet = note.hasPrefix("- ") ? note : "- \(note)"
+        let nextContent: String
+        if let existing = before.text?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+            if existing.localizedCaseInsensitiveContains(note) { return nil }
+            nextContent = existing + "\n" + bullet + "\n"
+        } else {
+            let heading = name == "preferences.md"
+                ? "# Preferences\n\n"
+                : "# " + name.replacingOccurrences(of: ".md", with: "").capitalized + "\n\n"
+            nextContent = heading + bullet + "\n"
+        }
+        guard memory.write(name, content: nextContent) == nil else { return nil }
+        guard let data = try? JSONEncoder().encode(before),
+              let link = String(data: data, encoding: .utf8) else { return nil }
+        return Turn.Capture(kind: .memory, link: link)
+    }
+
+    private func appendReactionReply(_ text: String, replyQuote: String?, sources: [String],
+                                     memoryCapture: Turn.Capture?, to threadID: UUID) {
+        var line = Turn(role: "assistant", text: text)
+        line.proactive = true
+        line.reactionSources = sources
+        line.sentAt = Date()
+        line.replyQuote = replyQuote
+        if let memoryCapture { line.captures = [memoryCapture] }
+
+        if threadHistoryID == threadID, !turns.isEmpty {
+            turns.append(line)
+        }
+        if detachedThreadStores[threadID] != nil {
+            detachedThreadStores[threadID]?.turns.append(line)
+        }
+        if let h = history.firstIndex(where: { $0.id == threadID }) {
+            var item = history.remove(at: h)
+            item.turns = item.conversation + [line]
+            item.a = text
+            item.t = Date()
+            history.insert(item, at: 0)
+            saveHistory()
+        }
+        touchMainThreadPeek(threadID)
+
+        guard !open else { return }
+        let glance = String(text.prefix(80))
+        if PrimaryMode.resolvesToMenuBar {
+            if !unfoldCardForReply(threadID: threadID, live: false, bubbles: [text]) {
+                NotificationService.shared.postAnswerReady(
+                    threadID: threadID, title: glance, question: glance, answer: text,
+                    proactive: true)
+            }
+        } else if !RestingResult.shared.show(glance, failed: false, kind: .message) {
+            NotificationService.shared.postAnswerReady(
+                threadID: threadID, title: glance, question: glance, answer: text,
+                proactive: true)
+        }
+    }
+
+    /// The reaction decision's "react": the emoji goes on the bubble the
+    /// user reacted to last, as Notchi's reaction (`Turn.modelReactions`).
+    private func applyReactionTapback(_ emoji: String, for events: [PendingReactionEvent], in threadID: UUID) {
+        guard let event = events.last else { return }
+        let onScreen = threadHistoryID == threadID && !turns.isEmpty
+        var thread = onScreen ? turns
+            : detachedThreadStores[threadID]?.turns
+                ?? history.first(where: { $0.id == threadID })?.conversation
+                ?? []
+        guard let i = thread.firstIndex(where: { $0.id == event.turnID }) else { return }
+        guard !thread[i].modelReactions.contains(where: { $0.emoji == emoji && $0.segment == event.segment })
+        else { return }
+        thread[i].modelReactions.append(.init(emoji: emoji, segment: event.segment, excerpt: ""))
+        withAnimation(ReactionChips.spring) {
+            if onScreen { turns = thread }
+            if detachedThreadStores[threadID] != nil { detachedThreadStores[threadID]?.turns = thread }
+        }
+        if let h = history.firstIndex(where: { $0.id == threadID }) {
+            history[h].turns = thread
+            saveHistory()
+        }
+        touchMainThreadPeek(threadID)
     }
 
     // MARK: - Reactions
@@ -14564,10 +15056,87 @@ final class NotchModel: ObservableObject {
     }
 
     private func mergeReactions(into thread: inout [Turn]) {
-        guard !turnReactions.isEmpty else { return }
         for i in thread.indices where thread[i].reaction == nil {
             thread[i].reaction = turnReactions[thread[i].id]
         }
+        for i in thread.indices {
+            for r in turnModelReactions[thread[i].id] ?? []
+            where !thread[i].modelReactions.contains(where: { $0.emoji == r.emoji && $0.segment == r.segment }) {
+                thread[i].modelReactions.append(r)
+            }
+        }
+    }
+
+    /// Reactions the model put with `react_to_message` while its round runs,
+    /// by turn id; merged into the round's snapshot like `turnReactions`.
+    private var turnModelReactions: [UUID: [Turn.UserReaction]] = [:]
+    /// Rounds whose model reacted; one that ends with no text saves no answer
+    /// turn (the reaction was the reply).
+    private var reactedRounds: Set<UUID> = []
+
+    struct RefError: Error { let message: String }
+
+    /// The turn and bubble a `react_to_message` ref names: "3fa2c1" is a
+    /// message (a reply's first bubble), "3fa2c1/text/2" a later bubble.
+    nonisolated static func resolveReactionRef(_ ref: String, in thread: [Turn]) -> Result<(Turn, String), RefError> {
+        let parts = ref.split(separator: "/", maxSplits: 1).map(String.init)
+        guard let short = parts.first?.lowercased(), !short.isEmpty else { return .failure(RefError(message: "empty ref.")) }
+        guard let target = thread.first(where: { $0.ref == short && !$0.isLocal }) else {
+            return .failure(RefError(message: "no message in this conversation has ref \(short)."))
+        }
+        guard parts.count > 1 else { return .success((target, target.role == "user" ? "message" : "lead")) }
+        guard target.role == "assistant" else { return .failure(RefError(message: "a user message's ref has no /part.")) }
+        let rest = parts[1]
+        guard let slash = rest.firstIndex(of: "/") else { return .success((target, rest)) }
+        return .success((target, rest.replacingCharacters(in: slash...slash, with: "\u{1e}")))
+    }
+
+    /// `react_to_message`: put `emoji` on the bubble `ref` names, in the thread
+    /// of the round `answerID`. Returns the tool result.
+    func reactFromModel(ref: String, emoji: String, answerID: UUID, threadID: UUID) -> String {
+        let round = inFlightRounds.firstIndex(where: { $0.answerID == answerID })
+        let thread: [Turn] = round.map { inFlightRounds[$0].thread }
+            ?? (threadHistoryID == threadID ? turns : history.first(where: { $0.id == threadID })?.conversation ?? [])
+        let target: Turn
+        let segment: String
+        switch Self.resolveReactionRef(ref, in: thread) {
+        case .failure(let error): return "Error: \(error.message)"
+        case .success(let hit): (target, segment) = hit
+        }
+        let reaction = Turn.UserReaction(emoji: emoji, segment: segment, excerpt: "")
+        func add(_ list: inout [Turn]) {
+            guard let i = list.firstIndex(where: { $0.id == target.id }),
+                  !list[i].modelReactions.contains(where: { $0.emoji == emoji && $0.segment == segment })
+            else { return }
+            list[i].modelReactions.append(reaction)
+        }
+        if !(turnModelReactions[target.id] ?? []).contains(reaction) {
+            turnModelReactions[target.id, default: []].append(reaction)
+        }
+        reactedRounds.insert(answerID)
+        withAnimation(ReactionChips.spring) {
+            add(&turns)
+            if let round { add(&inFlightRounds[round].thread) }
+            if detachedThreadStores[threadID] != nil {
+                if let round {
+                    detachedThreadStores[threadID]?.turns = inFlightRounds[round].thread
+                } else if var detached = detachedThreadStores[threadID]?.turns {
+                    add(&detached)
+                    detachedThreadStores[threadID]?.turns = detached
+                }
+            }
+        }
+        if let h = history.firstIndex(where: { $0.id == threadID }),
+           var saved = history[h].turns, saved.contains(where: { $0.id == target.id }) {
+            add(&saved)
+            history[h].turns = saved
+            saveHistory()
+        }
+        if turns.contains(where: { $0.id == target.id }) || detachedThreadStores[threadID] != nil {
+            Haptics.alignment()
+            MessageTone.play(MessageTone.tapback(for: emoji))
+        }
+        return "Reacted \(emoji) under message \(ref)."
     }
 
     /// Refresh a still-streaming round's reattach mirror with its task's current
@@ -14880,7 +15449,9 @@ final class NotchModel: ObservableObject {
         thread = Self.settlingDeadStreams(thread, live: live)
         mergeReactions(into: &thread)
         mergeCaptures(into: &thread)
-        for turn in thread { turnReactions[turn.id] = nil; turnCaptures[turn.id] = nil }
+        for turn in thread {
+            turnReactions[turn.id] = nil; turnCaptures[turn.id] = nil; turnModelReactions[turn.id] = nil
+        }
         let trimmed = ans.trimmingCharacters(in: .whitespacesAndNewlines)
         // No answer came back — the model returned nothing (a leaked tool call the
         // harness couldn't recover, an empty completion) or the stream died before
@@ -14889,8 +15460,12 @@ final class NotchModel: ObservableObject {
         // there was no trace it had ever been asked. Keep the row and mark it
         // failed instead. The body is whatever reason the answer turn already
         // holds (the XII-85 error text), else a plain "no answer" line.
-        let failed = trimmed.isEmpty
-        var body = trimmed
+        let reactionOnly = trimmed.isEmpty && answerID.map { reactedRounds.contains($0) } == true
+        if let answerID { reactedRounds.remove(answerID) }
+        let failed = trimmed.isEmpty && !reactionOnly
+        var body = reactionOnly
+            ? (thread.last(where: { $0.role == "assistant" && !$0.isError })?.text ?? "")
+            : trimmed
         // The round's own answer turn: another round on the thread may sit after it.
         let answerIndex = answerID.flatMap { id in thread.firstIndex(where: { $0.id == id }) }
             ?? thread.lastIndex(where: { $0.role == "assistant" })
@@ -16924,6 +17499,10 @@ extension NotchModel {
     /// Wall-clock time one task round runs before it stops and reports
     /// (`AgentHarness.timeBudget`). The user continues it with a message.
     static let taskTimeBudget: TimeInterval = 30 * 60
+    /// Soft budgets: past either threshold, `taskRoundFacts` tells the task to
+    /// stop expanding scope and wrap up with what it has (or ask the user).
+    static let taskSoftStepBudget = 28
+    static let taskSoftTimeBudget: TimeInterval = 10 * 60
 
     /// The wire note on a task round's question.
     static let taskRoundWireSuffix = """
@@ -16933,17 +17512,23 @@ extension NotchModel {
     conversation started. You work for the user the way a capable employee works for \
     their boss: do the whole job with your tools, and keep them as informed as they \
     would want, no more. They read their main conversation, not this thread. \
+    After 1–3 exploratory steps to inspect the real files or data, call `proposal` \
+    with action=write to set 3–5 short outcome milestones the user sees at the top \
+    of this thread. As milestones finish, batch progress updates with `proposal` \
+    action=mark (`updates`) instead of spending extra turns on single checkmarks. \
     Before each group of steps, write one plain sentence on where the work stands \
     (what is done, with numbers and ids, and what you do next): the newest one is \
     the status line they see under this task. To tell them something before your \
     report, use tell_user, on your own judgment of what matters to them: what they \
     asked for, what they said, and whether they have been asking about this task. \
     When the work stops matching what the user asked — a tool cannot do it, it is \
-    taking far longer than it should, you would take a path the user did not ask for, \
-    you would touch private data or credentials, or the request itself looks \
-    unreasonable — do not look for a way around it. Bring it to the user with \
-    tell_user awaits_reply=true: what you expected, what you found, the options and \
-    the one you recommend. When their answer comes, go on. \
+    taking far longer than it should, a core metric definition conflicts with \
+    expectations, you would take a path the user did not ask for, you would touch \
+    private data or credentials, or the request itself looks unreasonable — do not \
+    keep redoing everything in circles. Mark the affected proposal line `diverged` \
+    and bring it to the user with tell_user awaits_reply=true (what you expected, \
+    what you found, the options and the one you recommend), or commit to one explicit \
+    default definition and finish. When their answer comes, go on. \
     When one way of doing a step has failed twice, do not try it a third time: use \
     another of your tools, or report where it is stuck. \
     Your last message is the report the main conversation reads and passes on: the \
@@ -17062,9 +17647,10 @@ extension NotchModel {
 
     /// Facts a task reads after each tool round (`AgentHarness.roundNote`):
     /// the time, how long it has worked, when it last told the user anything,
-    /// and whether the user asked about it since. It judges what to do.
+    /// whether the user asked about it since, plus soft-budget / caching nudges.
     func taskRoundFacts(_ id: UUID) -> String? {
         guard let run = taskRuns[id] else { return nil }
+        let elapsedSeconds = Date().timeIntervalSince(run.startedAt)
         var note = "\n\n[Harness note, facts for your own judgment: it is "
             + Self.clockFormatter.string(from: Date())
             + "; you have worked on this for \(Self.elapsed(since: run.startedAt)); "
@@ -17077,6 +17663,16 @@ extension NotchModel {
             note += " " + asked.joined(separator: " ")
         }
         note += TaskProposals.shared.facts(id)
+        let stats = TaskProposals.shared.currentStats(id)
+        if stats.steps >= 4 && !TaskProposals.shared.hasProposal(id) {
+            note += " You have run \(stats.steps) steps without a proposal: call `proposal` action=write now with 3–5 short outcome milestones so the user can see progress."
+        }
+        if stats.slowShellStreak >= 3 {
+            note += " The last \(stats.slowShellStreak) `run_shell` calls each took 15s+ (latest: \(stats.lastShellSeconds)s). Stop re-parsing raw files every turn: convert large .xlsx/.json files once into a local CSV or SQLite cache, or combine your remaining checks into one script."
+        }
+        if stats.steps >= Self.taskSoftStepBudget || elapsedSeconds >= Self.taskSoftTimeBudget {
+            note += " Soft budget reached (\(stats.steps) steps, \(Self.elapsed(since: run.startedAt))): stop searching for new sources or adding new dimensions. Wrap up and deliver your best answer from the data you already have (state any assumptions/caveats explicitly), or if a key definition blocks you, pause with `tell_user` awaits_reply=true."
+        }
         return note + "]"
     }
 

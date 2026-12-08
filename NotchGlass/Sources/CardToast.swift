@@ -72,28 +72,6 @@ enum ReplyTiming {
     }
 }
 
-final class ToastPanel: NSPanel {
-    init() {
-        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                   backing: .buffered, defer: false)
-        level = NotchPanel.restingLevel
-        isFloatingPanel = true
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = false
-        hidesOnDeactivate = false
-        isMovable = false
-        isReleasedWhenClosed = false
-        // The card is dark glass, like the island; without this its text follows
-        // a light-mode Mac into dark ink.
-        appearance = NSAppearance(named: .darkAqua)
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-    }
-
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-}
-
 /// A click on a card lands while another app is active, so it must not be spent
 /// on activating the window.
 final class ToastHostingView<Content: View>: NSHostingView<Content> {
@@ -682,4 +660,329 @@ enum ScreenshotFlyInAnimator {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
         }
     }
+}
+
+// MARK: - Glass toast (glass-toast.tsx)
+
+/// One toast: glass-toast.tsx's `toast.success(title, { description, action })`.
+struct GlassToastItem {
+    enum Kind { case success, error }
+    var kind: Kind = .success
+    var title: String
+    var description: String? = nil
+    var actionLabel: String? = nil
+    var action: (() -> Void)? = nil
+}
+
+/// glass-toast.tsx in a panel of its own: the toast stands at the top end of
+/// the Notchi window that filed it, 16 pt in from its edges, 360 pt wide. The
+/// page (that window) leans in towards where it will stand and ripples as it
+/// lets go (`LiquidGlassGatherView`, ARRIVE.haze); the toast comes up once the
+/// lean is half done, from 80% on Dialog's spring (stiffness 256, damping
+/// 19.2), and goes where it stands (LEAVE: 0.15 s, blurred to 10 pt, to 103%).
+@MainActor
+final class GlassToastCenter {
+    static let shared = GlassToastCenter()
+
+    /// glass-toast.tsx's constants.
+    enum Spec {
+        static let offset: CGFloat = 16
+        /// min(22.5rem, the room there is).
+        static let width: CGFloat = 360
+        /// LEAD: how long after the toast is shown the page begins to lean (ms).
+        static let leadMs: Double = 48
+        /// ARRIVE.wait × GATHER.in.
+        static var waitMs: Double { leadMs + LGGather.inMs * 0.5 }
+        static let hazeArrive: Double = 40
+        static let leave: Double = 0.15
+        static let hold: TimeInterval = 4
+    }
+
+    final class State: ObservableObject {
+        @Published var item: GlassToastItem?
+        @Published var shown = false
+        @Published var leaving = false
+        @Published var hovering = false
+    }
+
+    private var panel: NSPanel?
+    private let state = State()
+    /// Where a window's toasts stand: the header row of the top-right card
+    /// (`GlassToastAnchor`), in screen coordinates. A window without one
+    /// (the notch) uses the screen's top end.
+    private var anchors: [ObjectIdentifier: (window: () -> NSWindow?, rect: NSRect)] = [:]
+
+    func setAnchor(_ rect: NSRect, in window: NSWindow) {
+        anchors[ObjectIdentifier(window)] = ({ [weak window] in window }, rect)
+    }
+
+    func clearAnchor(in window: NSWindow) {
+        anchors.removeValue(forKey: ObjectIdentifier(window))
+    }
+
+    /// The toast's frame for this page: under the card's header row, its
+    /// right edge on the row's and as wide as the row at most; or 16 pt in
+    /// from the top end of the screen.
+    private func toastFrame(height: CGFloat, page: NSWindow?) -> NSRect {
+        if let page, let anchor = anchors[ObjectIdentifier(page)], anchor.window() === page {
+            let row = anchor.rect
+            let width = min(Spec.width, row.width)
+            return NSRect(x: row.maxX - width, y: row.minY - 8 - height, width: width, height: height)
+        }
+        let screen = page?.screen ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? .zero
+        return NSRect(x: visible.maxX - Spec.offset - Spec.width, y: visible.maxY - Spec.offset - height,
+                      width: Spec.width, height: height)
+    }
+    private var hideTask: Task<Void, Never>?
+    private var generation = 0
+
+    private init() {}
+
+    /// The Notchi window a toast stands in: the key one if it is ours,
+    /// otherwise the frontmost visible one.
+    private func page() -> NSWindow? {
+        if let key = NSApp.keyWindow, key !== panel, key.isVisible { return key }
+        return NSApp.orderedWindows.first { $0 !== panel && $0.isVisible && $0.frame.width > 200 && $0.alphaValue > 0 }
+    }
+
+    func show(_ item: GlassToastItem) {
+        generation += 1
+        let gen = generation
+        hideTask?.cancel()
+        let page = page()
+        let panel = self.panel ?? makePanel()
+        self.panel = panel
+
+        state.leaving = false
+        state.shown = false
+        state.item = item
+
+        let host = panel.contentView!
+        host.layoutSubtreeIfNeeded()
+        // The view pads the toast 8 pt on every side for its shadow and the
+        // corner button; the frame below is the toast's own.
+        let toast = toastFrame(height: max(52, host.fittingSize.height - 16), page: page)
+        panel.setFrame(toast.insetBy(dx: -8, dy: -8), display: false)
+        panel.level = max(page?.level ?? .floating, .floating) + 1
+        panel.orderFrontRegardless()
+
+        // The page leans in towards the middle of where the toast will stand.
+        if let page, let content = page.contentView {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Spec.leadMs / 1000) { [weak self] in
+                guard let self, self.generation == gen else { return }
+                let mid = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+                let inWindow = page.convertPoint(fromScreen: mid)
+                let local = content.convert(inWindow, from: nil)
+                let origin = CGPoint(x: local.x,
+                                     y: content.isFlipped ? local.y : content.bounds.height - local.y)
+                let ripple = LiquidGlassGatherView(frame: content.bounds)
+                ripple.autoresizingMask = [.width, .height]
+                content.addSubview(ripple, positioned: .above, relativeTo: nil)
+                ripple.trigger(at: origin, sourceView: content, haze: Spec.hazeArrive)
+            }
+        }
+        // The toast comes up once the lean is half done.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (page == nil ? 0 : Spec.waitMs / 1000)) { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.state.shown = true
+            self.scheduleHide(gen)
+        }
+    }
+
+    private func scheduleHide(_ gen: Int) {
+        hideTask?.cancel()
+        hideTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Spec.hold * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.generation == gen else { return }
+            if self.state.hovering { return self.scheduleHide(gen) }
+            self.dismiss()
+        }
+    }
+
+    func dismiss() {
+        let gen = generation
+        hideTask?.cancel()
+        state.leaving = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + Spec.leave + 0.05) { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.panel?.orderOut(nil)
+            self.state.item = nil
+            self.state.shown = false
+            self.state.leaving = false
+        }
+    }
+
+    private func makePanel() -> NSPanel {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: Spec.width, height: 64),
+                            styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isFloatingPanel = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let host = ToastHostingView(rootView: GlassToastView(state: state, close: { [weak self] in self?.dismiss() }))
+        host.wantsLayer = true
+        panel.contentView = host
+        return panel
+    }
+}
+
+/// The toast itself (GlassToast + ToastContent): the type's icon, the title
+/// over its description, the action as a soft pill in the toast's own tone,
+/// the close button in its corner on hover. 22 pt corners; 12 pt over and
+/// under, 16 pt before, 12 pt after.
+private struct GlassToastView: View {
+    @ObservedObject var state: GlassToastCenter.State
+    let close: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// Dialog's spring: mass 1, stiffness 256, damping 19.2.
+    private static let arrive = Animation.interpolatingSpring(mass: 1, stiffness: 256, damping: 19.2)
+
+    var body: some View {
+        if let item = state.item {
+            let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+            let ink: Color = colorScheme == .dark ? .white : Color(white: 0.09)
+            HStack(spacing: 12) {
+                icon(item.kind)
+                    .frame(width: 20, height: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(2)
+                    if let description = item.description, !description.isEmpty {
+                        Text(description)
+                            .font(.system(size: 14))
+                            .opacity(0.7)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.vertical, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if let label = item.actionLabel, let action = item.action {
+                    // BUTTON's `shrink-0`: the text column gives way, never the action.
+                    ToastActionPill(label: label, ink: ink) {
+                        action()
+                        close()
+                    }
+                    .fixedSize()
+                }
+            }
+            .foregroundStyle(ink)
+            .padding(.vertical, 12)
+            .padding(.leading, 16)
+            .padding(.trailing, 12)
+            .blur(radius: state.leaving ? 10 : 0)
+            .background {
+                shape.fill(.clear)
+                    .nativeGlass(in: shape, tintOpacity: 0.6,
+                                 tint: colorScheme == .dark ? .black : .white,
+                                 frosted: colorScheme != .dark)
+                    .overlay(shape.fill((colorScheme == .dark ? Color.black : Color.white).opacity(0.6)))
+                    .overlay(shape.strokeBorder(colorScheme == .dark ? Color.white.opacity(0.79) : Color.black.opacity(0.08),
+                                                lineWidth: 0.3))
+                    .shadow(color: .black.opacity(0.1), radius: 15, y: 10)
+            }
+            .clipShape(shape)
+            .overlay(alignment: .topLeading) {
+                if state.hovering && !state.leaving {
+                    Button(action: close) {
+                        Image(icon: "xmark")
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundStyle(Color(white: 0.38))
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(.white))
+                            .shadow(color: .black.opacity(0.12), radius: 3, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .offset(x: -6, y: -6)
+                    .transition(.opacity)
+                }
+            }
+            .padding(8)
+            .scaleEffect(state.leaving ? 1.03 : (state.shown ? 1 : 0.8))
+            .opacity(state.leaving ? 0 : (state.shown ? 1 : 0))
+            .animation(state.leaving ? .easeOut(duration: GlassToastCenter.Spec.leave) : Self.arrive,
+                       value: state.shown)
+            .animation(.easeOut(duration: GlassToastCenter.Spec.leave), value: state.leaving)
+            .animation(.easeOut(duration: 0.15), value: state.hovering)
+            .onHover { state.hovering = $0 }
+            .gesture(DragGesture(minimumDistance: 8).onEnded { value in
+                if abs(value.translation.width) > 60 || value.translation.height < -30 { close() }
+            })
+        }
+    }
+
+    @ViewBuilder
+    private func icon(_ kind: GlassToastItem.Kind) -> some View {
+        ZStack {
+            Circle().stroke(lineWidth: 2).opacity(0.35).padding(1.5)
+            Path { p in
+                if kind == .success {
+                    p.move(to: CGPoint(x: 6.67, y: 10.42))
+                    p.addLine(to: CGPoint(x: 8.96, y: 12.71))
+                    p.addLine(to: CGPoint(x: 13.33, y: 7.92))
+                } else {
+                    p.move(to: CGPoint(x: 7.5, y: 7.5)); p.addLine(to: CGPoint(x: 12.5, y: 12.5))
+                    p.move(to: CGPoint(x: 12.5, y: 7.5)); p.addLine(to: CGPoint(x: 7.5, y: 12.5))
+                }
+            }
+            .stroke(style: StrokeStyle(lineWidth: 1.67, lineCap: .round, lineJoin: .round))
+        }
+    }
+}
+
+/// glass-toast.tsx BUTTON + GlassToastAction: 32 pt tall, 14 pt in, 13 pt
+/// semibold, the toast's own colour at 10% (15% on hover), 97% when pressed.
+private struct ToastActionPill: View {
+    let label: String
+    let ink: Color
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+                .padding(.horizontal, 14)
+                .frame(height: 32)
+                .background(Capsule().fill(ink.opacity(hovering ? 0.15 : 0.10)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(ToastPressStyle())
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.15), value: hovering)
+    }
+}
+
+private struct ToastPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+    }
+}
+
+/// Marks where the top-right card's toasts stand (`GlassToastCenter`): put
+/// on the card's header row.
+struct GlassToastAnchor: NSViewRepresentable {
+    final class Probe: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func layout() { super.layout(); report() }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); report() }
+        override func setFrameOrigin(_ newOrigin: NSPoint) { super.setFrameOrigin(newOrigin); report() }
+        func report() {
+            guard let window else { return }
+            let rect = window.convertToScreen(convert(bounds, to: nil))
+            MainActor.assumeIsolated { GlassToastCenter.shared.setAnchor(rect, in: window) }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ probe: Probe, context: Context) { probe.report() }
 }

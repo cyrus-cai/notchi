@@ -149,6 +149,20 @@ struct LiquidGlassBadge: View {
 
 // MARK: - 2. GlassAccordion (glass-accordion.tsx — verbatim pills & bouncy tiles)
 
+/// The kit's tempo for this app: `quick` (engine.ts `QUICK`, Emil Kowalski's
+/// timings), the same motions played faster. Cyrus asked for the faster menu.
+enum LGTempo {
+    static let quick = true
+}
+
+/// glass-accordion.tsx, `variant="tiles"`: a header that opens its answer
+/// below it. The height is a spring (stiffness 300, damping 20 on a mass of 1;
+/// `quick`: 545 / 35); the answer clears as it comes, 0.3 s
+/// `cubic-bezier(0.22,1,0.36,1)` from a 2 px blur and nothing, and back as it
+/// goes. The glass is that of every surface that opens over the page
+/// (`TINT` 0.6, `BLUR` 10.25, the 0.3 px line), with no shadow (`shadow: 0`).
+/// `pills` keeps the same motion: the pill-into-card layout does not fit a
+/// disclosure row.
 struct LiquidGlassAccordion<Header: View, Content: View>: View {
     enum Variant { case pills, tiles }
 
@@ -157,26 +171,25 @@ struct LiquidGlassAccordion<Header: View, Content: View>: View {
     var horizontalPadding: CGFloat = 12
     @Binding var isOpen: Bool
     var onToggle: (() -> Void)? = nil
+    /// Closed, the pill is as wide as its header instead of the row; open, it takes the row.
+    var hugsWhenClosed: Bool = false
     @ViewBuilder var header: () -> Header
     @ViewBuilder var content: () -> Content
-
     @Environment(\.colorScheme) private var colorScheme
 
-    // Verbatim timings from glass-accordion.tsx:
-    // pills: MORPH = 0.45s cubic-bezier(0.645, 0.045, 0.355, 1)
-    // tiles: Skiper UI Bouncy Accordion = stiffness 300, damping 20
-    private var morphAnim: Animation {
-        switch variant {
-        case .pills:
-            return .timingCurve(0.4, 0.0, 0.2, 1.0, duration: 0.34)
-        case .tiles:
-            return .interpolatingSpring(stiffness: 320, damping: 22)
-        }
+    /// STIFFNESS / DAMPING.bounce, or TILES_QUICK.
+    static var spring: Animation {
+        LGTempo.quick
+            ? .interpolatingSpring(mass: 1, stiffness: 545, damping: 35)
+            : .interpolatingSpring(mass: 1, stiffness: 300, damping: 20)
     }
+    /// ANSWER.
+    static var answer: Animation { .timingCurve(0.22, 1, 0.36, 1, duration: 0.3) }
 
     var body: some View {
         let radius: CGFloat = variant == .pills ? (isOpen ? 24 : 20) : 18
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        // Cyrus's tuned tile fill, ring and shadow.
         let fillCol: Color = colorScheme == .dark
             ? Color(red: isOpen ? 0.135 : 0.12, green: isOpen ? 0.135 : 0.12, blue: isOpen ? 0.142 : 0.128).opacity(isOpen ? 0.42 : 0.34)
             : Color(white: isOpen ? 0.99 : 0.975).opacity(isOpen ? 0.66 : 0.56)
@@ -187,13 +200,12 @@ struct LiquidGlassAccordion<Header: View, Content: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 NotchPanel.exemptNextDoubleClick()
-                if let onToggle {
-                    withAnimation(morphAnim) { onToggle() }
-                } else {
-                    withAnimation(morphAnim) { isOpen.toggle() }
+                withAnimation(Self.spring) {
+                    if let onToggle { onToggle() } else { isOpen.toggle() }
                 }
             } label: {
                 header()
+                    .fixedSize(horizontal: hugsWhenClosed && !isOpen, vertical: false)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -201,16 +213,12 @@ struct LiquidGlassAccordion<Header: View, Content: View>: View {
             if isOpen {
                 content()
                     .padding(.top, 10)
-                    .transition(
-                        .asymmetric(
-                            insertion: .opacity.combined(with: .offset(y: 4))
-                                .animation(.easeOut(duration: 0.16)),
-                            removal: .opacity.animation(.easeOut(duration: 0.10))
-                        )
-                    )
+                    .transition(.modifier(active: LGAnswerClear(amount: 0),
+                                          identity: LGAnswerClear(amount: 1))
+                                .animation(Self.answer))
             }
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(maxWidth: hugsWhenClosed && !isOpen ? nil : .infinity, alignment: .topLeading)
         .padding(.horizontal, borderless ? 0 : horizontalPadding)
         .padding(.top, borderless ? 0 : 8)
         .padding(.bottom, borderless ? 0 : (isOpen ? 12 : 8))
@@ -223,7 +231,16 @@ struct LiquidGlassAccordion<Header: View, Content: View>: View {
                     .shadow(color: .black.opacity(colorScheme == .dark ? 0.14 : 0.045), radius: isOpen ? 10 : 5, y: isOpen ? 4 : 2)
             }
         }
-        .animation(morphAnim, value: isOpen)
+        .animation(Self.spring, value: isOpen)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// ANSWER: opacity and a 2 px blur.
+private struct LGAnswerClear: ViewModifier {
+    let amount: Double
+    func body(content: Content) -> some View {
+        content.opacity(amount).blur(radius: 2 * (1 - amount))
     }
 }
 
@@ -260,25 +277,56 @@ struct LiquidGlassCard<Content: View>: View {
     }
 }
 
-// MARK: - 4. GlassDialog (glass-dialog.tsx — spring 0.92 -> 1.09 -> 1)
+// MARK: - 4. GlassDialog (glass-dialog.tsx)
+
+/// A CSS `linear(...)` easing: evenly spaced output stops over `duration`.
+struct LGLinearEasing: CustomAnimation {
+    let stops: [Double]
+    let duration: TimeInterval
+
+    func animate<V: VectorArithmetic>(value: V, time: TimeInterval, context: inout AnimationContext<V>) -> V? {
+        if time >= duration { return nil }
+        let t = max(0, time / duration) * Double(stops.count - 1)
+        let i = min(Int(t), stops.count - 2)
+        let f = t - Double(i)
+        return value.scaled(by: stops[i] + (stops[i + 1] - stops[i]) * f)
+    }
+}
+
+/// glass-dialog.tsx `MOTION`: in, up from 92% on a spring (omega 16, zeta
+/// 0.6, sampled over 0.6 s as a `linear()` curve) while it fades up in 0.2 s
+/// ease-out; out, it sinks to 97% and goes in 0.15 s
+/// `cubic-bezier(0.23,1,0.32,1)`. The pane is `TINT` 0.6 / `BLUR` 10.25 glass
+/// with the 0.3 px line, the card's two-layer `SHADOW` and a deeper
+/// `0 28px 70px / .16` under it.
+enum LGDialogMotion {
+    static let scaleIn = Animation(LGLinearEasing(stops: [0, 0.094, 0.303, 0.54, 0.752, 0.914, 1.02, 1.076, 1.094, 1.089, 1.07, 1.048, 1.027, 1.011, 1, 0.993, 0.991, 0.991, 0.993, 0.995, 1], duration: 0.6))
+    static let fadeIn = Animation.easeOut(duration: 0.2)
+    static let out = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.15)
+}
 
 struct LiquidGlassDialog<Content: View>: View {
     var cornerRadius: CGFloat = 28
     @ViewBuilder var content: () -> Content
 
-    @State private var appeared = false
+    @State private var grown = false
+    @State private var shown = false
 
     var body: some View {
+        // The app's own card look (Cyrus's tuning); the motion is glass-dialog.tsx's.
         LiquidGlassCard(cornerRadius: cornerRadius) {
             content()
         }
-        .scaleEffect(appeared ? 1.0 : 0.92)
-        .opacity(appeared ? 1.0 : 0.01)
-        .onAppear {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
-                appeared = true
+            .scaleEffect(grown ? 1.0 : 0.92)
+            .opacity(shown ? 1.0 : 0)
+            .transition(.asymmetric(
+                insertion: .identity,
+                removal: AnyTransition.scale(scale: 0.97).combined(with: .opacity)
+                    .animation(LGDialogMotion.out)))
+            .onAppear {
+                withAnimation(LGDialogMotion.scaleIn) { grown = true }
+                withAnimation(LGDialogMotion.fadeIn) { shown = true }
             }
-        }
     }
 }
 

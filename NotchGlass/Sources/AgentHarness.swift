@@ -247,6 +247,8 @@ struct ToolInvocation: Sendable {
     /// adapt, rather than the whole turn dying).
     var result: String = ""
     var isError: Bool = false
+    /// Wall-clock duration of this tool call in seconds.
+    var duration: TimeInterval = 0
     /// Structured sources a search tool surfaced this call, for the UI's source
     /// badge. Empty for non-search tools; the model never sees these (it gets
     /// `result`), they ride straight to the on-screen turn.
@@ -765,8 +767,16 @@ struct ToolRegistry: Sendable {
         return Set(tools.map(\.name).filter { !held.contains($0) })
     }
 
+    /// A tool on the registry, or a member of a group by its own name
+    /// (`read_mail` inside `mail`). Refusals, prompts and memory still name
+    /// members; on 2026-12-07 21:51 a refusal said "Use read_mail", the wire
+    /// only had `mail`, and the reply said there was no tool to read mail.
     func tool(named name: String) -> NotchTool? {
-        tools.first { $0.name == name }
+        if let tool = tools.first(where: { $0.name == name }) { return tool }
+        for case let group as GroupedTool in tools {
+            if let route = group.routes.first(where: { $0.tool.name == name }) { return route.tool }
+        }
+        return nil
     }
 
     /// Run one invocation, capturing success or failure into the invocation's
@@ -949,6 +959,9 @@ struct AgentHarness {
     /// The reasoning effort each turn of this run asks for
     /// (`ReasoningEffortHint`). Nil leaves it to the model.
     var reasoningEffort: String? = nil
+    /// Optional per-turn override (e.g. "medium" for planning/closing turns,
+    /// "low" for routine tool execution). Falls back to `reasoningEffort`.
+    var reasoningEffortForTurn: ((_ iteration: Int, _ forceNoTools: Bool) -> String?)? = nil
 
     /// When true, the first turn of a question whose answer moves with time is
     /// issued with `web_search` required — the model cannot skip it and reply
@@ -1312,9 +1325,10 @@ struct AgentHarness {
                 recordedCount = convo.count
             }
             let trajectoryThread = self.trajectoryThread
+            let turnEffort = reasoningEffortForTurn?(iteration, forceNoTools) ?? reasoningEffort
             let turnEvents = await NoNoRequestContext.$current.withValue(requestContext) {
                 ThreadTrajectory.$current.withValue(trajectoryThread) {
-                    ReasoningEffortHint.$current.withValue(reasoningEffort) {
+                    ReasoningEffortHint.$current.withValue(turnEffort) {
                         service.streamTurn(system: system,
                                            messages: convo,
                                            tools: toolsThisTurn,
@@ -1625,6 +1639,24 @@ struct AgentHarness {
                         iteration += 1
                         continue
                     }
+                    // A reply that says it cannot do it, with nothing tried: no
+                    // call ran, or every call was refused before it ran ("Not
+                    // run: … use X") or failed. On 2026-12-07 10:27 "点不了，我没有
+                    // 接入瑞幸的下单入口" came with no call, and the next message
+                    // installed Luckin's CLI; at 21:51 "看不了" followed two
+                    // refusals that named the tool to use. Held off screen like
+                    // the DONE check, so the user sees one answer.
+                    let untried = ranCalls.allSatisfy { ToolTrail.failed($0) || $0.result.hasPrefix("Not run:") }
+                    if intent == .cannot, untried, onRetract != nil, !workRunning {
+                        claimCheckDone = true
+                        heldReply = assistantText
+                        convo.append(AgentMessage(kind: .text(role: "assistant", text: assistantText)))
+                        convo.append(AgentMessage(kind: .text(role: "user",
+                                                              text: Self.untriedCannotNote(ranCalls)
+                                                                + Self.unseenReplyNote)))
+                        iteration += 1
+                        continue
+                    }
                     let backing = await backingCalls?() ?? []
                     if intent == .done, onRetract != nil,
                        let note = Self.unbackedClaimNote(answer: assistantText, calls: ranCalls + backing) {
@@ -1806,7 +1838,7 @@ struct AgentHarness {
             // draw the stop-searching nudge — reading a page is how the model
             // *escapes* the re-search loop, not another lap of it.
             let fetchedMaterial = pendingCalls.contains {
-                Self.isSearchTool($0.name) || $0.name == "read_page"
+                Self.isSearchTool($0.name) || $0.name == "read_page" || $0.name == SocialSearchTool.toolName
             }
             let isAskUser = pendingCalls.count == 1 && pendingCalls[0].name == "ask_user"
             preserveFetchCue = fetchedMaterial
@@ -1920,27 +1952,40 @@ struct AgentHarness {
 
     /// Tool-result rounds kept whole, counted from the newest.
     static let keptResultRounds = 2
+    /// Tool-result rounds kept at the normal 4,000-char limit before deeper compaction.
+    static let deepPruneAfterRounds = 8
     /// An older result longer than this keeps only its start and end.
     static let prunedResultLimit = 4_000
+    /// Much older results (past `deepPruneAfterRounds`) are compacted more
+    /// tightly so long multi-step tasks do not balloon past 100K+ tokens.
+    static let deepPrunedResultLimit = 800
     static let prunedMarker = "characters of this older result were dropped"
+    static let deepPrunedMarker = "characters of this deep-history result were compacted"
 
     /// Cut down long results older than the last `keptResultRounds` rounds to
-    /// their start and end. A result is cut once and then stays the same, so the
-    /// request prefix a provider caches changes only where a result ages out.
-    /// A spilled result keeps its file path in its last lines.
+    /// their start and end, and compact results older than `deepPruneAfterRounds`
+    /// more tightly. Each result is rewritten at most once per tier so the
+    /// provider prompt cache stays stable. A spilled result keeps its file path.
     static func pruneOldResults(_ convo: inout [AgentMessage]) {
         let rounds = convo.indices.filter {
             if case .toolResults = convo[$0].kind { return true }
             return false
         }
+        let deepCutCount = max(0, rounds.count - deepPruneAfterRounds)
+        let deepIndices = Set(rounds.prefix(deepCutCount))
         for index in rounds.dropLast(keptResultRounds) {
             guard case .toolResults(var calls) = convo[index].kind else { continue }
+            let isDeep = deepIndices.contains(index)
+            let limit = isDeep ? deepPrunedResultLimit : prunedResultLimit
+            let marker = isDeep ? deepPrunedMarker : prunedMarker
+            let head = isDeep ? 350 : 2_000
+            let tail = isDeep ? 250 : 1_000
             var changed = false
             for i in calls.indices {
                 let text = calls[i].result
-                guard text.count > prunedResultLimit, !text.contains(prunedMarker) else { continue }
-                let head = 2_000, tail = 1_000
+                guard text.count > limit, !text.contains(marker) else { continue }
                 let cut = text.count - head - tail
+                guard cut > 0 else { continue }
                 // On 2026-11-21 one answer opened the same three pages in the cloud
                 // browser in turn, 62 calls of about 42 s each (aifree.dev/changes 18
                 // times): every page was cut here two rounds later, and the old note
@@ -1953,7 +1998,7 @@ struct AgentHarness {
                     note = "run the call again if you need them"
                 }
                 calls[i].result = text.prefix(head)
-                    + "\n[… \(cut) \(prunedMarker); \(note) …]\n"
+                    + "\n[… \(cut) \(marker); \(note) …]\n"
                     + text.suffix(tail)
                 changed = true
             }
@@ -1977,12 +2022,22 @@ struct AgentHarness {
                 if !shellIndices.isEmpty {
                     group.addTask {
                         var done: [(Int, ToolInvocation)] = []
-                        for i in shellIndices { done.append((i, await registry.run(calls[i]))) }
+                        for i in shellIndices {
+                            let started = Date()
+                            var ran = await registry.run(calls[i])
+                            ran.duration = Date().timeIntervalSince(started)
+                            done.append((i, ran))
+                        }
                         return done
                     }
                 }
                 for (i, call) in calls.enumerated() where !isShell(call) {
-                    group.addTask { [(i, await registry.run(call))] }
+                    group.addTask {
+                        let started = Date()
+                        var ran = await registry.run(call)
+                        ran.duration = Date().timeIntervalSince(started)
+                        return [(i, ran)]
+                    }
                 }
                 var out = Array<ToolInvocation?>(repeating: nil, count: calls.count)
                 for await batch in group { for (i, done) in batch { out[i] = done } }
@@ -2075,7 +2130,7 @@ struct AgentHarness {
 
     /// What the reply that ends a run says about work: that it was done, that
     /// it will be done now, or neither (an answer, a question, an offer).
-    enum ReplyIntent: String { case done, willDo, neither }
+    enum ReplyIntent: String { case done, willDo, cannot, neither }
 
     /// Asked from `service` with reasoning off (`ModelGateway.quick`), so the
     /// model reading the reply decides, not a word list. Without a service, or
@@ -2094,6 +2149,9 @@ struct AgentHarness {
         the user to answer first. A reply that says a loop, reminder or task already set up will \
         do something at a later time ("明早九点那轮我自己跑", "the 9am round will run") is NONE: \
         nothing needs starting now.
+        CANNOT if the reply says the assistant cannot do, reach, see or read what the user asked \
+        for, or has no tool or access for it (for example "点不了，我没有接入…", "看不了，这台机器没有能读你邮箱的工具", \
+        "I can't access your inbox").
         NONE otherwise: it only answers, asks the user something, offers, suggests, or says what \
         the user could do.
         """
@@ -2115,8 +2173,26 @@ struct AgentHarness {
         let word = out.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if word.hasPrefix("WILL") { return .willDo }
         if word.hasPrefix("DONE") { return .done }
+        if word.hasPrefix("CANNOT") { return .cannot }
         if word.hasPrefix("NONE") { return .neither }
         return fallback
+    }
+
+    /// The note for a reply that says it cannot do what the user asked when
+    /// nothing was tried: no call, or only calls that were refused or failed.
+    static func untriedCannotNote(_ calls: [ToolInvocation]) -> String {
+        let tried = calls.isEmpty
+            ? "you called no tool in this answer"
+            : "every call you made was refused or failed before it did anything:\n"
+                + calls.suffix(4).map { "- " + ToolTrail.line(for: $0) }.joined(separator: "\n")
+                + "\nA refusal names what to use instead"
+        return "[System note] Your reply says you cannot do this, but " + tried + ". "
+            + "Try it now with the tools you have: run_shell (an installed CLI, or one you "
+            + "can install), web_search for an official CLI or API, load_tools for a connected "
+            + "app, or the connector card for an app that is not connected. Then answer from "
+            + "what the results show. If it is something you must not do (move money, type a "
+            + "password) or you already tried it earlier in this conversation, reply with "
+            + "exactly " + ToolTrail.keepMarker + " and nothing else."
     }
 
     /// Added to `unbackedClaimNote`: the reply it questions is not shown.
@@ -2218,6 +2294,8 @@ struct AgentHarness {
             switch first.name {
             case WebSearchTool.toolName:
                 return isRepeatRound ? .solving : .searching
+            case SocialSearchTool.toolName:
+                return .searching
             case "read_page":
                 // Reading a page keeps its own wait line ("Reading example.com")
                 // on every round, so its orb doesn't flip either.
@@ -2396,6 +2474,10 @@ struct AgentHarness {
                                            : "agent.activity.searchQuery", q)
                 }
                 return L(isRepeatRound ? "agent.activity.refining" : "agent.activity.search")
+            case SocialSearchTool.toolName:
+                let platform = SocialSearchTool.displayName((first.input["platform"] as? String) ?? "")
+                if let q = Self.searchQuery(of: first) { return L("agent.activity.socialSearch", platform, q) }
+                return L("agent.activity.socialSearchPlain", platform)
             case "ask_user": return L("agent.activity.askUser")
             case "read_clipboard": return L("agent.activity.clipboard")
             case "current_datetime": return L("agent.activity.time")

@@ -452,12 +452,6 @@ final class ForceClickMonitor {
     /// enough to stay invisible in a press that really is a press.
     private static let fireHold: TimeInterval = 0.11
 
-    /// Whether this machine actually feeds pressure. False on a mouse, an old
-    /// non-Force-Touch trackpad, or if the private framework ever stops loading —
-    /// in which case the pressure setting has nothing to act on and its test pad
-    /// says so instead of waiting for a press that can never register.
-    var isSupported: Bool { pressureSource != nil }
-
     init(progress: @escaping (Double?) -> Void = { _ in },
          action: @escaping () -> Void) {
         self.action = action

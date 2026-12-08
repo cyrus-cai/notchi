@@ -464,7 +464,7 @@ final class SignalBridge: ObservableObject {
     /// Runs `startLink` + `finishLink` inside the already-running multi-account
     /// `signal-cli jsonRpc` daemon — zero extra JVM cold starts between Remove,
     /// QR linking, group setup, and sending `Connected.`.
-    private func startLinkingViaRPC() {
+    private func startLinkingViaRPC(retriedStale: Bool = false) {
         cancelLink()
         if daemonTask == nil {
             startDaemon(ensureGroup: false)
@@ -495,8 +495,18 @@ final class SignalBridge: ObservableObject {
 
             if let error = finished["error"] as? [String: Any] {
                 let msg = (error["message"] as? String) ?? ""
-                if msg.lowercased().contains("timed out"), self.holdsPanel {
+                let lower = msg.lowercased()
+                if lower.contains("timed out"), self.holdsPanel {
                     self.startLinkingViaRPC()
+                } else if lower.contains("already") && lower.contains("exist"), !retriedStale {
+                    // signal-cli still holds this number from an earlier link
+                    // that Notchi no longer has saved, and refuses to link it
+                    // again. The number was just scanned to link it to
+                    // Notchi, so its old local data goes and a new QR code
+                    // takes the old one's place.
+                    await self.deleteStaleAccounts(named: msg)
+                    if Task.isCancelled { return }
+                    self.startLinkingViaRPC(retriedStale: true)
                 } else {
                     self.state = .failed(Self.friendlyLinkError(msg))
                 }
@@ -516,6 +526,30 @@ final class SignalBridge: ObservableObject {
                 return
             }
             self.finishPairing(account: number, uuid: nil)
+        }
+    }
+
+    /// Deletes the local `signal-cli` data of the number an "already exists"
+    /// error names, or, when it names none, of every local account but the
+    /// one Notchi has saved.
+    private func deleteStaleAccounts(named message: String) async {
+        var numbers: [String] = []
+        if let range = message.range(of: #"\+\d{6,15}"#, options: .regularExpression) {
+            numbers = [String(message[range])]
+        } else if let cli = Self.findCLI() {
+            numbers = await listAccounts(cli: cli).map(\.number).filter { $0 != account }
+        }
+        for number in numbers {
+            // Through the running daemon, which holds the account's lock; the
+            // CLI only when there is no daemon to ask.
+            if daemonProcess?.isRunning == true {
+                _ = await rpc("deleteLocalAccountData", [
+                    "account": number,
+                    "ignoreRegistered": true,
+                ], timeoutSeconds: 15)
+            } else if let cli = Self.findCLI() {
+                await Self.deleteLocalAccountData(cli: cli, account: number)
+            }
         }
     }
 

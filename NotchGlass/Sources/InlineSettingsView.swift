@@ -2521,7 +2521,7 @@ struct InlineSettingsView: View {
         .onExitCommand { settingsQuery = "" }
         .overlay(alignment: .topLeading) {
             if !measuring && !settingsQuery.trimmingCharacters(in: .whitespaces).isEmpty {
-                LiquidGlassPopupChrome(opening: .grow, cornerRadius: 24) {
+                LiquidGlassPopupChrome(cornerRadius: 24) {
                     settingsSearchCard
                 }
                 .offset(y: 36)
@@ -2984,15 +2984,15 @@ struct InlineSettingsView: View {
                 .buttonStyle(.plain).exemptsDoubleClickPin()
                 .onHover { hovering = $0 }
                 .animation(.easeOut(duration: Tokens.rowFade), value: hovering)
-                .contextMenu {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(NotchModel.paidCutoffShareURL, forType: .string)
-                        Haptics.alignment()
-                    } label: {
-                        Label(L("paidCutoff.popover.copy"), systemImage: "doc.on.doc")
-                    }
-                }
+                .liquidGlassContextMenu(
+                    entries: {
+                        [.item(title: L("paidCutoff.popover.copy"), systemImage: "doc.on.doc") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(NotchModel.paidCutoffShareURL, forType: .string)
+                            Haptics.alignment()
+                        }]
+                    },
+                    fallback: { EmptyView() })
             }
         }
 
@@ -7435,7 +7435,8 @@ struct InlineSettingsView: View {
     /// Pages published at `*.notch.website`; opens the manager sub-page.
     private var pagesRow: some View {
         settingRow(label: L("pages.title"), info: L("pages.hint"), aligned: true) {
-            TelegramStepPill(title: L("pages.manage")) { open(.pages) }
+            // `.md`: the height of the pickers in the rows under it.
+            SettingsButton(title: L("pages.manage"), variant: .secondary, size: .md) { open(.pages) }
         }
     }
 
@@ -10240,17 +10241,21 @@ struct InlineSettingsView: View {
             .buttonStyle(ShortcutChipStyle(active: recordingShortcut == target))
             // Turning off the global summon remains available without leaving a
             // permanent trailing control in every default row.
-            .contextMenu {
-                if target == .summon, summonHotKey.enabled {
-                    Button(L("general.shortcut.disable")) { disableSummonHotKey() }
-                }
-                if target == .card, cardHotKey.enabled {
-                    Button(L("general.shortcut.disable")) { commitCardHotKey(.cardDefaultConfig) }
-                }
-                if target == .screenshot, screenshotHotKey.enabled {
-                    Button(L("general.shortcut.disable")) { disableScreenshotHotKey() }
-                }
-            }
+            .liquidGlassContextMenu(
+                entries: {
+                    let title = L("general.shortcut.disable")
+                    if target == .summon, summonHotKey.enabled {
+                        return [.item(title: title) { disableSummonHotKey() }]
+                    }
+                    if target == .card, cardHotKey.enabled {
+                        return [.item(title: title) { commitCardHotKey(.cardDefaultConfig) }]
+                    }
+                    if target == .screenshot, screenshotHotKey.enabled {
+                        return [.item(title: title) { disableScreenshotHotKey() }]
+                    }
+                    return []
+                },
+                fallback: { EmptyView() })
         }
         .animation(.easeOut(duration: 0.16), value: shortcutIsModified(target))
     }
@@ -11480,6 +11485,12 @@ struct InlineSettingsView: View {
 
                     }
                     .frame(width: 17, height: 17)
+                    // The glyph swap slides ±13pt; clip it here, at the height
+                    // the capsule used to clip it, not the whole button, so the
+                    // glass can swell past the capsule on hover.
+                    .padding(.vertical, 8)
+                    .clipped()
+                    .padding(.vertical, -8)
 
                     Text(title)
                         .font(.sf(Tokens.TypeSize.label, weight: .regular))
@@ -11492,7 +11503,6 @@ struct InlineSettingsView: View {
                 .padding(.horizontal, 13)
                 .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
                 .recessedSurface(in: shape, lit: hovering)
-                .clipShape(shape)
                 .contentShape(shape)
             }
             .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -12311,7 +12321,7 @@ struct SettingInfoPopover<Content: View>: View {
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         .holdsPanelWhilePresented(showing)
         .popover(isPresented: $showing, arrowEdge: .bottom) {
-            LiquidGlassPopupChrome(opening: .morph, cornerRadius: 22) {
+            LiquidGlassPopupChrome(cornerRadius: 22) {
                 content()
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
@@ -12719,7 +12729,9 @@ private struct GlassMenuCard: View {
                     .opacity(item.disabled ? 0.5 : (itemsRevealed ? 1 : 0))
                     .offset(y: itemsRevealed ? 0 : 6)
                     .animation(
-                        .easeOut(duration: LGGooey.itemsFade).delay(Double(index) * LGGooey.itemsGap * 0.5),
+                        // glass-popup.tsx: `--glass-in` rises linearly over GOOEY.itemsFade,
+                        // one item GOOEY.itemsGap after the one before; it rises 6px.
+                        .linear(duration: LGGooey.itemsFade).delay(Double(index) * LGGooey.itemsGap),
                         value: itemsRevealed
                     )
                     .overlay(alignment: .trailing) {
@@ -12745,7 +12757,7 @@ private struct GlassMenuCard: View {
         .padding(MenuCard.cardPad)
         .frame(width: width, alignment: .leading)
 
-        LiquidGlassPopupChrome(opening: .stretch, cornerRadius: 24) {
+        LiquidGlassPopupChrome(cornerRadius: 24) {
             inner
         }
         .onAppear { itemsRevealed = true }

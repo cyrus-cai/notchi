@@ -830,13 +830,10 @@ enum StatsFormat {
     /// A bucket total: full grouped digits for as long as the column can hold
     /// them, and the token tile's K/M/B spelling past that.
     ///
-    /// The tile gives its figure about 67pt at `.statsFigure`, which six digits
-    /// and a separator ("129,373") sit just inside. Seven is 80pt — the figure
-    /// still fits, because `minimumScaleFactor` shrinks it to three quarters, but
-    /// one column typeset smaller than the three beside it reads as a misprint on
-    /// a row that goes out of its way elsewhere to keep them level. So a million
-    /// hands over to `compact`, which keeps three significant digits: "1.23M"
-    /// names the million and its first two decimals, at half the width.
+    /// Six digits and a separator ("129,373") fit the column at full size.
+    /// Seven would only fit shrunk by `minimumScaleFactor`, smaller than the
+    /// columns beside it, so from a million on the figure uses `compact`, which
+    /// keeps three significant digits ("1.23M").
     static func total(_ value: Int) -> String {
         abs(value) < 1_000_000 ? count(value) : compact(value)
     }

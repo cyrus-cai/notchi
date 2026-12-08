@@ -1,3 +1,4 @@
+import Combine
 import AppKit
 import Carbon.HIToolbox
 import SwiftUI
@@ -4567,6 +4568,12 @@ struct DetachedThreadView: View {
                             VStack(alignment: .leading, spacing: 14) {
                                 ForEach(renderedTurns) { turn in
                                     turnView(turn)
+                                        .environment(\.reactionResponse, model.map { model in
+                                            ReactionResponseContext(
+                                                model: model, turnID: turn.id,
+                                                thread: { [store] in store.turns },
+                                                jump: { model.jumpToTurn.send($0) })
+                                        })
                                         .modifier(MessageFlyIn(turnID: turn.id, enabled: true))
                                 }
                                 Color.clear.frame(height: 1)
@@ -4632,7 +4639,13 @@ struct DetachedThreadView: View {
                     // the old maximum offset. The deferred pass runs once the
                     // appended turns have been laid out, when the anchor can actually
                     // be reached. (Same shape as the panel's own result view.)
+                    .onReceive(model?.jumpToTurn.eraseToAnyPublisher()
+                               ?? Empty<UUID, Never>().eraseToAnyPublisher()) { target in
+                        guard renderedTurns.contains(where: { $0.id == target }) else { return }
+                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .center) }
+                    }
                     .onChange(of: store.turns.count) { _, _ in
+                        if store.turns.last?.isReactionReply == true { return }
                         if compactShortcut, !compactAnswerIsCapped { return }
                         proxy.scrollTo(Self.bottomID, anchor: .bottom)
                         DispatchQueue.main.async {
@@ -4868,11 +4881,11 @@ struct DetachedThreadView: View {
                     header: {
                         if let quote = replyTarget?.quote {
                             SelectionContextChip(selection: quote, isReply: true, embedded: true) {
-                                withAnimation(.easeOut(duration: Tokens.hoverFade)) { replyTarget = nil }
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { replyTarget = nil }
                             }
-                            .padding(.top, 6)
                             .padding(.horizontal, 6)
-                            .transition(.opacity)
+                            .padding(.top, 6)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                         }
                     },
                     placeholder: {
@@ -5074,6 +5087,13 @@ struct DetachedThreadView: View {
     /// Delete stays off while a round streams and off an agent run's record,
     /// which is rebuilt from the run's exchanges. The thread's last message
     /// takes the window with it.
+    private func reactAction(for turn: NotchModel.Turn) -> ReactionToggle? {
+        guard let model, !streaming, model.canDeleteTurns(in: store.threadID) else { return nil }
+        return { emoji, segment, excerpt in
+            model.toggleUserReaction(emoji, segment: segment, excerpt: excerpt, turnID: turn.id, threadID: store.threadID)
+        }
+    }
+
     private func deleteAction(for turn: NotchModel.Turn) -> (() -> Void)? {
         guard let model, !streaming, !store.turns.contains(where: { $0.isAgent }),
               model.canDeleteTurns(in: store.threadID) else { return nil }
@@ -5140,7 +5160,13 @@ struct DetachedThreadView: View {
         if turn.role == "user" {
             VStack(alignment: .leading, spacing: 5) {
                 if !turn.imageFiles.isEmpty {
-                    SavedTurnImages(files: turn.imageFiles)
+                    SavedTurnImages(files: turn.imageFiles, menu: { url in
+                        QuestionTurnMenu.entries(onReply: replyAction(for: turn),
+                                                 onDelete: deleteAction(for: turn),
+                                                 reactions: turn.messageReactions,
+                                                 onToggleReaction: ReactionChips.whole(reactAction(for: turn), turn),
+                                                 image: url, messageText: turn.displayText)
+                    })
                         .padding(.leading, 12)
                 } else if turn.usedClipboard {
                     Text(L("result.basedOnCopied"))
@@ -5149,15 +5175,27 @@ struct DetachedThreadView: View {
                         .foregroundStyle(Tokens.text4)
                         .padding(.leading, 12)
                 }
-                UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent, reaction: turn.reaction,
+                UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
                                    savedOnly: turn.savedOnly, flat: compactShortcut,
                                    sentAt: store.turns.timestamp(for: turn.id))
-                    .contextMenu {
-                        QuestionTurnMenu(onReply: replyAction(for: turn),
-                                         onDelete: deleteAction(for: turn))
-                    }
+                    .liquidGlassContextMenu(
+                        entries: { QuestionTurnMenu.entries(onReply: replyAction(for: turn),
+                                                            onDelete: deleteAction(for: turn),
+                                                            reactions: turn.messageReactions,
+                                                            onToggleReaction: ReactionChips.whole(reactAction(for: turn), turn)) },
+                        fallback: { EmptyView() })
+                if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                    ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                                  userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(reactAction(for: turn), turn))
+                        .padding(.top, ReactionChips.gap - 5)
+                        .transition(ReactionChips.appear)
+                }
+                ReactionResponseLine(segment: "message")
             }
+            .animation(ReactionChips.spring, value: turn.userReactions)
+            .animation(ReactionChips.spring, value: turn.reaction)
+            .animation(ReactionChips.spring, value: turn.modelReactions)
         } else {
             assistantTurn(turn)
         }
@@ -5232,6 +5270,10 @@ struct DetachedThreadView: View {
             onReply: replyAction(for: turn),
             onQuote: { quote in quoteInReply(quote) },
             onDelete: deleteAction(for: turn),
+            userReactions: turn.userReactions,
+            modelReactions: turn.modelReactions,
+            replyQuote: turn.replyQuote,
+            onToggleReaction: reactAction(for: turn),
             regenModel: turn.regenModel,
             answerModel: turn.answerModel,
             agentTrail: turn.agentLog?.droppingTrailingAnswer(turn.text) ?? [],
@@ -5526,13 +5568,6 @@ struct DetachedAgentTaskView: View {
                     AgentFollowUpKeyHints(
                         showsInterrupt: task.isRunning && task.sessionID != nil)
                         .transition(.opacity)
-                } else if task.isRunning {
-                    // Empty field mid-round: Stop ends this round. Ending the
-                    // loop itself is the header's stop, not this slot.
-                    StopButton(compact: true) {
-                        manager.cancel(taskID: task.id)
-                    }
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
             })
     }

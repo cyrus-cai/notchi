@@ -2,11 +2,11 @@ import SwiftUI
 
 // MARK: - A task's proposal
 //
-// Display only since 2026-12-03. Tasks no longer write or mark a proposal
-// (the `proposal` tool is off the task's list); a proposal saved before then
-// still shows under its task. The store keeps the question a task is waiting
-// on, and its step counts from tool events, which the task reads after each
-// step.
+// Background tasks (sub-threads) write a short proposal once they have
+// inspected the workspace/data, mark milestones as they go (single or batch),
+// and flag `diverged` when the facts no longer match expectations. The store
+// also tracks per-round step counts, failures, and slow-tool streaks for the
+// harness's soft-budget and convergence nudges.
 
 struct TaskProposal: Codable, Equatable {
     enum State: String, Codable { case pending, active, met, diverged }
@@ -35,9 +35,20 @@ struct TaskProposal: Codable, Equatable {
 final class TaskProposals: ObservableObject {
     static let shared = TaskProposals()
 
+    struct RunStats {
+        var steps: Int = 0
+        var failures: Int = 0
+        var recent: [String] = []
+        /// Consecutive rounds running `run_shell` with high wall-clock cost,
+        /// used to nudge caching instead of re-parsing large files every turn.
+        var slowShellStreak: Int = 0
+        var shellStreak: Int = 0
+        var lastShellSeconds: Int = 0
+    }
+
     @Published private(set) var byThread: [UUID: TaskProposal] = [:]
-    /// Steps and failed calls per running thread, for the task's own facts.
-    private var stats: [UUID: (steps: Int, failures: Int, recent: [String])] = [:]
+    /// Steps, failures and slow-tool streaks per running thread.
+    private var stats: [UUID: RunStats] = [:]
 
     private static let key = "taskProposals"
 
@@ -81,6 +92,49 @@ final class TaskProposals: ObservableObject {
         return proposal
     }
 
+    /// Update several proposal lines in one tool call so marking progress does
+    /// not burn extra LLM turns.
+    func markBatch(_ id: UUID, updates: [(line: Int, state: TaskProposal.State, note: String?)])
+        -> (proposal: TaskProposal, missing: [Int], diverged: [Int])? {
+        guard var proposal = byThread[id] else { return nil }
+        var missing: [Int] = []
+        var diverged: [Int] = []
+        var changed = false
+        for u in updates {
+            guard let i = proposal.lines.firstIndex(where: { $0.id == u.line }) else {
+                missing.append(u.line)
+                continue
+            }
+            proposal.lines[i].state = u.state
+            proposal.lines[i].note = u.state == .diverged ? u.note : nil
+            if u.state == .diverged { diverged.append(u.line) }
+            changed = true
+        }
+        if changed {
+            proposal.updatedAt = Date()
+            byThread[id] = proposal
+            save()
+        }
+        return (proposal, missing, diverged)
+    }
+
+    func hasProposal(_ id: UUID) -> Bool {
+        guard let p = byThread[id] else { return false }
+        return !p.lines.isEmpty
+    }
+
+    func hasDiverged(_ id: UUID) -> Bool {
+        byThread[id]?.lines.contains(where: { $0.state == .diverged }) ?? false
+    }
+
+    func currentStats(_ id: UUID) -> RunStats {
+        stats[id] ?? RunStats()
+    }
+
+    func resetStats(_ id: UUID) {
+        stats[id] = RunStats()
+    }
+
     func setQuestion(_ id: UUID, _ question: String?) {
         // Tasks no longer write a proposal: a question starts an empty one,
         // so the task list still shows that the task waits on the user.
@@ -90,22 +144,37 @@ final class TaskProposals: ObservableObject {
         save()
     }
 
-    /// One tool step of a running task: counts it and its failed calls.
+    /// One tool step of a running task: counts it, its failed calls, and slow
+    /// repeated `run_shell` streaks.
     func recordStep(_ id: UUID, _ calls: [ToolInvocation]) {
-        var s = stats[id] ?? (0, 0, [])
+        var s = stats[id] ?? RunStats()
         s.steps += 1
         for call in calls where call.isError {
             s.failures += 1
             s.recent.append("\(call.name): \(call.result.prefix(100))")
         }
         s.recent = Array(s.recent.suffix(3))
+        let shellCalls = calls.filter { $0.name == RunShellTool.toolName }
+        if !shellCalls.isEmpty {
+            let maxDur = shellCalls.map(\.duration).max() ?? 0
+            s.shellStreak += 1
+            s.lastShellSeconds = Int(maxDur.rounded())
+            if maxDur >= 15 {
+                s.slowShellStreak += 1
+            } else {
+                s.slowShellStreak = 0
+            }
+        } else {
+            s.shellStreak = 0
+            s.slowShellStreak = 0
+        }
         stats[id] = s
     }
 
     /// The proposal beside what the run has done so far, for the task to read
     /// after each step.
     func facts(_ id: UUID) -> String {
-        let s = stats[id] ?? (0, 0, [])
+        let s = stats[id] ?? RunStats()
         var out = " Steps so far this round: \(s.steps); failed calls: \(s.failures)."
         if !s.recent.isEmpty { out += " Latest failures: " + s.recent.joined(separator: " | ") + "." }
         guard let proposal = byThread[id], !proposal.lines.isEmpty else {
@@ -141,17 +210,21 @@ final class TaskProposals: ObservableObject {
     }
 }
 
-/// `proposal`: a task writes and keeps its proposal.
+/// `proposal`: a background task writes and updates its milestone proposal.
 struct ProposalTool: NotchTool {
     static let toolName = "proposal"
     let name = ProposalTool.toolName
     let description = """
-    Your proposal for this task. action=write at the start, and again when the \
-    user changes the plan: the goal; topics, 3 to 8 short lines (a few words \
-    each) that the user sees under the task, each an expectation the work \
-    must meet, not a to-do; and detail, for you only: the approach and tools, \
-    roughly how many steps and minutes, what you will not touch. action=mark \
-    sets one topic to active, met or diverged (with a note on what you found).
+    Your milestone proposal for this background task. Call action=write once \
+    you have inspected the files or data (within the first 1–3 steps, not \
+    blindly), and again only when the plan genuinely changes: goal (one \
+    sentence), topics (3 to 5 short outcome-oriented lines the user sees at \
+    the top of this thread), and detail (for you only: approach, key \
+    definitions/assumptions, boundaries). Call action=mark to update progress: \
+    pass `updates` to mark several lines at once (e.g. finish one and activate \
+    the next in a single call), or `line` + `state` for one line. Use \
+    state=diverged with `note` when a key assumption or data definition \
+    conflicts with expectations.
     """
     let schema: [String: Any] = [
         "type": "object",
@@ -159,11 +232,24 @@ struct ProposalTool: NotchTool {
             "action": ["type": "string", "enum": ["write", "mark"]],
             "goal": ["type": "string", "description": "write: the goal in one sentence."],
             "topics": ["type": "array", "items": ["type": "string"],
-                       "description": "write: 3 to 8 short lines the user sees."],
-            "detail": ["type": "string", "description": "write: approach, tools, cost, boundaries. Not shown."],
-            "line": ["type": "integer", "description": "mark: the topic's number."],
+                       "description": "write: 3 to 5 short outcome lines the user sees."],
+            "detail": ["type": "string", "description": "write: approach, key assumptions, tools, boundaries. Not shown."],
+            "line": ["type": "integer", "description": "mark (single): the topic's 1-based number."],
             "state": ["type": "string", "enum": ["pending", "active", "met", "diverged"]],
             "note": ["type": "string", "description": "mark diverged: what you found, one sentence."],
+            "updates": [
+                "type": "array",
+                "description": "mark (batch): update multiple lines in one call.",
+                "items": [
+                    "type": "object",
+                    "properties": [
+                        "line": ["type": "integer"],
+                        "state": ["type": "string", "enum": ["pending", "active", "met", "diverged"]],
+                        "note": ["type": "string"],
+                    ],
+                    "required": ["line", "state"],
+                ],
+            ],
         ],
         "required": ["action"],
     ]
@@ -187,9 +273,39 @@ struct ProposalTool: NotchTool {
             }
             return "Proposal revision \(proposal.revision) saved; the user sees its topics under the task."
         case "mark":
+            if let rawUpdates = input["updates"] as? [[String: Any]], !rawUpdates.isEmpty {
+                var parsed: [(line: Int, state: TaskProposal.State, note: String?)] = []
+                for item in rawUpdates {
+                    guard let n = (item["line"] as? NSNumber)?.intValue,
+                          let raw = item["state"] as? String,
+                          let state = TaskProposal.State(rawValue: raw) else {
+                        return "Error: each item in updates needs line and state."
+                    }
+                    let note = (item["note"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    parsed.append((n, state, note))
+                }
+                guard let result = await MainActor.run(body: {
+                    TaskProposals.shared.markBatch(id, updates: parsed)
+                }) else {
+                    return "Error: no proposal yet. Write the proposal first."
+                }
+                var parts: [String] = []
+                if !result.missing.isEmpty {
+                    parts.append("Missing topics: \(result.missing.map(String.init).joined(separator: ", ")).")
+                }
+                if !result.diverged.isEmpty {
+                    parts.append("Topics \(result.diverged.map(String.init).joined(separator: ", ")) marked diverged. "
+                        + "Bring the conflict to the user now with tell_user awaits_reply=true (what you expected, "
+                        + "what you found, options and your recommendation), or state your explicit default definition "
+                        + "and finish without redoing everything.")
+                } else {
+                    parts.append("Updated \(parsed.count - result.missing.count) topic(s).")
+                }
+                return parts.joined(separator: " ")
+            }
             guard let n = (input["line"] as? NSNumber)?.intValue,
                   let raw = input["state"] as? String, let state = TaskProposal.State(rawValue: raw) else {
-                return "Error: mark needs line and state."
+                return "Error: mark needs updates, or line and state."
             }
             let note = (input["note"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             guard await MainActor.run(body: { TaskProposals.shared.mark(id, line: n, state: state, note: note) }) != nil else {
@@ -197,8 +313,8 @@ struct ProposalTool: NotchTool {
             }
             if state == .diverged {
                 return "Topic \(n) marked diverged. Bring it to the user now with tell_user awaits_reply=true: "
-                    + "what you expected, what you found, the options and the one you recommend. Then go on "
-                    + "only with what it does not affect, or end this round saying where you stopped."
+                    + "what you expected, what you found, the options and the one you recommend — or state an "
+                    + "explicit default definition and finish without redoing everything."
             }
             return "Topic \(n) marked \(state.rawValue)."
         default:

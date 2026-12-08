@@ -877,8 +877,9 @@ final class AgentTaskManager: ObservableObject {
     private init() {}
 
     #if DEBUG
-    /// TEMP debug: seed N settled agent cards so the immersive Recent list renders
-    /// its agent status rows without a live CLI. Remove after diagnosing.
+    /// Debug: seed N settled agent cards so the immersive Recent list renders
+    /// its agent status rows without a live CLI. Used by the demo env hooks in
+    /// `AppDelegate`.
     func _debugSeedSettled(_ n: Int) {
         let engine = AgentEngine.available.first ?? .codex
         for i in 0..<n {
@@ -894,7 +895,7 @@ final class AgentTaskManager: ObservableObject {
         }
     }
 
-    /// TEMP debug: seed one LIVE (running) card — a fixed activity line and a
+    /// Debug: seed one LIVE (running) card — a fixed activity line and a
     /// clock already minutes in — so the running status row and the resting
     /// notch's busy ears can be screenshotted without a real CLI run. Never
     /// persisted (running tasks only archive on settle); a normal relaunch
@@ -3918,7 +3919,7 @@ private final class CommandCodeAgentStreamState: AgentEventParser {
         return any
     }
 
-    /// One `AgentEvent` frame. Returns whether it moved anything user-visible.
+    /// One stream event. Returns whether it moved anything user-visible.
     private func ingest(event: [String: Any], into progress: inout AgentProgress) -> Bool {
         guard let type = event["type"] as? String else { return false }
         switch type {

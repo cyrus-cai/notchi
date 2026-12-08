@@ -125,6 +125,27 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.57",
+            date: "2026-12-08",
+            features: [
+                "Notchi can search posts and videos on Reddit, YouTube, TikTok, Xiaohongshu, Bilibili, Zhihu, Weibo and Douyin.",
+                "After you react to a message, Notchi always answers with an emoji or a reply. \"Made 1 response\" under the message jumps to the reply.",
+                "Click a quote at the top of a reply to jump to the message it quotes.",
+                "Saving to Calendar, Reminders or Notes now shows a toast, with View to open the app.",
+            ],
+            improvements: [
+                "A reply to a reaction no longer scrolls the conversation.",
+                "The pointer turns into a hand over links in answers.",
+                "Right-click menus in Settings now use Liquid Glass.",
+                "Settings stays above other windows.",
+                "The send button is now the same size as the + button.",
+            ],
+            fixes: [
+                "Fixed Signal linking failing with \"This account already exists locally\".",
+                "Fixed Notchi saying it had no tool to read mail.",
+            ]
+        ),
+        Entry(
             version: "0.9.56",
             date: "2026-12-07",
             headline: "Liquid Glass, everywhere in Notchi.",
@@ -319,7 +340,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.46",
             date: "2026-11-25",
             headline: "Notchi connects to 30+ more apps.",
-            heroAssetName: "WhatsNew0946Promo",
             blurb: "Connect Google Workspace, Slack, Discord, Microsoft Teams, Zoom, WhatsApp, Figma, Jira, HubSpot, and more in Settings → Connectors — or straight from a card in chat when Notchi needs one. Once you sign in, Notchi picks up where you left off.",
             features: [
                 "Added 43 new built-in connectors across docs (Google Drive, Google Docs, Google Sheets, Google Slides, OneDrive, Airtable, Confluence, NotebookLM, Fathom), mail and meetings (Gmail, Google Calendar, Outlook, Zoom, Google Meet, Calendly, Cal.com), chat and social (Slack, Discord, Microsoft Teams, WhatsApp, YouTube, Reddit), projects and design (Figma, Canva, Jira, Asana, ClickUp, Trello, Monday, Todoist, TickTick, Google Tasks), developer and analytics (GitLab, Bitbucket, Sentry, Google Analytics, Google Search Console), and business (HubSpot, Attio, Intercom, Zendesk, Typeform, Gumroad).",
@@ -348,7 +368,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.44",
             date: "2026-11-23",
             headline: "Notchi uses 71% less memory now.",
-            heroAssetName: "WhatsNew0944Promo",
             blurb: "Resident memory dropped from 540 MB to 155 MB over long sessions, with peak usage down 63%, so Notchi stays light even when left running all day.",
             improvements: [
                 "Cached link previews are compressed and old previews and version caches are cleaned up automatically.",
@@ -364,7 +383,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.43",
             date: "2026-11-22",
             headline: "Notchi now works in Signal.",
-            heroAssetName: "WhatsNew0943Promo",
             blurb: "Link your Signal account in Settings → Channels with a QR code to chat with Notchi from your phone. Replies run on your Mac with your models and tools, and stay in Recent.",
             blurbAction: .signal,
             features: [
@@ -420,7 +438,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.40",
             date: "2026-11-18",
             headline: "Introducing the menu bar mode.",
-            heroAssetName: "WhatsNew0940Promo",
             blurb: "Click the Notchi icon in the menu bar to chat in a card under it. It shows the same conversation as the notch, and follows light or dark mode.",
             blurbSwitch: .menuBarIcon,
             features: [
@@ -551,7 +568,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.26",
             date: "2026-11-04",
             headline: "You can now switch the app icon to Notchi's eyes.",
-            heroAssetName: "WhatsNew0926Promo",
             features: [
                 "Settings → General can switch the app icon to Notchi's eyes. It follows dark mode.",
                 "Drop any file on the notch to ask about it. Word, RTF and OpenDocument files are read too.",
@@ -567,7 +583,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.25",
             date: "2026-11-03",
             headline: "You can now send bugs and ideas with @issue.",
-            heroAssetName: "WhatsNew0925Promo",
             blurb: "Type @ on the prompt and pick Issue. What you write goes directly to the review & dev pipeline.",
             features: [
                 "Type @issue to send a bug or idea to the review & dev pipeline.",
@@ -626,7 +641,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.22",
             date: "2026-10-29",
             headline: "Notchi now syncs with Telegram both ways.",
-            heroAssetName: "WhatsNew0922Promo",
             blurb: "Connect a bot in Settings → Telegram, and the messages you send it are answered on your Mac, in the same conversation as the notch. Notchi keeps answering while the screen is locked, and with Answer with the lid closed turned on, while the lid is shut.",
             features: [
                 "Notchi can now read, write, and edit files anywhere on your Mac.",
@@ -650,7 +664,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.21",
             date: "2026-10-28",
             headline: "Notchi wakes up to 3x faster now.",
-            heroAssetName: "WhatsNew0921Promo",
             features: [
                 "Notchi's eyes now show while it thinks, searches, or runs a tool.",
                 "The menu bar icon now moves while Notchi is answering.",
@@ -681,7 +694,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.19",
             date: "2026-10-26",
             headline: "You can now review every request Notchi sends.",
-            heroAssetName: "WhatsNew0919Promo",
             features: [
                 "Settings → Audit lists every request Notchi sends: the model, where it was sent, how long it took, and the tokens it used.",
                 "Answers can show numbers as charts and details as cards.",
@@ -726,7 +738,6 @@ final class WhatsNewService: ObservableObject {
         Entry(
             version: "0.9.16",
             date: "2026-10-20",
-            heroAssetName: "WhatsNew0916Promo",
             improvements: [
                 "Command Code starts answering in about 2 seconds and can use Notchi's tools.",
             ],
@@ -767,7 +778,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.12",
             date: "2026-10-18",
             headline: "Notchi can now search the web with the DeepSeek Search API.",
-            heroAssetName: "WhatsNew0912Promo",
             features: [
                 "Memory is now a folder of notes that Notchi writes and organizes itself.",
                 "A copied question is answered in the conversation, with search and tools.",
@@ -799,7 +809,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.10",
             date: "2026-10-14",
             headline: "DeepSeek Harness and Command Code, in the notch.",
-            heroAssetName: "WhatsNew0910Promo",
             features: [
                 "DeepSeek Harness (dsh) and Command Code are available as engines, on your own account.",
                 "Routines lists repeating tasks beside the conversation. Open it from ⋯.",
@@ -958,7 +967,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.9.0",
             date: "2026-09-24",
             headline: "Keep one conversation in the notch.",
-            heroAssetName: "WhatsNew090Promo",
             blurb: "Turn on Unified threads in Settings → Lab, and everything you ask in the notch continues one conversation. The end of the last answer shows above the prompt; type to continue, or click it to open the whole thread.",
             features: [
                 "Answers arrive as separate message bubbles, and pages they link to show as cards.",
@@ -1004,7 +1012,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.8.3",
             date: "2026-09-18",
             headline: "Repeat a prompt with /loop.",
-            heroAssetName: "WhatsNew083Promo",
             blurb: "Type /loop before a prompt, in Ask or as an agent task, and Notchi runs it again on a schedule. A failed round or a lost connection doesn't end it; stop or continue it from the ⌘ menu.",
             improvements: [
                 "The version list in What's New is now a column of tick marks.",
@@ -1015,7 +1022,6 @@ final class WhatsNewService: ObservableObject {
             version: "0.8.2",
             date: "2026-09-17",
             headline: "Run GLM-5.3-Flash on your Notchi Balance.",
-            heroAssetName: "WhatsNew082Promo",
             blurb: "Pick GLM-5.3-Flash in Ask and pay for it from your Notchi Balance. No Zhipu key, no separate subscription.",
             features: [
                 "Type /loop before a prompt to repeat it every 10 minutes to once a day, in Ask or as an agent task.",
@@ -1046,7 +1052,6 @@ final class WhatsNewService: ObservableObject {
         Entry(
             version: "0.8.0",
             date: "2026-09-14",
-            heroAssetName: "WhatsNew080Promo",
             features: [
                 "Introducing Blend1 — Notchi now has its own model. Pick it in Ask and type; no API key, just a balance you can see and top up.",
             ],
@@ -1078,7 +1083,6 @@ final class WhatsNewService: ObservableObject {
         Entry(
             version: "0.7.7",
             date: "2026-09-05",
-            heroAssetName: "WhatsNew077Promo",
             features: [
                 "Add a ready-made Prompt Shortcut for selected text — summarize, rewrite, reply, or translate — or write your own.",
             ]
@@ -1133,7 +1137,6 @@ final class WhatsNewService: ObservableObject {
         Entry(
             version: "0.7.2",
             date: "2026-08-28",
-            heroAssetName: "WhatsNew072Promo",
             features: [
                 "Hover over any model to compare its speed, intelligence, cost efficiency, context window, and capabilities.",
             ],
@@ -1187,7 +1190,6 @@ final class WhatsNewService: ObservableObject {
         Entry(
             version: "0.6.3",
             date: "2026-08-19",
-            heroAssetName: "WhatsNew063Promo",
             features: [
                 "Note and Remind are one Capture mode: name a time and it files a reminder, otherwise a note. Capture stays pinned until you switch.",
                 "Several images in an answer stack into a fan you can expand, then open any card in a lightbox.",
@@ -1238,7 +1240,6 @@ final class WhatsNewService: ObservableObject {
         Entry(
             version: "0.6.0",
             date: "2026-08-15",
-            heroAssetName: "WhatsNew060Promo",
             features: [
                 "Stats summarizes chat and Agent messages, captures, token usage, active days, and streaks on this Mac.",
                 "The activity calendar shows daily usage intensity and pages back through earlier history.",
@@ -1273,7 +1274,6 @@ final class WhatsNewService: ObservableObject {
         Entry(
             version: "0.5.7",
             date: "2026-08-12",
-            heroAssetName: "WhatsNew057Promo",
             features: [
                 "Run prompt shortcuts in a compact window beside the pointer, or keep them in the notch.",
                 "Global prompt shortcuts can use double-tap Command or Option.",

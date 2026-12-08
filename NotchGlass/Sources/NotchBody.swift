@@ -146,7 +146,6 @@ struct NotchBody: View {
     @State private var followUpExpanded = false
     /// Pointer over the result follow-up box. Stop is drawn only while a round
     /// is streaming and the pointer is here; Esc still stops the round.
-    @State private var followUpHovered = false
     /// The live agent-detail page's own follow-up line — kept separate from the
     /// idle prompt's `model.text` so a line typed while watching a run doesn't
     /// leak into the fresh-chat box the page falls back to when the task ends.
@@ -289,11 +288,10 @@ struct NotchBody: View {
             // Reply / Edit picked on a message above: the same chips the
             // notch's follow-up field shows (`followUpRow`).
             if let quote = model.activeReplyQuote {
-                SelectionContextChip(selection: quote, isReply: true) {
+                SelectionContextChip(selection: quote, isReply: true, embedded: true) {
                     withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.cancelReply() }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, 8)
+                .padding(.bottom, 6)
                 .transition(moduleTransition)
             }
             if let original = model.activeEditOriginal {
@@ -1132,7 +1130,7 @@ struct NotchBody: View {
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 16) {
                 ForEach(turns) { turn in
-                    turnView(turn, thread: thread, peek: true)
+                    turnView(turn, thread: thread, threadID: itemID, peek: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .id(turn.id)
                 }
@@ -1230,6 +1228,7 @@ struct NotchBody: View {
                     invalid: false,
                     height: Double(rowHeight + 12),
                     showClearButton: false,
+                    showsDroplet: false,
                     onClear: {}
                 )
                 .allowsHitTesting(false)
@@ -1589,21 +1588,32 @@ struct NotchBody: View {
                         licenseCue
                             .transition(.scale(scale: 0.7).combined(with: .opacity))
                     }
-                    IdleTrailingCluster(
-                        pinned: model.isAnswerPinned, recentOpen: false, showsRecent: recentHasContent,
-                        runningCount: running,
-                        flat: model.unifiedThreadsEnabled,
-                        alwaysShowsPin: true,
-                        togglePin: {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                                model.toggleAnswerPin()
-                            }
-                        },
-                        toggleRecent: { model.showHistory = true },
-                        openSettings: { model.openSettings() },
-                        openReleaseNotes: { model.showWhatsNew = true },
-                        openHistory: { HistoryArchiveWindowController.shared.present(model: model) })
-                        .transition(.scale(scale: 0.7).combined(with: .opacity))
+                    // With messages on the card, its top right holds the pin,
+                    // the sidebar and the ⋯ menu (History, Release notes,
+                    // Settings) — `MenuBarChat.headerChips`, shown under the
+                    // same rule — so this edge keeps only what has no place
+                    // there: live Agent runs ("N running"). The gift, update
+                    // and license chips above stay either way.
+                    let headerShown = !model.agentComposeActive
+                        && (!model.turns.isEmpty || model.mainThreadPeek != nil)
+                    if !headerShown || running > 0 {
+                        IdleTrailingCluster(
+                            pinned: model.isAnswerPinned, recentOpen: false,
+                            showsRecent: headerShown ? false : recentHasContent,
+                            runningCount: running,
+                            flat: model.unifiedThreadsEnabled,
+                            alwaysShowsPin: !headerShown,
+                            togglePin: {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                    model.toggleAnswerPin()
+                                }
+                            },
+                            toggleRecent: { model.showHistory = true },
+                            openSettings: headerShown ? nil : { model.openSettings() },
+                            openReleaseNotes: headerShown ? nil : { model.showWhatsNew = true },
+                            openHistory: headerShown ? nil : { HistoryArchiveWindowController.shared.present(model: model) })
+                            .transition(.scale(scale: 0.7).combined(with: .opacity))
+                    }
                 }
             }
             // The Recent (+ pin) cluster rides this row's trailing edge — on the
@@ -2870,14 +2880,6 @@ struct NotchBody: View {
                     AgentFollowUpKeyHints(
                         showsInterrupt: task.isRunning && task.sessionID != nil)
                         .transition(.opacity)
-                } else if task.isRunning {
-                    // Empty field mid-round: the slot is Stop, same as the chat
-                    // follow-up while it streams. Ends the round; queued lines
-                    // are dropped with it. Ending the loop itself is the ⌘ card.
-                    StopButton(compact: true) {
-                        AgentTaskManager.shared.cancel(taskID: task.id)
-                    }
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
             })
         .animation(.spring(response: 0.3, dampingFraction: 0.78),
@@ -3258,9 +3260,8 @@ struct NotchBody: View {
         }
     }
 
-    /// One full-width action row of the manage menu — icon, label, optional
-    /// trailing shortcut hint — with the plain white hover wash the other glass
-    /// popover menus use (see `ManageMenuRowStyle`).
+    /// One full-width action row of the manage menu: icon, label, optional
+    /// trailing shortcut hint, hover from `ManageMenuRowStyle`.
     private func manageMenuRow(
         icon: PhosphorIcons.Mark, title: String, shortcut: String? = nil,
         action: @escaping () -> Void
@@ -3399,23 +3400,27 @@ struct NotchBody: View {
             // below, and its vertical padding is kept tight since it's a revealed
             // secondary control.
             if model.recentScopeHistoryCount > 6, model.showHistoryFilter {
-                HistorySearchField(
-                    text: $model.historySearchQuery,
-                    placeholder: L("recent.filter"),
-                    fontSize: 12,
-                    focusTrigger: filterFocused
-                )
-                .frame(height: 18)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle.inset
-                        .fill(Color.white.opacity(0.04))
-                        .overlay(
-                            RoundedRectangle.inset
-                                .strokeBorder(Tokens.hairline, lineWidth: 0.5)
-                        )
-                )
+                // The settings search box's field: liquid-glass chrome with
+                // its clear droplet, the text inset clear of it.
+                ZStack(alignment: .leading) {
+                    LiquidGlassFieldChrome(
+                        hasText: !model.historySearchQuery.isEmpty,
+                        isFocused: filterFocused,
+                        invalid: false,
+                        height: 28,
+                        onClear: { model.historySearchQuery = "" }
+                    )
+                    HistorySearchField(
+                        text: $model.historySearchQuery,
+                        placeholder: L("recent.filter"),
+                        fontSize: 12,
+                        focusTrigger: filterFocused
+                    )
+                    .frame(height: 18)
+                    .padding(.leading, 11)
+                    .padding(.trailing, model.historySearchQuery.isEmpty ? 11 : 42)
+                }
+                .frame(height: 28)
                 .padding(.bottom, 4)
                 .transition(.opacity)
                 .onAppear {
@@ -3550,23 +3555,27 @@ struct NotchBody: View {
         ) {
             LazyVStack(alignment: .leading, spacing: 2) {
                 if model.unifiedHistoryCount > 6, model.showHistoryFilter {
-                    HistorySearchField(
-                        text: $model.historySearchQuery,
-                        placeholder: L("recent.filter"),
-                        fontSize: 12,
-                        focusTrigger: filterFocused
-                    )
-                    .frame(height: 18)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle.inset
-                            .fill(Color.white.opacity(0.04))
-                            .overlay(
-                                RoundedRectangle.inset
-                                    .strokeBorder(Tokens.hairline, lineWidth: 0.5)
-                            )
-                    )
+                    // The settings search box's field: liquid-glass chrome with
+                    // its clear droplet, the text inset clear of it.
+                    ZStack(alignment: .leading) {
+                        LiquidGlassFieldChrome(
+                            hasText: !model.historySearchQuery.isEmpty,
+                            isFocused: filterFocused,
+                            invalid: false,
+                            height: 28,
+                            onClear: { model.historySearchQuery = "" }
+                        )
+                        HistorySearchField(
+                            text: $model.historySearchQuery,
+                            placeholder: L("recent.filter"),
+                            fontSize: 12,
+                            focusTrigger: filterFocused
+                        )
+                        .frame(height: 18)
+                        .padding(.leading, 11)
+                        .padding(.trailing, model.historySearchQuery.isEmpty ? 11 : 42)
+                    }
+                    .frame(height: 28)
                     .padding(.bottom, 4)
                     .onAppear {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -3682,13 +3691,15 @@ struct NotchBody: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(HistoryRowStyle(selected: selectedID == item.id, capsule: true))
-                    .contextMenu {
-                        Button(L("recent.delete"), role: .destructive) {
-                            withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
-                                model.deleteHistory(id: item.id)
-                            }
-                        }
-                    }
+                    .liquidGlassContextMenu(
+                        entries: {
+                            [.item(title: L("recent.delete"), systemImage: "trash", destructive: true) {
+                                withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                                    model.deleteHistory(id: item.id)
+                                }
+                            }]
+                        },
+                        fallback: { EmptyView() })
                 }
 
                 if !tasks.isEmpty || !items.isEmpty {
@@ -3942,15 +3953,39 @@ struct NotchBody: View {
     /// One saved turn, rendered exactly the way the live result view renders its
     /// own (`turnView`) — minus everything that only makes sense on a thread you
     /// can still talk to: no regenerate, no pending question, no streaming state.
-    @ViewBuilder
     private func savedTurnView(
         _ turn: NotchModel.Turn,
         item: NotchModel.HistoryItem
     ) -> some View {
+        let model = model
+        return savedTurnContent(turn, item: item)
+            .environment(\.reactionResponse, ReactionResponseContext(
+                model: model, turnID: turn.id,
+                thread: { item.conversation },
+                jump: { reply in
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                        model.openHistory(item)
+                    }
+                    DispatchQueue.main.async { model.jumpToTurn.send(reply) }
+                }))
+    }
+
+    @ViewBuilder
+    private func savedTurnContent(
+        _ turn: NotchModel.Turn,
+        item: NotchModel.HistoryItem
+    ) -> some View {
+        let savedReact: ReactionToggle = { emoji, segment, excerpt in
+            model.toggleUserReaction(emoji, segment: segment, excerpt: excerpt, turnID: turn.id, threadID: item.id)
+        }
         if turn.role == "user" {
             VStack(alignment: .leading, spacing: 8) {
                 if !turn.imageFiles.isEmpty {
-                    SavedTurnImages(files: turn.imageFiles)
+                    SavedTurnImages(files: turn.imageFiles, menu: { url in
+                        QuestionTurnMenu.entries(onReply: nil, onDelete: nil,
+                                                 reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(savedReact, turn),
+                                                 image: url, messageText: turn.displayText)
+                    })
                         .padding(.leading, 12)
                 } else if turn.usedClipboard {
                     Text(L("result.basedOnCopied"))
@@ -3960,10 +3995,25 @@ struct NotchBody: View {
                         .padding(.leading, 12)
                 }
                 UserQuestionBubble(text: turn.displayText, baseFont: Tokens.TypeSize.reading,
-                                   isAgent: turn.isAgent, reaction: turn.reaction,
+                                   isAgent: turn.isAgent,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly,
                                    sentAt: item.conversation.timestamp(for: turn.id))
+                    .liquidGlassContextMenu(
+                        entries: { QuestionTurnMenu.entries(onReply: nil, onDelete: nil,
+                                                            reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(savedReact, turn)) },
+                        fallback: { EmptyView() }
+                    )
+                if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                    ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                                  userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(savedReact, turn))
+                        .padding(.top, ReactionChips.gap - 8)
+                        .transition(ReactionChips.appear)
+                }
+                ReactionResponseLine(segment: "message")
             }
+            .animation(ReactionChips.spring, value: turn.userReactions)
+            .animation(ReactionChips.spring, value: turn.reaction)
+            .animation(ReactionChips.spring, value: turn.modelReactions)
         } else {
             let subReportTarget = turn.threadReport ? turn.threadLink : nil
             let subReportTitle = subReportTarget.flatMap { model.subThreadTitle(for: $0) }
@@ -3984,6 +4034,10 @@ struct NotchBody: View {
                             model.beginReply(quote: quote)
                         }
                     },
+                    userReactions: turn.userReactions,
+                    modelReactions: turn.modelReactions,
+                    replyQuote: turn.replyQuote,
+                    onToggleReaction: savedReact,
                     answerModel: turn.answerModel,
                     agentTrail: turn.isAgent
                         ? (turn.agentLog?.droppingTrailingAnswer(turn.text) ?? []) : [],
@@ -4456,13 +4510,15 @@ struct NotchBody: View {
                     // Right-click a row to drop just that entry (Clear still wipes
                     // the whole list). Single-item delete needs no confirmation —
                     // one row is cheap to retype, unlike the destructive Clear-all.
-                    .contextMenu {
-                        Button(L("recent.delete"), role: .destructive) {
-                            withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
-                                model.deleteHistory(id: item.id)
-                            }
-                        }
-                    }
+                    .liquidGlassContextMenu(
+                        entries: {
+                            [.item(title: L("recent.delete"), systemImage: "trash", destructive: true) {
+                                withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                                    model.deleteHistory(id: item.id)
+                                }
+                            }]
+                        },
+                        fallback: { EmptyView() })
                     // Target for keyboard-follow scrolling: ↓/↑ moves the highlight,
                     // and the onChange below scrolls that row's id into view.
                     .id(item.id)
@@ -6043,7 +6099,8 @@ struct NotchBody: View {
             // its window, link cards and all, for a frame before that scroll —
             // and the top of the window is within `OlderTurnsLoader`'s reach,
             // so it also mounted a page of older turns nobody asked for.
-            .modifier(ThreadScrollAnchor(pinsBottom: !hasNewerTurns))
+            .modifier(ThreadScrollAnchor(pinsBottom: !hasNewerTurns
+                                         && model.turns.last?.isReactionReply != true))
             .frame(height: clippedAnswerMaxHeight + resultHeaderReach)
             // Sticky affordances inside the thread (a code block's copy button)
             // park below the floating header block instead of at the bare viewport
@@ -6066,6 +6123,8 @@ struct NotchBody: View {
             // down. The deferred pass runs after the appended turns have been laid
             // out, when the anchor can actually be reached.
             .onChange(of: model.turns.count) { _, _ in
+                // A reply to a reaction stays put: "Made 1 response" leads to it.
+                if model.turns.last?.isReactionReply == true { return }
                 proxy.scrollTo(scrollBottomID, anchor: .bottom)
                 DispatchQueue.main.async {
                     proxy.scrollTo(scrollBottomID, anchor: .bottom)
@@ -6074,6 +6133,7 @@ struct NotchBody: View {
             // Follow the tail smoothly as the answer streams in, so the freshest
             // text stays in view without the user scrolling by hand.
             .onChange(of: model.turns.last?.text) { _, _ in
+                if model.turns.last?.isReactionReply == true { return }
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo(scrollBottomID, anchor: .bottom)
                 }
@@ -6088,6 +6148,18 @@ struct NotchBody: View {
             }
             // ⌘F: bring the current match into view, mounting older turns
             // first when it lies above the window.
+            // "Made 1 response" under a reacted message: scroll to the reply.
+            .onReceive(model.jumpToTurn) { target in
+                guard model.conversation.drawnTurns.contains(where: { $0.id == target }) else { return }
+                let replaced = mountSearchMatch(target)
+                DispatchQueue.main.async {
+                    if replaced {
+                        proxy.scrollTo(target, anchor: .center)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .center) }
+                    }
+                }
+            }
             .onReceive(model.threadSearch.position.$target.removeDuplicates()) { target in
                 guard let target else { return }
                 // A replaced window has nothing on screen to travel through,
@@ -6212,14 +6284,41 @@ struct NotchBody: View {
     @ViewBuilder
     private func turnView(_ turn: NotchModel.Turn,
                           thread: [NotchModel.Turn]? = nil,
+                          threadID: UUID? = nil,
                           peek: Bool = false) -> some View {
-        // Reply and Delete act on the conversation on screen, so a saved row
-        // drawn by the idle page's reveal offers neither. Delete also stays off
-        // an agent run's record, which is rebuilt from the run's exchanges.
+        let model = model
+        return turnContent(turn, thread: thread, threadID: threadID, peek: peek)
+            .environment(\.reactionResponse, peek ? nil : ReactionResponseContext(
+                model: model, turnID: turn.id,
+                thread: { thread ?? model.turns },
+                jump: { model.jumpToTurn.send($0) }))
+    }
+
+    @ViewBuilder
+    private func turnContent(_ turn: NotchModel.Turn,
+                             thread: [NotchModel.Turn]?,
+                             threadID: UUID?,
+                             peek: Bool) -> some View {
+        // Reply and Edit act on the live conversation on screen; Reactions and
+        // Delete also work on the main thread's peek via its explicit `threadID`.
+        // Delete stays off an agent run's record, which is rebuilt from exchanges.
+        let targetThreadID = threadID ?? (thread == nil ? model.threadHistoryID : nil)
         let onReply: (() -> Void)? = thread != nil ? nil : { replyToTurn(turn) }
-        let onDelete: (() -> Void)? = thread != nil || model.threadIsAgentRun
-            || model.isStreaming ? nil : { deleteTurn(turn) }
+        let onDelete: (() -> Void)? = targetThreadID == nil || model.threadIsAgentRun
+            || model.isStreaming ? nil : {
+                if let targetThreadID, thread != nil {
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                        model.deleteTurn(turn.id, threadID: targetThreadID)
+                    }
+                } else {
+                    deleteTurn(turn)
+                }
+            }
         let onEdit: (() -> Void)? = thread == nil && model.canEdit(turn) ? { editTurn(turn) } : nil
+        let onReact: ReactionToggle? = targetThreadID == nil || model.isStreaming ? nil : { emoji, segment, excerpt in
+            guard let targetThreadID else { return }
+            model.toggleUserReaction(emoji, segment: segment, excerpt: excerpt, turnID: turn.id, threadID: targetThreadID)
+        }
         // Continue sits under a cut-off answer on the result page. The idle
         // page's peek is the bottom of this same turn, so the button would be
         // the only line on the home page.
@@ -6259,7 +6358,11 @@ struct NotchBody: View {
                 // Persisted with the thread, so a row reopened from Recent shows the
                 // same screenshot the question was asked about.
                 if !turn.imageFiles.isEmpty {
-                    SavedTurnImages(files: turn.imageFiles)
+                    SavedTurnImages(files: turn.imageFiles, menu: { url in
+                        QuestionTurnMenu.entries(onReply: onReply, onDelete: onDelete,
+                                                 reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn),
+                                                 image: url, messageText: turn.displayText)
+                    })
                         .padding(.leading, 12)   // matches the bubble's horizontal inset
                 } else if turn.usedClipboard {
                     Text(L("result.basedOnCopied"))
@@ -6274,15 +6377,26 @@ struct NotchBody: View {
                 // thread reads cleaner. It hugs its content (not full width) and
                 // left-aligns with the answer below. Regenerate lives on the
                 // answer's right-click menu.
-                UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent, reaction: turn.reaction,
+                UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
                                    savedOnly: turn.savedOnly,
                                    sentAt: turnTime)
                     .liquidGlassContextMenu(
-                        entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete) },
+                        entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete,
+                                                            reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn)) },
                         fallback: { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
                     )
+                if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                    ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                                  userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(onReact, turn))
+                        .padding(.top, ReactionChips.gap - 5)
+                        .transition(ReactionChips.appear)
+                }
+                ReactionResponseLine(segment: "message")
             }
+            .animation(ReactionChips.spring, value: turn.userReactions)
+            .animation(ReactionChips.spring, value: turn.reaction)
+            .animation(ReactionChips.spring, value: turn.modelReactions)
             .padding(.top, followsUser ? -8 : 0)
         } else {
             // Assistant turn — streaming AND settled share ONE view tree, so the
@@ -6338,6 +6452,10 @@ struct NotchBody: View {
                         refocusInput()
                     },
                     onDelete: onDelete,
+                    userReactions: turn.userReactions,
+                    modelReactions: turn.modelReactions,
+                    replyQuote: turn.replyQuote,
+                    onToggleReaction: onReact,
                     regenModel: turn.regenModel,
                     answerModel: turn.answerModel,
                     // An agent answer carries its round's work trail inside its
@@ -6810,13 +6928,17 @@ struct NotchBody: View {
                 // ⇧⏎/⌥⏎ line break leaves text = "\n", which trims back to empty
                 // and used to keep the ghost sitting on line 1 of a now-two-line
                 // box. Anything at all in the editor takes the placeholder away.
+                // Kept mounted and faded via `.opacity` instead of conditional
+                // `.transition(.opacity)`, which can stall at opacity 0 when a
+                // clear/reopen runs while the card window is hidden or folding.
                 if !followUp && license.locked {
                     // Trial ended: the field is read-only, so the placeholder
                     // says so and carries the way to a license.
                     lockedPromptCue(fontSize: fontSize)
                         .padding(.leading, PromptField.textInset)
                         .transition(.opacity)
-                } else if !followUp && model.text.isEmpty && caretWidth == 0 {
+                } else if !followUp {
+                    let showsPlaceholder = model.text.isEmpty && caretWidth == 0
                     Text(placeholder)
                         .sfFont(fontSize)
                         .foregroundStyle(Tokens.placeholder)
@@ -6824,9 +6946,11 @@ struct NotchBody: View {
                         // Sit on the box's own ~2pt left inset so the label lands
                         // exactly where the typed glyphs will.
                         .padding(.leading, PromptField.textInset)
+                        .opacity(showsPlaceholder ? 1 : 0)
                         .allowsHitTesting(false)
-                        .transition(.opacity)
-                } else if !followUp && model.slashMenuOpen && (model.text == "/" || model.text == "@") {
+                        .animation(.easeOut(duration: 0.16), value: showsPlaceholder)
+                }
+                if !followUp && !license.locked && model.slashMenuOpen && (model.text == "/" || model.text == "@") {
                     // The bare "/" gets its own hint, parked right after the slash:
                     // the menu below already lists every command, so the one thing
                     // left to say is that typing narrows it. Gone the moment a
@@ -7197,6 +7321,8 @@ struct NotchBody: View {
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.78),
                    value: agentFollowUpMetadata)
+        .animation(.spring(response: 0.3, dampingFraction: 0.86),
+                   value: model.activeReplyQuote != nil)
     }
 
     /// The agent report's old footer metadata, consolidated into the command chip
@@ -7274,11 +7400,11 @@ struct NotchBody: View {
             header: {
                 if let quote = model.activeReplyQuote {
                     SelectionContextChip(selection: quote, isReply: true, embedded: true) {
-                        withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.cancelReply() }
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { model.cancelReply() }
                     }
-                    .padding(.top, 6)
                     .padding(.horizontal, 6)
-                    .transition(.opacity)
+                    .padding(.top, 6)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             },
             placeholder: {
@@ -7288,38 +7414,19 @@ struct NotchBody: View {
                     followUpPlaceholderLabel
                 }
             },
-            // Send appears the moment the user starts typing a follow-up. While
-            // the round is still streaming, that slot is Stop, but only while
-            // the pointer is over the box — the glyph stays out of the way the
-            // rest of the time. Esc still lands on `stopStreaming`. Ending the
-            // loop itself is the ⌘ card, not this slot.
+            // Send appears the moment the user starts typing a follow-up, and
+            // not while a reply streams (a line typed then is queued). Esc
+            // stops the reply (`ContentView`'s key handler).
             trailing: {
                 if license.locked {
                     EmptyView()
                 } else if model.isStreaming {
-                    if followUpHovered {
-                        StopButton(compact: true) {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                                model.stopStreaming()
-                            }
-                        }
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
-                    }
+                    EmptyView()
                 } else if followUpHasDraft {
                     SendButton(compact: true) { model.submitFromPrompt() }
                         .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
             })
-        // The field is an NSTextView, so SwiftUI `onHover` drops out the moment
-        // the pointer crosses into it. The probe covers the whole box and
-        // reports enter/exit over the editor; hit testing stays off so the
-        // field and the stop button still receive the click.
-        .overlay {
-            PointerHoverProbe { followUpHovered = $0 }
-                .allowsHitTesting(false)
-        }
-        .animation(.spring(response: 0.3, dampingFraction: 0.78),
-                   value: followUpHovered)
         .animation(.spring(response: 0.3, dampingFraction: 0.78),
                    value: model.isStreaming)
         .animation(.spring(response: 0.3, dampingFraction: 0.78),
@@ -7361,70 +7468,6 @@ struct NotchBody: View {
         }
     }
 
-}
-
-/// Hover over a composer whose editor is an `NSTextView`. SwiftUI `onHover`
-/// reports exit as soon as the pointer enters that AppKit view, so the stop
-/// glyph would vanish while the pointer was still inside the box. Tracking
-/// here is geometric: it still fires when the editor (or the stop button) is
-/// the view under the pointer.
-private struct PointerHoverProbe: NSViewRepresentable {
-    var onChange: (Bool) -> Void
-
-    func makeNSView(context: Context) -> PointerHoverProbeView {
-        let view = PointerHoverProbeView()
-        view.onChange = onChange
-        return view
-    }
-
-    func updateNSView(_ view: PointerHoverProbeView, context: Context) {
-        view.onChange = onChange
-    }
-}
-
-private final class PointerHoverProbeView: NSView {
-    var onChange: (Bool) -> Void = { _ in }
-    private var inside = false
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil))
-        sync()
-    }
-
-    override func layout() {
-        super.layout()
-        sync()
-    }
-
-    override func mouseEntered(with event: NSEvent) { setInside(true) }
-    override func mouseExited(with event: NSEvent) { setInside(false) }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window == nil { setInside(false) }
-        else { sync() }
-    }
-
-    private func sync() {
-        guard let window, bounds.width > 0, bounds.height > 0 else { return }
-        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        setInside(bounds.contains(point))
-    }
-
-    private func setInside(_ next: Bool) {
-        guard next != inside else { return }
-        inside = next
-        let report = onChange
-        DispatchQueue.main.async { report(next) }
-    }
 }
 
 /// The command chip beside an agent thread's follow-up field opens this compact
@@ -7682,23 +7725,14 @@ struct HistoryRowStyle: ButtonStyle {
     }
 }
 
-/// Hover wash for a row sitting on a floating GLASS CARD — the ⋯ manage menu.
-/// `HistoryRowStyle` can't do this job here: its highlight is mostly a
-/// `.thinMaterial` plate, and a material laid over a `glassEffect` card samples
-/// the same backdrop the card already samples, so the wash all but vanishes and
-/// the row reads as having no hover at all. Plain white instead — the same
-/// treatment the other glass popover menus use — shaped as a full capsule
-/// around the row.
+/// A row of the ⋯ manage menu: `MenuHighlight` under the pointer, as in
+/// every other menu.
 struct ManageMenuRowStyle: ButtonStyle {
     @State private var hovering = false
     func makeBody(configuration: Configuration) -> some View {
-        let wash: Double = configuration.isPressed ? 0.10 : (hovering ? 0.06 : 0)
         return configuration.label
             .exemptsDoubleClickPin(pressed: configuration.isPressed)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(.white.opacity(wash))
-            )
+            .background { if hovering { MenuHighlight() } }
             .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed ? Tokens.platePressScale : 1)
             .onHover { hovering = $0 }
@@ -7958,11 +7992,12 @@ struct SelectionContextChip: View {
                     .sfFont(Tokens.TypeSize.badge, weight: .semibold)
                     .foregroundStyle(Tokens.text4)
             }
-            Text(label ?? (isReply ? L("message.reply.quoted", wordCount)
+            Text(label ?? (isReply ? (replyPreview.isEmpty ? L("message.reply.quoted", wordCount) : replyPreview)
                  : source.map { L("selection.context.from", $0) } ?? L("selection.context")))
                 .sfFont(Tokens.TypeSize.meta, weight: .medium)
                 .foregroundStyle(hovering && !isReply ? Tokens.text2 : Tokens.text3)
                 .lineLimit(1)
+                .truncationMode(.tail)
             if embedded {
                 Spacer(minLength: 6)
             }
@@ -7989,6 +8024,14 @@ struct SelectionContextChip: View {
         }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         .animation(.easeOut(duration: Tokens.hoverFade), value: hoveringDrop)
+    }
+
+    private var replyPreview: String {
+        selection
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 
     private var wordCount: Int {
@@ -8132,22 +8175,14 @@ struct SubThreadLinkLine: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    if running {
-                        Image(icon: "circle.dotted")
-                            .sfFont(Tokens.TypeSize.label, weight: .regular)
-                            .foregroundStyle(Tokens.accent)
-                        Text(L("task.running"))
-                            .sfFont(Tokens.TypeSize.meta)
-                            .foregroundStyle(text4)
-                    } else if active {
-                        Image(icon: "circle.dotted")
-                            .sfFont(Tokens.TypeSize.label, weight: .regular)
-                            .foregroundStyle(hovering ? text2 : text3)
-                    } else {
-                        Image(icon: incomplete ? "stop.circle" : "checkmark.circle.fill")
-                            .sfFont(Tokens.TypeSize.label, weight: .regular)
-                            .foregroundStyle(hovering ? text2 : text4)
-                    }
+                    Text(L(running ? "task.running"
+                           : active ? "subThread.status.scheduled"
+                           : incomplete ? "subThread.status.stopped"
+                           : "subThread.status.done"))
+                        .sfFont(Tokens.TypeSize.meta)
+                        .foregroundStyle(running ? Tokens.accent : (hovering ? text3 : text4))
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 .foregroundStyle(hovering ? text1 : text3)
             }
@@ -8159,6 +8194,109 @@ struct SubThreadLinkLine: View {
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         .accessibilityLabel(title)
+    }
+}
+
+/// Where a message's `ReactionResponseLine` reads its message and thread from.
+/// Set on each drawn turn by the view that draws the thread.
+struct ReactionResponseContext {
+    let model: NotchModel
+    let turnID: UUID
+    let thread: () -> [NotchModel.Turn]
+    let jump: (UUID) -> Void
+}
+
+private struct ReactionResponseKey: EnvironmentKey {
+    static let defaultValue: ReactionResponseContext? = nil
+}
+
+extension EnvironmentValues {
+    var reactionResponse: ReactionResponseContext? {
+        get { self[ReactionResponseKey.self] }
+        set { self[ReactionResponseKey.self] = newValue }
+    }
+}
+
+/// Under a bubble the user reacted to: "Making response" with Notchi's
+/// waiting mark while Notchi decides, then "Made 1 response" once it wrote a
+/// reply, which scrolls to that reply. Drawn like `SubThreadLinkLine`.
+struct ReactionResponseLine: View {
+    let segment: String
+    @Environment(\.reactionResponse) private var context
+
+    var body: some View {
+        if let context {
+            ReactionResponseLineBody(model: context.model, context: context, segment: segment)
+        }
+    }
+}
+
+private struct ReactionResponseLineBody: View {
+    @ObservedObject var model: NotchModel
+    let context: ReactionResponseContext
+    let segment: String
+    @Environment(\.chatBubbleGlass) private var onDesktop
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
+
+    private var ink: Color {
+        onDesktop && colorScheme == .dark ? Color(white: 0.16) : Tokens.ink
+    }
+
+    var body: some View {
+        let key = NotchModel.reactionKey(context.turnID, segment)
+        let pending = model.reactionResponding.contains(key)
+        let replies = pending ? [] : context.thread().filter { $0.reactionSources.contains(key) }
+        Group {
+            if pending {
+                row(open: nil) {
+                    HStack(spacing: 6) {
+                        Text(L("reaction.responding"))
+                        RecentPendingDots()
+                    }
+                }
+            } else if let last = replies.last {
+                row(open: { context.jump(last.id) }) {
+                    Text(replies.count == 1 ? L("reaction.responded.one")
+                         : L("reaction.responded.many", replies.count))
+                }
+            }
+        }
+        .animation(ReactionChips.spring, value: pending)
+        .animation(ReactionChips.spring, value: replies.count)
+    }
+
+    private func row<Label: View>(open: (() -> Void)?, @ViewBuilder label: () -> Label) -> some View {
+        let text3 = ink.opacity(0.55)
+        let text4 = ink.opacity(0.40)
+        let content = HStack(alignment: .center, spacing: 8) {
+            Path { path in
+                path.move(to: CGPoint(x: 1, y: 0))
+                path.addQuadCurve(to: CGPoint(x: 11, y: 10), control: CGPoint(x: 1, y: 10))
+            }
+            .stroke(hovering && open != nil ? text3.opacity(0.75) : text4.opacity(0.55),
+                    style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
+            .frame(width: 11, height: 10)
+            .offset(y: -3)
+            label()
+                .sfFont(Tokens.TypeSize.meta)
+                .foregroundStyle(open == nil ? text4 : (hovering ? text3 : text4))
+                .lineLimit(1)
+        }
+        .contentShape(Rectangle())
+        return Group {
+            if let open {
+                Button(action: open) { content }
+                    .buttonStyle(.plain).exemptsDoubleClickPin()
+                    .onHover { hovering = $0 }
+            } else {
+                content
+            }
+        }
+        .padding(.leading, 16)
+        .padding(.top, 6)
+        .transition(.opacity)
+        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
     }
 }
 
@@ -8566,26 +8704,26 @@ struct IdleTrailingCluster: View {
                 // shows even when this compose mode's Recent list is empty.
                 if showsRecent || openHistory != nil {
                     segment(.recent, action: openHistory ?? toggleRecent,
-                            tooltip: L("history.window.title")) {
+                            tooltip: L("history.window.title"), smoked: true) {
                         PhosphorIcon(mark: PhosphorIcons.clock, size: glyphSize + 2)
                     }
                     .transition(chipTransition)
                 }
                 if let openReleaseNotes {
                     segment(.releaseNotes, action: openReleaseNotes,
-                            tooltip: L("recent.menu.releaseNotes")) {
+                            tooltip: L("recent.menu.releaseNotes"), smoked: true) {
                         PhosphorIcon(mark: PhosphorIcons.calendarStar, size: glyphSize + 2)
                     }
                     .transition(chipTransition)
                 }
                 segment(.settings, action: openSettings,
-                        tooltip: L("recent.menu.settings")) {
+                        tooltip: L("recent.menu.settings"), smoked: true) {
                     PhosphorIcon(mark: PhosphorIcons.settings, size: glyphSize + 2)
                 }
                 .transition(chipTransition)
             } else {
                 segment(.more, action: { moreExpanded = true },
-                        tooltip: L("recent.manage"), showsTooltip: false) {
+                        tooltip: L("recent.manage"), showsTooltip: false, smoked: true) {
                     Image(icon: "ellipsis")
                 }
                 .transition(.opacity)
@@ -8649,7 +8787,8 @@ struct IdleTrailingCluster: View {
     /// at the same ink.
     private func segment<Glyph: View>(
         _ segment: Segment, action: @escaping () -> Void,
-        tooltip: String, showsTooltip: Bool = false, @ViewBuilder glyph: () -> Glyph
+        tooltip: String, showsTooltip: Bool = false, smoked: Bool = false,
+        @ViewBuilder glyph: () -> Glyph
     ) -> some View {
         let hovering = hovered == segment
         return Button(action: action) {
@@ -8658,7 +8797,7 @@ struct IdleTrailingCluster: View {
                 .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
                 .frame(width: flat ? Self.flatSize : chipSize,
                        height: flat ? Self.flatSize : chipSize)
-                .modifier(ClusterChipSurface(flat: flat, hovering: hovering, shape: Circle()))
+                .modifier(ClusterChipSurface(flat: flat, hovering: hovering, shape: Circle(), smoked: smoked))
         }
         .buttonStyle(GlassPressStyle())
         .onHover { inside in
@@ -8708,6 +8847,21 @@ struct AttachPlusChip: View {
     var action: () -> Void
     var chipSize: CGFloat = Tokens.Control.chip
 
+    var body: some View {
+        ComposerRoundChip(mark: PhosphorIcons.plus, flat: flat, chipSize: chipSize, action: action)
+            .accessibilityLabel(L("attach.add"))
+    }
+}
+
+/// The composer's round glass chip: the + left of the field and the send
+/// arrow inside it. Glass circle, brighter on hover, glyph from text3 to
+/// text1; no press scale (the + menu card hangs off this frame).
+struct ComposerRoundChip: View {
+    var mark: PhosphorIcons.Mark
+    var flat: Bool = false
+    var chipSize: CGFloat = Tokens.Control.chip
+    var action: () -> Void
+
     @State private var hovering = false
 
     private var size: CGFloat { flat ? Tokens.Control.inline : chipSize }
@@ -8715,16 +8869,14 @@ struct AttachPlusChip: View {
 
     var body: some View {
         Button(action: action) {
-            PhosphorIcon(mark: PhosphorIcons.plus, size: glyphSize + 2)
+            PhosphorIcon(mark: mark, size: glyphSize + 2)
                 .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
                 .frame(width: size, height: size)
-                .modifier(ClusterChipSurface(flat: flat, hovering: hovering, shape: Circle()))
+                .modifier(ClusterChipSurface(flat: flat, hovering: hovering, shape: Circle(), smoked: true))
         }
-        // No press scale: the menu card hangs off this chip's frame.
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        .accessibilityLabel(L("attach.add"))
     }
 }
 
@@ -8753,9 +8905,16 @@ private struct ClusterChipSurface<S: InsettableShape>: ViewModifier {
     var flat: Bool
     var hovering: Bool
     var shape: S
+    /// Flat only: `SmokedChipFill` instead of the white wash.
+    var smoked: Bool = false
 
     func body(content: Content) -> some View {
-        if flat {
+        if flat && smoked {
+            let rect = RoundedRectangle(cornerRadius: 8, style: .continuous)
+            content
+                .background(SmokedChipFill(shape: rect, hovering: hovering))
+                .contentShape(rect)
+        } else if flat {
             let rect = RoundedRectangle(cornerRadius: 8, style: .continuous)
             content
                 .background(rect.fill(Color.white.opacity(hovering ? 0.12 : 0.07)))
@@ -8765,6 +8924,22 @@ private struct ClusterChipSurface<S: InsettableShape>: ViewModifier {
                 .glassCapsule(in: shape, brighter: hovering)
                 .contentShape(shape)
         }
+    }
+}
+
+/// A faint smoked fill: translucent black, no glass, no rim, no sheen. Used
+/// by the +, Chat and ⋯ chips of the bucket row.
+struct SmokedChipFill<S: InsettableShape>: View {
+    var shape: S
+    var hovering: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let opacity: Double = colorScheme == .light
+            ? (hovering ? 0.065 : 0.03)
+            : (hovering ? 0.18 : 0.12)
+        shape.fill(Color.black.opacity(opacity))
+            .allowsHitTesting(false)
     }
 }
 
@@ -9023,9 +9198,6 @@ struct UserQuestionBubble: View {
     /// Agent prompts wear the agent violet; everything else wears Ask blue —
     /// the same tints the destination pill uses.
     var isAgent: Bool = false
-    /// The emoji Jev reacted with (`Turn.reaction`), shown on the top-right
-    /// corner. Nil shows nothing.
-    var reaction: String? = nil
     /// The turn came in from Telegram (`Turn.fromTelegram`): a line under the
     /// text says so and opens the bot's chat.
     var fromTelegram: Bool = false
@@ -9226,17 +9398,10 @@ struct UserQuestionBubble: View {
 
     private var framedBody: some View {
         FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
-            // The reaction hangs `reactionOverhang` past the trailing edge.
-            // Counted in the bubble's width so a bubble that runs to the
-            // column's edge (the side page sets the fraction to 1) leaves room
-            // for it inside the scroll view's clip.
             bubble
                 .modifier(BubbleHoverTimestamp(date: sentAt, enabled: !flat))
-                .padding(.trailing, reaction == nil ? 0 : Self.reactionOverhang)
         }
     }
-
-    private static let reactionOverhang: CGFloat = 4
 
     @ViewBuilder
     private var channelIcon: some View {
@@ -9319,57 +9484,52 @@ struct UserQuestionBubble: View {
                                      height: estimatedGlassHeight, tint: tint))
         .background {
             if !glass && !flat {
-                let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-                shape
-                    .fill(colorScheme == .dark
-                        ? Color(red: 0.115, green: 0.115, blue: 0.122).opacity(0.36)
-                        : Color(white: 0.985).opacity(0.58))
-                    .overlay(shape.fill(tint.opacity(colorScheme == .dark ? 0.22 : 0.16)))
-                    .overlay(
-                        shape.fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(colorScheme == .dark ? 0.08 : 0.35),
-                                    .clear
-                                ],
-                                startPoint: .top,
-                                endPoint: .center
-                            )
-                        )
-                    )
-                    .overlay(
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: colorScheme == .dark
-                                    ? [Color.white.opacity(0.22), tint.opacity(0.24)]
-                                    : [Color.white.opacity(0.92), tint.opacity(0.22)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.85
-                        )
-                    )
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.05), radius: 8, y: 3)
+                QuestionBubbleBackground(shape: RoundedRectangle(cornerRadius: radius, style: .continuous),
+                                         tint: tint)
             }
         }
-        .overlay(alignment: .topTrailing) {
-            if let reaction {
-                Text(reaction)
-                    .font(.system(size: 12))
-                    .frame(width: 22, height: 22)
-                    .background(
-                        Circle()
-                            .fill(Tokens.adaptive(
-                                dark: NSColor(white: 0.16, alpha: 0.88),
-                                light: NSColor(white: 1, alpha: 0.86)
-                            ))
-                            .overlay(Circle().strokeBorder(Tokens.hairline, lineWidth: 1))
+    }
+}
+
+/// The question bubble's panel fill: dark (or light) glass washed with the
+/// Ask / Agent tint, a top sheen and a tinted rim. Reaction chips the user
+/// adds wear it too (`ReactionChip`).
+struct QuestionBubbleBackground<S: InsettableShape>: View {
+    let shape: S
+    let tint: Color
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        shape
+            .fill(colorScheme == .dark
+                ? Color(red: 0.115, green: 0.115, blue: 0.122).opacity(0.36)
+                : Color(white: 0.985).opacity(0.58))
+            .overlay(shape.fill(tint.opacity(colorScheme == .dark ? 0.22 : 0.16)))
+            .overlay(
+                shape.fill(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(colorScheme == .dark ? 0.08 : 0.35),
+                            .clear
+                        ],
+                        startPoint: .top,
+                        endPoint: .center
                     )
-                    .offset(x: Self.reactionOverhang, y: -Self.reactionOverhang)
-                    .transition(.scale(scale: 0.35).combined(with: .opacity))
-            }
-        }
-        .animation(.spring(response: 0.36, dampingFraction: 0.56), value: reaction)
+                )
+            )
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [Color.white.opacity(0.22), tint.opacity(0.24)]
+                            : [Color.white.opacity(0.92), tint.opacity(0.22)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.85
+                )
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.05), radius: 8, y: 3)
     }
 }
 
@@ -9656,6 +9816,8 @@ private final class MenuCardAnchorView: NSView {
 
     private var panel: MenuCardPanel?
     private var hosting: NSHostingView<AnyView>?
+    /// The corner the card scales about (LGCardMotion), nearest the control.
+    private var cardAnchor: UnitPoint = .top
     private var isOpen = false
     private var centered = false
     private var upperLeading = false
@@ -9708,7 +9870,14 @@ private final class MenuCardAnchorView: NSView {
         // from a layout pass that still sees `open == true`.
         guard !dismissed else { return }
         // The card's own window does not inherit the anchor's environment.
+        // LGCardMotion (scale 0.97 + opacity) about the corner nearest the control,
+        // played by this window once it is on screen and before it goes.
+        cardAnchor = upperLeading ? .bottomTrailing
+            : lowerTrailing ? .topTrailing
+            : trailing ? .topLeading
+            : centered ? .top : .topLeading
         let padded = AnyView(card.environment(\.menuCardLight, light)
+            .environment(\.lgCardMotionByHost, true)
             .padding(Self.shadowMargin))
         if let hosting {
             panel?.appearance = Self.appearance(light: light)
@@ -9782,9 +9951,19 @@ private final class MenuCardAnchorView: NSView {
         installDismissMonitors()
         installNestedHoverMonitors()
         installFrameObservers(on: host, panel: panel)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.12
-            panel.animator().alphaValue = 1
+        // The window is there at once; the card comes in on screen (LGCardMotion.enter),
+        // run by Core Animation so no frame waits on SwiftUI re-rendering the glass.
+        hosting.wantsLayer = true
+        hosting.alphaValue = 0
+        panel.alphaValue = 1
+        // Lay the card out and draw it now, while it is still clear, and start the
+        // motion only after the window server has shown two frames of the window.
+        // Started at once, the first frames went to building the glass and were dropped.
+        hosting.layoutSubtreeIfNeeded()
+        panel.displayIfNeeded()
+        LGFrameWait.after(frames: 2, on: hosting) { [weak self, weak hosting] in
+            guard let self, let hosting, self.hosting === hosting else { return }
+            self.playCardMotion(on: hosting, shown: true)
         }
     }
 
@@ -9802,22 +9981,54 @@ private final class MenuCardAnchorView: NSView {
         self.isOpen = false
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.ignoresMouseEvents = true
-            let endOrigin = NSPoint(x: panel.frame.origin.x, y: panel.frame.origin.y + 8)
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                panel.animator().alphaValue = 0
-                panel.animator().setFrameOrigin(endOrigin)
-            }, completionHandler: {
-                MainActor.assumeIsolated {
-                    panel.parent?.removeChildWindow(panel)
-                    panel.orderOut(nil)
-                }
-            })
+            // LGCardMotion.exit (100 ms), then the window goes.
+            if let content = panel.contentView { playCardMotion(on: content, shown: false) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + LGCardMotion.exitDuration + 0.02) {
+                panel.parent?.removeChildWindow(panel)
+                panel.orderOut(nil)
+            }
         } else {
             panel.parent?.removeChildWindow(panel)
             panel.orderOut(nil)
         }
+    }
+
+    /// LGCardMotion on the card's layer: scale 0.97 about `cardAnchor` plus opacity,
+    /// 150 ms in / 100 ms out on cubic-bezier(0.23, 1, 0.32, 1). The render server
+    /// runs it, so the glass is not re-rendered by SwiftUI every frame.
+    private func playCardMotion(on view: NSView, shown: Bool) {
+        guard let layer = view.layer else { return }
+        let w = layer.bounds.width, h = layer.bounds.height
+        // Layer space is y-up; UnitPoint is y-down. Pivot relative to the anchor point.
+        let px = cardAnchor.x * w - layer.anchorPoint.x * w
+        let py = (1 - cardAnchor.y) * h - layer.anchorPoint.y * h
+        let s = LGCardMotion.scale
+        var scaled = CATransform3DMakeTranslation(px, py, 0)
+        scaled = CATransform3DScale(scaled, s, s, 1)
+        scaled = CATransform3DTranslate(scaled, -px, -py, 0)
+        let presentation = layer.presentation()
+        // In: from the small, clear card. Out: from wherever the card is now.
+        let fromT = shown ? scaled : (presentation?.transform ?? CATransform3DIdentity)
+        let fromO: Float = shown ? 0 : (presentation?.opacity ?? 1)
+        let toT = shown ? CATransform3DIdentity : scaled
+        let toO: Float = shown ? 1 : 0
+        // The model stays at rest (AppKit owns the view's layer); the exit holds its end.
+        view.alphaValue = 1
+        let t = CABasicAnimation(keyPath: "transform")
+        t.fromValue = NSValue(caTransform3D: fromT)
+        t.toValue = NSValue(caTransform3D: toT)
+        let o = CABasicAnimation(keyPath: "opacity")
+        o.fromValue = fromO
+        o.toValue = toO
+        let group = CAAnimationGroup()
+        group.animations = [t, o]
+        group.duration = shown ? 0.15 : LGCardMotion.exitDuration
+        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+        if !shown {
+            group.fillMode = .forwards
+            group.isRemovedOnCompletion = false
+        }
+        layer.add(group, forKey: "lgCardMotion")
     }
 
     private func installFrameObservers(on host: NSWindow, panel: NSWindow) {
@@ -10166,7 +10377,7 @@ private struct UnifiedComposeModeControl: View {
                 .lineLimit(1)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
-                .background(shape.fill(Color.white.opacity(hovering ? 0.12 : 0.07)))
+                .background(SmokedChipFill(shape: shape, hovering: hovering))
                 .contentShape(shape)
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -11323,8 +11534,12 @@ struct WelcomeExampleCard: View {
                 .tracking(0.2)
                 .foregroundStyle(Tokens.text4)
                 .padding(.leading, 12)   // matches the bubble's horizontal inset
-            UserQuestionBubble(text: example.question,
-                               reaction: showsAnswer ? example.reaction : nil)
+            UserQuestionBubble(text: example.question)
+            if showsAnswer, !example.reaction.isEmpty {
+                ReactionChips(reactions: [], modelReactions: [example.reaction])
+                    .padding(.top, ReactionChips.gap - 5)
+                    .transition(ReactionChips.appear)
+            }
             Group {
                 if showsAnswer {
                     AssistantTurnView(text: answer,
@@ -11524,8 +11739,7 @@ private struct AutoRetireModelCard: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .fixedSize()
-            .background(shape.fill(Color.white.opacity(hovering ? 0.12 : 0.08)))
-            .overlay(shape.strokeBorder(Tokens.hairline, lineWidth: 1))
+            .recessedSurface(in: shape, lit: hovering)
             .contentShape(shape)
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -11691,8 +11905,7 @@ private struct UnifiedIntroLearnMoreCard: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .fixedSize()
-            .background(shape.fill(Color.white.opacity(hovering ? 0.12 : 0.08)))
-            .overlay(shape.strokeBorder(Tokens.hairline, lineWidth: 1))
+            .recessedSurface(in: shape, lit: hovering)
             .contentShape(shape)
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -11942,7 +12155,7 @@ struct RoutinesPanel: View {
             }
         )
         .frame(width: 142)
-        .contextMenu { websiteMenu(page) }
+        .liquidGlassContextMenu(entries: { websiteMenuEntries(page) }, fallback: { EmptyView() })
     }
 
     /// Header when viewing a specific sub-thread inside the right-side drawer:
@@ -12057,7 +12270,7 @@ struct RoutinesPanel: View {
                     ProgressView().controlSize(.small)
                 } else {
                     Text("No websites yet")
-                        .sfFont(Tokens.TypeSize.label)
+                        .sfFont(MenuCard.fontSize)
                         .foregroundStyle(Tokens.text4)
                 }
             }
@@ -12072,7 +12285,7 @@ struct RoutinesPanel: View {
                                 selected: false) {
                         if let url = page.pageURL { PagesService.shared.open(url) }
                     }
-                    .contextMenu { websiteMenu(page) }
+                    .liquidGlassContextMenu(entries: { websiteMenuEntries(page) }, fallback: { EmptyView() })
                 }
             }
             ViewThatFits(in: .vertical) {
@@ -12083,20 +12296,23 @@ struct RoutinesPanel: View {
     }
 
     @ViewBuilder
-    private func websiteMenu(_ page: PagesService.PageSummary) -> some View {
-        Button("Open") {
+    private func websiteMenuEntries(_ page: PagesService.PageSummary) -> [LGDropdownEntry] {
+        var list: [LGDropdownEntry] = []
+        list.append(.item(title: "Open", systemImage: "safari", action: {
             if let url = page.pageURL { PagesService.shared.open(url) }
-        }
-        Button("Copy Link") {
+        }))
+        list.append(.item(title: "Copy Link", systemImage: "doc.on.doc", action: {
             Task { await PagesService.shared.copyLink(page) }
-        }
-        Divider()
-        Button(page.isPublic ? "Make Private" : "Share Publicly") {
+        }))
+        list.append(.separator())
+        list.append(.item(title: page.isPublic ? "Make Private" : "Share Publicly",
+                          systemImage: page.isPublic ? "lock" : "globe", action: {
             Task { try? await PagesService.shared.setVisibility(slug: page.slug, isPublic: !page.isPublic) }
-        }
-        Button("Delete", role: .destructive) {
+        }))
+        list.append(.item(title: "Delete", systemImage: "trash", destructive: true, action: {
             Task { try? await PagesService.shared.delete(slug: page.slug) }
-        }
+        }))
+        return list
     }
 
     private func panelWebsites(_ rows: [PagesService.PageSummary]) -> some View {
@@ -12177,7 +12393,7 @@ struct RoutinesPanel: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .contextMenu { websiteMenu(page) }
+        .liquidGlassContextMenu(entries: { websiteMenuEntries(page) }, fallback: { EmptyView() })
     }
 
     private func websiteRelativeTime(_ ms: Double) -> String {
@@ -12450,7 +12666,7 @@ struct SubThreadList: View {
             cardBody(rows)
         } else if rows.isEmpty && scheduled.isEmpty && header == nil {
             Text(L(code ? "codeThread.empty" : "subThread.empty"))
-                .sfFont(Tokens.TypeSize.label)
+                .sfFont(MenuCard.fontSize)
                 .foregroundStyle(Tokens.text4)
                 .frame(maxWidth: .infinity)
                 .padding(.top, 8)
@@ -12493,7 +12709,7 @@ struct SubThreadList: View {
                         }
                     }
                     if !stoppedLoops.isEmpty {
-                        LiquidGlassAccordion(variant: .pills, isOpen: $stoppedExpanded) {
+                        LiquidGlassAccordion(variant: .pills, isOpen: $stoppedExpanded, hugsWhenClosed: true) {
                             HStack(spacing: 6) {
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 10.5, weight: .semibold))
@@ -12519,7 +12735,7 @@ struct SubThreadList: View {
                     if !archivedRows.isEmpty {
                         let showArchivedHeader = !activeRows.isEmpty || !scheduled.isEmpty
                         if showArchivedHeader {
-                            LiquidGlassAccordion(variant: .pills, isOpen: $archivedExpanded) {
+                            LiquidGlassAccordion(variant: .pills, isOpen: $archivedExpanded, hugsWhenClosed: true) {
                                 HStack(spacing: 6) {
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 10.5, weight: .semibold))
@@ -12618,7 +12834,7 @@ struct SubThreadList: View {
     private func cardBody(_ rows: [NotchModel.HistoryItem]) -> some View {
         if rows.isEmpty {
             Text(L(code ? "codeThread.empty" : "subThread.empty"))
-                .sfFont(Tokens.TypeSize.label)
+                .sfFont(MenuCard.fontSize)
                 .foregroundStyle(Tokens.text4)
                 .padding(.horizontal, MenuCard.rowPad)
                 .frame(height: MenuCard.rowHeight)
@@ -12724,4 +12940,33 @@ struct SubThreadList: View {
     }
 
     static func relative(_ date: Date) -> String { relativeTime(date) }
+}
+
+
+/// Runs `then` once `view`'s display has refreshed `frames` times.
+@MainActor final class LGFrameWait: NSObject {
+    private var left: Int
+    private var then: (() -> Void)?
+    private var link: CADisplayLink?
+    private static var live: Set<LGFrameWait> = []
+    private init(frames: Int, then: @escaping () -> Void) { left = frames; self.then = then }
+    static func after(frames: Int, on view: NSView, then: @escaping () -> Void) {
+        let w = LGFrameWait(frames: frames, then: then)
+        let link = view.displayLink(target: w, selector: #selector(tick(_:)))
+        link.add(to: .main, forMode: .common)
+        w.link = link
+        live.insert(w)
+    }
+    @objc private func tick(_ l: CADisplayLink) {
+        MainActor.assumeIsolated {
+            left -= 1
+            guard left <= 0 else { return }
+            l.invalidate()
+            link = nil
+            let f = then
+            then = nil
+            Self.live.remove(self)
+            f?()
+        }
+    }
 }

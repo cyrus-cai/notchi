@@ -454,11 +454,13 @@ private struct HistoryArchiveRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(HistoryRowStyle(selected: selected))
-        .contextMenu {
-            if let delete {
-                Button(L("recent.delete"), role: .destructive, action: delete)
-            }
-        }
+        .liquidGlassContextMenu(
+            entries: {
+                guard let delete else { return [] }
+                return [.item(title: L("recent.delete"), systemImage: "trash",
+                              destructive: true, action: delete)]
+            },
+            fallback: { EmptyView() })
     }
 
     @ViewBuilder
@@ -603,7 +605,9 @@ private struct TranscriptBubble: View {
             // What this turn was asked WITH, above what it said — click to open the
             // same in-window lightbox a chat image uses.
             if !turn.imageFiles.isEmpty {
-                SavedTurnImages(files: turn.imageFiles)
+                SavedTurnImages(files: turn.imageFiles, menu: { url in
+                    ImageMenuActions.entries(for: url)
+                })
             }
             Text(turn.displayText)
                 .font(.sf(Tokens.TypeSize.form))
@@ -629,6 +633,11 @@ private struct TranscriptBubble: View {
                                 .strokeBorder(Tokens.hairline, lineWidth: 0.5)
                         )
                 )
+            let notchi = ([turn.reaction].compactMap { $0 } + turn.modelReactions.map(\.emoji))
+            if !turn.userReactions.isEmpty || !notchi.isEmpty {
+                ReactionChips(reactions: turn.userReactions.map(\.emoji), modelReactions: notchi)
+                    .padding(.top, ReactionChips.gap - 5)
+            }
         }
     }
 
@@ -673,6 +682,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         StandaloneWindowStyle.apply(to: window, toolbar: nil)
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
+        // Notchi has no Dock icon by default, so a click on another app's
+        // window put Settings behind it with no way back but reopening it,
+        // which read as Settings closing itself. It stays above other windows.
+        window.level = .floating
         window.minSize = NSSize(width: 700, height: 480)
         window.onEscape = { [weak window, weak model] in
             guard let model else { return }

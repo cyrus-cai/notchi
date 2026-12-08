@@ -56,7 +56,6 @@ final class UpdaterService: ObservableObject {
     @Published private(set) var manualCheck: ManualCheck = .idle
 
     static let repo = "cyrus-cai/notchi"
-    static var releasesPage: URL { URL(string: "https://github.com/\(repo)/releases/latest")! }
     /// The canonical, complete release-note history on the Notchi website.
     static let releaseNotesPage = URL(string: "https://www.notch.website/releases")!
 

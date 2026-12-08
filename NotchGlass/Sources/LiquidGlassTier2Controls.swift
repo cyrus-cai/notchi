@@ -63,6 +63,7 @@ struct LiquidGlassButton<Label: View>: View {
         var pullY = LGSpring(x: 0, v: 0)
         var stretchX: Double = 1
         var stretchY: Double = 1
+        var flash = LGFlash()
 
         var hovered = false
         var pressed = false
@@ -117,6 +118,7 @@ struct LiquidGlassButton<Label: View>: View {
                             let b = lgStepSpring(&s.hoverY, target: s.hovered ? 1 : 0, spec: LGSprings.hoverY, dt: dt)
                             let c = lgStepSpring(&s.press, target: s.pressed ? 1 : 0, spec: LGSprings.press, dt: dt)
                             let f = lgStepSpring(&s.scale, target: targetScale, spec: LGSprings.press, dt: dt)
+                            let g = s.flash.step(dt: dt)
 
                             // PULL spring (follow while dragged, gel release when let go)
                             let maxSide = max(Double(s.size.width), Double(s.size.height))
@@ -153,44 +155,48 @@ struct LiquidGlassButton<Label: View>: View {
                                     s.sy = newSy
                                 }
                             }
-                            return a || b || c || d || e || f
+                            return a || b || c || d || e || f || g
                         }
                         view.onDrawEngine = { [weak sim] _, _, tokens, isDark, _ in
                             guard let s = sim else { return nil }
-                            let unit = max(h / 80.0, 0.05)
-                            let maxScale = 1.0 + (2.0 * Self.maxGrowPx) / max(w, 1.0)
-                            let p = min(max(s.press.x, -0.12), 1.15)
-                            let k = 1.0 + (min(Self.pressScale, maxScale) - 1.0) * p
-                            let grow = h * Self.hoverGrow
-                            let cx = (Self.pad + w / 2.0 + s.pullX.x) / unit
-                            let cy = (Self.pad + h / 2.0 + s.pullY.x) / unit
-                            let hx = ((w / 2.0) * k + grow * s.hoverX.x) * s.stretchX / unit
-                            let hy = ((h / 2.0) * k + grow * s.hoverY.x) * s.stretchY / unit
-                            let rad = Float(min(hx, hy))
-
-                            var u = LGEngineUniforms()
-                            u.size_center = SIMD4<Float>(0, 0, Float(cx), Float(cy))
-                            u.half_lightDir = SIMD4<Float>(Float(hx), Float(hy), 0, -1)
-                            u.unit_devPx_rad_bev = SIMD4<Float>(Float(unit), 1, rad, 34)
-                            u.bodyX_band_css_fRad = SIMD4<Float>(0, 0, 1, rad)
-                            u.corners = SIMD4<Float>(rad, rad, rad, rad)
-                            u.fieldCorners = u.corners
-                            let isTinted = tCol != nil
-                            if isTinted {
+                            // GlassLayer's lens() (glass-layer.tsx) on the kit's own optics:
+                            // clear glass at tint 0.6, or tinted glass in the button's colour.
+                            var layer = LGLayerState()
+                            layer.press = s.press
+                            layer.growX = s.hoverX
+                            layer.growY = s.hoverY
+                            layer.scale = s.scale
+                            layer.flash = s.flash
+                            var optics = LGOptics()
+                            if let bCol {
+                                optics.borderColor = lgColorRGB(bCol)
+                                optics.borderAlpha = Double(bAlpha)
+                            }
+                            var u = lgLayerUniforms(
+                                layer, w: w, h: h, padX: Self.pad, padTop: Self.pad,
+                                swell: true, optics: optics, tint: 0.6, surface: tokens.surface,
+                                tinted: tCol.map(lgColorRGB),
+                                stretch: (s.stretchX, s.stretchY), shift: (s.pullX.x, s.pullY.x)
+                            )
+                            // Cyrus's tuned button material: weakened light and shadow, the app's
+                            // own fills (values in units of h / 80, as tuned).
+                            let f = Float(max(h / 80, 0.05) / (h / LGLayer.designHeight))
+                            u.unit_devPx_rad_bev.w = 34 * f
+                            if let tCol {
                                 u.rim_caustic_in_top = SIMD4<Float>(0.45, 0.04, 0.05, isDark ? 0.18 : 0.06)
                                 u.topBase_rimW_fres_lm = SIMD4<Float>(isDark ? 0.02 : 0.0, 1, 0.02, 0)
-                                u.sh_soft_off_flush = SIMD4<Float>(0.03, 9, 4, 1)
+                                u.sh_soft_off_flush = SIMD4<Float>(0.03, 9 * f, 4 * f, 1)
                                 u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0.0)
-                                let rgb = lgColorRGB(tCol!)
+                                let rgb = lgColorRGB(tCol)
                                 u.color_textured = SIMD4<Float>(rgb.x, rgb.y, rgb.z, 0)
                                 let brgb = bCol.map(lgColorRGB) ?? SIMD3<Float>(1, 1, 1)
                                 u.border_alpha = SIMD4<Float>(brgb.x, brgb.y, brgb.z, bAlpha)
+                                u.outline = SIMD4<Float>(0, 0, 0, 0)
                                 u.borderW_outW_ref_mag = SIMD4<Float>(1.0, 0, 0, 0)
                             } else {
-                                // Unified neutral surface matching LiquidGlassFieldChrome — no outer refraction ring.
                                 u.rim_caustic_in_top = SIMD4<Float>(isDark ? 0.28 : 0.16, isDark ? 0.02 : 0.0, isDark ? 0.025 : 0.015, isDark ? 0.08 : 0.02)
                                 u.topBase_rimW_fres_lm = SIMD4<Float>(0.0, 1, 0.02, 0)
-                                u.sh_soft_off_flush = SIMD4<Float>(isDark ? 0.03 : 0.055, 8, 3, isDark ? 1 : 0)
+                                u.sh_soft_off_flush = SIMD4<Float>(isDark ? 0.03 : 0.055, 8 * f, 3 * f, isDark ? 1 : 0)
                                 u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0.0)
                                 let rgb: SIMD3<Float> = isDark
                                     ? (s.hovered ? SIMD3<Float>(0.19, 0.19, 0.20) : SIMD3<Float>(0.16, 0.16, 0.17))
@@ -230,6 +236,12 @@ struct LiquidGlassButton<Label: View>: View {
                                 y: value.location.y + CGFloat(Self.pad)
                             )
                             sim.surface?.isPointerPressed = true
+                            // GLOW: a press lets light into the button where it lands.
+                            sim.flash.fire(
+                                x: Double(value.startLocation.x) - Double(sim.size.width) / 2,
+                                y: Double(value.startLocation.y) - Double(sim.size.height) / 2,
+                                w: Double(sim.size.width), h: Double(sim.size.height))
+                            sim.flash.held = true
                             sim.surface?.wake()
                         }
                         if pullEnabled && LGPull.on {
@@ -251,6 +263,7 @@ struct LiquidGlassButton<Label: View>: View {
                         sim.pressed = false
                         sim.targetPullX = 0
                         sim.targetPullY = 0
+                        sim.flash.held = false
                         sim.surface?.isPointerPressed = false
                         sim.surface?.wake()
                         guard wasDragging, isEnabled else { return }
@@ -292,6 +305,7 @@ struct LiquidGlassButtonGroup<Content: View>: View {
         var hovered = false
         var pressed = false
         var size: CGSize = CGSize(width: 40, height: 32)
+        var flash = LGFlash()
         @Published var contentScale: CGFloat = 1
         weak var surface: LiquidGlassSurfaceView?
     }
@@ -337,44 +351,51 @@ struct LiquidGlassButtonGroup<Content: View>: View {
                         let b = lgStepSpring(&s.hoverY, target: s.hovered ? 1 : 0, spec: LGSprings.hoverY, dt: dt)
                         let c = lgStepSpring(&s.press, target: s.pressed ? 1 : 0, spec: LGSprings.press, dt: dt)
                         let d = lgStepSpring(&s.scale, target: targetScale, spec: LGSprings.press, dt: dt)
+                        let g = s.flash.step(dt: dt)
                         let nextScale = CGFloat(s.scale.x)
                         if abs(nextScale - s.contentScale) > 0.0005 {
                             DispatchQueue.main.async {
                                 s.contentScale = nextScale
                             }
                         }
-                        return a || b || c || d
+                        return a || b || c || d || g
                     }
                     view.onDrawEngine = { [weak sim] _, _, tokens, isDark, _ in
                         guard let s = sim else { return nil }
-                        let fixedCR = cornerRadius
-                        let refH = fixedCR != nil ? min(min(w, h), 40.0) : min(w, h)
-                        let unit = max(refH / 80.0, 0.05)
-                        let maxScale = 1.0 + (2.0 * Self.maxGrowPx) / max(w, 1.0)
-                        let p = min(max(s.press.x, -0.12), 1.15)
-                        let k = 1.0 + (min(Self.pressScale, maxScale) - 1.0) * p
-                        let grow = fixedCR != nil ? min(refH * Self.hoverGrow, 3.0) : (h * Self.hoverGrow)
-                        let cx = (Self.pad + w / 2.0) / unit
-                        let cy = (Self.pad + h / 2.0) / unit
-                        let hx = ((w / 2.0) * k + grow * s.hoverX.x) / unit
-                        let hy = ((h / 2.0) * k + grow * s.hoverY.x) / unit
-                        let rad: Float = fixedCR.map { min(Float($0 / unit), Float(min(hx, hy))) } ?? Float(min(hx, hy))
+                        // GlassLayer's lens() for the group's one body: tinted glass in the
+                        // group's colour (white; the app's dark fill as its `bg-*` on dark),
+                        // and a stack's shadow brought back to one item's (STACKED).
+                        var layer = LGLayerState()
+                        layer.press = s.press
+                        layer.growX = s.hoverX
+                        layer.growY = s.hoverY
+                        layer.scale = s.scale
+                        layer.flash = s.flash
+                        var optics = LGOptics()
+                        if orientation == .vertical {
+                            optics.shadowOffset = 0.35
+                            optics.shadowSoftness = 0.35
+                        }
+                        let fill: SIMD3<Float> = isDark ? SIMD3<Float>(0.16, 0.16, 0.17) : SIMD3<Float>(1, 1, 1)
+                        var u = lgLayerUniforms(
+                            layer, w: w, h: h, padX: Self.pad, padTop: Self.pad,
+                            corner: orientation == .vertical ? (cornerRadius ?? 20) : cornerRadius,
+                            swell: true, optics: optics, tint: 0.6, surface: tokens.surface,
+                            tinted: fill
+                        )
+                        // Cyrus's tuned group material (values in units of refH / 80, as tuned).
+                        let refH = cornerRadius != nil ? min(min(w, h), 40.0) : min(w, h)
+                        let f = Float(max(refH / 80, 0.05) / (h / LGLayer.designHeight))
                         let pc = Float(min(max(s.press.x, 0), 1))
                         let hov = Float(min(max(s.hoverX.x, 0), 1))
-                        let bevel = min(Float(34 + 28 * pc), rad * 1.15)
-                        var u = LGEngineUniforms()
-                        u.size_center = SIMD4<Float>(0, 0, Float(cx), Float(cy))
-                        u.half_lightDir = SIMD4<Float>(Float(hx), Float(hy), 0, -1)
-                        u.unit_devPx_rad_bev = SIMD4<Float>(Float(unit), 1, rad, bevel)
-                        u.bodyX_band_css_fRad = SIMD4<Float>(0, fixedCR != nil ? bevel * 0.35 : 0, 1, rad)
-                        u.corners = SIMD4<Float>(rad, rad, rad, rad)
-                        u.fieldCorners = u.corners
+                        let bevel = min((34 + 28 * pc) * f, u.unit_devPx_rad_bev.z * 1.15)
+                        u.unit_devPx_rad_bev.w = bevel
+                        u.bodyX_band_css_fRad.y = cornerRadius != nil ? bevel * 0.35 : 0
                         u.rim_caustic_in_top = SIMD4<Float>(0.62 + 0.16 * hov, 0.08 + 0.04 * hov, 0.10, isDark ? (0.22 + 0.06 * hov) : (0.05 + 0.04 * hov))
                         u.topBase_rimW_fres_lm = SIMD4<Float>(isDark ? 0.02 : 0.0, 1.05, 0.025, 0)
-                        u.sh_soft_off_flush = SIMD4<Float>(0.04 + 0.03 * hov, 10, 5, 0)
+                        u.sh_soft_off_flush = SIMD4<Float>(0.04 + 0.03 * hov, 10 * f, 5 * f, 0)
                         u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0.10)
-                        let rgb: SIMD3<Float> = isDark ? SIMD3<Float>(0.16, 0.16, 0.17) : SIMD3<Float>(1.0, 1.0, 1.0)
-                        u.color_textured = SIMD4<Float>(rgb.x, rgb.y, rgb.z, 0)
+                        u.color_textured = SIMD4<Float>(fill.x, fill.y, fill.z, 0)
                         u.border_alpha = SIMD4<Float>(1, 1, 1, isDark ? (isHovered ? 0.28 : 0.16) : 0.0)
                         u.outline = isDark ? SIMD4<Float>(0, 0, 0, 0) : SIMD4<Float>(0, 0, 0, 0.08)
                         u.borderW_outW_ref_mag = SIMD4<Float>(isDark ? 0.85 : 0, isDark ? 0 : 0.6, 0, 0)
@@ -396,11 +417,17 @@ struct LiquidGlassButtonGroup<Content: View>: View {
                             y: value.location.y + CGFloat(Self.pad)
                         )
                         sim.surface?.isPointerPressed = true
+                        sim.flash.fire(
+                            x: Double(value.startLocation.x) - Double(sim.size.width) / 2,
+                            y: Double(value.startLocation.y) - Double(sim.size.height) / 2,
+                            w: Double(sim.size.width), h: Double(sim.size.height))
+                        sim.flash.held = true
                         sim.surface?.wake()
                     }
                 }
                 .onEnded { _ in
                     sim.pressed = false
+                    sim.flash.held = false
                     sim.surface?.isPointerPressed = false
                     sim.surface?.wake()
                 }
@@ -419,87 +446,427 @@ struct LiquidGlassButtonGroup<Content: View>: View {
 
 // MARK: - 3, 4, 5, 6. Popup Surface Engine (GOOEY stretch / MORPH / MENU grow)
 
-enum LiquidGlassPopupOpening {
-    case stretch // GlassSelect, GlassDropdownMenu (GOOEY)
-    case morph   // GlassPopover, GlassDropdownMenu(over) (MORPH)
-    case grow    // GlassMenu (MENU)
+
+/// The glass of everything that opens over the page (menus, popovers, cards).
+struct LGSurfaceCardBackground<S: InsettableShape>: View {
+    let shape: S
+    /// How much of the card's shadow shows (0 while it grows out of its control).
+    var shadowAmount: Double = 1
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// Cyrus's popup glass (baked tint, a top sheen, a top-lit edge, a short shadow), kept
+    /// over SURFACE_CARD's look; only the motion is the kit's.
+    var body: some View {
+        let dark = colorScheme == .dark
+        shape
+            .fill(.clear)
+            .nativeGlass(in: shape,
+                         tintOpacity: GlassMaterial.bakedTint,
+                         tint: dark ? .black : .white,
+                         frosted: !dark)
+            .overlay(shape.fill(dark ? Color.black.opacity(0.56) : Color.white.opacity(0.55)))
+            .overlay(
+                shape.fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(dark ? 0.08 : 0.35), .clear],
+                        startPoint: .top,
+                        endPoint: .center
+                    )
+                )
+            )
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: dark
+                            ? [Color.white.opacity(0.26), Color.white.opacity(0.08)]
+                            : [Color.white.opacity(0.92), Color.black.opacity(0.10)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
+            )
+            .shadow(color: .black.opacity(0.18 * shadowAmount), radius: 12, y: 5)
+    }
 }
 
-/// Shared `SURFACE_CARD` frosted glass popup wrapper with upstream opening physics
-/// (`GOOEY` / `MORPH` / `MENU`) and content unblur reveal.
+/// A menu card on `SURFACE_CARD` glass, in glass-menu.tsx's `rounded-3xl`.
+struct LiquidGlassMenuSurface: ViewModifier {
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        content
+            .clipShape(shape)
+            .background { LGSurfaceCardBackground(shape: shape) }
+    }
+}
+
+/// glass-menu.tsx `GlassMenuSubContent`: the kit's one motion for a card of
+/// `SURFACE_CARD` glass that is not grown out of its control. It fades in where
+/// it lies and out again: `transition-[opacity,scale] duration-150
+/// ease-[cubic-bezier(0.23,1,0.32,1)]`, `data-[starting-style]` and
+/// `data-[ending-style]` at `scale-[0.97] opacity-0`, the ending in 100 ms.
+enum LGCardMotion {
+    static let scale: CGFloat = 0.97
+    static let enter = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.15)
+    static let exit = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.10)
+    static let exitDuration: TimeInterval = 0.10
+    /// For a card that leaves by being taken out of the view tree.
+    static func transition(anchor: UnitPoint) -> AnyTransition {
+        .asymmetric(insertion: .identity,
+                    removal: AnyTransition.scale(scale: scale, anchor: anchor)
+                        .combined(with: .opacity).animation(exit))
+    }
+}
+
+/// Whether a card hosted in its own panel is shown: set to false, it plays
+/// `LGCardMotion.exit` before the panel goes.
+@MainActor
+final class LGPresence: ObservableObject {
+    @Published var shown = true
+}
+
+/// A popup's card: `SURFACE_CARD` glass with `LGCardMotion`. `anchor` is the
+/// `--transform-origin` (the side facing what opened it).
 struct LiquidGlassPopupChrome<Content: View>: View {
-    var opening: LiquidGlassPopupOpening = .stretch
-    var cornerRadius: CGFloat = 20
+    var cornerRadius: CGFloat = 24
+    var anchor: UnitPoint = .top
+    @ObservedObject var presence: LGPresence = LGPresence()
     @ViewBuilder var content: () -> Content
 
-    @Environment(\.colorScheme) private var colorScheme
+    /// Set by a window that hosts the card (`MenuCardWindow`): the window plays the motion
+    /// once it is on screen (`LGCardPresenceMotion`), so the card does not play its own.
+    @Environment(\.lgCardMotionByHost) private var motionByHost
     @State private var appeared = false
-
-    private var openAnimation: Animation {
-        switch opening {
-        case .stretch:
-            return .spring(response: 0.34, dampingFraction: 0.82)
-        case .morph:
-            return .spring(response: 0.32, dampingFraction: 0.78)
-        case .grow:
-            return .spring(response: 0.34, dampingFraction: 0.80)
-        }
-    }
-
-    private var initialScale: CGFloat {
-        switch opening {
-        case .stretch: return 0.90
-        case .morph:   return 0.88
-        case .grow:    return 0.90
-        }
-    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let shown = motionByHost || (appeared && presence.shown)
         content()
-            .opacity(appeared ? 1 : 0.01)
             .clipShape(shape)
-            .scaleEffect(appeared ? 1 : initialScale, anchor: .top)
-            .background {
-                shape
-                    .fill(.clear)
-                    .nativeGlass(in: shape,
-                                 tintOpacity: GlassMaterial.bakedTint,
-                                 tint: colorScheme == .dark ? .black : .white,
-                                 frosted: colorScheme != .dark)
-                    .overlay(
-                        shape.fill(colorScheme == .dark
-                            ? Color.black.opacity(0.56)
-                            : Color.white.opacity(0.55))
-                    )
-                    .overlay(
-                        shape.fill(
-                            LinearGradient(
-                                colors: [Color.white.opacity(colorScheme == .dark ? 0.08 : 0.35), .clear],
-                                startPoint: .top,
-                                endPoint: .center
-                            )
-                        )
-                    )
-                    .overlay(
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: colorScheme == .dark
-                                    ? [Color.white.opacity(0.26), Color.white.opacity(0.08)]
-                                    : [Color.white.opacity(0.92), Color.black.opacity(0.10)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                    )
-                    .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
-            }
-            .onAppear {
-                withAnimation(openAnimation) {
-                    appeared = true
+            .background { LGSurfaceCardBackground(shape: shape) }
+            .scaleEffect(shown ? 1 : LGCardMotion.scale, anchor: anchor)
+            .opacity(shown ? 1 : 0)
+            .transition(LGCardMotion.transition(anchor: anchor))
+            .onAppear { withAnimation(LGCardMotion.enter) { appeared = true } }
+            .animation(presence.shown ? LGCardMotion.enter : LGCardMotion.exit, value: presence.shown)
+    }
+}
+
+private struct LGGrowMenuInactiveKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var lgGrowMenuInactive: Bool {
+        get { self[LGGrowMenuInactiveKey.self] }
+        set { self[LGGrowMenuInactiveKey.self] = newValue }
+    }
+}
+
+private struct LGCardMotionByHostKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var lgCardMotionByHost: Bool {
+        get { self[LGCardMotionByHostKey.self] }
+        set { self[LGCardMotionByHostKey.self] = newValue }
+    }
+}
+
+/// LGCardMotion driven by the window a card lives in: `presence.shown` goes true once the
+/// window is on screen (150 ms in) and false before it is taken away (100 ms out).
+struct LGCardPresenceMotion: ViewModifier {
+    @ObservedObject var presence: LGPresence
+    var anchor: UnitPoint
+    func body(content: Content) -> some View {
+        content
+            .environment(\.lgCardMotionByHost, true)
+            .scaleEffect(presence.shown ? 1 : LGCardMotion.scale, anchor: anchor)
+            .opacity(presence.shown ? 1 : 0)
+            .animation(presence.shown ? LGCardMotion.enter : LGCardMotion.exit, value: presence.shown)
+    }
+}
+
+// MARK: - GlassMenu grow (glass-menu.tsx + glass-popup.tsx `opening: 'grow'`)
+
+/// glass-popup.tsx `createMorph`, the `opening: 'grow'` branch: one spring,
+/// `open`, stepped every frame by `stepSpring` towards 1 (open) or 0 (shut).
+/// Turned round half way, it carries on from where it is at the speed it has.
+/// The stage stays mounted until the spring is back on the control
+/// (`open.x <= 0.012 && |open.v| <= 0.15`), so closing is the same path back.
+@MainActor
+final class LGGrowDriver: ObservableObject {
+    /// `open.x`: 0 on the control, 1 at the menu's box (past it while it lands).
+    @Published private(set) var p: Double = 0
+    /// `out`: how much of the list shows (stepItems, `grows`).
+    @Published private(set) var contentOut: Double = 0
+    /// Out of the control and not landed back yet.
+    @Published private(set) var mounted = false
+
+    private var open = LGSpring(x: 0, v: 0)
+    private var out: Double = 0
+    private var goal: Double = 0
+    private var link: CADisplayLink?
+    private var last: CFTimeInterval = 0
+    /// engine.ts `QUICK.menu` in place of `MENU.open` / `MENU.close` (the page's tempo is `quick`).
+    var quick = LGTempo.quick
+
+    /// The popup opened or shut. `byKey`: from the keyboard, at once and without motion.
+    func set(open isOpen: Bool, byKey: Bool = false) {
+        goal = isOpen ? 1 : 0
+        if byKey {
+            advance(dt: 0, still: true)
+            return
+        }
+        if isOpen { mounted = true }
+        start()
+    }
+
+    private func start() {
+        guard link == nil else { return }
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let l = screen.displayLink(target: self, selector: #selector(tick(_:)))
+        l.add(to: .main, forMode: .common)
+        link = l
+        last = 0
+    }
+
+    private func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
+    @objc private func tick(_ l: CADisplayLink) {
+        let now = l.timestamp
+        let dt = last == 0 ? 1.0 / 60.0 : min(max(now - last, 0), 1.0 / 20.0)
+        last = now
+        if !advance(dt: dt, still: false) { stop() }
+    }
+
+    /// `advance` (grows) + `stepItems` (grows).
+    @discardableResult
+    private func advance(dt: Double, still: Bool) -> Bool {
+        if still {
+            open = LGSpring(x: goal, v: 0)
+            stepItems(dt: dt, still: true)
+            publish()
+            mounted = goal > 0
+            stop()
+            return false
+        }
+        // One spring, both ways.
+        let spec = goal > 0
+            ? LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuOpen : LGMenu.open, 0.05),
+                           zeta: 1 - lgClamp(LGMenu.openBounce, 0, 0.95))
+            : LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuClose : LGMenu.close, 0.05),
+                           zeta: 1 - lgClamp(LGMenu.closeBounce, 0, 0.95))
+        var moving = lgStepSpring(&open, target: goal, spec: spec, dt: dt)
+        stepItems(dt: dt, still: false)
+        // Back on the control, as good as still: the popup leaves.
+        if goal == 0 && open.x <= 0.012 && abs(open.v) <= 0.15 {
+            open = LGSpring(x: 0, v: 0)
+            stepItems(dt: dt, still: true)
+            mounted = false
+            moving = false
+        }
+        publish()
+        return moving
+    }
+
+    private func stepItems(dt: Double, still: Bool) {
+        // The whole list is in its place from the start: it shows as the glass opens over it.
+        let follows = still ? goal
+            : lgSmooth(LGMenu.contentFrom, max(LGMenu.contentTo, LGMenu.contentFrom + 0.01), lgClamp(open.x))
+        // Closing, the content goes ahead of the glass, in MENU.closeFade seconds.
+        out = (!still && goal == 0)
+            ? min(follows, max(0, out - dt / max(LGMenu.closeFade, 0.01)))
+            : follows
+    }
+
+    private func publish() {
+        if p != open.x { p = open.x }
+        if contentOut != out { contentOut = out }
+    }
+}
+
+/// GlassMenu (glass-menu.tsx on glass-popup.tsx `opening: 'grow'`): a round
+/// glass trigger whose glass grows into the menu below it, trailing-aligned
+/// (`align="end"`, `sideOffset` 8). Kept from upstream with one change Cyrus
+/// asked for: the trigger keeps its label while the menu is out.
+struct LiquidGlassGrowMenu<Label: View, Content: View>: View {
+    @Binding var isOpen: Bool
+    var triggerSize: CGFloat = 32
+    /// Space between the trigger and the menu (`sideOffset`).
+    var gap: CGFloat = 8
+    /// glass-menu.tsx SURFACE `rounded-3xl`.
+    var panelRadius: CGFloat = 24
+    @ViewBuilder var label: () -> Label
+    @ViewBuilder var content: () -> Content
+
+    /// Set on a copy that is drawn but not shown: it ignores `isOpen`, so only the copy
+    /// on screen grows its menu (the shared flag is read by both).
+    @Environment(\.lgGrowMenuInactive) private var inactive
+    @StateObject private var driver = LGGrowDriver()
+    @State private var hovering = false
+    @State private var listSize: CGSize = .zero
+    @State private var monitor: Any?
+    @State private var frameBox = LGGrowFrameBox()
+    @State private var closingByKey = false
+
+    var body: some View {
+        Button { isOpen.toggle() } label: {
+            label()
+                .frame(width: triggerSize - 6, height: triggerSize - 6)
+                .background {
+                    LiquidGlassButtonGroup(orientation: .horizontal, hovered: hovering || isOpen) {
+                        Color.clear.frame(width: triggerSize - 6, height: triggerSize - 6)
+                    }
                 }
+                .padding(3)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .onHover { hovering = $0 }
+        .overlay(alignment: .topTrailing) {
+            if driver.mounted {
+                LGGrowStage(p: driver.p, contentOut: driver.contentOut,
+                            trigger: CGSize(width: triggerSize, height: triggerSize),
+                            list: listSize, gap: gap, panelRadius: panelRadius,
+                            hovered: hovering && !isOpen,
+                            frameBox: frameBox,
+                            content: { content().fixedSize() })
+                    .allowsHitTesting(isOpen)
             }
+        }
+        // The list is measured before the first open, off screen.
+        .background {
+            content().fixedSize()
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { listSize = $0 }
+                .hidden()
+                .allowsHitTesting(false)
+        }
+        .onChange(of: isOpen && !inactive) { _, open in
+            driver.set(open: open, byKey: closingByKey)
+            closingByKey = false
+            if open { installMonitor() } else { removeMonitor() }
+        }
+        .onDisappear { removeMonitor() }
+    }
+
+    /// A press anywhere but the trigger and the menu closes it; Esc shuts it at
+    /// once (glass-popup.tsx: a key opens and shuts the surface without motion).
+    private func installMonitor() {
+        removeMonitor()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { event in
+            if event.type == .keyDown {
+                if event.keyCode == 53 {
+                    closingByKey = true
+                    isOpen = false
+                    return nil
+                }
+                return event
+            }
+            guard let view = event.window?.contentView else {
+                DispatchQueue.main.async { isOpen = false }
+                return event
+            }
+            let p = view.convert(event.locationInWindow, from: nil)
+            let top = CGPoint(x: p.x, y: view.isFlipped ? p.y : view.bounds.height - p.y)
+            if let frame = frameBox.frame, !frame.contains(top) {
+                DispatchQueue.main.async { isOpen = false }
+            }
+            return event
+        }
+    }
+
+    private func removeMonitor() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+}
+
+/// This menu's open frame (trigger + list) in its window, top-left origin, for
+/// its dismissal monitor.
+final class LGGrowFrameBox { var frame: CGRect? }
+
+/// glass-popup.tsx `measure` (the `grown` shape), `lensFor` (the control's
+/// glass giving way to the card's by `card`), the card's CSS shadow at `out`,
+/// and `carry` (the list cut to the glass while it is smaller, softened while
+/// it fades). Laid out in a stage whose top-trailing corner is the trigger's.
+private struct LGGrowStage<Content: View>: View {
+    let p: Double
+    let contentOut: Double
+    let trigger: CGSize
+    let list: CGSize
+    let gap: CGFloat
+    let panelRadius: CGFloat
+    let hovered: Bool
+    let frameBox: LGGrowFrameBox
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let W = max(Double(list.width), Double(trigger.width))
+        let H = Double(trigger.height + gap) + Double(list.height)
+        // The control's box (body) and the surface's (c), in the stage.
+        let bhx = Double(trigger.width) / 2, bhy = Double(trigger.height) / 2
+        let bcx = W - bhx, bcy = bhy
+        let cW = Double(list.width), cH = Double(list.height)
+        let ccx = W - cW / 2, ccy = Double(trigger.height + gap) + cH / 2
+        // The surface lies below the control: it pours down first (alongY).
+        // (Past the end the spring is followed as it is: the shape lands a little past its box and comes back.)
+        let ease: (Bool) -> Double = { leads in
+            p >= 1 ? p : (leads ? 1 - pow(1 - max(p, 0), LGMenu.lead) : pow(max(p, 0), LGMenu.follow))
+        }
+        let px = ease(false), py = ease(true)
+        let hx = max(lgLerp(bhx, cW / 2, px), 0.5)
+        let hy = max(lgLerp(bhy, cH / 2, py), 0.5)
+        let cx = lgLerp(bcx, ccx, px)
+        let cy = lgLerp(bcy, ccy, py)
+        // Corners: from the control's (a pill) to the surface's own, no tighter than MENU.round of the shorter side on the way.
+        let half = min(hx, hy)
+        let far = lgClamp(p)
+        let own = lgLerp(min(bhx, bhy), min(Double(panelRadius), half), far)
+        let roundR = min(half, max(own, 2 * LGMenu.round * half))
+        let r = min(half, lgLerp(own, roundR, 1 - lgSmooth(LGMenu.roundFrom, max(LGMenu.roundUntil, LGMenu.roundFrom + 0.01), far)))
+        // How far the surface sticks out of the control: its shadow comes with it.
+        let shapeOut = lgSmooth(0, 48, 2 * max(hx - bhx, hy - bhy))
+        let card = lgSmooth(LGMenu.frostFrom, max(LGMenu.frostTo, LGMenu.frostFrom + 0.01), far)
+        let out = contentOut
+        // The list is cut to the glass only while it shows and the glass is still smaller on some side.
+        let inset = [ (cy - hy) - (ccy - cH / 2), (ccx + cW / 2) - (cx + hx),
+                      (ccy + cH / 2) - (cy + hy), (cx - hx) - (ccx - cW / 2) ]
+        let cut = out > 0 && inset.contains { $0 > 0.5 }
+        let soft = out > 0 && out < 1 ? LGMenu.contentBlur * (1 - out) : 0
+        let shape = RoundedRectangle(cornerRadius: r, style: .continuous)
+
+        ZStack(alignment: .topLeading) {
+            ZStack {
+                // The control's glass (clear, lit), `strength: 1 - card`.
+                LiquidGlassButtonGroup(orientation: .horizontal, hovered: hovered, cornerRadius: r) {
+                    Color.clear.frame(width: max(2 * hx - 6, 1), height: max(2 * hy - 6, 1))
+                }
+                .opacity(1 - card)
+                // The card's glass (SURFACE_CARD), its CSS shadow at `out`.
+                LGSurfaceCardBackground(shape: shape, shadowAmount: shapeOut)
+                    .frame(width: 2 * hx, height: 2 * hy)
+                    .opacity(card)
+            }
+            .frame(width: 2 * hx, height: 2 * hy)
+            .position(x: cx, y: cy)
+
+            // The list stays in its place; the glass opens over it.
+            content()
+                .frame(width: list.width, height: list.height)
+                .position(x: ccx, y: ccy)
+                .mask {
+                    if cut {
+                        shape.frame(width: 2 * hx, height: 2 * hy).position(x: cx, y: cy)
+                            .frame(width: W, height: H, alignment: .topLeading)
+                    } else {
+                        Rectangle()
+                    }
+                }
+                .opacity(out)
+                .blur(radius: soft)
+                .allowsHitTesting(out > 0.5)
+        }
+        .frame(width: W, height: H, alignment: .topLeading)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frameBox.frame = $0 }
     }
 }
 
@@ -514,6 +881,9 @@ final class LiquidGlassGatherView: NSView {
     private var startTime: CFTimeInterval = 0
     private var originPt: CGPoint = .zero
     private var snapshotTex: MTLTexture?
+    /// The ring of blur around the place the page leans in towards (pt):
+    /// GATHER.haze, or ARRIVE.haze (40) for a toast.
+    private var haze: Double = LGGather.haze
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -531,7 +901,8 @@ final class LiquidGlassGatherView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func trigger(at origin: CGPoint, sourceView: NSView) {
+    func trigger(at origin: CGPoint, sourceView: NSView, haze: Double = LGGather.haze) {
+        self.haze = haze
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               let dev = LiquidGlassMetalContext.shared.device,
               let queue = LiquidGlassMetalContext.shared.commandQueue else { return }
@@ -615,7 +986,7 @@ final class LiquidGlassGatherView: NSView {
         u.origin_reach_scale = SIMD4<Float>(Float(originPt.x), Float(originPt.y), Float(reach), Float(scale))
         u.gather_haze_front_w = SIMD4<Float>(Float(gather), Float(haze), Float(front), Float(width))
         u.ring_lean_split = SIMD4<Float>(Float(ring), Float(LGGather.pull), Float(LGGather.falloff), Float(LGGather.split))
-        u.wave = SIMD4<Float>(Float(LGGather.haze), Float(LGGather.crest), Float(LGGather.trough), Float(LGGather.wake))
+        u.wave = SIMD4<Float>(Float(haze), Float(LGGather.crest), Float(LGGather.trough), Float(LGGather.wake))
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
@@ -692,84 +1063,198 @@ enum LGDropdownEntry: Identifiable {
         action: () -> Void
     )
     case separator(id: String = UUID().uuidString)
+    /// A row of emoji reactions; `selected` are the ones the message has.
+    case reactions(id: String = UUID().uuidString, selected: [String], toggle: (String) -> Void)
 
     var id: String {
         switch self {
         case .item(let id, _, _, _, _, _): return id
         case .separator(let id): return id
+        case .reactions(let id, _, _): return id
         }
+    }
+
+    var isSeparator: Bool {
+        if case .separator = self { return true }
+        return false
+    }
+}
+
+/// The shared menu list: text-only rows (meta size, 26pt high), red
+/// destructive rows, a `current/15` rule for separators, and the engine pill
+/// on the hovered row.
+struct LGMenuList: View {
+    let entries: [LGDropdownEntry]
+    var onClose: () -> Void = {}
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hoveredID: String? = nil
+
+    var body: some View {
+        let ink: Color = colorScheme == .dark ? .white : Color(red: 23 / 255, green: 23 / 255, blue: 23 / 255)
+        let red: Color = colorScheme == .dark
+            ? Color(red: 248 / 255, green: 113 / 255, blue: 113 / 255)   // red-400
+            : Color(red: 220 / 255, green: 38 / 255, blue: 38 / 255)     // red-600
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(entries) { entry in
+                switch entry {
+                case .separator:
+                    Rectangle()
+                        .fill(ink.opacity(0.15))
+                        .frame(height: 1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                case .reactions(_, let selected, let toggle):
+                    LGReactionRow(ink: ink, selected: selected) { emoji in
+                        onClose()
+                        DispatchQueue.main.async { toggle(emoji) }
+                    }
+                case .item(let id, let title, _, let destructive, let disabled, let action):
+                    let tone = destructive ? red : ink
+                    let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    Button {
+                        guard !disabled else { return }
+                        onClose()
+                        DispatchQueue.main.async { action() }
+                    } label: {
+                        // Text only: menus carry no icons.
+                        HStack(spacing: 0) {
+                            Text(title)
+                                .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                                .lineLimit(1)
+                                .fixedSize()
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(tone)
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background {
+                            // The sidebar's hover: the engine pill, faded in on the hovered row.
+                            if hoveredID == id && !disabled {
+                                ZStack {
+                                    MenuHighlight()
+                                    if destructive { Capsule(style: .continuous).fill(red.opacity(0.10)) }
+                                }
+                                .transition(.opacity.animation(MenuHighlight.fade))
+                            }
+                        }
+                        .contentShape(shape)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(disabled)
+                    .opacity(disabled ? 0.5 : 1)
+                    .onHover { inside in
+                        if inside { hoveredID = id }
+                        else if hoveredID == id { hoveredID = nil }
+                    }
+                }
+            }
+        }
+        .padding(6)
+        .frame(minWidth: 150, alignment: .leading)
+        .fixedSize()
+    }
+}
+
+/// The one highlight every menu, dropdown and picker row uses: pointer hover,
+/// the keyboard cursor, and the row whose submenu is open. It is the pin /
+/// sidebar capsule's glass (`LiquidGlassButtonGroup`). On hover the glass
+/// body swells past its frame by `LGLayer.hoverGrow` of its height on every
+/// side, and its springs overshoot that by about a third; a menu's scroll
+/// view clips at the row's edges and cut the pill's ends off. The pill is
+/// inset by that peak plus its 1pt rim, so it stays inside the row.
+struct MenuHighlight: View {
+    static let fade = Animation.easeOut(duration: 0.14)
+
+    var body: some View {
+        GeometryReader { geo in
+            let inset = min(geo.size.width, geo.size.height) * LGLayer.hoverGrow * 1.35 + 1
+            LiquidGlassButtonGroup(orientation: .horizontal, hovered: true) { Color.clear }
+                .padding(inset)
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity.animation(Self.fade))
+    }
+}
+
+/// Which menu row the pointer is on, app-wide (there is one pointer). A row's
+/// `selected` highlight (keyboard cursor, armed value) shows only while no row
+/// is under the pointer, so a menu never shows two highlights. An arrow key
+/// hands the highlight back to the keyboard cursor (`keyboardMoved`).
+@MainActor
+final class MenuHoverScope: ObservableObject {
+    static let shared = MenuHoverScope()
+    @Published private(set) var hovered: UUID?
+
+    func hover(_ id: UUID, _ inside: Bool) {
+        if inside { if hovered != id { hovered = id } }
+        else if hovered == id { hovered = nil }
+    }
+
+    static func keyboardMoved() {
+        if shared.hovered != nil { shared.hovered = nil }
+    }
+}
+
+/// Message reactions offered at the top of a message's context menu.
+enum MessageReactions {
+    static let all = ["👍", "👎", "❤️", "🎉", "👀", "🚀", "🙏"]
+}
+
+/// The emoji row at the top of a context menu: evenly spaced round targets;
+/// a reaction the message already has sits on a faint fill.
+struct LGReactionRow: View {
+    let ink: Color
+    let selected: [String]
+    let pick: (String) -> Void
+    @State private var hovered: String? = nil
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(MessageReactions.all, id: \.self) { emoji in
+                let on = selected.contains(emoji)
+                Button { pick(emoji) } label: {
+                    Text(emoji)
+                        .font(.system(size: 15))
+                        .frame(width: 26, height: 26)
+                        .background {
+                            if hovered == emoji {
+                                MenuHighlight()
+                            } else if on {
+                                Circle().fill(ink.opacity(0.08))
+                            }
+                        }
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in
+                    if inside {
+                        if hovered != emoji {
+                            hovered = emoji
+                            Haptics.alignment()
+                        }
+                    } else if hovered == emoji {
+                        hovered = nil
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(.horizontal, 2)
+        .padding(.vertical, 2)
     }
 }
 
 private struct LiquidGlassDropdownListView: View {
     let entries: [LGDropdownEntry]
+    let presence: LGPresence
     let onClose: () -> Void
 
-    @State private var hoveredID: String? = nil
-    @State private var visible = false
-
     var body: some View {
-        LiquidGlassPopupChrome(opening: .stretch, cornerRadius: 24) {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                    switch entry {
-                    case .separator:
-                        Rectangle()
-                            .fill(Tokens.ink.opacity(0.12))
-                            .frame(height: 1)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 3)
-                    case .item(let id, let title, let symbol, let destructive, let disabled, let action):
-                        let isHover = hoveredID == id && !disabled
-                        Button {
-                            guard !disabled else { return }
-                            onClose()
-                            DispatchQueue.main.async { action() }
-                        } label: {
-                            HStack(spacing: 8) {
-                                if let symbol {
-                                    Image(systemName: symbol)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .frame(width: 16, alignment: .center)
-                                }
-                                Text(title)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .lineLimit(1)
-                                Spacer(minLength: 8)
-                            }
-                            .foregroundStyle(
-                                disabled
-                                    ? Tokens.text3
-                                    : (destructive ? Color.red : Tokens.text1)
-                            )
-                            .padding(.horizontal, 10)
-                            .frame(height: 30)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Tokens.ink.opacity(isHover ? 0.10 : 0))
-                            )
-                            .contentShape(Capsule(style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(disabled)
-                        .onHover { inside in
-                            if inside { hoveredID = id }
-                            else if hoveredID == id { hoveredID = nil }
-                        }
-                        .opacity(visible ? 1 : 0)
-                        .offset(y: visible ? 0 : 3)
-                        .animation(
-                            .easeOut(duration: 0.12).delay(Double(min(index, 6)) * 0.008),
-                            value: visible
-                        )
-                    }
-                }
-            }
-            .padding(6)
-            .frame(minWidth: 168, maxWidth: 260)
+        LiquidGlassPopupChrome(cornerRadius: 24, anchor: .topLeading, presence: presence) {
+            LGMenuList(entries: entries, onClose: onClose)
         }
         .padding(20)
-        .onAppear { visible = true }
     }
 }
 
@@ -778,6 +1263,7 @@ final class LiquidGlassContextMenuPanel {
     private static var active: LiquidGlassContextMenuPanel?
 
     private let panel: NSPanel
+    private let presence = LGPresence()
     private var monitors: [Any] = []
     private var closed = false
 
@@ -796,7 +1282,7 @@ final class LiquidGlassContextMenuPanel {
         p.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         self.panel = p
 
-        let view = LiquidGlassDropdownListView(entries: entries) { [weak self] in
+        let view = LiquidGlassDropdownListView(entries: entries, presence: presence) { [weak self] in
             self?.close()
         }
         .environment(\.colorScheme, isDark ? .dark : .light)
@@ -875,15 +1361,12 @@ final class LiquidGlassContextMenuPanel {
             panel.orderOut(nil)
             return
         }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.14
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [panel] in
-            Task { @MainActor in
-                panel.orderOut(nil)
-            }
-        })
+        // The card plays its ending (LGCardMotion.exit), then the panel goes.
+        presence.shown = false
+        let panel = self.panel
+        DispatchQueue.main.asyncAfter(deadline: .now() + LGCardMotion.exitDuration + 0.02) {
+            panel.orderOut(nil)
+        }
     }
 }
 
@@ -1041,13 +1524,27 @@ struct LiquidGlassSelectionPill: View {
 
 // MARK: - 9. Liquid Glass Cascading NSMenu Presenter (Model Picker & Select Menus)
 
+/// Row metrics shared with `LGMenuList`, so an `NSMenu` drawn here and a
+/// context menu read as the same menu.
+private enum LGNSMenuMetrics {
+    static let rowHeight: CGFloat = 26
+    static let subtitleRowHeight: CGFloat = 34
+    static let headerHeight: CGFloat = 22
+    static let separatorHeight: CGFloat = 7
+    static let listPad: CGFloat = 6
+    /// Tallest list before it scrolls.
+    static let maxListHeight: CGFloat = 420
+}
+
 private struct LGMenuItemRowView: View {
     let item: NSMenuItem
+    /// Hold a leading slot for the check; on only when some row in the menu is ticked.
+    let showsCheck: Bool
     let isHovered: Bool
     let onHoverChange: (Bool) -> Void
     let onSelect: () -> Void
 
-    private var subtitleText: String? {
+    static func subtitle(of item: NSMenuItem) -> String? {
         if #available(macOS 14.4, *) {
             return item.subtitle?.isEmpty == false ? item.subtitle : nil
         }
@@ -1056,6 +1553,7 @@ private struct LGMenuItemRowView: View {
 
     var body: some View {
         let disabled = !item.isEnabled && !item.hasSubmenu
+        let subtitle = Self.subtitle(of: item)
         Button {
             if item.hasSubmenu {
                 onHoverChange(true)
@@ -1064,21 +1562,23 @@ private struct LGMenuItemRowView: View {
             guard item.isEnabled, item.action != nil else { return }
             onSelect()
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Tokens.text1)
-                    .opacity(item.state == .on ? 1 : 0)
-                    .frame(width: 14, alignment: .center)
+            HStack(spacing: 6) {
+                if showsCheck {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: Tokens.TypeSize.caption, weight: .semibold))
+                        .foregroundStyle(Tokens.text1)
+                        .opacity(item.state == .on ? 1 : 0)
+                        .frame(width: 12, alignment: .center)
+                }
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(item.title)
-                        .font(.system(size: 13, weight: item.state == .on ? .semibold : .medium))
+                        .font(.sf(Tokens.TypeSize.meta, weight: .regular))
                         .foregroundStyle(disabled ? Tokens.text3 : Tokens.text1)
                         .lineLimit(1)
-                    if let sub = subtitleText {
-                        Text(sub)
-                            .font(.system(size: 11, weight: .regular))
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.sf(Tokens.TypeSize.caption, weight: .regular))
                             .foregroundStyle(Tokens.text3)
                             .lineLimit(1)
                     }
@@ -1086,18 +1586,18 @@ private struct LGMenuItemRowView: View {
                 Spacer(minLength: 10)
                 if item.hasSubmenu {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(isHovered ? Tokens.text1 : Tokens.text3)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, subtitleText != nil ? 5 : 0)
-            .frame(minHeight: subtitleText != nil ? 38 : 30)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Tokens.ink.opacity(isHovered && !disabled ? 0.10 : 0))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .frame(height: subtitle != nil ? LGNSMenuMetrics.subtitleRowHeight : LGNSMenuMetrics.rowHeight)
+            .background {
+                if isHovered && !disabled {
+                    MenuHighlight()
+                }
+            }
+            .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { onHoverChange($0) }
@@ -1106,63 +1606,88 @@ private struct LGMenuItemRowView: View {
 
 private struct LGMenuSurfaceContentView: View {
     let menu: NSMenu
+    let presence: LGPresence
+    let anchor: UnitPoint
     let activeSubmenuIndex: Int?
     let onHoverItem: (Int?, NSMenuItem?, CGRect) -> Void
     let onSelectItem: (NSMenuItem) -> Void
 
     @State private var hoveredIdx: Int? = nil
 
-    private func isHeader(_ item: NSMenuItem) -> Bool {
+    private static func isHeader(_ item: NSMenuItem) -> Bool {
         if #available(macOS 14.0, *) {
             return item.isSectionHeader
         }
         return !item.isEnabled && !item.isSeparatorItem && item.action == nil && !item.hasSubmenu
     }
 
-    var body: some View {
-        LiquidGlassPopupChrome(opening: .stretch, cornerRadius: 24) {
-            NotchScrollView(fade: .auto(start: 10, end: 12)) {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(menu.items.enumerated()), id: \.offset) { idx, item in
-                        if item.isHidden {
-                            EmptyView()
-                        } else if item.isSeparatorItem {
-                            Rectangle()
-                                .fill(Tokens.ink.opacity(0.12))
-                                .frame(height: 1)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 3)
-                        } else if isHeader(item) {
-                            Text(item.title)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Tokens.text3)
-                                .padding(.horizontal, 12)
-                                .padding(.top, 5)
-                                .padding(.bottom, 2)
-                        } else {
-                            let isHot = hoveredIdx == idx || activeSubmenuIndex == idx
-                            LGMenuItemRowView(
-                                item: item,
-                                isHovered: isHot,
-                                onHoverChange: { inside in
-                                    if inside {
-                                        hoveredIdx = idx
-                                        onHoverItem(idx, item, .zero)
-                                    } else if hoveredIdx == idx {
-                                        hoveredIdx = nil
-                                    }
-                                },
-                                onSelect: { onSelectItem(item) }
-                            )
-                        }
-                    }
-                }
-                .padding(6)
-            }
-            .frame(minWidth: 196, maxWidth: 268)
-            .frame(maxHeight: 420)
+    /// The list's natural height, summed from the fixed row metrics, so the
+    /// card is sized before layout and only a list taller than
+    /// `maxListHeight` scrolls.
+    private var naturalHeight: CGFloat {
+        menu.items.reduce(LGNSMenuMetrics.listPad * 2) { total, item in
+            if item.isHidden { return total }
+            if item.isSeparatorItem { return total + LGNSMenuMetrics.separatorHeight }
+            if Self.isHeader(item) { return total + LGNSMenuMetrics.headerHeight }
+            return total + (LGMenuItemRowView.subtitle(of: item) != nil
+                            ? LGNSMenuMetrics.subtitleRowHeight : LGNSMenuMetrics.rowHeight)
         }
-        .padding(18)
+    }
+
+    private var showsCheck: Bool { menu.items.contains { $0.state == .on } }
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(menu.items.enumerated()), id: \.offset) { idx, item in
+                if item.isHidden {
+                    EmptyView()
+                } else if item.isSeparatorItem {
+                    Rectangle()
+                        .fill(Tokens.ink.opacity(0.15))
+                        .frame(height: 1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                } else if Self.isHeader(item) {
+                    Text(item.title)
+                        .font(.sf(Tokens.TypeSize.caption, weight: .regular))
+                        .foregroundStyle(Tokens.text3)
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .frame(height: LGNSMenuMetrics.headerHeight, alignment: .bottomLeading)
+                } else {
+                    LGMenuItemRowView(
+                        item: item,
+                        showsCheck: showsCheck,
+                        isHovered: hoveredIdx == idx || activeSubmenuIndex == idx,
+                        onHoverChange: { inside in
+                            if inside {
+                                hoveredIdx = idx
+                                onHoverItem(idx, item, .zero)
+                            } else if hoveredIdx == idx {
+                                hoveredIdx = nil
+                            }
+                        },
+                        onSelect: { onSelectItem(item) }
+                    )
+                }
+            }
+        }
+        .padding(LGNSMenuMetrics.listPad)
+        .frame(minWidth: 180, maxWidth: 260, alignment: .leading)
+    }
+
+    var body: some View {
+        let height = naturalHeight
+        LiquidGlassPopupChrome(cornerRadius: 24, anchor: anchor, presence: presence) {
+            if height > LGNSMenuMetrics.maxListHeight {
+                NotchScrollView { list.fixedSize(horizontal: false, vertical: true) }
+                    .frame(height: LGNSMenuMetrics.maxListHeight)
+            } else {
+                list
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(LiquidGlassNSMenuPanel.margin)
     }
 }
 
@@ -1182,6 +1707,13 @@ final class LiquidGlassNSMenuPanel {
     private var onClose: (() -> Void)?
     private var closed = false
     private var hosting: NSHostingView<AnyView>?
+    private let presence = LGPresence()
+    /// The card's `--transform-origin`: the side facing its anchor.
+    private var anchorPoint: UnitPoint = .top
+
+    /// Room around the card for its shadow; the window is this much larger
+    /// than the card on every side.
+    static let margin: CGFloat = 18
 
     private final class NonKeySelectPanel: NSPanel {
         override var canBecomeKey: Bool { false }
@@ -1256,11 +1788,13 @@ final class LiquidGlassNSMenuPanel {
         p.contentView = h
         rebuildContent()
 
+        // The card sizes itself (`LGMenuSurfaceContentView`); the window takes
+        // exactly that size, so nothing is cut by the window's edge.
         let fit = h.fittingSize
-        let width = min(max(fit.width, 232), 304)
-        let height = min(fit.height, 456)
+        let width = fit.width
+        let height = fit.height
 
-        let margin: CGFloat = 18
+        let margin = Self.margin
         let screen = (NSScreen.screens.first { $0.frame.intersects(anchorScreenRect) } ?? NSScreen.main)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
@@ -1297,6 +1831,13 @@ final class LiquidGlassNSMenuPanel {
             y = screen.maxY - height + margin
         }
 
+        // The side facing what opened it: a submenu's own side, else above or below.
+        if cascadeFromParent {
+            anchorPoint = x >= anchorScreenRect.midX ? .topLeading : .topTrailing
+        } else {
+            anchorPoint = y + height / 2 < anchorScreenRect.midY ? .top : .bottom
+        }
+        rebuildContent()
         p.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
         if let hostWindow {
             hostWindow.addChildWindow(p, ordered: .above)
@@ -1313,6 +1854,8 @@ final class LiquidGlassNSMenuPanel {
     private func rebuildContent() {
         let view = LGMenuSurfaceContentView(
             menu: menu,
+            presence: presence,
+            anchor: anchorPoint,
             activeSubmenuIndex: activeSubIdx,
             onHoverItem: { [weak self] idx, item, _ in
                 self?.handleHover(index: idx, item: item)
@@ -1415,16 +1958,12 @@ final class LiquidGlassNSMenuPanel {
             panel.orderOut(nil)
             return
         }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.14
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [panel, weak hostWindow] in
-            Task { @MainActor in
-                hostWindow?.removeChildWindow(panel)
-                panel.orderOut(nil)
-            }
-        })
+        // The card plays its ending (LGCardMotion.exit), then the panel goes.
+        presence.shown = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + LGCardMotion.exitDuration + 0.02) { [panel, weak hostWindow] in
+            hostWindow?.removeChildWindow(panel)
+            panel.orderOut(nil)
+        }
     }
 
     func closeAll(immediate: Bool = false) {
@@ -1441,3 +1980,4 @@ final class LiquidGlassNSMenuPanel {
         cb?()
     }
 }
+

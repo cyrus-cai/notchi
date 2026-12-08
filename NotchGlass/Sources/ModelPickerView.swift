@@ -2655,6 +2655,7 @@ struct AgentFolderPickerView: View {
     }
 
     private func step(_ delta: Int) {
+        MenuHoverScope.keyboardMoved()
         guard !folders.isEmpty else { return }
         let cur = current.flatMap { folders.firstIndex(of: $0) } ?? -1
         arm(folders[min(max(cur + delta, 0), folders.count - 1)])
@@ -3040,6 +3041,7 @@ struct AskRecentModelPickerView: View {
             height: Self.rowHeight,
             horizontalPadding: Self.rowPad,
             selected: open,
+            pinned: open,
             haptic: false) {
                 openSubmenu = open ? nil : section.title
             }
@@ -3267,6 +3269,7 @@ struct AskRecentModelPickerView: View {
     }
 
     private func step(_ delta: Int) {
+        MenuHoverScope.keyboardMoved()
         let all = armable
         guard !all.isEmpty else { return }
         let cur = all.firstIndex(of: current) ?? -1
@@ -3751,6 +3754,7 @@ struct AgentModelPickerView: View {
 
     /// A local keyDown monitor is the only reliable way to own the arrow keys inside a
     /// popover — a focused field editor swallows them before SwiftUI sees them.
+    @ObservedObject private var hoverScope = MenuHoverScope.shared
     @State private var keyMonitor: Any?
     /// The live mirror the key monitor's captured closure reads (`choices` is a `let`
     /// captured at install time, and Codex's model list can land after the card opens).
@@ -4022,9 +4026,8 @@ struct AgentModelPickerView: View {
                     // matchedGeometryEffect and no per-row background insertion,
                     // so the wash can never disagree with the rows' geometry.
                     .background(alignment: .topLeading) {
-                        if let i = engineChoices.firstIndex(where: isSelected) {
-                            Capsule(style: .continuous)
-                                .fill(.white.opacity(0.14))
+                        if hoverScope.hovered == nil, let i = engineChoices.firstIndex(where: isSelected) {
+                            MenuHighlight()
                                 .frame(height: MenuCard.pickerRowHeight)
                                 .frame(maxWidth: .infinity)
                                 .offset(y: washOffset(row: i))
@@ -4246,7 +4249,7 @@ struct AgentModelPickerView: View {
             .padding(.horizontal, MenuCard.pickerRowPad)
             .frame(height: MenuCard.pickerRowHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background { if engineHovering { shape.fill(.white.opacity(0.06)) } }
+            .background { if engineHovering { MenuHighlight() } }
             .contentShape(shape)
         }
         .menuStyle(.button)
@@ -4405,6 +4408,7 @@ struct AgentModelPickerView: View {
     /// Arm the model ±1 along the flat list, clamping at the ends, and flag the move
     /// so the list scrolls to keep the armed row visible.
     private func stepModel(_ delta: Int) {
+        MenuHoverScope.keyboardMoved()
         let rows = choicesMirror
         guard !rows.isEmpty else { return }
         let cur = rows.firstIndex(where: isSelected) ?? -1

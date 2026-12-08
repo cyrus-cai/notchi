@@ -649,13 +649,10 @@ private struct WhatsNewActionStyle: ButtonStyle {
         let shape = Capsule(style: .continuous)
         configuration.label
             .exemptsDoubleClickPin(pressed: configuration.isPressed)
-            // Painted translucent capsule rather than `.glassCapsule`
-            // (`.glassEffect`): lives inside a `.scrollEdgeFade`-masked ScrollView
-            // over the panel's own Liquid Glass.
-            .background(
-                shape.fill(Tokens.ink.opacity(hovering ? 0.14 : 0.08))
-                    .overlay(shape.strokeBorder(Tokens.ink.opacity(hovering ? 0.24 : 0.14), lineWidth: 0.5))
-            )
+            // The liquid-glass recessed surface (a Metal layer, not
+            // `.glassEffect`, so the scroll view's edge-fade mask does not
+            // break it).
+            .recessedSurface(in: shape, lit: hovering)
             .contentShape(shape)
             .scaleEffect(configuration.isPressed ? Tokens.chipPressScale : 1)
             .onHover { hovering = $0 }

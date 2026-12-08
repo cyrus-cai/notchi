@@ -27,7 +27,6 @@
 		A1000F11 /* SettingsRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000F10 /* SettingsRegistry.swift */; };
 		A1000731 /* ModelPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000730 /* ModelPickerView.swift */; };
 		A1000741 /* VendorLogos.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000740 /* VendorLogos.swift */; };
-		A1000DA1 /* WalletPocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000DA0 /* WalletPocket.swift */; };
 		A1000961 /* NoNoAccount.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000960 /* NoNoAccount.swift */; };
 		A1D50C01 /* SocialSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D50C00 /* SocialSearch.swift */; };
 		A1000C71 /* ClipPrivacy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000C70 /* ClipPrivacy.swift */; };
@@ -212,7 +211,6 @@
 		A1000F10 /* SettingsRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsRegistry.swift; sourceTree = "<group>"; };
 		A1000730 /* ModelPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelPickerView.swift; sourceTree = "<group>"; };
 		A1000740 /* VendorLogos.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VendorLogos.swift; sourceTree = "<group>"; };
-		A1000DA0 /* WalletPocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalletPocket.swift; sourceTree = "<group>"; };
 		A1000960 /* NoNoAccount.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoNoAccount.swift; sourceTree = "<group>"; };
 		A1D50C00 /* SocialSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SocialSearch.swift; sourceTree = "<group>"; };
 		A1000C70 /* ClipPrivacy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipPrivacy.swift; sourceTree = "<group>"; };
@@ -359,7 +357,6 @@
 				A1000F10 /* SettingsRegistry.swift */,
 				A1000730 /* ModelPickerView.swift */,
 				A1000740 /* VendorLogos.swift */,
-				A1000DA0 /* WalletPocket.swift */,
 				A1000960 /* NoNoAccount.swift */,
 				A1D50C00 /* SocialSearch.swift */,
 				A1000C70 /* ClipPrivacy.swift */,
@@ -564,7 +561,6 @@
 				A1000F11 /* SettingsRegistry.swift in Sources */,
 				A1000731 /* ModelPickerView.swift in Sources */,
 				A1000741 /* VendorLogos.swift in Sources */,
-				A1000DA1 /* WalletPocket.swift in Sources */,
 				A1000961 /* NoNoAccount.swift in Sources */,
 				A1D50C01 /* SocialSearch.swift in Sources */,
 				A1000C71 /* ClipPrivacy.swift in Sources */,
@@ -653,7 +649,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.56;
+				MARKETING_VERSION = 0.9.57;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -676,7 +672,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.56;
+				MARKETING_VERSION = 0.9.57;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;

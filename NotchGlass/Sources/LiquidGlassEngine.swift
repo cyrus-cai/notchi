@@ -38,7 +38,8 @@ func lgStepSpring(_ s: inout LGSpring, target: Double, omega: Double, zeta: Doub
         s.x = target + x
         s.v = e * wd * (b * c - d * sn) - zeta * omega * x
     }
-    let settled = abs(s.x - target) < 5e-4 * max(1.0, abs(target)) && abs(s.v) < 0.005
+    let scale = max(1.0, abs(target))
+    let settled = abs(s.x - target) < 5e-4 * scale && abs(s.v) < 0.005 * scale
     if settled {
         s.x = target
         s.v = 0
@@ -56,15 +57,17 @@ func lgStepSpring(_ s: inout LGSpring, target: Double, spec: LGSpringSpec, dt: D
 @inline(__always) func lgClamp(_ v: Double, _ lo: Double = 0.0, _ hi: Double = 1.0) -> Double { min(hi, max(lo, v)) }
 
 enum LGSprings {
-    static let press      = LGSpringSpec(omega: 18,    zeta: 0.65)
-    static let hoverX     = LGSpringSpec(omega: 18,    zeta: 0.48)
-    static let hoverY     = LGSpringSpec(omega: 14,    zeta: 0.42)
-    static let dropletOut = LGSpringSpec(omega: 18,    zeta: 0.80)
-    static let dropletIn  = LGSpringSpec(omega: 20,    zeta: 0.82)
-    static let budBody    = LGSpringSpec(omega: 10,    zeta: 0.65)
-    static let budOut     = LGSpringSpec(omega: 12,    zeta: 0.75)
+    // engine.ts `SPRINGS`, verbatim.
+    static let press      = LGSpringSpec(omega: 16,    zeta: 0.6)
+    static let hoverX     = LGSpringSpec(omega: 17,    zeta: 0.42)
+    static let hoverY     = LGSpringSpec(omega: 12,    zeta: 0.34)
+    /// engine.ts has omega 5 (about 1 s to settle); Cyrus asked for it faster.
+    static let dropletOut = LGSpringSpec(omega: 12,    zeta: 0.72)
+    static let dropletIn  = LGSpringSpec(omega: 13,    zeta: 0.7)
+    static let budBody    = LGSpringSpec(omega: 9,     zeta: 0.6)
+    static let budOut     = LGSpringSpec(omega: 10.8,  zeta: 0.75)
     static let budIn      = LGSpringSpec(omega: 31.46, zeta: 1.0)
-    static let slide      = LGSpringSpec(omega: 16,    zeta: 0.78)
+    static let slide      = LGSpringSpec(omega: 14,    zeta: 0.75)
     static let drag       = LGSpringSpec(omega: 40,    zeta: 0.999)
 }
 
@@ -127,44 +130,86 @@ func lgRubberBand(_ offset: Double, limit: Double, resistance: Double = LGPull.r
 }
 
 enum LGGooey {
-    static let openSpeed: Double = 16
-    static let openDamping: Double = 0.88
+    // engine.ts `GOOEY`, verbatim.
+    static let weight: Double = 6
+    static let openSpeed: Double = 11
+    static let openDamping: Double = 1
     static let closeSpeed: Double = 26
     static let detachAt: Double = 0.1
     static let snapSpeed: Double = 5.6
     static let neckSoftness: Double = 50
     static let neckPull: Double = 11
     static let kick: Double = 6
+    static let recoilSpeed: Double = 4
+    static let recoilDamping: Double = 1
+    static let triggerJolt: Double = 0
+    static let panelJolt: Double = 0
     static let triggerSag: Double = 6
     static let itemsAt: Double = 0.85
-    static let itemsGap: Double = 0.03
-    static let itemsFade: Double = 0.18
+    static let itemsGap: Double = 0.06
+    static let itemsFade: Double = 0.22
+    static let smallNeckSoftness: Double = 14
+    static let smallEdgeFade: Double = 1
+    static let smallEdgeReach: Double = 0.5
+    static let smallNeck: Double = 0.6
+    static let smallNeckWide: Double = 1.2
 }
 
 enum LGMorph {
+    // engine.ts `MORPH`, verbatim.
     static let openSpeed: Double = 30
     static let openDamping: Double = 1
-    static let crossSpeed: Double = 18
-    static let crossDamping: Double = 0.72
+    static let crossSpeed: Double = 16
+    static let crossDamping: Double = 0.58
+    static let pinch: Double = 0
     static let calmSpeed: Double = 12
-    static let contentBlur: Double = 0
-    static let closeSpeed: Double = 16
+    static let closePace: Double = 1.7
+    static let labelOut: Double = 0.02
+    static let contentFade: Double = 0.75
+    static let labelBlur: Double = 0
+    static let contentBlur: Double = 5.5
+    static let zoom: Double = 1
+    static let closeDelay: Double = 0
+    static let closeSoft: Double = 1
+    static let closeSpeed: Double = 14
     static let closeFade: Double = 0.12
+    static let frostFrom: Double = 0
+    static let frostTo: Double = 0.05
 }
 
 enum LGMenu {
-    static let open: Double = 0.68
-    static let openBounce: Double = 0.16
-    static let close: Double = 0.42
+    // engine.ts `MENU`, verbatim (the default tempo).
+    static let open: Double = 0.94
+    static let openBounce: Double = 0.18
+    static let close: Double = 0.56
     static let closeBounce: Double = 0.1
     static let lead: Double = 1.6
     static let follow: Double = 1.4
     static let round: Double = 0.34
     static let roundFrom: Double = 0.35
     static let roundUntil: Double = 0.8
+    static let labelFrom: Double = 0.02
+    static let labelTo: Double = 0.3
+    static let labelBlur: Double = 3
     static let contentFrom: Double = 0.4
     static let contentTo: Double = 0.9
-    static let contentBlur: Double = 0
+    static let closeFade: Double = 0.12
+    static let contentBlur: Double = 6
+    static let frostFrom: Double = 0
+    static let frostTo: Double = 0.3
+}
+
+/// engine.ts `QUICK`: the same motions played faster.
+enum LGQuick {
+    static let stretchOpen: Double = 2.12, stretchClose: Double = 1.12
+    static let morphOpen: Double = 3.4, morphClose: Double = 2.08
+    static let menuOpen: Double = 0.4, menuClose: Double = 0.27
+}
+
+/// engine.ts `smooth` (smoothstep).
+@inline(__always) func lgSmooth(_ a: Double, _ b: Double, _ v: Double) -> Double {
+    let t = lgClamp((v - a) / (b - a))
+    return t * t * (3 - 2 * t)
 }
 
 enum LGGather {
@@ -1294,6 +1339,13 @@ final class LiquidGlassSurfaceView: NSView {
     private var pointerLocal: CGPoint? = nil
     private var pointerMix: Double = 0
     private var pressLightGlow = LGSpring(x: 0, v: 0)
+
+    /// A brief press light with no pointer behind it (engine.light `brief`): it
+    /// is lit at once and fades on the light's own fade.
+    func flashPressLight() {
+        pressLightGlow = LGSpring(x: LGLight.press, v: 0)
+        wake()
+    }
     private var pressLightPos: CGPoint = .zero
     var isPointerPressed: Bool = false {
         didSet { if isPointerPressed != oldValue { wake() } }
@@ -1370,7 +1422,7 @@ final class LiquidGlassSurfaceView: NSView {
             CATransaction.setDisableActions(true)
             metalLayer.frame = bounds
             CATransaction.commit()
-            invalidate()
+            renderNowIfReady()
         }
     }
 
@@ -1712,4 +1764,252 @@ final class LiquidGlassSurfaceView: NSView {
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         )!
     }()
+}
+
+// ============================================================================
+// GlassLayer (glass-layer.tsx) — the lens a host's glass is drawn with
+// ============================================================================
+
+/// `GlassOptics` (glass-layer.tsx): each value multiplies the kit's own; 1 = the kit's look.
+struct LGOptics {
+    var rim = 1.0
+    var rimWidth = 1.0
+    var fresnel = 1.0
+    var inner = 1.0
+    var reflection = 1.0
+    var caustic = 1.0
+    var mirror = 1.0
+    var saturation = 1.0
+    var shadow = 1.0
+    var shadowSoftness = 1.0
+    var shadowOffset = 1.0
+    var shadowFlush = false
+    var bevel = 1.0
+    var bendDepth = 1.0
+    var bendCurve = 1.6
+    var outlineColor = SIMD3<Float>(0, 0, 0)
+    var outlineAlpha = 0.0
+    var outlineWidth = 1.0
+    var borderColor: SIMD3<Float>? = nil
+    var borderAlpha = 0.0
+    var borderWidth = 1.0
+
+    /// `OPTICS` in glass-search.tsx / glass-input.tsx: Search's field glass.
+    static let search = LGOptics(
+        rim: 0.75, inner: 0.25, reflection: 0.25, caustic: 0.25, mirror: 0.25, saturation: 2,
+        shadow: 1.74, shadowSoftness: 4.17, shadowOffset: 1.82, shadowFlush: true,
+        outlineColor: SIMD3<Float>(0, 0, 0), outlineAlpha: 0.13, outlineWidth: 0.85
+    )
+}
+
+/// GlassLayer's constants (glass-layer.tsx).
+enum LGLayer {
+    static let pressScale = 1.08
+    static let hoverScale = 1.04
+    static let hoverGrow = 0.08
+    static let maxGrowPx = 6.0
+    static let dropletGap = 0.25
+    static let designHeight = 120.0
+}
+
+/// The springs and state of one GlassLayer (`view.step` in glass-layer.tsx).
+struct LGLayerState {
+    var press = LGSpring(x: 0, v: 0)
+    var growX = LGSpring(x: 0, v: 0)
+    var growY = LGSpring(x: 0, v: 0)
+    var scale = LGSpring(x: 1, v: 0)
+    var drop = LGSpring(x: 0, v: 0)
+    /// How much the droplet is on its way in (0–1).
+    var closing = 1.0
+    var hovered = false
+    var pressed = false
+    var apart = false
+    var hasDroplet = false
+    var flash = LGFlash()
+
+    /// `step(dt, still)` for a single droplet (no row, no pulse).
+    mutating func step(dt: Double, still: Bool, swell: Bool, width w: Double) -> Bool {
+        let maxScale = 1 + (2 * LGLayer.maxGrowPx) / max(w, 1)
+        if still {
+            press = LGSpring(x: 0, v: 0); growX = press; growY = press
+            drop = LGSpring(x: hasDroplet && apart ? 1 : 0, v: 0)
+            closing = drop.x != 0 ? 0 : 1
+            scale = LGSpring(x: 1, v: 0)
+            return false
+        }
+        let hov = (swell && hovered) ? 1.0 : 0.0
+        let down = swell && pressed
+        let target = down ? min(LGLayer.pressScale, maxScale) : hov > 0 ? min(LGLayer.hoverScale, maxScale) : 1
+        let a = lgStepSpring(&press, target: down ? 1 : 0, spec: LGSprings.press, dt: dt)
+        let b = lgStepSpring(&growX, target: hov, spec: LGSprings.hoverX, dt: dt)
+        let c = lgStepSpring(&growY, target: hov, spec: LGSprings.hoverY, dt: dt)
+        let d = lgStepSpring(&scale, target: target, spec: LGSprings.press, dt: dt)
+        let isApart = apart && !(swell && pressed)
+        let e = hasDroplet ? lgStepSpring(&drop, target: isApart ? 1 : 0, spec: isApart ? LGSprings.dropletOut : LGSprings.dropletIn, dt: dt) : false
+        closing = lgClamp(closing + (isApart ? -1 : 1) * dt * 12)
+        let f = flash.step(dt: dt)
+        return a || b || c || d || e || f
+    }
+}
+
+/// GLOW (engine.ts) and GLOW_SMALL / GLOW_BRIEF.
+struct LGGlowTune {
+    var amount = 3.55, stack = 3.0, select = 0.45, selectReach = 1.6, selectSpread = 1.2
+    var reach = 1.65, spread = 3.0, hold = 0.2, riseSpeed = 60.0, fadeSpeed = 5.5, spreadSpeed = 5.0
+    static let glow = LGGlowTune()
+    static let small = LGGlowTune(reach: 0.7, spread: 0.7, riseSpeed: 24)
+    static func of(small k: Double, brief: Bool) -> LGGlowTune {
+        var t: LGGlowTune
+        if k <= 0 { t = glow } else if k >= 1 { t = small } else {
+            let a = glow, b = small
+            t = LGGlowTune(
+                amount: lgLerp(a.amount, b.amount, k), stack: lgLerp(a.stack, b.stack, k),
+                select: lgLerp(a.select, b.select, k), selectReach: lgLerp(a.selectReach, b.selectReach, k),
+                selectSpread: lgLerp(a.selectSpread, b.selectSpread, k), reach: lgLerp(a.reach, b.reach, k),
+                spread: lgLerp(a.spread, b.spread, k), hold: lgLerp(a.hold, b.hold, k),
+                riseSpeed: lgLerp(a.riseSpeed, b.riseSpeed, k), fadeSpeed: lgLerp(a.fadeSpeed, b.fadeSpeed, k),
+                spreadSpeed: lgLerp(a.spreadSpeed, b.spreadSpeed, k))
+        }
+        // The Tabs landing light. GLOW_BRIEF (rise 90, fade 11, 3.55) peaked in about one
+        // frame and was gone in 0.2 s, which read as a flicker: it now comes up in about
+        // 0.1 s, holds 0.08 s and fades over about 0.5 s, peaking at 0.9.
+        if brief { t.hold = 0.08; t.riseSpeed = 28; t.fadeSpeed = 6; t.spreadSpeed = 5; t.amount = 0.9 }
+        return t
+    }
+}
+
+/// A button's flash (`flash`, `stepFlash`, `flashOf` in engine.ts): a press lets light in where it lands.
+struct LGFlash {
+    var glow = LGSpring(x: 0, v: 0)
+    var spread = LGSpring(x: 0, v: 0)
+    var x = 0.0, y = 0.0, hold = 0.0, level = 0.0, small = 0.0, height = 0.0
+    var held = false
+    var brief = false
+
+    /// A press at (x, y) from the host's centre, pt; nil = its centre.
+    mutating func fire(x px: Double?, y py: Double?, w: Double, h: Double, brief b: Bool = false) {
+        if glow.x < 0.08 { spread = LGSpring(x: 0, v: 0) }
+        x = px.map { lgClamp($0, -w / 2, w / 2) } ?? 0
+        y = py.map { lgClamp($0, -h / 2, h / 2) } ?? 0
+        brief = b
+        height = h
+        small = 1 - lgSmooth(2, 2.4, w / max(h, 1))
+        let t = LGGlowTune.of(small: small, brief: brief)
+        level = min(max(glow.x, 0) + 1, t.stack)
+        hold = t.hold
+    }
+
+    mutating func step(dt: Double) -> Bool {
+        if glow.x == 0 && hold == 0 && !held { return false }
+        let lit = held || hold > 0
+        let holding = hold > 0
+        hold = max(0, hold - dt)
+        let t = LGGlowTune.of(small: small, brief: brief)
+        let a = lgStepSpring(&glow, target: lit ? level : 0, omega: lit ? t.riseSpeed : t.fadeSpeed, zeta: 1, dt: dt)
+        let b = lgStepSpring(&spread, target: lit || glow.x > 0.004 ? 1 : 0, omega: t.spreadSpeed, zeta: 1, dt: dt)
+        if !a && !lit && glow.x <= 0.004 { glow = LGSpring(x: 0, v: 0) }
+        return holding || held || a || (b && glow.x > 0.004)
+    }
+
+    /// `uGlow`: centre from the lens centre, radius, amount, in design units of `unit` pt.
+    func uniform(unit: Double, k: Double = 1) -> SIMD4<Float> {
+        guard glow.x > 0.004 else { return SIMD4<Float>(0, 0, 1, 0) }
+        let t = LGGlowTune.of(small: small, brief: brief)
+        let reach = t.reach + t.spread * lgClamp(spread.x)
+        return SIMD4<Float>(Float(x / unit), Float(y / unit), Float(height * reach / unit), Float(max(0, glow.x) * t.amount))
+    }
+}
+
+/// `lens()` in glass-layer.tsx and the uniforms engine.ts sets from it, for clear glass.
+/// The app has no picture of what is behind a control, so the glass is drawn untextured: its
+/// fill is the tint over the page by `tint` (the share clear glass frosts the backdrop toward it).
+/// `padX`/`padTop`: where the host sits in the canvas, pt. `corner`: nil = a pill.
+func lgLayerUniforms(
+    _ s: LGLayerState, w: Double, h: Double, padX: Double, padTop: Double,
+    corner: Double? = nil, swell: Bool, optics o: LGOptics, tint: Double,
+    surface: SIMD3<Float>, tinted: SIMD3<Float>? = nil,
+    stretch: (x: Double, y: Double) = (1, 1), shift: (x: Double, y: Double) = (0, 0),
+    hostScaled: Bool = false
+) -> LGEngineUniforms {
+    // Upstream the host (and the canvas in it) is scaled by `scale` and the glass divides it back
+    // out; here the canvas is not scaled with the host, so the glass carries the whole of it.
+    let maxScale = 1 + (2 * LGLayer.maxGrowPx) / max(w, 1)
+    let p = lgClamp(s.press.x, -0.12, 1.15)
+    let sc = hostScaled ? max(0.5, s.scale.x) : 1
+    let k = lgLerp(1, min(LGLayer.pressScale, maxScale), p) / sc
+    let grow = swell ? (h * LGLayer.hoverGrow) / sc : 0
+    let t = s.hasDroplet ? lgClamp(s.drop.x, 0, 1.06) : 0
+    let pull = h * (1 + LGLayer.dropletGap) * t
+    let sh = max(1, h)
+    let hy = (h / 2) * k + grow * s.growY.x
+    let dropX = (w / 2 - h / 2) * k + grow * lgLerp(s.growX.x - s.growY.x, s.growX.x * 0.5, lgSmooth(0, 0.15, t))
+    let pc = lgClamp(s.press.x)
+    let unit = sh / LGLayer.designHeight
+    let bevel = lgLerp(LGLayer.designHeight * 0.42, 62, pc)
+    let radius = corner.map { $0 * (hy / (h / 2)) } ?? 999
+    let bridge = h * 0.34 * stretch.y * lgSmooth(0, 0.15, t) * (1 - lgSmooth(0.8, 1, t))
+    let dip = hypot(hy * stretch.y, (pull * k * stretch.x) / 2) - hy * stretch.y
+    let hx = (w / 2 - pull / 2) * k + grow * s.growX.x
+    let bodyX = (-pull / 2) * k
+    let bevelOut = (corner == nil ? bevel : min(bevel, (radius / unit) * 1.2)) * max(0.05, o.bevel)
+    let band = (corner == nil || s.hasDroplet) ? 0 : bevel * 0.35 * max(0.05, o.bendDepth)
+    let shadow = 0.12 * lgLerp(0.55, 1, pc) * max(0, o.shadow)
+    let shadowSoft = 34 * lgLerp(0.6, 1, pc) * max(0.05, o.shadowSoftness)
+    let shadowOff = 22 * lgLerp(0.5, 1, pc) * max(0, o.shadowOffset)
+
+    // Clear glass: white on a light page, black on a dark one.
+    let lum = 0.2126 * Double(surface.x) + 0.7152 * Double(surface.y) + 0.0722 * Double(surface.z)
+    let tc: SIMD3<Float> = lum > 0.5 ? SIMD3<Float>(1, 1, 1) : SIMD3<Float>(0, 0, 0)
+    let fill = tinted ?? (surface + (tc - surface) * Float(lgClamp(tint)))
+    let px = stretch.x, py = stretch.y
+
+    var u = LGEngineUniforms()
+    let lhx = hx * px, lhy = hy * py
+    u.size_center = SIMD4<Float>(0, 0, Float((padX + w / 2 + shift.x) / unit), Float((padTop + h / 2 + shift.y) / unit))
+    u.half_lightDir = SIMD4<Float>(Float(max(lhx / unit, 0.5)), Float(max(lhy / unit, 0.5)), 0, -1)
+    let r = max(0, min(radius, lhx - 0.5, lhy - 0.5) / unit)
+    let fieldR = min(max(r, band), max(0, (min(lhx, lhy) - 0.5) / unit))
+    u.unit_devPx_rad_bev = SIMD4<Float>(Float(unit), 1, Float(r), Float(max(bevelOut, 2)))
+    u.bodyX_band_css_fRad = SIMD4<Float>(Float(bodyX * px / unit), Float(band), 1, Float(fieldR))
+    u.corners = SIMD4<Float>(repeating: Float(r))
+    u.fieldCorners = SIMD4<Float>(repeating: Float(fieldR))
+    if t > 0.001 {
+        let dk = lgLerp(bridge, min(bridge, 4 * dip), s.closing)
+        u.drop_count = SIMD4<Float>(Float(dropX * px / unit), Float(hy * py / unit), Float(dk / unit), 0)
+    } else {
+        u.drop_count = SIMD4<Float>(0, 0, 0, 0)
+    }
+    u.rim_caustic_in_top = SIMD4<Float>(Float(0.55 * o.rim), Float(0.08 * o.caustic), Float(0.1 * o.inner), Float(0.3 * o.reflection))
+    u.topBase_rimW_fres_lm = SIMD4<Float>(Float(0.02 * o.reflection), Float(max(0.05, o.rimWidth)), Float(0.02 * o.fresnel), 0)
+    u.sh_soft_off_flush = SIMD4<Float>(Float(shadow), Float(shadowSoft), Float(shadowOff), o.shadowFlush ? 1 : 0)
+    u.surface_edgeClear = SIMD4<Float>(surface.x, surface.y, surface.z, 0.2)
+    u.color_textured = SIMD4<Float>(fill.x, fill.y, fill.z, 0)
+    u.sat_curve_eBand_sh = SIMD4<Float>(Float(max(0, o.saturation)), Float(max(0.05, o.bendCurve)), Float(0.35 * max(0.05, o.bendDepth)), 0)
+    // Under an outline the border line is as much wider as the outline covers of it (widths in pt).
+    let outlined = o.outlineAlpha > 0 ? max(0, o.outlineWidth) : 0
+    if let bc = o.borderColor, o.borderAlpha > 0 {
+        u.border_alpha = SIMD4<Float>(bc.x, bc.y, bc.z, Float(lgClamp(o.borderAlpha)))
+        u.borderW_outW_ref_mag = SIMD4<Float>(Float(max(0, o.borderWidth) + outlined), Float(outlined), 0, 0)
+    } else {
+        u.border_alpha = SIMD4<Float>(fill.x, fill.y, fill.z, 1)
+        u.borderW_outW_ref_mag = SIMD4<Float>(0, Float(outlined), 0, 0)
+    }
+    u.outline = SIMD4<Float>(o.outlineColor.x, o.outlineColor.y, o.outlineColor.z, outlined > 0 ? Float(lgClamp(o.outlineAlpha)) : 0)
+    let g = s.flash.uniform(unit: unit)
+    u.glow = g
+    return u
+}
+
+/// The room a GlassLayer's canvas keeps around its host (`padX`, `above`, `padBottom` in lens()).
+func lgLayerPads(w: Double, h: Double, swell: Bool, optics o: LGOptics, reach: Double) -> (x: Double, top: Double, bottom: Double) {
+    let sh = max(1, h)
+    let cast = o.shadow > 0
+    let softly = (swell ? 34 : 34 * 0.6) * max(0.05, o.shadowSoftness) * 1.5
+    let below = ((swell ? 22 : 22 * 0.5) * max(0, o.shadowOffset) * 1.6 + softly) / LGLayer.designHeight
+    let beside = cast && o.shadowSoftness > 1 ? ceil((sh * softly) / LGLayer.designHeight) + 8 : 0
+    let hy = h / 2 * LGLayer.pressScale + (swell ? h * LGLayer.hoverGrow : 0)
+    let padX = max(8, ceil(reach - w / 2 + 2), beside)
+    let above = max(10, ceil(hy - h / 2 + 2), ceil(beside / 3))
+    let padBottom = max(!cast ? above : (sh * max(0.8, below + 0.08)).rounded() + 4 + (beside > 0 ? 8 : 0), 0)
+    return (padX, above, padBottom)
 }

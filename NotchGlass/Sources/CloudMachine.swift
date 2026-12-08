@@ -2011,8 +2011,7 @@ struct CloudMachineTool: NotchTool {
     memory, their files and their photos without asking; ask only for a detail found nowhere. A site that \
     wants a new password: make a strong one and enter it; save it with notes or memory and give it in your \
     answer only after the site confirms it was set.
-    - A code or link sent to the user's email → read_mail action=codes (load it with load_tools if it is not \
-    listed), once. If it is not there yet, wait a minute before the next call. Once you asked the user for a \
+    - A code or link sent to the user's email → mail action=codes, once. If it is not there yet, wait a minute before the next call. Once you asked the user for a \
     code a site emailed, do not start that flow again (init, resend, reload) before their code is used.
     - A captcha of typed characters (the page has a field for them): fill everything else first, then \
     action=show_element on the captcha image, put the image line it returns in your answer, ask the user \

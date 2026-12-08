@@ -1209,6 +1209,7 @@ struct LoopIntervalMenu: View {
     /// Arrow keys walk the presets and mirror the highlighted one into the
     /// field, so Return commits what the field reads.
     private func step(_ delta: Int) {
+        MenuHoverScope.keyboardMoved()
         let current = highlight ?? matchingPreset ?? -1
         let next = min(max(current + delta, 0), rowCount - 1)
         highlight = next

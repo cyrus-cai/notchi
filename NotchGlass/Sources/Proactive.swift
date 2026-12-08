@@ -190,11 +190,6 @@ final class ProactiveEngine: ObservableObject {
     private var isAwayForScan = false
     private var scanOnReturn = false
 
-    /// Human-readable names of external sources currently scanned for `level`.
-    func activeScanSources() -> [String] {
-        scanner.activeSourceTitles(for: level)
-    }
-
     private init() {
         if let data = UserDefaults.standard.data(forKey: Self.outcomesKey),
            let saved = try? JSONDecoder().decode([Outcome].self, from: data) {
@@ -986,25 +981,6 @@ final class ProactiveScanner {
     private static var appleMailReady: Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mail").isEmpty
             && !PermissionPromptGate.automationMayAsk("com.apple.mail")
-    }
-
-    /// Display names of sources that will be scanned for `level` right now.
-    func activeSourceTitles(for level: ProactiveLevel) -> [String] {
-        guard level.scansMail else { return [] }
-        var titles: [String] = []
-        let live = MCPHub.shared.liveConnections()
-        for entry in live where Self.mailConnectorIDs.contains(entry.name) {
-            titles.append(entry.title)
-        }
-        if Self.appleMailReady {
-            titles.append("Apple Mail")
-        }
-        if level.scansConnectors {
-            for entry in live where Self.streamConnectorIDs.contains(entry.name) {
-                titles.append(entry.title)
-            }
-        }
-        return titles
     }
 
     /// Poll all due sources for `level`, returning only new, non-secret,

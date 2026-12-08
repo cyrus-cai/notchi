@@ -715,7 +715,7 @@ struct PiCLIService: AIService {
 /// drop; the assistant's `{"type":"message_end",…}` carries the authoritative text,
 /// the turn's usage, and — when the provider refused — `stopReason: "error"` plus an
 /// `errorMessage`. Lock-guarded: the readability and termination handlers run on
-/// different queues. Mirrors `CommandCodeStreamState`.
+/// different queues.
 private final class PiStreamState {
     /// The request this stream is answering, so reported usage lands on its
     /// audit record as well as the running token total.

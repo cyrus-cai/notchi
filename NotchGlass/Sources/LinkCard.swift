@@ -547,7 +547,7 @@ struct LinkCardView: View {
         if let slug = PagesService.slug(from: url) {
             NotchiPageCard(url: url, slug: slug, fallbackTitle: title, timestamp: timestamp)
         } else if Self.isNotchiHome(url) {
-            NotchiShareCard(url: url, timestamp: timestamp)
+            NotchiShareCard(url: url, timestamp: timestamp, includesContextMenu: false)
         } else {
             standardCard
         }
@@ -722,6 +722,9 @@ struct NotchiShareCard: View {
     /// When embedded in a fixed-width host (e.g. `FoundingShareCard`), fill the
     /// host's width directly instead of clamping to `cardWidthFraction`.
     var fillWidth: Bool = false
+    /// Disable when wrapped by a parent message context menu (e.g. `AssistantTurnView`)
+    /// so the inner right-click catcher does not swallow Quote / Reactions / Delete.
+    var includesContextMenu: Bool = true
 
     @Environment(\.cardWidthFraction) private var cardWidthFraction
     @State private var hovering = false
@@ -823,26 +826,12 @@ struct NotchiShareCard: View {
         .onHover { over in
             withAnimation(.easeOut(duration: 0.16)) { hovering = over }
         }
-        .liquidGlassContextMenu(
-            entries: {
-                [
-                    .item(title: "Copy Link", systemImage: "doc.on.doc", action: { copyLink() }),
-                    .item(title: "Open in Browser", systemImage: "safari", action: { LinkGate.shared.open(url) }),
-                ]
-            },
-            fallback: {
-                Button {
-                    copyLink()
-                } label: {
-                    Label("Copy Link", systemImage: "doc.on.doc")
-                }
-                Button {
-                    LinkGate.shared.open(url)
-                } label: {
-                    Label("Open in Browser", systemImage: "safari")
-                }
-            }
-        )
+        .modifier(OptionalContextMenu(entries: includesContextMenu ? {
+            [
+                .item(title: "Copy Link", systemImage: "doc.on.doc", action: { copyLink() }),
+                .item(title: "Open in Browser", systemImage: "safari", action: { LinkGate.shared.open(url) }),
+            ]
+        } : nil))
             .modifier(BubbleHoverTimestamp(date: timestamp))
     }
 }

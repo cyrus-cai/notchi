@@ -627,16 +627,25 @@ struct LiquidGlassTabs<Item: Hashable>: View {
     @State private var rootSize: CGSize = .zero
     @State private var hovered: Item?
 
-    final class TabsSim: ObservableObject {
+    @MainActor final class TabsSim: ObservableObject {
         struct Box { var x, y, w, h: Double }
         var mx = LGSpring(x: 0, v: 0)
         var my = LGSpring(x: 0, v: 0)
         var mw = LGSpring(x: 0, v: 0)
         var mh = LGSpring(x: 0, v: 0)
         var press = LGSpring(x: 0, v: 0)
-        var glow = LGSpring(x: 0, v: 0)
-        var glowSpread = LGSpring(x: 0, v: 0)
-        var glowHold: Double = 0
+        /// The size of glass that appears apart from the selection: it grows out of the press, 0 to 1.
+        var bud = LGSpring(x: 1, v: 0)
+        var flash = LGFlash()
+        var rootSize: CGSize = .zero
+        /// Glass that appeared under a press on another option, apart from the selection.
+        var apart = false
+        /// That glass going out again: the press ended and chose nothing.
+        var leaving = false
+        var holdWork: DispatchWorkItem?
+        var graceWork: DispatchWorkItem?
+        var dragY: Double? = nil
+        var downY: Double = 0
 
         var target: Box? = nil
         var active = false
@@ -653,6 +662,8 @@ struct LiquidGlassTabs<Item: Hashable>: View {
         var lastCanvasKey: String = ""
         @Published var glassMoving = false
         @Published var glassTraveling = false
+        /// The selected highlight's own fade while glass is apart from it (nil: it follows `glassMoving`).
+        @Published var highlightFade: Double? = nil
         weak var surface: LiquidGlassSurfaceView?
 
         func place(_ b: Box) {
@@ -662,10 +673,61 @@ struct LiquidGlassTabs<Item: Hashable>: View {
             mh = LGSpring(x: b.h, v: 0)
         }
 
-        func triggerBriefGlow() {
-            glow.x = max(glow.x, 0.01)
-            glowHold = LGGlowBrief.hold
-            glowSpread = LGSpring(x: 0, v: 0)
+        func nearest(_ x: Double, _ y: Double) -> Int? {
+            boxes.indices.min(by: { abs(boxes[$0].x - x) + abs(boxes[$0].y - y) * 4 < abs(boxes[$1].x - x) + abs(boxes[$1].y - y) * 4 })
+        }
+
+        /// `stop()` in glass-lens.tsx.
+        func stop() {
+            active = false
+            press = LGSpring(x: 0, v: 0)
+            apart = false
+            leaving = false
+            bud = LGSpring(x: 1, v: 0)
+            if let target { place(target) }
+            DispatchQueue.main.async {
+                self.highlightFade = nil
+                self.glassMoving = false
+                self.glassTraveling = false
+            }
+        }
+
+        func start() {
+            guard !active, let target else { return }
+            place(target)
+            active = true
+        }
+
+        /// Glass appears under a press held on another option (`appear`).
+        func appear() {
+            holdWork = nil
+            guard pressed, !active, let target else { return }
+            let x = dragX ?? downX
+            guard let i = nearest(x, downY) else { return }
+            let near = boxes[i]
+            let xs = boxes.map(\.x)
+            place(Box(x: lgClamp(x, xs.min() ?? x, xs.max() ?? x), y: near.y, w: near.w, h: near.h))
+            _ = target
+            bud = LGSpring(x: 0, v: 0)
+            press = LGSpring(x: 1, v: 0)
+            apart = true
+            active = true
+            dragX = x
+            dragY = downY
+            // 140 ms ease-out: the highlight is gone before the glass has grown.
+            highlightFade = 1
+            withAnimation(.timingCurve(0, 0, 0.58, 1, duration: 0.14)) { highlightFade = 0 }
+            surface?.wake()
+        }
+
+        /// The press chose nothing: the glass goes back into the point it grew from (`leave`).
+        func leave() {
+            graceWork = nil
+            guard apart, !pressed else { return }
+            leaving = true
+            // `fade.reverse()`: the same 140 ms ease-out, played back.
+            withAnimation(.timingCurve(0.42, 0, 1, 1, duration: 0.14)) { highlightFade = 1 }
+            surface?.wake()
         }
     }
 
@@ -719,7 +781,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                                 )
                             )
                             .shadow(color: .black.opacity(colorScheme == .dark ? 0.12 : 0.05), radius: 2, y: 1)
-                            .opacity(sim.glassMoving ? 0 : 1)
+                            .opacity(sim.highlightFade ?? (sim.glassMoving ? 0 : 1))
                     }
                 }
                 .background(
@@ -744,13 +806,15 @@ struct LiquidGlassTabs<Item: Hashable>: View {
         .background(
             GeometryReader { g in
                 Color.clear
-                    .onAppear { rootSize = g.size }
-                    .onChange(of: g.size) { _, newSize in rootSize = newSize }
+                    .onAppear { rootSize = g.size; sim.rootSize = g.size }
+                    .onChange(of: g.size) { _, newSize in rootSize = newSize; sim.rootSize = newSize }
             }
         )
         .onPreferenceChange(TabFramePrefKey.self) { frames in
             itemFrames = frames
-            syncBoxes(slide: false)
+            // The options re-lay out when the selection changes (its label's weight), and this can
+            // arrive before `onChange(of: selection)`: a new selection here still slides the lens.
+            syncBoxes(slide: items.firstIndex(of: selection) != sim.selectedIndex)
         }
         .overlay(alignment: .topLeading) {
             if canvasW > 2 && canvasH > 2 {
@@ -764,67 +828,53 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                         return key != s.lastCanvasKey
                     }
                     view.onStep = { [weak sim] dt, reduced in
+                        TabsProbe.tick(dt)
                         guard let s = sim, s.active, let target = s.target else { return false }
                         if reduced {
-                            s.active = false
-                            s.press = LGSpring(x: 0, v: 0)
-                            s.place(target)
-                            DispatchQueue.main.async {
-                                s.glassMoving = false
-                                s.glassTraveling = false
-                            }
+                            s.stop()
                             return false
                         }
                         var goal = target
-                        if let dx = s.dragX, !s.boxes.isEmpty {
-                            let minX = s.boxes.map(\.x).min() ?? target.x
-                            let maxX = s.boxes.map(\.x).max() ?? target.x
-                            let near = s.boxes.min(by: { abs($0.x - dx) < abs($1.x - dx) }) ?? target
-                            goal = TabsSim.Box(x: lgClamp(dx, minX, maxX), y: near.y, w: near.w, h: near.h)
+                        if let dx = s.dragX, !s.boxes.isEmpty, let ni = s.nearest(dx, s.dragY ?? s.my.x) {
+                            let xs = s.boxes.map(\.x)
+                            let near = s.boxes[ni]
+                            goal = TabsSim.Box(x: lgClamp(dx, xs.min() ?? dx, xs.max() ?? dx), y: near.y, w: near.w, h: near.h)
+                        } else if s.apart {
+                            // Let go, it stays where it appeared.
+                            goal = TabsSim.Box(x: s.mx.x, y: s.my.x, w: s.mw.x, h: s.mh.x)
                         }
                         let spring = s.dragX != nil ? LGSprings.drag : LGSprings.slide
                         let a = lgStepSpring(&s.mx, target: goal.x, spec: spring, dt: dt)
                         let b = lgStepSpring(&s.my, target: goal.y, spec: spring, dt: dt)
                         let c = lgStepSpring(&s.mw, target: goal.w, spec: spring, dt: dt)
                         let d = lgStepSpring(&s.mh, target: goal.h, spec: spring, dt: dt)
-
+                        // The lens stays clear until it is within 6 % of an option's width from its target.
                         let traveling = s.dragX == nil && hypot(s.mx.x - goal.x, s.my.x - goal.y) > target.w * 0.06
-                        if s.wasTraveling && !traveling && !s.pressed {
-                            s.triggerBriefGlow()
+                        // A lens that arrives by itself is lit softly as it lands (GLOW_BRIEF at its centre).
+                        if s.wasTraveling && !traveling && !s.pressed && !s.apart && !s.leaving {
+                            s.flash.fire(x: nil, y: nil, w: Double(s.rootSize.width), h: Double(s.rootSize.height), brief: true)
                         }
                         s.wasTraveling = traveling
-
-                        let open = s.pressed || traveling
+                        // Glass apart from the selection stays clear, on its way out too.
+                        let open = s.pressed || traveling || s.apart
+                        let travelingFlag = open && !s.leaving && s.glassMoving
+                        if s.glassTraveling != travelingFlag {
+                            DispatchQueue.main.async { s.glassTraveling = travelingFlag }
+                        }
                         let e = lgStepSpring(&s.press, target: open ? 1 : 0, spec: LGSprings.press, dt: dt)
-
-                        // Brief landing glow (GLOW_BRIEF)
-                        var glowMoving = false
-                        if s.glowHold > 0 {
-                            s.glowHold = max(0, s.glowHold - dt)
-                            glowMoving = lgStepSpring(&s.glow, target: LGGlowBrief.amount, omega: LGGlowBrief.riseSpeed, zeta: 1, dt: dt) || true
-                        } else if s.glow.x > 0.001 || abs(s.glow.v) > 0.001 {
-                            glowMoving = lgStepSpring(&s.glow, target: 0, omega: LGGlowBrief.fadeSpeed, zeta: 1, dt: dt)
-                            _ = lgStepSpring(&s.glowSpread, target: 1, omega: LGGlowBrief.spreadSpeed, zeta: 1, dt: dt)
-                        } else {
-                            s.glow = LGSpring(x: 0, v: 0)
-                        }
-
-                        if s.glassTraveling != open {
-                            DispatchQueue.main.async { s.glassTraveling = open }
-                        }
-
-                        let moving = a || b || c || d || e || glowMoving
-                        if !moving && !s.pressed {
-                            s.active = false
-                            s.press = LGSpring(x: 0, v: 0)
-                            s.place(target)
-                            DispatchQueue.main.async {
-                                s.glassMoving = false
-                                s.glassTraveling = false
-                            }
+                        let g = lgStepSpring(&s.bud, target: s.leaving ? 0 : 1, spec: LGSprings.press, dt: dt)
+                        let lit = s.flash.step(dt: dt)
+                        if s.leaving && s.bud.x < 0.02 {
+                            s.stop()
                             return false
                         }
-                        return moving
+                        let moving = a || b || c || d || e || g
+                        // The lens has landed, and stays for as long as its light does.
+                        if !moving && !s.pressed && !s.apart && !lit && s.flash.glow.x <= 0.004 {
+                            s.stop()
+                            return false
+                        }
+                        return moving || lit
                     }
                     view.onDrawEngine = { [weak sim] bg, fg, tokens, isDark, sizePt in
                         guard let s = sim, s.active, let target = s.target else { return nil }
@@ -835,14 +885,19 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                             }
                         }
 
+                        // Glass that appears apart from the selection grows out of the press: the open lens, scaled about its centre.
+                        let sb = max(lgClamp(s.bud.x, 0, 1.15), 0.02)
                         let p = lgClamp(s.press.x, -0.12, 1.15)
                         let pc = lgClamp(s.press.x)
                         let frost = 1.0 - pc
                         let pTop = padTop
-                        let unit = max(s.mh.x / Self.optionUnits, 0.05)
+                        // The optics follow the lens's own height, so they scale as it changes size.
+                        let unit = max((s.mh.x / Self.optionUnits) * sb, 0.01)
                         let swell = 1.0 + Self.travelH * p
-                        let hx = (s.mw.x / 2.0) * (1.0 + Self.travelW * p) / unit
-                        let hy = (s.mh.x / 2.0) * swell / unit
+                        let hxPx = (s.mw.x / 2.0) * (1.0 + Self.travelW * p) * sb
+                        let hyPx = (s.mh.x / 2.0) * swell * sb
+                        let hx = hxPx / unit
+                        let hy = hyPx / unit
                         let bevel = lgLerp(Self.optionUnits * 0.42, 62.0 * Self.opticsScale, pc)
 
                         let boxSig = s.boxes.map { "\(Int($0.x * 2)),\(Int($0.w * 2))" }.joined(separator: ";")
@@ -912,14 +967,16 @@ struct LiquidGlassTabs<Item: Hashable>: View {
 
                         var u = LGEngineUniforms()
                         u.size_center = SIMD4<Float>(0, 0, Float((Self.padX + s.mx.x) / unit), Float((pTop + s.my.x) / unit))
-                        u.half_lightDir = SIMD4<Float>(Float(hx), Float(hy), 0, -1)
-                        let rad = Float(min(hx, hy))
-                        u.unit_devPx_rad_bev = SIMD4<Float>(Float(unit), 1, rad, Float(bevel))
+                        u.half_lightDir = SIMD4<Float>(Float(max(hx, 0.5)), Float(max(hy, 0.5)), 0, -1)
+                        let rad = Float(max(0, min(999, hxPx - 0.5, hyPx - 0.5) / unit))
+                        u.unit_devPx_rad_bev = SIMD4<Float>(Float(unit), 1, rad, Float(max(bevel, 2)))
                         u.bodyX_band_css_fRad = SIMD4<Float>(0, 0, 1, rad)
-                        u.corners = SIMD4<Float>(rad, rad, rad, rad)
+                        u.corners = SIMD4<Float>(repeating: rad)
                         u.fieldCorners = u.corners
+                        // strength = pc: the lens's light and shadow come up as it opens.
                         u.rim_caustic_in_top = SIMD4<Float>(Float(0.55 * pc), Float(0.08 * pc), Float(0.1 * pc), Float(0.3 * pc))
                         u.topBase_rimW_fres_lm = SIMD4<Float>(Float(0.02 * pc), 1, 0.02, 0)
+                        // Cyrus's weakened shadow, not glass-lens.tsx's 0.12 / 34 / 22.
                         let shOp = 0.05 * lgLerp(0.55, 1, pc) * pc
                         let shSoft = 18.0 * Self.opticsScale * lgLerp(0.6, 1, pc)
                         let shOff = 11.0 * Self.opticsScale * lgLerp(0.5, 1, pc)
@@ -932,10 +989,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                         u.disp_blurC_blurE_sh = SIMD4<Float>(Float(0.12 * pc), Float(lgLerp(0.35, 4, frost)), Float(lgLerp(2.2, 4, frost)), 0)
                         u.frost_fBlur_fMix_fE = SIMD4<Float>(Float(frost), 0, 1, 1)
                         u.sat_curve_eBand_sh = SIMD4<Float>(1, 1.6, 0.35, 0)
-                        if s.glow.x > 0.001 {
-                            let reach = (LGGlowBrief.reach + LGGlowBrief.spread * s.glowSpread.x) * (s.mh.x / unit)
-                            u.glow = SIMD4<Float>(0, 0, Float(reach), Float(s.glow.x * 0.25))
-                        }
+                        u.glow = s.flash.uniform(unit: unit)
                         return u
                     }
                 }
@@ -949,37 +1003,73 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                 .onChanged { value in
                     let lx = Double(value.location.x)
                     if !sim.dragging {
+                        // onDown
                         NotchPanel.exemptNextDoubleClick()
                         sim.dragging = true
+                        sim.holdWork?.cancel(); sim.holdWork = nil
+                        sim.graceWork?.cancel(); sim.graceWork = nil
+                        // A new press ends glass that was on its way out.
+                        if sim.leaving { sim.stop() }
                         sim.pressed = true
                         sim.moved = false
                         sim.downX = lx
-                        if let t = sim.target, !sim.active {
-                            sim.place(t)
-                            sim.active = true
+                        sim.downY = Double(value.location.y)
+                        // On the selected option the lens opens in place, at once. On another, a quick
+                        // click sends the lens travelling; held (HOLD, 100 ms) or dragged, glass appears under it.
+                        let idx = sim.nearest(lx, sim.downY)
+                        let other = !sim.active && idx != nil && idx != sim.selectedIndex
+                        if other {
+                            let work = DispatchWorkItem { [weak sim] in sim?.appear() }
+                            sim.holdWork = work
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
+                        } else {
+                            sim.start()
                         }
                         sim.surface?.pressOriginInView = CGPoint(x: value.location.x + CGFloat(Self.padX), y: value.location.y + CGFloat(padTop))
                         sim.surface?.isPointerPressed = true
                         sim.surface?.wake()
-                    } else if abs(lx - sim.downX) >= 4 {
+                    } else {
+                        // onMove
+                        if !sim.moved && abs(lx - sim.downX) < 4 { return }
                         sim.moved = true
                         sim.dragX = lx
+                        // Dragged before it was held long enough: the glass appears now.
+                        if let work = sim.holdWork {
+                            work.cancel()
+                            sim.appear()
+                        }
                         sim.surface?.wake()
                     }
                 }
                 .onEnded { value in
+                    // onUp
                     let lx = Double(value.location.x)
                     sim.dragging = false
+                    sim.holdWork?.cancel(); sim.holdWork = nil
                     sim.pressed = false
                     sim.surface?.isPointerPressed = false
-                    let pickX = sim.moved ? (sim.dragX ?? lx) : lx
-                    sim.dragX = nil
-                    if let bestIdx = sim.boxes.indices.min(by: { abs(sim.boxes[$0].x - pickX) < abs(sim.boxes[$1].x - pickX) }),
-                       bestIdx < items.count {
-                        let chosen = items[bestIdx]
-                        if chosen != selection {
-                            onSelect(chosen)
+                    var chosen: Int? = nil
+                    if sim.moved, let dx = sim.dragX {
+                        if let near = sim.nearest(dx, sim.dragY ?? sim.my.x), near != sim.selectedIndex {
+                            chosen = near
+                        } else {
+                            // Dragged back over the selected option, the glass settles on it like any dragged lens.
+                            sim.apart = false
                         }
+                    } else if !sim.moved, let near = sim.nearest(lx, Double(value.location.y)), near != sim.selectedIndex {
+                        // The click that follows the press chooses the option under it.
+                        chosen = near
+                    }
+                    sim.dragX = nil
+                    sim.dragY = nil
+                    // Let go where it appeared: no click chooses anything after GRACE (80 ms), and the glass goes out.
+                    if sim.apart && chosen == nil {
+                        let work = DispatchWorkItem { [weak sim] in sim?.leave() }
+                        sim.graceWork = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+                    }
+                    if let chosen, chosen < items.count {
+                        onSelect(items[chosen])
                     }
                     sim.surface?.wake()
                 }
@@ -1004,16 +1094,23 @@ struct LiquidGlassTabs<Item: Hashable>: View {
         sim.selectedIndex = selIdx
         let next = newBoxes[selIdx]
         let old = sim.target
-        sim.target = next
-        if slide, let old, (abs(next.x - old.x) > 0.5 || abs(next.w - old.w) > 0.5) {
-            if !sim.active {
-                sim.place(old)
-                sim.active = true
-            }
-            sim.surface?.wake()
-        } else if !sim.active {
-            sim.place(next)
+        if let old, abs(next.x - old.x) < 0.5, abs(next.y - old.y) < 0.5,
+           abs(next.w - old.w) < 0.5, abs(next.h - old.h) < 0.5 { return }
+        // Glass that appeared under the press is the selection's lens from here on: it settles.
+        if sim.apart {
+            sim.apart = false
+            sim.leaving = false
+            sim.graceWork?.cancel(); sim.graceWork = nil
+            sim.highlightFade = nil
         }
+        guard slide, old != nil else {
+            sim.target = next
+            if sim.active && !sim.pressed { sim.stop() } else if !sim.active { sim.place(next) }
+            return
+        }
+        sim.start()
+        sim.target = next
+        sim.surface?.wake()
     }
 }
 
@@ -1026,330 +1123,480 @@ private struct TabFramePrefKey: PreferenceKey {
 
 // MARK: - 5. Slide to Confirm (glass-slide-to-confirm.tsx)
 
+/// glass-slide-to-confirm.tsx, ported line for line: `measure`, `write`
+/// (thumb, fill and its bridge, the track's membrane, the wall's give, the
+/// rubber band past the end, the squash at the start, the label and its copy,
+/// the retreating track and its status), `tick` (every spring, the draw-in,
+/// the success, the pop) and the gesture (grab, release at the end to confirm
+/// it, snap back otherwise; the idle nudge). The app's actions are synchronous, so
+/// `pending` lasts no frame (upstream: `await onConfirm()` resolves at once);
+/// the app's `onConfirm` runs once the check has shown, because it closes the
+/// sheet the slide is on.
 struct LiquidGlassSlideToConfirm: View {
     var title: String
     var pendingLabel: String? = nil
     var successLabel: String? = nil
     var fillColor: NSColor = lgHexColor(0xE5484D)
     var height: Double = 48
-    var threshold: Double = 0.9
+    var threshold: Double = 0.95
     var onConfirm: () -> Void
 
-    // Verbatim constants from glass-slide-to-confirm.tsx
-    private static let optionUnits: Double = 80
-    private static let opticsScale: Double = (optionUnits * 1.35) / 120.0
-    private static let swell: Double = 0.12
-    private static let stretchW: Double = 0.2
-    private static let stretchH: Double = 0.12
-    private static let tailSpring = LGSpringSpec(omega: 17, zeta: 0.8)
-    private static let membraneSpring = LGSpringSpec(omega: 24, zeta: 0.32)
-    private static let bulgeShare: Double = 0.085
-    private static let bulgeReach: Double = 1.35
-    private static let bulgeSpeed: Double = 0.8
-    private static let flickSpeed: Double = 0.6
-    private static let flickFrom: Double = 0.5
-    private static let flickWindowMs: Double = 80
-    private static let padX: Double = 24
-    private static let padY: Double = 24
+    // glass-slide-to-confirm.tsx constants, verbatim.
+    static let OPTION_UNITS: Double = 80
+    static let FLICK_SPEED: Double = 0.6, FLICK_FROM: Double = 0.5, FLICK_WINDOW: Double = 80
+    static let OPTICS: Double = (OPTION_UNITS * 1.35) / 120
+    static let SWELL: Double = 0.12
+    static let STRETCH_W: Double = 0.2, STRETCH_H: Double = 0.12
+    static let TAIL = LGSpringSpec(omega: 17, zeta: 0.8)
+    static let NECK_SLOPE: Double = 0.2, NECK_PINCH: Double = 0.74
+    static let BULGE: Double = 0.043, BULGE_REACH: Double = 1.35, BULGE_SPEED: Double = 0.8
+    static let MEMBRANE = LGSpringSpec(omega: 24, zeta: 0.32)
+    static let RUBBER_TRACK: Double = 0.78
+    static let OVERFLOW: Double = 16
+    static let WALL_GIVE: Double = 0.75
+    static let SQUASH_RATE: Double = 1.15, SQUASH: Double = 0.2, SQUASH_TALL: Double = 0.6
+    static let FILL_BULGE: Double = 0.8, FILL_SHOWN: Double = 6
+    static let HINT_EVERY: Double = 4.2
+    static let SHIMMER_SECONDS: Double = 2, SHIMMER_SPREAD: Double = 2, SHIMMER_REACH: Double = 0.75
+    static let DISSOLVE = LGSpringSpec(omega: 40, zeta: 1)
+    static let MORPH = LGSpringSpec(omega: 20, zeta: 1)
+    static let REFORM: Double = 0.75
+    static let POP: Double = 0.12, POP_KICK_X: Double = 29, POP_KICK_Y: Double = 18.7
+    static let DRAWN: Double = 0.99
+    static let DRAW = LGSpringSpec(omega: 13.4, zeta: 1)
+    static let HOME = LGSpringSpec(omega: 22, zeta: 1)
+    static let CHEVRON: [Double] = [9.5, 5.5, 16, 12, 9.5, 18.5]
+    static let CHECK: [Double] = [4.5, 12.75, 10.5, 18.75, 19.5, 5.25]
 
     @StateObject private var sim = SlideSim()
-    @State private var confirmed = false
 
     final class SlideSim: ObservableObject {
-        var pos = LGSpring(x: 0, v: 0)
+        enum Input { case none, drag }
+        // Geometry (pt): track width and height, thumb diameter and inset, the thumb's travel.
+        var W: Double = 240, h: Double = 48, d: Double = 40, pad: Double = 4, travel: Double = 1
+        /// How far the bed and the fill reach past the track (the `-inset-y-2` and `-top-1`).
+        var margin: Double = 8, rim: Double = 8
+        var input: Input = .none
+        var locked = false
+        var arrived = false
+        var dragGoal: Double = 0
+        var grab: Double = 0
+        var trail: [(x: Double, t: Double)] = []
+        var nudged = false
+        var sinceNudge: Double = 0
+        var x = LGSpring(x: 0, v: 0)
         var tail = LGSpring(x: 0, v: 0)
+        var swell = LGSpring(x: 0, v: 0)
         var press = LGSpring(x: 0, v: 0)
-        var membrane = LGSpring(x: 0, v: 0)
-        var checkMorph = LGSpring(x: 0, v: 0)
-        var pressed = false
-        var dragging = false
-        var confirmed = false
-        var dragPos: Double? = nil
-        var startX: Double = 0
-        var trail: [(x: Double, tMs: Double)] = []
-        var width: Double = 240
+        var collapse = LGSpring(x: 0, v: 0)
+        var dissolve = LGSpring(x: 0, v: 0)
+        var morph = LGSpring(x: 0, v: 0)
+        var popX = LGSpring(x: 0, v: 0)
+        var popY = LGSpring(x: 0, v: 0)
+        var homing = false
+        var success = false
+        var greeted = false
+        var stretchX: Double = 1, stretchY: Double = 1
+        var shown: Double = 0
         var shimmer: Double = 0
+        var ran = false
+        var onRun: (() -> Void)?
         weak var surface: LiquidGlassSurfaceView?
     }
 
-    /// Draws a capsule track whose top and bottom edges bulge outward around `thumbCx`
-    /// like an elastic membrane (exact Gaussian bell from `glass-slide-to-confirm.tsx`).
-    private static func drawBulgedTrack(
-        _ ctx: CGContext,
-        x: Double, y: Double, w: Double, h: Double,
-        thumbCx: Double, bulge: Double, sigma: Double
-    ) {
-        let r = h / 2.0
-        let leftArcX = x + r
-        let rightArcX = x + w - r
-        let midY = y + r
-        let steps = 36
+    private static func markPoints(_ k: Double) -> [Double] {
+        (0..<6).map { lgLerp(CHEVRON[$0], CHECK[$0], k) }
+    }
 
-        func bell(_ px: Double) -> Double {
-            guard bulge > 0.01, sigma > 1 else { return 0 }
-            let d = (px - thumbCx) / sigma
-            // Taper smoothly to 0 near the semicircular ends so arcs join tangentially
-            let endFade = lgClamp((px - leftArcX) / max(r * 0.6, 1)) * lgClamp((rightArcX - px) / max(r * 0.6, 1))
-            return bulge * exp(-d * d) * endFade
+    /// `tick`.
+    private static func tick(_ s: SlideSim, dt: Double, still: Bool) -> Bool {
+        let goalBase = s.locked ? s.travel : 0
+        var goal = goalBase
+        if s.input == .drag {
+            // The finger may pass the start: the thumb follows it there ever less.
+            goal = s.dragGoal < 0 ? (s.pad * s.dragGoal) / (s.d / 2 - s.dragGoal) : min(s.dragGoal, s.travel)
         }
-
-        ctx.beginPath()
-        // Left semicircle (bottom to top)
-        ctx.addArc(center: CGPoint(x: leftArcX, y: midY), radius: r, startAngle: .pi / 2, endAngle: -.pi / 2, clockwise: false)
-        // Top edge with upward membrane bulge
-        if rightArcX > leftArcX {
-            for i in 1...steps {
-                let t = Double(i) / Double(steps)
-                let px = lgLerp(leftArcX, rightArcX, t)
-                let py = y - bell(px)
-                ctx.addLine(to: CGPoint(x: px, y: py))
+        var moving = false
+        if still {
+            s.x = LGSpring(x: goal, v: 0); s.tail = LGSpring(x: goal, v: 0); s.swell = LGSpring(x: 0, v: 0)
+        } else {
+            let following = s.input == .drag
+            if s.input != .none { s.homing = false }
+            let a = lgStepSpring(&s.x, target: goal, spec: following ? LGSprings.drag : s.homing ? HOME : LGSprings.slide, dt: dt)
+            if !a { s.homing = false }
+            // The lens stays clear until it is within 6% of the thumb's width from its target.
+            let open = following || abs(s.x.x - goal) > s.d * 0.06
+            let b = lgStepSpring(&s.press, target: open ? 1 : 0, spec: LGSprings.press, dt: dt)
+            let c = lgStepSpring(&s.tail, target: s.x.x, spec: TAIL, dt: dt)
+            let e = lgStepSpring(&s.swell, target: following ? 1 : 0, spec: MEMBRANE, dt: dt)
+            moving = a || b || c || e
+        }
+        // The thumb reached the end: the action starts and the track draws into the thumb.
+        if s.locked && !s.arrived && abs(s.x.x - s.travel) <= s.d * 0.06 {
+            s.arrived = true
+            s.nudged = true
+            s.success = true
+        }
+        let closing = still ? false : lgStepSpring(&s.collapse, target: s.arrived ? 1 : 0, spec: DRAW, dt: dt)
+        if still { s.collapse = LGSpring(x: s.arrived ? 1 : 0, v: 0) }
+        // A success shows once the track has drawn in around the thumb.
+        let confirmed = s.success && s.input == .none && s.collapse.x > DRAWN
+        if confirmed && !s.greeted && !still {
+            s.popX.v += POP_KICK_X
+            s.popY.v += POP_KICK_Y
+            // Lit as it swells, as a button is by a press.
+            s.surface?.flashPressLight()
+            if !s.ran {
+                s.ran = true
+                let run = s.onRun
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { run?() }
             }
         }
-        // Right semicircle (top to bottom)
-        ctx.addArc(center: CGPoint(x: rightArcX, y: midY), radius: r, startAngle: -.pi / 2, endAngle: .pi / 2, clockwise: false)
-        // Bottom edge with downward membrane bulge
-        if rightArcX > leftArcX {
-            for i in 1...steps {
-                let t = Double(i) / Double(steps)
-                let px = lgLerp(rightArcX, leftArcX, t)
-                let py = y + h + bell(px)
-                ctx.addLine(to: CGPoint(x: px, y: py))
+        s.greeted = confirmed
+        let dissolveGoal: Double = confirmed ? 1 : 0
+        var marking = false
+        if !still {
+            let b = lgStepSpring(&s.dissolve, target: dissolveGoal, spec: DISSOLVE, dt: dt)
+            let c = lgStepSpring(&s.morph, target: confirmed ? 1 : 0, spec: MORPH, dt: dt)
+            let f = lgStepSpring(&s.popX, target: 0, spec: LGSprings.hoverX, dt: dt)
+            let g = lgStepSpring(&s.popY, target: 0, spec: LGSprings.hoverY, dt: dt)
+            marking = b || c || f || g
+        }
+        // The idle nudge: a small push the spring returns, until the thumb has been touched.
+        if !s.nudged && !s.locked && s.input == .none && !still {
+            s.sinceNudge += dt
+            if s.sinceNudge >= HINT_EVERY {
+                s.sinceNudge = 0
+                s.x.v = 8 * s.d
+                moving = true
             }
         }
-        ctx.closePath()
+        // The shimmer's band runs while the label shows.
+        let fadeNow = (1 - 0.7 * lgClamp(s.x.x / s.travel)) * (1 - lgSmooth(0, 1.0 / 3.0, lgClamp(s.collapse.x)))
+        let shimmering = !still && fadeNow > 0.01
+        if shimmering { s.shimmer = (s.shimmer + dt / SHIMMER_SECONDS).truncatingRemainder(dividingBy: 1) }
+        return moving || closing || marking || shimmering || !s.nudged
+    }
+
+    private static func pill(_ ctx: CGContext, x: Double, y: Double, w: Double, h: Double) {
+        let r = min(h / 2, w / 2)
+        ctx.addPath(CGPath(roundedRect: CGRect(x: x, y: y, width: max(w, 0), height: h), cornerWidth: max(r, 0), cornerHeight: max(r, 0), transform: nil))
+    }
+
+    /// `write`, drawn: the bed (with its membrane), the label (dim, its band lit),
+    /// the fill (its bridge) with the copy on it, the status; returns the thumb's lens.
+    private static func draw(_ s: SlideSim, bg: CGContext, fg: CGContext, ox: Double, oy: Double,
+                             isDark: Bool, fill: NSColor, title: String, status: String,
+                             tokens: LGGlassTokens) -> LGEngineUniforms {
+        let W = s.W, h = s.h, d = s.d, pad = s.pad, travel = s.travel
+        let p = lgClamp(s.x.x / travel)
+        let c = lgClamp(s.collapse.x)
+        let off = c * travel
+        let r = d / 2
+        let push = s.input == .drag ? 0 : max(0, -s.x.x)
+        let squash = min(SQUASH, (SQUASH_RATE * push) / d)
+        let at = max(s.x.x, -(pad + r * squash))
+        s.shown = at
+        let back = min(0, s.shown + r * squash)
+        let tailAt = max(0, s.tail.x - off - back)
+        let headAt = max(0, s.shown - off - back)
+        let gap = headAt - tailAt
+        let shift = 12 * p
+        let speed = lgClamp(abs(s.x.v) / (22 * d))
+        let lead = min(OVERFLOW, WALL_GIVE * min(pad, max(0, -at)))
+        let stretch = min(OVERFLOW, RUBBER_TRACK * max(0, at - travel))
+        s.stretchX = (1 + STRETCH_W * speed) * (1 - squash) * (1 + POP * s.popX.x)
+        s.stretchY = (1 - STRETCH_H * speed) * (1 + SQUASH_TALL * squash) * (1 + POP * s.popY.x)
+        let fade = (1 - 0.7 * p) * (1 - lgSmooth(0, 1.0 / 3.0, c))
+        let amp = max(0, s.swell.x) * BULGE * h * (1 + BULGE_SPEED * speed)
+        let reach = (BULGE_REACH * d) / 2
+        let u = lgClamp(s.dissolve.x)
+        let k = lgClamp(s.morph.x)
+        let ink = NSColor.white
+        let fillRGB = lgColorRGB(fill)
+
+        // The track (bed): a pill whose long edges rise in a bell around the thumb.
+        let trackL = ox + off - lead
+        let width = W - off + lead + stretch
+        bg.saveGState()
+        bg.beginPath()
+        if amp > 0.02 && width - h > 1 {
+            let R = h / 2
+            let centre = pad + s.shown + d / 2 - off + lead
+            func rise(_ a: Double) -> Double { amp * exp(-pow((a - centre) / reach, 2)) }
+            let steps = max(2, Int(((width - h) / 6).rounded()))
+            let top = oy, bottom = oy + h
+            bg.move(to: CGPoint(x: trackL + R, y: top - rise(R)))
+            for i in 0...steps {
+                let a = R + (width - h) * Double(i) / Double(steps)
+                bg.addLine(to: CGPoint(x: trackL + a, y: top - rise(a)))
+            }
+            let endR = rise(width - R)
+            bg.addEllipseArc(center: CGPoint(x: trackL + width - R, y: oy + R), rx: R, ry: R + endR, from: -.pi / 2, to: .pi / 2)
+            for i in stride(from: steps, through: 0, by: -1) {
+                let a = R + (width - h) * Double(i) / Double(steps)
+                bg.addLine(to: CGPoint(x: trackL + a, y: bottom + rise(a)))
+            }
+            let startR = rise(R)
+            bg.addEllipseArc(center: CGPoint(x: trackL + R, y: oy + R), rx: R, ry: R + startR, from: .pi / 2, to: 3 * .pi / 2)
+            bg.closePath()
+        } else {
+            pill(bg, x: trackL, y: oy, w: width, h: h)
+        }
+        // bg-black/[0.06] dark:bg-white/[0.1]; it gives way as the disc dissolves.
+        bg.setFillColor(NSColor(white: isDark ? 1 : 0, alpha: (isDark ? 0.1 : 0.06) * (1 - u)).cgColor)
+        bg.fillPath()
+        bg.restoreGState()
+
+        // The status: right of nothing, left of the retreating track's edge (`right-full pr-3`).
+        let statusOpacity = lgSmooth(0.5, 1, c)
+        let font = NSFont.systemFont(ofSize: Tokens.TypeSize.label, weight: .medium)
+        func text(_ ctx: CGContext, _ str: String, color: NSColor, x: Double, centerY: Double, alignRight: Bool = false) {
+            let attr = NSAttributedString(string: str, attributes: [.font: font, .foregroundColor: color])
+            let sz = attr.size()
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+            attr.draw(at: CGPoint(x: alignRight ? x - sz.width : x, y: centerY - sz.height / 2))
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        if statusOpacity > 0.001 && !status.isEmpty {
+            text(bg, status, color: NSColor(white: isDark ? 1 : 0.09, alpha: statusOpacity),
+                 x: trackL - 12, centerY: oy + h / 2, alignRight: true)
+        }
+
+        // The label, centred in `left-[h] right-0`, moved by `shift`, faded by `fade`.
+        let labelAttr = NSAttributedString(string: title, attributes: [.font: font])
+        let lsz = labelAttr.size()
+        let labelX = ox + h + (W - h - lsz.width) / 2 + shift
+        let midY = oy + h / 2
+        if fade > 0.001 {
+            // Dim (neutral-400 / neutral-500), and the same label lit under the band.
+            let dim = isDark ? NSColor(white: 0x73 / 255.0, alpha: fade) : NSColor(white: 0xa3 / 255.0, alpha: fade)
+            text(bg, title, color: dim, x: labelX, centerY: midY)
+            let half = SHIMMER_SPREAD * Double(title.count)
+            let laneMid = labelX + lsz.width / 2 + (s.shimmer * 2 - 1) * SHIMMER_REACH * lsz.width
+            // The lit label under a mask shaped like the band: `linear-gradient(90deg,#0000,#000,#0000)`.
+            bg.saveGState()
+            bg.beginTransparencyLayer(auxiliaryInfo: nil)
+            text(bg, title, color: NSColor(white: isDark ? 1 : 0, alpha: fade), x: labelX, centerY: midY)
+            bg.setBlendMode(.destinationIn)
+            let clear = CGColor(gray: 0, alpha: 0), full = CGColor(gray: 0, alpha: 1)
+            if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(), colors: [clear, full, clear] as CFArray, locations: [0, 0.5, 1]) {
+                bg.drawLinearGradient(g, start: CGPoint(x: laneMid - half, y: 0), end: CGPoint(x: laneMid + half, y: 0),
+                                      options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            }
+            bg.endTransparencyLayer()
+            bg.restoreGState()
+        }
+
+        // The fill: the tail's pill and the thumb's disc, joined by a bridge that thins as they pull apart.
+        let fx = ox + 4 + off + back      // `left-1`, translated
+        let fy = oy - 4                   // `-top-1`
+        let lift = amp * FILL_BULGE
+        let out = max(tailAt, headAt) - 0.5
+        let show = lgLerp(lgClamp(s.press.x), 1, lgClamp(out / FILL_SHOWN))
+        if show > 0.01 && out > -0.5 {
+            let a = tailAt + r
+            let b = headAt + r
+            func rise(_ t: Double) -> Double { lift * exp(-pow((t - b) / reach, 2)) }
+            let rim = s.rim
+            let path = CGMutablePath()
+            let steps = max(1, Int(((a - r) / 6).rounded()))
+            path.move(to: CGPoint(x: fx + r, y: fy + rim - rise(r)))
+            for i in 0...steps {
+                let t = r + (a - r) * Double(i) / Double(steps)
+                path.addLine(to: CGPoint(x: fx + t, y: fy + rim - rise(t)))
+            }
+            var end = a
+            if gap > 0.5 {
+                let waist = min(NECK_SLOPE * gap, NECK_PINCH * r)
+                let mid = fx + a + gap / 2
+                path.addCurve(to: CGPoint(x: fx + b, y: fy + rim - rise(b)),
+                              control1: CGPoint(x: mid, y: fy + rim + waist), control2: CGPoint(x: mid, y: fy + rim + waist))
+                end = b
+            }
+            let last = rise(end)
+            path.addEllipseArc(center: CGPoint(x: fx + end, y: fy + rim + r), rx: r, ry: r + last, from: -.pi / 2, to: .pi / 2)
+            if gap > 0.5 {
+                let waist = min(NECK_SLOPE * gap, NECK_PINCH * r)
+                let mid = fx + a + gap / 2
+                path.addCurve(to: CGPoint(x: fx + a, y: fy + rim + d + rise(a)),
+                              control1: CGPoint(x: mid, y: fy + rim + d - waist), control2: CGPoint(x: mid, y: fy + rim + d - waist))
+            }
+            for i in stride(from: steps, through: 0, by: -1) {
+                let t = r + (a - r) * Double(i) / Double(steps)
+                path.addLine(to: CGPoint(x: fx + t, y: fy + rim + d + rise(t)))
+            }
+            let first = rise(r)
+            path.addEllipseArc(center: CGPoint(x: fx + r, y: fy + rim + r), rx: r, ry: r + first, from: .pi / 2, to: 3 * .pi / 2)
+            path.closeSubpath()
+            bg.saveGState()
+            bg.setAlpha(show)
+            bg.addPath(path)
+            bg.clip()
+            bg.setFillColor(fill.cgColor)
+            bg.fill(CGRect(x: fx, y: fy, width: max(tailAt, headAt) + d, height: d + 2 * rim))
+            // The copy on the fill stays exactly over the label.
+            if fade > 0.001 { text(bg, title, color: ink.withAlphaComponent(fade), x: labelX, centerY: midY) }
+            bg.restoreGState()
+        }
+
+        // The thumb's mark: the chevron bending into the check (`markPath(k)`), on the glass.
+        let cx = ox + pad + s.shown + d / 2
+        let cy = oy + h / 2
+        let icon = h >= 56 ? 20.0 : h >= 48 ? 18.0 : 16.0
+        let sc = icon / 24
+        let pts = markPoints(k)
+        let traveling = s.press.x > 0.05 || s.input != .none
+        let markColor = u > 0.5 || traveling ? ink : NSColor(white: 0.09, alpha: 1)
+        fg.saveGState()
+        fg.setStrokeColor(markColor.cgColor)
+        fg.setLineWidth(2.25 * sc)
+        fg.setLineCap(.round)
+        fg.setLineJoin(.round)
+        fg.move(to: CGPoint(x: cx + (pts[0] - 12) * sc, y: cy + (pts[1] - 12) * sc))
+        fg.addLine(to: CGPoint(x: cx + (pts[2] - 12) * sc, y: cy + (pts[3] - 12) * sc))
+        fg.addLine(to: CGPoint(x: cx + (pts[4] - 12) * sc, y: cy + (pts[5] - 12) * sc))
+        fg.strokePath()
+        fg.restoreGState()
+
+        // The lens (`view.lens`).
+        let pl = lgClamp(s.press.x, -0.12, 1.15)
+        let pc = lgClamp(s.press.x)
+        let frost = 1 - pc
+        let unit = d / OPTION_UNITS
+        let hx = (d / 2) * (1 + SWELL * pl) * s.stretchX / unit
+        let hy = (d / 2) * (1 + SWELL * pl) * s.stretchY / unit
+        let rad = Float(min(hx, hy))
+        var uni = LGEngineUniforms()
+        uni.size_center = SIMD4<Float>(0, 0, Float(cx / unit), Float(cy / unit))
+        uni.half_lightDir = SIMD4<Float>(Float(hx), Float(hy), 0, -1)
+        uni.unit_devPx_rad_bev = SIMD4<Float>(Float(unit), 1, rad, Float(max(lgLerp(OPTION_UNITS * 0.42, 62 * OPTICS, pc), 2)))
+        uni.bodyX_band_css_fRad = SIMD4<Float>(0, 0, 1, rad)
+        uni.corners = SIMD4<Float>(rad, rad, rad, rad)
+        uni.fieldCorners = uni.corners
+        // Cyrus's tuning (weakened light and shadow), not engine.ts's.
+        uni.rim_caustic_in_top = SIMD4<Float>(Float(0.55 * pc), Float(0.08 * pc), Float(0.1 * pc), Float(0.3 * pc))
+        uni.topBase_rimW_fres_lm = SIMD4<Float>(Float(0.02 * pc), 1, 0.02, 0)
+        uni.sh_soft_off_flush = SIMD4<Float>(Float(0.05 * pc), Float(18 * OPTICS), Float(11 * OPTICS), 0)
+        uni.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0)
+        let base = SIMD3<Float>(1, 1, 1)
+        let col = base + (fillRGB - base) * Float(u)
+        uni.color_textured = SIMD4<Float>(col.x, col.y, col.z, 1)
+        let refract = lgLerp(6, 37, pc) * OPTICS * lgLerp(0.06, 1, pc)
+        uni.borderW_outW_ref_mag = SIMD4<Float>(0, 0, Float(refract), Float(0.16 * pc))
+        uni.disp_blurC_blurE_sh = SIMD4<Float>(Float(0.12 * pc), Float(lgLerp(0.35, 4, frost)), Float(lgLerp(2.2, 4, frost)), 0)
+        uni.frost_fBlur_fMix_fE = SIMD4<Float>(Float(frost), 0, 1, 1)
+        uni.sat_curve_eBand_sh = SIMD4<Float>(1, 1.6, 0.35, 0)
+        uni.extra = SIMD4<Float>(1, 0, 0, 0)
+        return uni
     }
 
     var body: some View {
-        let thumbSize = height - 8
-        let inset = 4.0
+        // Sizes (sm/md/lg): the thumb is the track's height less 8, 4 in from each side.
+        let d = height - 8
+        let padX = (d * 0.75 + 12).rounded() + Self.OVERFLOW + 72
+        let padTop = (d * 0.3 + 6).rounded() + 72
+        let padBottom = (d * 1.1 + 8).rounded() + 72
 
         GeometryReader { geo in
-            let w = max(Double(geo.size.width), height * 2)
-            let travel = max(w - thumbSize - inset * 2, 1)
-            let canvasW = w + Self.padX * 2
-            let canvasH = height + Self.padY * 2
-
+            let W = max(Double(geo.size.width), height * 2)
             Color.clear
-                .frame(width: w, height: height)
+                .frame(width: W, height: height)
                 .overlay(alignment: .topLeading) {
                     LiquidGlassCanvasHost(mode: .engine) { view in
-                        sim.surface = view
-                        sim.width = w
+                        let s = sim
+                        s.surface = view
+                        s.W = W; s.h = height; s.d = d; s.pad = 4
+                        s.travel = max(1, W - height)
+                        if s.arrived && s.input == .none { s.x.x = s.travel; s.tail.x = s.travel }
+                        s.onRun = onConfirm
                         let fillCol = fillColor
-                        let hPt = height
-                        let tSize = thumbSize
-                        let labelText = confirmed ? (successLabel ?? title) : title
-
+                        let label = title
+                        let status = (successLabel ?? pendingLabel) ?? ""
                         view.cursorLightEnabled = true
-                        if !confirmed { view.wake() }
-                        view.onStep = { [weak sim] dt, reduced in
-                            guard let s = sim else { return false }
-                            let target = s.confirmed ? 1.0 : (s.dragPos ?? 0.0)
-                            if reduced {
-                                s.pos = LGSpring(x: target, v: 0)
-                                s.tail = LGSpring(x: target, v: 0)
-                                s.press = LGSpring(x: s.pressed ? 1 : 0, v: 0)
-                                s.membrane = LGSpring(x: 0, v: 0)
-                                s.checkMorph = LGSpring(x: s.confirmed ? 1 : 0, v: 0)
-                                return false
-                            }
-                            let a = s.dragPos != nil
-                                ? lgStepSpring(&s.pos, target: target, spec: LGSprings.drag, dt: dt)
-                                : lgStepSpring(&s.pos, target: target, spec: LGSprings.slide, dt: dt)
-                            let b = lgStepSpring(&s.tail, target: s.pos.x, spec: Self.tailSpring, dt: dt)
-                            let open = s.pressed || (!s.confirmed && s.pos.x > 0.02)
-                            let c = lgStepSpring(&s.press, target: open ? 1 : 0, spec: LGSprings.press, dt: dt)
-                            let m = lgStepSpring(&s.membrane, target: (s.pressed && !s.confirmed) ? 1 : 0, spec: Self.membraneSpring, dt: dt)
-                            let d = lgStepSpring(&s.checkMorph, target: s.confirmed ? 1 : 0, omega: 20, zeta: 1, dt: dt)
-                            let shimmering = !s.confirmed
-                            if shimmering {
-                                s.shimmer = (s.shimmer + dt / 2.2).truncatingRemainder(dividingBy: 1.0)
-                            }
-                            return a || b || c || m || d || shimmering
+                        view.onStep = { [weak s] dt, reduced in
+                            guard let s else { return false }
+                            return Self.tick(s, dt: dt, still: reduced)
                         }
-                        view.onDrawEngine = { [weak sim] bg, fg, tokens, isDark, _ in
-                            guard let s = sim else { return nil }
-                            let tr = max(s.width - tSize - inset * 2, 1)
-                            let p = lgClamp(s.press.x, -0.12, 1.15)
-                            let pc = lgClamp(s.press.x)
-                            let frost = 1.0 - pc
-                            let unit = max(tSize / Self.optionUnits, 0.05)
-
-                            let cx = Self.padX + inset + tSize / 2 + s.pos.x * tr
-                            let cy = Self.padY + hPt / 2
-
-                            // Speed & elastic membrane bulge (MEMBRANE {24, 0.32})
-                            let speedNorm = lgClamp(abs(s.pos.v) * 0.18, 0, 1)
-                            let bulgePx = max(0, s.membrane.x) * hPt * Self.bulgeShare
-                            let bulgeSigma = (tSize / 2.0) * Self.bulgeReach * (1.0 + Self.bulgeSpeed * speedNorm)
-
-                            // 1. Draw bulged track on `bg` so the top/bottom edges visibly deform around the thumb
-                            Self.drawBulgedTrack(bg, x: Self.padX, y: Self.padY, w: s.width, h: hPt, thumbCx: cx, bulge: bulgePx, sigma: bulgeSigma)
-                            bg.setFillColor(NSColor(white: isDark ? 1 : 0, alpha: isDark ? 0.13 : 0.08).cgColor)
-                            bg.fillPath()
-                            Self.drawBulgedTrack(bg, x: Self.padX, y: Self.padY, w: s.width, h: hPt, thumbCx: cx, bulge: bulgePx, sigma: bulgeSigma)
-                            bg.setStrokeColor(NSColor(white: isDark ? 1 : 0, alpha: isDark ? 0.20 : 0.12).cgColor)
-                            bg.setLineWidth(0.75)
-                            bg.strokePath()
-
-                            // 2. Draw trailing fill on `bg` beneath the glass lens
-                            if s.tail.x > 0.005 {
-                                let fillW = inset + tSize / 2 + s.tail.x * tr + tSize / 2
-                                Self.drawBulgedTrack(bg, x: Self.padX + inset, y: Self.padY + inset, w: fillW, h: tSize, thumbCx: cx, bulge: bulgePx * 0.8, sigma: bulgeSigma)
-                                bg.setFillColor(fillCol.cgColor)
-                                bg.fillPath()
-                            }
-
-                            // 3. Draw instruction text on `bg` with sweeping shimmer highlight
-                            //    so the clear glass lens refracts & bends every shimmering letter!
-                            let font = NSFont.systemFont(ofSize: Tokens.TypeSize.label, weight: .medium)
-                            let attr = NSMutableAttributedString(string: labelText, attributes: [.font: font])
-                            let chars = Array(labelText)
-                            let totalChars = max(chars.count, 1)
-                            let beam = lgLerp(-0.35, 1.35, s.shimmer)
-                            var utf16Offset = 0
-                            for (idx, ch) in chars.enumerated() {
-                                let u = Double(idx) / Double(max(totalChars - 1, 1))
-                                let dist = (u - beam) / 0.18
-                                let glow = s.confirmed ? 1.0 : exp(-(dist * dist))
-                                let baseA = isDark ? 0.42 : 0.44
-                                let peakA = isDark ? 0.98 : 0.94
-                                let alpha = s.confirmed ? 0.95 : lgLerp(baseA, peakA, glow)
-                                let col = NSColor(white: isDark ? 1 : 0, alpha: alpha)
-                                let len = ch.utf16.count
-                                attr.addAttribute(.foregroundColor, value: col, range: NSRange(location: utf16Offset, length: len))
-                                utf16Offset += len
-                            }
-                            let sz = attr.size()
-                            let tx = CGFloat(Self.padX + (s.width + tSize * 0.35) / 2.0) - sz.width / 2
-                            let ty = CGFloat(cy) - sz.height / 2
-                            NSGraphicsContext.saveGraphicsState()
-                            NSGraphicsContext.current = NSGraphicsContext(cgContext: bg, flipped: true)
-                            attr.draw(at: CGPoint(x: tx, y: ty))
-                            NSGraphicsContext.restoreGraphicsState()
-
-                            // 4. Draw chevron -> checkmark morph on `fg` centered on the thumb
-                            let k = lgSaturate(s.checkMorph.x)
-                            let chev = [9.5, 5.5, 16.0, 12.0, 9.5, 18.5]
-                            let chk  = [4.5, 12.75, 10.5, 18.75, 19.5, 5.25]
-                            let iconScale = tSize * 0.48 / 24.0
-                            let ox = cx - 12.0 * iconScale
-                            let oy = cy - 12.0 * iconScale
-                            let pt0 = CGPoint(x: ox + lgLerp(chev[0], chk[0], k) * iconScale, y: oy + lgLerp(chev[1], chk[1], k) * iconScale)
-                            let pt1 = CGPoint(x: ox + lgLerp(chev[2], chk[2], k) * iconScale, y: oy + lgLerp(chev[3], chk[3], k) * iconScale)
-                            let pt2 = CGPoint(x: ox + lgLerp(chev[4], chk[4], k) * iconScale, y: oy + lgLerp(chev[5], chk[5], k) * iconScale)
-                            for (ctx, col) in [(bg, NSColor.white), (fg, s.confirmed ? NSColor.white : NSColor.black)] {
-                                ctx.saveGState()
-                                ctx.setStrokeColor(col.cgColor)
-                                ctx.setLineWidth(2.2)
-                                ctx.setLineCap(.round)
-                                ctx.setLineJoin(.round)
-                                ctx.beginPath()
-                                ctx.move(to: pt0)
-                                ctx.addLine(to: pt1)
-                                ctx.addLine(to: pt2)
-                                ctx.strokePath()
-                                ctx.restoreGState()
-                            }
-
-                            // Velocity-driven stretch (STRETCH_W = 0.2, STRETCH_H = 0.12)
-                            let swellF = 1.0 + Self.swell * p
-                            let hx = (tSize / 2) * swellF * (1 + Self.stretchW * speedNorm) / unit
-                            let hy = (tSize / 2) * swellF * (1 - Self.stretchH * speedNorm) / unit
-                            let bevel = lgLerp(Self.optionUnits * 0.42, 62.0 * Self.opticsScale, pc)
-
-                            var u = LGEngineUniforms()
-                            u.size_center = SIMD4<Float>(0, 0, Float(cx / unit), Float(cy / unit))
-                            u.half_lightDir = SIMD4<Float>(Float(hx), Float(hy), 0, -1)
-                            let rad = Float(min(hx, hy))
-                            u.unit_devPx_rad_bev = SIMD4<Float>(Float(unit), 1, rad, Float(bevel))
-                            u.bodyX_band_css_fRad = SIMD4<Float>(0, 0, 1, rad)
-                            u.corners = SIMD4<Float>(rad, rad, rad, rad)
-                            u.fieldCorners = u.corners
-                            u.rim_caustic_in_top = SIMD4<Float>(Float(0.55 * pc), Float(0.08 * pc), Float(0.1 * pc), Float(0.3 * pc))
-                            u.topBase_rimW_fres_lm = SIMD4<Float>(Float(0.02 * pc), 1, 0.02, 0)
-                            u.sh_soft_off_flush = SIMD4<Float>(Float(0.05 * pc), Float(18 * Self.opticsScale), Float(11 * Self.opticsScale), 0)
-                            u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0)
-                            let restCol = s.confirmed ? lgColorRGB(fillCol) : SIMD3<Float>(1, 1, 1)
-                            u.color_textured = SIMD4<Float>(restCol.x, restCol.y, restCol.z, 1)
-                            let refr = lgLerp(6, 37, pc) * Self.opticsScale * lgLerp(0.06, 1, pc)
-                            u.borderW_outW_ref_mag = SIMD4<Float>(0, 0, Float(refr), Float(0.16 * pc))
-                            u.disp_blurC_blurE_sh = SIMD4<Float>(Float(0.12 * pc), Float(lgLerp(0.35, 4, frost)), Float(lgLerp(2.2, 4, frost)), 0)
-                            u.frost_fBlur_fMix_fE = SIMD4<Float>(Float(frost), 0, 1, 1)
-                            u.sat_curve_eBand_sh = SIMD4<Float>(1, 1.6, 0.35, 0)
-                            u.extra = SIMD4<Float>(1, 0, 0, 0)
-                            return u
+                        view.onDrawEngine = { [weak s] bg, fg, tokens, isDark, _ in
+                            guard let s else { return nil }
+                            return Self.draw(s, bg: bg, fg: fg, ox: padX, oy: padTop, isDark: isDark,
+                                             fill: fillCol, title: label, status: s.success ? status : "",
+                                             tokens: tokens)
                         }
+                        view.wake()
                     }
-                    .frame(width: canvasW, height: canvasH)
-                    .offset(x: -Self.padX, y: -Self.padY)
+                    .frame(width: W + padX * 2, height: height + padTop + padBottom)
+                    .offset(x: -padX, y: -padTop)
                     .allowsHitTesting(false)
                 }
                 .contentShape(Capsule(style: .continuous))
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            guard !sim.confirmed else { return }
-                            let nowMs = CACurrentMediaTime() * 1000.0
-                            let lx = Double(value.location.x)
-                            if !sim.dragging {
+                            let s = sim
+                            let t = CACurrentMediaTime() * 1000
+                            let at = Double(value.location.x)
+                            if s.input != .drag {
+                                // Only the thumb starts a slide: a press elsewhere on the track does nothing.
+                                guard !s.locked else { return }
+                                let left = s.pad + s.x.x
+                                let startAt = Double(value.startLocation.x)
+                                guard startAt >= left - 10 && startAt <= left + s.d + 10 else { return }
                                 NotchPanel.exemptNextDoubleClick()
-                                sim.dragging = true
-                                sim.pressed = true
-                                sim.startX = lx
-                                sim.trail = [(lx, nowMs)]
-                                sim.surface?.isPointerPressed = true
-                                sim.surface?.wake()
-                            } else {
-                                sim.trail.append((lx, nowMs))
-                                while sim.trail.count > 2 && nowMs - sim.trail[0].tMs > Self.flickWindowMs {
-                                    sim.trail.removeFirst()
-                                }
-                                let f = lgSaturate((lx - sim.startX) / travel)
-                                sim.dragPos = f
-                                sim.surface?.wake()
+                                s.nudged = true
+                                s.input = .drag
+                                s.grab = startAt - s.x.x
+                                s.dragGoal = s.x.x
+                                s.trail = [(s.x.x, t)]
+                                s.surface?.pressOriginInView = CGPoint(x: value.location.x + padX, y: value.location.y + padTop)
+                                s.surface?.isPointerPressed = true
                             }
+                            s.dragGoal = at - s.grab
+                            s.trail.append((s.dragGoal, t))
+                            while s.trail.count > 2 && t - s.trail[0].t > Self.FLICK_WINDOW { s.trail.removeFirst() }
+                            // Reaching the end confirms nothing: the thumb holds there until the finger lifts.
+                            s.surface?.wake()
                         }
                         .onEnded { value in
-                            guard sim.dragging else { return }
-                            let nowMs = CACurrentMediaTime() * 1000.0
-                            let lx = Double(value.location.x)
-                            sim.dragging = false
-                            sim.pressed = false
-                            sim.surface?.isPointerPressed = false
-                            if !sim.confirmed {
-                                let first = sim.trail.first ?? (lx, nowMs)
-                                let span = nowMs - first.tMs
-                                let speed = (span > 0 && span <= Self.flickWindowMs * 2) ? (lx - first.x) / span : 0
-                                let f = sim.dragPos ?? 0
-                                if f >= threshold || (f >= Self.flickFrom && speed >= Self.flickSpeed) {
-                                    finishConfirm()
-                                }
+                            let s = sim
+                            guard s.input == .drag else { return }
+                            s.surface?.isPointerPressed = false
+                            let way = lgClamp(s.dragGoal, 0, s.travel) / s.travel
+                            s.trail = []
+                            // Confirms only when released at the end; anywhere short of it, the thumb returns to the start.
+                            if way >= threshold {
+                                s.locked = true
+                            } else {
+                                s.homing = true
                             }
-                            sim.dragPos = nil
-                            sim.surface?.wake()
+                            s.input = .none
+                            s.surface?.wake()
                         }
                 )
         }
         .frame(height: height)
     }
+}
 
-    private func finishConfirm() {
-        guard !sim.confirmed else { return }
-        sim.confirmed = true
-        sim.pressed = false
-        sim.dragPos = nil
-        confirmed = true
-        Haptics.levelChange()
-        sim.surface?.wake()
-        LiquidGlassSweepController.shared.sweep(
-            in: NSApp.keyWindow,
-            from: .left,
-            colors: (lgHexRGB(0xff6b6b), lgHexRGB(0xe5484d), lgHexRGB(0x9b1c24), lgHexRGB(0xffb4a2)),
-            durationSeconds: 0.72
-        )
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            onConfirm()
+private extension CGContext {
+    /// An arc of an ellipse (CSS `A rx ry`), from angle `a0` to `a1`, clockwise in a flipped space.
+    func addEllipseArc(center: CGPoint, rx: Double, ry: Double, from a0: Double, to a1: Double) {
+        let steps = 16
+        for i in 0...steps {
+            let a = a0 + (a1 - a0) * Double(i) / Double(steps)
+            addLine(to: CGPoint(x: center.x + rx * cos(a), y: center.y + ry * sin(a)))
+        }
+    }
+}
+
+private extension CGMutablePath {
+    func addEllipseArc(center: CGPoint, rx: Double, ry: Double, from a0: Double, to a1: Double) {
+        let steps = 16
+        for i in 0...steps {
+            let a = a0 + (a1 - a0) * Double(i) / Double(steps)
+            addLine(to: CGPoint(x: center.x + rx * cos(a), y: center.y + ry * sin(a)))
         }
     }
 }
@@ -1511,81 +1758,79 @@ struct LiquidGlassFieldChrome: View {
     var isFocused: Bool
     var invalid: Bool = false
     var height: Double? = 34
+    /// Optional measured content height from the host (`ComposerBox`) so a
+    /// height change (e.g. reply quote chip appearing or multiline wrap)
+    /// always invalidates this view and redraws the Metal surface immediately.
+    var contentHeight: Double = 0
     var showClearButton: Bool = true
+    /// Draw the glass droplet the body pinches off. Off where the slot holds a
+    /// send button that has its own circle (`ComposerBox`): the body still
+    /// pulls back to make room, with no glass ring around the button.
+    var showsDroplet: Bool = true
     var onClear: () -> Void
 
-    // Verbatim constants from glass-input.tsx / glass-search.tsx
-    private static let apartFactor: Double = 1.07
-    private static let pad: Double = 8
+    /// glass-input.tsx: GlassLayer `tint` 0.74 and Search's OPTICS, `swell={false}`.
+    private static let tint = 0.74
+    private static let optics = LGOptics.search
+    /// `ease` in glass-input.tsx: cubic-bezier(.2,.8,.2,1).
+    private static func ease(_ duration: Double) -> Animation { .timingCurve(0.2, 0.8, 0.2, 1, duration: duration) }
 
     @StateObject private var sim = FieldSim()
     @State private var shakeX: CGFloat = 0
+    @State private var shakeToken = 0
 
     final class FieldSim: ObservableObject {
-        var drop = LGSpring(x: 0, v: 0) // 1 = clear droplet pinched off, 0 = merged
-        var apart = false
+        var layer = LGLayerState()
         var initialized = false
+        var height: Double = 34
         weak var surface: LiquidGlassSurfaceView?
     }
+
+    /// `droplet={out ? 'apart' : 'merged'}`. The droplet pinches off whenever there is
+    /// text, with or without the clear button: the composer's send button sits in it.
+    /// A multi-line field (taller than 44pt) keeps one body.
+    private var out: Bool { hasText }
 
     var body: some View {
         GeometryReader { geo in
             let w = Double(geo.size.width)
-            let h = Double(geo.size.height)
+            let h = contentHeight > 0 ? contentHeight : Double(geo.size.height)
+            let pads = lgLayerPads(w: w, h: h, swell: false, optics: Self.optics, reach: w / 2)
             ZStack(alignment: .trailing) {
                 Color.clear
                     .frame(width: w, height: h)
                     .overlay(alignment: .topLeading) {
                         LiquidGlassCanvasHost(mode: .engine) { view in
+                            let heightChanged = abs(sim.height - h) > 0.5
                             sim.surface = view
+                            sim.layer.hasDroplet = true
+                            sim.height = h
+                            sim.layer.apart = out && h <= 44
                             if !sim.initialized {
                                 sim.initialized = true
-                                sim.drop = LGSpring(x: hasText ? 1 : 0, v: 0)
+                                _ = sim.layer.step(dt: 0, still: true, swell: false, width: w)
                             }
-                            sim.apart = hasText
-
                             view.usesCanvasTextures = false
                             view.cursorLightEnabled = true
                             view.onStep = { [weak sim] dt, reduced in
                                 guard let s = sim else { return false }
-                                let target = s.apart ? 1.0 : 0.0
-                                if reduced {
-                                    s.drop = LGSpring(x: target, v: 0)
-                                    return false
-                                }
-                                return lgStepSpring(&s.drop, target: target, spec: s.apart ? LGSprings.dropletOut : LGSprings.dropletIn, dt: dt)
+                                return s.layer.step(dt: dt, still: reduced, swell: false, width: w)
                             }
                             view.onDrawEngine = { [weak sim] _, _, tokens, isDark, _ in
                                 guard let s = sim else { return nil }
-                                let isMultiline = h > 44.0
-                                let refH = isMultiline ? 36.0 : h
-                                let unit = max(refH / 80.0, 0.05)
-                                let d = isMultiline ? 0.0 : lgClamp(s.drop.x, 0, 1.15)
-                                let dropR = (refH / 2.0) / unit
-                                let bodyShrink = d * (refH * Self.apartFactor) / unit
-                                let bodyW = max(refH / unit, w / unit - bodyShrink)
-                                let cx = (Self.pad + w / 2.0) / unit
-                                let cy = (Self.pad + h / 2.0) / unit
-                                let bodyX = -bodyShrink / 2.0
-                                let dropX = (w / 2.0 - refH / 2.0) / unit
-                                let softness = lgLerp(14.0, 3.0, lgClamp(d))
-
-                                var u = LGEngineUniforms()
-                                u.size_center = SIMD4<Float>(0, 0, Float(cx), Float(cy))
-                                u.half_lightDir = SIMD4<Float>(Float(bodyW / 2.0), Float(h / 2.0 / unit), 0, -1)
-                                let rad = Float((isMultiline ? 16.0 : h / 2.0) / unit)
-                                let bevel = min(Float(34.0), rad * 1.15)
-                                u.unit_devPx_rad_bev = SIMD4<Float>(Float(unit), 1, rad, bevel)
-                                u.bodyX_band_css_fRad = SIMD4<Float>(Float(bodyX), isMultiline ? bevel * 0.35 : 0, 1, rad)
-                                u.corners = SIMD4<Float>(rad, rad, rad, rad)
-                                u.fieldCorners = u.corners
-                                if d > 0.005 {
-                                    u.drop_count = SIMD4<Float>(Float(dropX), Float(dropR * lgClamp(d * 1.4, 0, 1)), Float(softness), 0)
-                                }
-                                // Crisp Liquid Glass field optics matching adjacent glass chips
+                                var u = lgLayerUniforms(
+                                    s.layer, w: w, h: h, padX: pads.x, padTop: pads.top,
+                                    corner: h > 44 ? 16 : nil, swell: false,
+                                    optics: Self.optics, tint: Self.tint, surface: tokens.surface
+                                )
+                                // Cyrus's tuned field material (values in units of h / 80, as tuned).
+                                let refH = h > 44 ? 36.0 : h
+                                let f = Float(max(refH / 80, 0.05) / max(h / LGLayer.designHeight, 0.01))
+                                let rad = Double(u.unit_devPx_rad_bev.z)
+                                u.unit_devPx_rad_bev.w = min(34 * f, Float(rad * 1.15))
                                 u.rim_caustic_in_top = SIMD4<Float>(0.52, 0.06, 0.08, isDark ? 0.16 : 0.04)
                                 u.topBase_rimW_fres_lm = SIMD4<Float>(isDark ? 0.015 : 0.0, 1.0, 0.02, 0)
-                                u.sh_soft_off_flush = SIMD4<Float>(isDark ? 0.04 : 0.045, 8, 3, 0)
+                                u.sh_soft_off_flush = SIMD4<Float>(isDark ? 0.04 : 0.045, 8 * f, 3 * f, 0)
                                 u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0.08)
                                 let fill: SIMD3<Float> = isDark
                                     ? (isFocused ? SIMD3<Float>(0.20, 0.20, 0.21) : SIMD3<Float>(0.16, 0.16, 0.17))
@@ -1597,49 +1842,98 @@ struct LiquidGlassFieldChrome: View {
                                     ? SIMD4<Float>(0, 0, 0, 0)
                                     : SIMD4<Float>(0, 0, 0, invalid ? 0 : (isFocused ? 0.14 : 0.08))
                                 u.borderW_outW_ref_mag = SIMD4<Float>(isDark ? 0.85 : 0, isDark ? 0 : 0.6, 0, 0)
+                                u.sat_curve_eBand_sh = SIMD4<Float>(1, 1.6, 0.35, 0)
+                                if !showsDroplet { u.drop_count = .zero }
                                 return u
                             }
+                            if heightChanged {
+                                view.renderNowIfReady()
+                            }
                         }
-                        .frame(width: w + Self.pad * 2, height: h + Self.pad * 2)
-                        .offset(x: -Self.pad, y: -Self.pad)
+                        .frame(width: w + pads.x * 2, height: h + pads.top + pads.bottom)
+                        .offset(x: -pads.x, y: -pads.top)
+                        .transaction { $0.animation = nil }
                         .allowsHitTesting(false)
                     }
 
-                if showClearButton && hasText {
+                if showClearButton {
+                    // The droplet's button: always there, its cross comes in out of a blur once
+                    // the droplet has pinched off (delay 150 ms, 300 ms) and goes in 150 ms.
                     Button {
                         NotchPanel.exemptNextDoubleClick()
                         onClear()
                     } label: {
-                        Image(icon: "xmark")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Tokens.text2)
+                        LGInputCross()
+                            .frame(width: 14, height: 14)
+                            .foregroundStyle(Tokens.text1)
+                            .opacity(out ? 0.7 : 0)
+                            .scaleEffect(out ? 1 : 0.4)
+                            .blur(radius: out ? 0 : 6)
+                            .animation(out ? Self.ease(0.3).delay(0.15) : Self.ease(0.15), value: out)
                             .frame(width: h, height: h)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain).exemptsDoubleClickPin()
-                    .transition(.scale(scale: 0.4).combined(with: .opacity))
+                    .allowsHitTesting(out)
                 }
             }
             .frame(width: w, height: h)
         }
         .frame(height: height.map { CGFloat($0) })
         .offset(x: shakeX)
-        .onChange(of: hasText) { _, newVal in
-            sim.apart = newVal
+        .onChange(of: out) { _, newVal in
+            sim.layer.apart = newVal && sim.height <= 44
             sim.surface?.wake()
-        }
-        .onChange(of: isFocused) { _, _ in
-            sim.surface?.invalidate()
         }
         .onChange(of: invalid) { _, isInvalid in
             guard isInvalid else { return }
-            // Exact INPUT_SHAKE: [0, -2, 2, -2, 2, 0] over 200ms
+            // INPUT_SHAKE: translateX [0, -2, 2, -2, 2, 0] px over 200 ms, easeIn on each step.
+            shakeToken += 1
+            let token = shakeToken
             let steps: [CGFloat] = [-2, 2, -2, 2, 0]
+            let step = 0.2 / Double(steps.count)
+            shakeX = 0
             for (i, x) in steps.enumerated() {
-                DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.04) {
-                    withAnimation(.easeIn(duration: 0.04)) { shakeX = x }
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * step) {
+                    guard token == shakeToken else { return }
+                    withAnimation(.timingCurve(0.42, 0, 1, 1, duration: step)) { shakeX = x }
                 }
             }
         }
+    }
+}
+
+/// `Cross` in glass-input.tsx: `M7 7l10 10M17 7 7 17` in a 24 box, stroke 2.25, round caps.
+struct LGInputCross: View {
+    var body: some View {
+        GeometryReader { geo in
+            let k = geo.size.width / 24
+            Path { p in
+                p.move(to: CGPoint(x: 7 * k, y: 7 * k)); p.addLine(to: CGPoint(x: 17 * k, y: 17 * k))
+                p.move(to: CGPoint(x: 17 * k, y: 7 * k)); p.addLine(to: CGPoint(x: 7 * k, y: 17 * k))
+            }
+            .stroke(style: StrokeStyle(lineWidth: 2.25 * k, lineCap: .round))
+        }
+    }
+}
+
+
+// TEMP PROBE
+@MainActor enum TabsProbe {
+    static var last = 0.0
+    static var lines: [String] = []
+    static func tick(_ dt: Double) {
+        let now = CACurrentMediaTime()
+        if lines.isEmpty {
+            last = 0
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                let path = "/tmp/tabsprobe.txt"
+                let old = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+                try? (old + "----\n" + lines.joined(separator: "\n") + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+                lines = []
+            }
+        }
+        lines.append(String(format: "gap %6.1f ms  dt %5.1f", last == 0 ? 0 : (now - last) * 1000, dt * 1000))
+        last = now
     }
 }

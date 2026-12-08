@@ -2,9 +2,6 @@ import Accelerate
 import CryptoKit
 import Foundation
 import NaturalLanguage
-#if canImport(FoundationModels)
-import FoundationModels
-#endif
 
 /// Decides, from the text in the input box alone, whether the user is **asking
 /// the AI** or **jotting a note** — the brain behind the panel's auto-routing.
@@ -19,9 +16,6 @@ import FoundationModels
 ///      in `IntentExamples` (a few hundred lines per language), then cached to
 ///      disk keyed by the embedding model's identity — so a future OS model
 ///      revision retrains automatically instead of misreading a shifted space.
-///   3. On machines where Apple Intelligence is live (macOS 26+), the system LLM
-///      (`FoundationModels`) is consulted as a **second opinion only for lines
-///      the head is unsure about** — never on the hot path.
 ///
 /// Latency: one embed + dot product is ~1 ms on a background thread, so the
 /// caller can classify on (debounced) keystrokes without touching typing
@@ -43,7 +37,7 @@ actor IntentEngine {
     /// The verdict for one piece of text. `confidence` is the margin of the
     /// model's lean mapped to 0…1 (|2p−1| for the head's note-probability p — 0
     /// is a coin flip, 1 is certain); `source` says which layer produced it
-    /// ("embedding" / "llm" / "none"), kept for debugging and never shown.
+    /// ("embedding" / "none"), kept for debugging and never shown.
     struct Reading: Equatable, Sendable {
         var intent: Intent
         var confidence: Double
@@ -91,17 +85,6 @@ actor IntentEngine {
     private var cache: [String: Reading] = [:]
     private var cacheOrder: [String] = []
     private let cacheLimit = 256
-
-    /// LLM second opinions are much more expensive than embeddings, so they get
-    /// their own (also tiny) cache. Separate because an LLM verdict should not
-    /// be evicted by a flood of cheap embedding reads.
-    private var llmCache: [String: Reading] = [:]
-    private var llmCacheOrder: [String] = []
-
-    /// The system-LLM resolver, created lazily on first refine. Typed `Any?`
-    /// because stored properties can't carry an `@available` type directly.
-    private var llmResolverStorage: Any?
-    private var llmResolverChecked = false
 
     init() {
         // Spaces are created lazily when `classify(_:)` or `prepare()` runs.
@@ -365,39 +348,6 @@ actor IntentEngine {
         vDSP.divide(combined, norm, result: &combined)
         return combined
     }
-
-    // MARK: - LLM second opinion (Apple Intelligence devices only)
-
-    /// Ask the on-device system LLM to break a tie the embedding head wasn't
-    /// confident about. Returns `nil` whenever that's not possible (pre-macOS 26,
-    /// Apple Intelligence off/ineligible/region-blocked, model busy, error) —
-    /// callers just keep the embedding reading. Expect a few hundred ms; only
-    /// call this after the user has paused, never per keystroke.
-    func refine(_ raw: String) async -> Reading? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        if let hit = llmCache[text] { return hit }
-
-        #if canImport(FoundationModels)
-        guard #available(macOS 26.0, *) else { return nil }
-        if !llmResolverChecked {
-            llmResolverChecked = true
-            llmResolverStorage = IntentLLMResolver.makeIfAvailable()
-        }
-        guard let resolver = llmResolverStorage as? IntentLLMResolver else { return nil }
-        guard let intent = await resolver.classify(text) else { return nil }
-
-        let reading = Reading(intent: intent, confidence: 1.0, source: "llm")
-        llmCache[text] = reading
-        llmCacheOrder.append(text)
-        if llmCacheOrder.count > cacheLimit {
-            llmCache.removeValue(forKey: llmCacheOrder.removeFirst())
-        }
-        return reading
-        #else
-        return nil
-        #endif
-    }
 }
 
 // MARK: - Logistic head
@@ -456,57 +406,3 @@ struct LogisticHead: Codable {
         return LogisticHead(weights: weights, bias: bias)
     }
 }
-
-// MARK: - FoundationModels resolver
-
-#if canImport(FoundationModels)
-/// Wraps the Apple Intelligence on-device LLM as a binary classifier with guided
-/// generation — the model literally cannot answer anything but `ask` or `note`.
-@available(macOS 26.0, *)
-private final class IntentLLMResolver {
-    @Generable
-    enum Verdict: String {
-        case ask
-        case note
-    }
-
-    private let session: LanguageModelSession
-
-    /// `nil` unless the system model is actually usable right now (Apple
-    /// Intelligence enabled, device eligible, region allowed, model downloaded).
-    static func makeIfAvailable() -> IntentLLMResolver? {
-        guard case .available = SystemLanguageModel.default.availability else { return nil }
-        return IntentLLMResolver()
-    }
-
-    private init() {
-        session = LanguageModelSession(instructions: """
-            You route single lines typed into a Mac quick-input bar.
-            Answer `ask` when the line is a question, a task the person wants \
-            an AI assistant to do (explain, write, translate, look up, compute), \
-            or a greeting / social / meta line addressed to the assistant \
-            (hello, thanks, who are you, continue).
-            Answer `note` when the line is something the person is writing down \
-            for themselves to keep: a todo, reminder, appointment, idea, \
-            shopping item, password, measurement, or log entry.
-            Lines may be in Chinese or English.
-            """)
-        session.prewarm()
-    }
-
-    func classify(_ text: String) async -> IntentEngine.Intent? {
-        // One request at a time; if a previous refine is still streaming, skip —
-        // the caller keeps the embedding verdict, which is never wrong-by-much.
-        guard !session.isResponding else { return nil }
-        do {
-            let response = try await session.respond(to: text, generating: Verdict.self)
-            switch response.content {
-            case .ask: return .ask
-            case .note: return .note
-            }
-        } catch {
-            return nil
-        }
-    }
-}
-#endif

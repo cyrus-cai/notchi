@@ -270,7 +270,10 @@ enum SelectableTextCopy {
 
     /// Call from `sendEvent` for every event.
     static func note(_ event: NSEvent, in window: NSWindow) {
-        MainActor.assumeIsolated { SelectionQuote.note(event, in: window) }
+        MainActor.assumeIsolated {
+            SelectionQuote.note(event, in: window)
+            LinkCursor.note(event, in: window)
+        }
         guard event.type == .leftMouseDown else { return }
         lastPressed = window.selectableTextView(at: event.locationInWindow)
     }
@@ -287,6 +290,91 @@ enum SelectableTextCopy {
         let before = NSPasteboard.general.changeCount
         NSApp.sendAction(#selector(NSText.copy(_:)), to: view, from: nil)
         return NSPasteboard.general.changeCount != before
+    }
+}
+
+// MARK: - Link cursor
+
+/// The pointing hand over a link in SwiftUI's selectable text. The view behind
+/// `.textSelection(.enabled)` shows the I-beam over all of its text, links
+/// included. Its accessibility gives the text with its fonts, paragraph styles
+/// and `.link` runs, and its frame is the text container, so the text is laid
+/// out again here to find the character under the pointer.
+@MainActor
+enum LinkCursor {
+    private static var showingHand = false
+    private static weak var cachedView: NSView?
+    private static var cachedKey: (length: Int, width: CGFloat) = (0, 0)
+    private static var cachedLayout: (NSLayoutManager, NSTextContainer, NSTextStorage)?
+
+    static func note(_ event: NSEvent, in window: NSWindow) {
+        switch event.type {
+        case .mouseMoved, .cursorUpdate, .mouseEntered, .scrollWheel:
+            if !window.acceptsMouseMovedEvents { window.acceptsMouseMovedEvents = true }
+            // After the window has dispatched the event, so a cursor update
+            // from the text view does not land on top of this one.
+            DispatchQueue.main.async { [weak window] in
+                guard let window else { return }
+                update(at: window.mouseLocationOutsideOfEventStream, in: window)
+            }
+        case .mouseExited:
+            if showingHand { showingHand = false; NSCursor.arrow.set() }
+        default:
+            break
+        }
+    }
+
+    private static func update(at point: NSPoint, in window: NSWindow) {
+        let view = window.selectableTextView(at: point)
+        let onLink = view.map { isLink(at: $0.convert(point, from: nil), in: $0) } ?? false
+        if onLink {
+            NSCursor.pointingHand.set()
+            showingHand = true
+        } else if showingHand {
+            showingHand = false
+            (view == nil ? NSCursor.arrow : NSCursor.iBeam).set()
+        }
+    }
+
+    private static func isLink(at point: NSPoint, in view: NSView) -> Bool {
+        guard let (layout, container, storage) = layout(of: view) else { return false }
+        var p = point
+        if !view.isFlipped { p.y = view.bounds.height - p.y }
+        let glyph = layout.glyphIndex(for: p, in: container)
+        guard glyph < layout.numberOfGlyphs else { return false }
+        let rect = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        guard rect.contains(p) else { return false }
+        let char = layout.characterIndexForGlyph(at: glyph)
+        guard char < storage.length else { return false }
+        return storage.attribute(.link, at: char, effectiveRange: nil) != nil
+    }
+
+    private static func layout(of view: NSView) -> (NSLayoutManager, NSTextContainer, NSTextStorage)? {
+        let length = view.accessibilityNumberOfCharacters()
+        let width = view.bounds.width
+        if cachedView === view, cachedKey.length == length, cachedKey.width == width {
+            return cachedLayout
+        }
+        cachedView = view
+        cachedKey = (length, width)
+        cachedLayout = nil
+        guard length > 0,
+              let text = view.accessibilityAttributedString(for: NSRange(location: 0, length: length))
+        else { return nil }
+        var hasLink = false
+        text.enumerateAttribute(.link, in: NSRange(location: 0, length: text.length)) { value, _, stop in
+            if value != nil { hasLink = true; stop.pointee = true }
+        }
+        guard hasLink else { return nil }
+        let storage = NSTextStorage(attributedString: text)
+        let layout = NSLayoutManager()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        layout.ensureLayout(for: container)
+        cachedLayout = (layout, container, storage)
+        return cachedLayout
     }
 }
 

@@ -97,10 +97,4 @@ final class ModelGateway: @unchecked Sendable {
         waited += shared(provider).block(retryAfter: retryAfter)
         return true
     }
-
-    /// Whether an error is a provider's rate limit (HTTP 429).
-    static func isRateLimit(_ error: Error) -> Bool {
-        if case .http(_, 429, _, _)? = error as? OpenAICompatAIService.ServiceError { return true }
-        return false
-    }
 }

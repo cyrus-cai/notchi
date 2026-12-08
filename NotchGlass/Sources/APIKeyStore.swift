@@ -115,7 +115,6 @@ enum APIKeyStore {
     private static let modelKeyPrefix = "model."
     private static let selectedProviderKey = "selected_provider"
     private static let broughtProviderKey = "brought_provider"
-    private static let previousProviderKey = "previous_selected_provider"
 
     /// Built-in development keys, used only when no env var and no stored entry
     /// are present for that provider. None ship by default — every provider's key
@@ -158,7 +157,6 @@ enum APIKeyStore {
         set {
             let old = selectedProvider
             if old != newValue {
-                UserDefaults.standard.set(old.rawValue, forKey: previousProviderKey)
                 ModelSwitchLog.write("provider \(old.rawValue) -> \(newValue.rawValue)")
             }
             UserDefaults.standard.set(newValue.rawValue, forKey: selectedProviderKey)
@@ -166,14 +164,6 @@ enum APIKeyStore {
             // Model pane too (see `broughtProvider`) — whichever surface made it.
             if !newValue.isFirstParty { broughtProvider = newValue }
         }
-    }
-
-    /// The backend that was active before the last switch. When the active
-    /// backend's account is disconnected, this is where the selection goes back
-    /// to.
-    static var previousSelectedProvider: Provider? {
-        let raw = UserDefaults.standard.string(forKey: previousProviderKey) ?? ""
-        return Provider(rawValue: raw)
     }
 
     /// The backend the user brought themselves: the one Settings' Model pane
@@ -778,11 +768,6 @@ enum APIKeyStore {
     }
 
     // MARK: - Custom endpoint
-
-    /// Whether `provider` needs a key at all before it can answer. Every hosted
-    /// vendor does; the user's own endpoint may not (a local Ollama / LM Studio /
-    /// vLLM server authenticates nobody), so its key field is optional.
-    static func requiresKey(_ provider: Provider) -> Bool { provider != .custom }
 
     /// The key to send for `provider`, empty when there is none. Only meaningful
     /// for providers that can run keyless (`.custom`); everywhere else the caller

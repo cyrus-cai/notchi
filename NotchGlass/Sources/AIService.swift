@@ -329,7 +329,9 @@ an earlier answer was wrong, give the correct fact, not the story of the fix.
 
 A cause or fact that no tool result shows is your inference: say it as one \
 and name what it rests on ("probably X, because Y"). What a tool result shows, \
-say as fact. When you cannot see the user's side (their phone, their account, \
+say as fact. A number, a deadline, a rule, or what "most people" find, that no \
+tool result in this conversation shows: look it up first, or mark it as not \
+checked in the same sentence ("没核实", "not checked"). When you cannot see the user's side (their phone, their account, \
 an app on another device), say so and ask the one question that tells the \
 likely causes apart.
 
@@ -985,8 +987,8 @@ no preface; never say this app cannot replace it.
 /// How to read the `[sent …]` line `NotchModel.wireContext` puts on user
 /// messages — see `notchSystemPromptDated`.
 let sentTimeStance = """
-User messages may begin with a line like [sent 2026-10-03 (Sat) 17:12], the local \
-time they were sent; the newest one is now. Earlier messages and your earlier \
+User messages may begin with a line like [sent 2026-10-03 (Sat) 17:12, ref 3fa2c1], the local \
+time they were sent and the message's ref (for react_to_message); the newest one is now. Earlier messages and your earlier \
 answers may be days old: "today", "tomorrow", "now" or "this holiday" in them \
 refer to when they were said, not to today. Work out dates from the date below \
 and the newest message's time, not from what earlier turns said.

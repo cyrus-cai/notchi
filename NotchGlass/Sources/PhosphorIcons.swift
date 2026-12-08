@@ -154,7 +154,9 @@ enum PhosphorIcons {
 extension Image {
     /// Phosphor glyph for an SF Symbol name, or the SF Symbol when none is mapped.
     init(icon name: String) {
-        if let asset = PhosphorIcons.bySystemName[name] {
+        if name.hasPrefix("ph.") {
+            self.init(name)
+        } else if let asset = PhosphorIcons.bySystemName[name] {
             self.init(asset)
         } else {
             self.init(systemName: name)

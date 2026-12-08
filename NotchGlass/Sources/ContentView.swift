@@ -277,8 +277,7 @@ struct ContentView: View {
             if event.keyCode == 124, ImageLightboxCenter.shared.step(1, in: event.window) { return true }
             // Esc: if the recent list is open, fold just that back to the input
             // first (one step "out"); only a second Esc closes the whole panel.
-            // Mid-request it closes too — the in-flight answer finishes in the
-            // background and lands in Recent (see NotchModel).
+            // Mid-request the first Esc stops the reply (below).
             if event.keyCode == 53 {
                 // An opened image is the topmost thing on the glass → first Esc
                 // just puts it back down, before any panel-level step-out.
@@ -311,6 +310,21 @@ struct ContentView: View {
                 if withAnimation(.spring(response: 0.34, dampingFraction: 0.82), {
                     model.dismissSlashMenu()
                 }) { return true }
+                // A reply streaming, or the open agent run working → first Esc
+                // stops it; the next one steps out as usual.
+                if !model.showSettings {
+                    if model.isStreaming {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                            model.stopStreaming()
+                        }
+                        return true
+                    }
+                    if let id = model.agentDetailTaskID,
+                       AgentTaskManager.shared.tasks.first(where: { $0.id == id })?.isRunning == true {
+                        _ = AgentTaskManager.shared.cancel(taskID: id)
+                        return true
+                    }
+                }
                 // Settings open → first Esc folds back to the prompt, not a full
                 // close (mirrors the recent-list step-out below). A pushed
                 // sub-page (Shortcuts, under About) gets its own step first, so
