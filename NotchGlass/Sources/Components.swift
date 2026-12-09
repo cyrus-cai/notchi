@@ -127,9 +127,66 @@ final class PromptTextView: NSTextView {
         // clipboard holds nothing the plain-text machinery can read, stop —
         // don't let AppKit improvise an attachment glyph out of raw pixels.
         guard NSPasteboard.general.availableType(from: super.readablePasteboardTypes) != nil else { return }
+        if let pasted = NSPasteboard.general.string(forType: .string),
+           PastedTextAttachment.collapses(pasted) {
+            insertCollapsedPaste(pasted)
+            return
+        }
         insertingPaste = true
         defer { insertingPaste = false }
         super.paste(sender)
+    }
+
+    /// A long paste goes into the box as one chip (`PastedTextAttachment`)
+    /// instead of laid-out text. Laying out and measuring tens of thousands of
+    /// characters on every keystroke is what stalled the field.
+    private func insertCollapsedPaste(_ pasted: String) {
+        guard let storage = textStorage else { return }
+        let attachment = PastedTextAttachment(text: pasted, font: font ?? .systemFont(ofSize: 13))
+        let piece = NSMutableAttributedString(attachment: attachment)
+        piece.addAttributes(typingAttributes, range: NSRange(location: 0, length: piece.length))
+        let range = selectedRange()
+        guard shouldChangeText(in: range, replacementString: piece.string) else { return }
+        storage.replaceCharacters(in: range, with: piece)
+        didChangeText()
+        setSelectedRange(NSRange(location: range.location + piece.length, length: 0))
+    }
+
+    /// The box's text with each paste chip replaced by the text it holds. This
+    /// is what the binding carries and what is sent.
+    func expandedText(in range: NSRange? = nil) -> String {
+        guard let storage = textStorage else { return string }
+        let whole = range ?? NSRange(location: 0, length: storage.length)
+        let ns = storage.string as NSString
+        guard storage.containsAttachments else { return ns.substring(with: whole) }
+        var out = ""
+        storage.enumerateAttribute(.attachment, in: whole) { value, run, _ in
+            if let paste = value as? PastedTextAttachment {
+                out += paste.text
+            } else {
+                out += ns.substring(with: run).replacingOccurrences(of: "\u{FFFC}", with: "")
+            }
+        }
+        return out
+    }
+
+    /// `expandedText` without the in-progress IME composition.
+    func committedExpandedText() -> String {
+        guard hasMarkedText() else { return expandedText() }
+        let marked = markedRange()
+        let length = (textStorage?.length ?? 0)
+        return expandedText(in: NSRange(location: 0, length: marked.location))
+            + expandedText(in: NSRange(location: NSMaxRange(marked), length: length - NSMaxRange(marked)))
+    }
+
+    /// Copy and cut carry the full pasted text, not the chip's placeholder glyph.
+    override func writeSelection(to pboard: NSPasteboard,
+                                 types: [NSPasteboard.PasteboardType]) -> Bool {
+        guard textStorage?.containsAttachments == true else {
+            return super.writeSelection(to: pboard, types: types)
+        }
+        pboard.clearContents()
+        return pboard.setString(expandedText(in: selectedRange()), forType: .string)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -142,6 +199,71 @@ final class PromptTextView: NSTextView {
         (placeholder as NSString).draw(
             at: NSPoint(x: textContainerInset.width, y: textContainerInset.height),
             withAttributes: attrs)
+    }
+}
+
+/// A long paste shown in the prompt as one chip ("128 lines pasted"). The full
+/// text stays on the attachment; `PromptTextView.expandedText` puts it back
+/// into the line that is sent.
+final class PastedTextAttachment: NSTextAttachment {
+    static let characterLimit = 2_000
+    static let lineLimit = 20
+
+    let text: String
+
+    static func collapses(_ text: String) -> Bool {
+        text.utf16.count >= characterLimit
+            || text.utf8.lazy.filter { $0 == 10 }.count + 1 >= lineLimit
+    }
+
+    init(text: String, font: NSFont) {
+        self.text = text
+        super.init(data: nil, ofType: nil)
+        let lines = text.utf8.lazy.filter { $0 == 10 }.count + 1
+        attachmentCell = PastedTextCell(label: L("input.pastedLines", lines), font: font)
+    }
+
+    required init?(coder: NSCoder) { nil }
+}
+
+/// The chip's face: the selection chip's fill and meta text, one line tall.
+final class PastedTextCell: NSTextAttachmentCell {
+    private let label: String
+    private let lineFont: NSFont
+    private let labelFont: NSFont
+    private static let hPad: CGFloat = 7
+
+    init(label: String, font: NSFont) {
+        self.label = label
+        self.lineFont = font
+        self.labelFont = .systemFont(ofSize: max(10, font.pointSize - 2), weight: .medium)
+        super.init(textCell: "")
+    }
+
+    required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    private var labelAttributes: [NSAttributedString.Key: Any] {
+        [.font: labelFont, .foregroundColor: NSColor(Tokens.ink).withAlphaComponent(0.62)]
+    }
+
+    override func cellSize() -> NSSize {
+        let width = (label as NSString).size(withAttributes: labelAttributes).width
+        return NSSize(width: ceil(width) + Self.hPad * 2,
+                      height: ceil(lineFont.ascender - lineFont.descender))
+    }
+
+    override func cellBaselineOffset() -> NSPoint { NSPoint(x: 0, y: lineFont.descender) }
+
+    override func wantsToTrackMouse() -> Bool { false }
+
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
+        let box = cellFrame.insetBy(dx: 0, dy: 1)
+        NSColor(Tokens.ink).withAlphaComponent(0.09).setFill()
+        NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5).fill()
+        let size = (label as NSString).size(withAttributes: labelAttributes)
+        (label as NSString).draw(
+            at: NSPoint(x: box.minX + Self.hPad, y: box.midY - size.height / 2),
+            withAttributes: labelAttributes)
     }
 }
 
@@ -406,8 +528,7 @@ struct PromptField: NSViewRepresentable {
         // equals the editor minus the marked range; anything else is an
         // outside replacement.
         if tv.hasMarkedText() {
-            let committed = (tv.string as NSString)
-                .replacingCharacters(in: tv.markedRange(), with: "")
+            let committed = tv.committedExpandedText()
             if committed != text {
                 let coord = context.coordinator
                 coord.isApplyingText = true
@@ -418,7 +539,7 @@ struct PromptField: NSViewRepresentable {
             }
         }
         let composing = tv.hasMarkedText()
-        if !composing, tv.string != text {
+        if !composing, tv.expandedText() != text {
             // A recall / submit / other model-side replacement starts a genuinely
             // new layout. Do not carry the IME wrap floor from the previous draft
             // into it (programmatic storage edits do not call `textDidChange`).
@@ -624,7 +745,7 @@ struct PromptField: NSViewRepresentable {
             if !tv.hasMarkedText(), !wasComposing {
                 resetHeightStabilization()
             }
-            parent.text = tv.string
+            parent.text = tv.expandedText()
             // Belt-and-suspenders: macOS can re-arm prediction as you type, so keep
             // it disabled on every change (cheap idempotent set).
             PromptField.disableEditorMagic(tv)
@@ -9508,12 +9629,13 @@ enum MenuCard {
     /// The two model menus — Ask's and the Agent card — are one control in two
     /// modes, hung off the same compose row, so they share these numbers: the
     /// card's width (`pickerWidth` is its CONTENT width), and the same row
-    /// type, height and side padding as every other menu; 3pt each side of a rule.
-    static let pickerCardWidth: CGFloat = 180
+    /// type as every other menu, a taller row (30pt) and wider side padding
+    /// (12pt) so the hover wash clears the word; 3pt each side of a rule.
+    static let pickerCardWidth: CGFloat = 184
     static var pickerWidth: CGFloat { pickerCardWidth - cardPad * 2 }
     static let pickerFontSize: CGFloat = Tokens.TypeSize.meta
-    static let pickerRowPad: CGFloat = rowPad
-    static let pickerRowHeight: CGFloat = rowHeight
+    static let pickerRowPad: CGFloat = 12
+    static let pickerRowHeight: CGFloat = 30
     static var pickerRowStride: CGFloat { pickerRowHeight + rowSpacing }
     static let pickerRuleGap: CGFloat = 3
     static let pickerListRows = 4

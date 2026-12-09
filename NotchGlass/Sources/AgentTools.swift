@@ -2491,6 +2491,16 @@ struct ReadPageTool: NotchTool {
                 return "Error: no response from \(url.host ?? raw)."
             }
             guard (200..<300).contains(http.statusCode) else {
+                // A 403 or 503 whose body is a browser-check page means the
+                // site wants a script-running browser, not that the page is
+                // gone or private. On 2026-12-08 linux.do answered this way and
+                // the reply told the user the post "returned 403".
+                if let wall = Self.browserCheck(data) {
+                    return "Error: \(url.host ?? raw) answered with \(wall)'s browser check page "
+                        + "(HTTP \(http.statusCode)), not the page: it was not read here. The page is "
+                        + "not known to be missing or private. A browser that runs scripts may get "
+                        + "through (cloud_machine action=browse when that tool is listed)."
+                }
                 return "Error: \(url.host ?? raw) returned HTTP \(http.statusCode)."
             }
             if data.count > Self.maxBytes {
@@ -2517,6 +2527,18 @@ struct ReadPageTool: NotchTool {
         } catch {
             return "Error fetching \(url.host ?? raw): \(error.localizedDescription)"
         }
+    }
+
+    /// The service whose browser-check page this body is, or nil. Same markers
+    /// as `interstitial` in the cloud browser script.
+    static func browserCheck(_ data: Data) -> String? {
+        let head = String(decoding: data.prefix(60_000), as: UTF8.self)
+        let lower = head.lowercased()
+        if lower.contains("_cf_chl_opt") || lower.contains("<title>just a moment")
+            || lower.contains("<title>attention required") { return "Cloudflare" }
+        if lower.contains("vercel security checkpoint") { return "Vercel" }
+        if lower.contains("ddos-guard") && lower.contains("<title>") { return "DDoS-Guard" }
+        return nil
     }
 
     /// The publication date a page states about itself — `article:published_time`

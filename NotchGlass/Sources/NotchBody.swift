@@ -7007,6 +7007,8 @@ struct NotchBody: View {
         // `MenuCardWindow`.
         .modifier(MenuCardWindow(
             open: !followUp && model.slashMenuOpen && ownsSharedMenus,
+            // Hung from the prompt row, not from a control: it fades in where it lies.
+            grows: false,
             // Clicking away is Esc's exit — the command word goes with the menu.
             // A click in another app also re-arms the ordinary leave-fold
             // (`collapseOnLeave` sits out while the menu is up), the same
@@ -8175,14 +8177,27 @@ struct SubThreadLinkLine: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    Text(L(running ? "task.running"
-                           : active ? "subThread.status.scheduled"
-                           : incomplete ? "subThread.status.stopped"
-                           : "subThread.status.done"))
-                        .sfFont(Tokens.TypeSize.meta)
-                        .foregroundStyle(running ? Tokens.accent : (hovering ? text3 : text4))
-                        .lineLimit(1)
-                        .fixedSize()
+                    if running {
+                        // `LowBalanceTag`'s label face in the accent hue.
+                        Text(L("task.running"))
+                            .font(.sf(Tokens.TypeSize.badge, weight: .semibold))
+                            .foregroundStyle(Tokens.accent)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Tokens.accent.opacity(0.12), in: LowBalanceTag.shape)
+                            .overlay(LowBalanceTag.shape.strokeBorder(Tokens.accent.opacity(0.28),
+                                                                      lineWidth: 0.6))
+                    } else {
+                        Text(L(active ? "subThread.status.scheduled"
+                               : incomplete ? "subThread.status.stopped"
+                               : "subThread.status.done"))
+                            .sfFont(Tokens.TypeSize.meta)
+                            .foregroundStyle(hovering ? text3 : text4)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                 }
                 .foregroundStyle(hovering ? text1 : text3)
             }
@@ -9740,6 +9755,10 @@ struct MenuCardWindow: ViewModifier {
     /// card the anchor row sits in, top row level with that row. Flips to the
     /// left when the right side of the display has no room.
     var trailing: Bool = false
+    /// The card grows out of its anchor (glass-menu.tsx `opening: 'grow'`). Off for an
+    /// anchor that is not the control that opened the card (the `/` menu's prompt row);
+    /// a centred probe or a submenu does not grow either.
+    var grows: Bool = true
     /// A click that isn't part of using the menu — in another app (`insideApp`
     /// false) or anywhere in ours but the card and the anchor.
     let onDismiss: (_ insideApp: Bool) -> Void
@@ -9750,8 +9769,8 @@ struct MenuCardWindow: ViewModifier {
     func body(content: Content) -> some View {
         content.background(
             MenuCardHost(open: open, centered: centered, upperLeading: upperLeading,
-                         lowerTrailing: lowerTrailing, trailing: trailing, light: light,
-                         onDismiss: onDismiss, card: card())
+                         lowerTrailing: lowerTrailing, trailing: trailing, grows: grows,
+                         light: light, onDismiss: onDismiss, card: card())
         )
     }
 }
@@ -9776,6 +9795,7 @@ private struct MenuCardHost: NSViewRepresentable {
     let upperLeading: Bool
     let lowerTrailing: Bool
     let trailing: Bool
+    let grows: Bool
     let light: Bool
     let onDismiss: (Bool) -> Void
     let card: AnyView
@@ -9788,6 +9808,7 @@ private struct MenuCardHost: NSViewRepresentable {
                                              upperLeading: upperLeading,
                                              lowerTrailing: lowerTrailing,
                                              trailing: trailing,
+                                             grows: grows,
                                              light: light,
                                              onDismiss: onDismiss)
     }
@@ -9824,6 +9845,17 @@ private final class MenuCardAnchorView: NSView {
     private var lowerTrailing = false
     private var trailing = false
     private var light = false
+    /// This card grows out of its anchor (`MenuCardWindow.grows`, not centred, not a submenu).
+    private var grows = false
+    /// Room added on the anchor's side of the card so the growing shape can start on
+    /// the anchor: the gap plus the anchor's height.
+    private var growRoom: CGFloat = 0
+    /// The anchor (`body`) and the card, in the hosting view, for the grow.
+    private var growGeometry: (body: CGRect, card: CGRect)?
+    /// The opening's frames and when they started, so a close half way turns round
+    /// from where the shape is.
+    private var growRun: (start: CFTimeInterval, frames: [LGSpring])?
+    private var growToken = 0
 
     private static func appearance(light: Bool) -> NSAppearance? {
         NSAppearance(named: light ? .aqua : .darkAqua)
@@ -9853,8 +9885,8 @@ private final class MenuCardAnchorView: NSView {
     private var frameObservers: [NSObjectProtocol] = []
 
     func apply(card: AnyView, open: Bool, centered: Bool, upperLeading: Bool,
-               lowerTrailing: Bool = false, trailing: Bool = false, light: Bool = false,
-               onDismiss: @escaping (Bool) -> Void) {
+               lowerTrailing: Bool = false, trailing: Bool = false, grows: Bool = true,
+               light: Bool = false, onDismiss: @escaping (Bool) -> Void) {
         self.onDismiss = onDismiss
         self.light = light
         self.centered = centered
@@ -9876,9 +9908,16 @@ private final class MenuCardAnchorView: NSView {
             : lowerTrailing ? .topTrailing
             : trailing ? .topLeading
             : centered ? .top : .topLeading
+        if hosting == nil {
+            self.grows = grows && !centered && !trailing
+                && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            growRoom = self.grows ? Self.gap + bounds.height + 4 : 0
+        }
+        let inset = cardInsets
         let padded = AnyView(card.environment(\.menuCardLight, light)
             .environment(\.lgCardMotionByHost, true)
-            .padding(Self.shadowMargin))
+            .padding(EdgeInsets(top: inset.top, leading: Self.shadowMargin,
+                                bottom: inset.bottom, trailing: Self.shadowMargin)))
         if let hosting {
             panel?.appearance = Self.appearance(light: light)
             hosting.rootView = padded
@@ -9963,7 +10002,12 @@ private final class MenuCardAnchorView: NSView {
         panel.displayIfNeeded()
         LGFrameWait.after(frames: 2, on: hosting) { [weak self, weak hosting] in
             guard let self, let hosting, self.hosting === hosting else { return }
-            self.playCardMotion(on: hosting, shown: true)
+            if self.grows {
+                self.reposition()
+                self.playGrowMotion(on: hosting, open: true)
+            } else {
+                self.playCardMotion(on: hosting, shown: true)
+            }
         }
     }
 
@@ -9981,9 +10025,17 @@ private final class MenuCardAnchorView: NSView {
         self.isOpen = false
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.ignoresMouseEvents = true
-            // LGCardMotion.exit (100 ms), then the window goes.
-            if let content = panel.contentView { playCardMotion(on: content, shown: false) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + LGCardMotion.exitDuration + 0.02) {
+            // The grow played back (its own spring), or LGCardMotion.exit (100 ms); then the window goes.
+            var duration = LGCardMotion.exitDuration
+            if let content = panel.contentView {
+                if grows, growGeometry != nil, content.alphaValue > 0 {
+                    duration = playGrowMotion(on: content, open: false)
+                } else {
+                    playCardMotion(on: content, shown: false)
+                }
+            }
+            growRun = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.02) {
                 panel.parent?.removeChildWindow(panel)
                 panel.orderOut(nil)
             }
@@ -10094,7 +10146,7 @@ private final class MenuCardAnchorView: NSView {
     /// Toggle `ignoresMouseEvents` explicitly from the pointer's position against
     /// the inset card rect: solid inside the card, pass-through in the margin.
     private func installNestedHoverMonitors() {
-        guard isNested, hoverMonitors.isEmpty else { return }
+        guard hoverMonitors.isEmpty else { return }
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .scrollWheel]
         if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] _ in
             self?.updateNestedMouseAcceptance()
@@ -10115,8 +10167,11 @@ private final class MenuCardAnchorView: NSView {
     }
 
     private func updateNestedMouseAcceptance() {
-        guard isNested, let panel else { return }
-        let cardFrame = panel.frame.insetBy(dx: Self.shadowMargin, dy: Self.shadowMargin)
+        guard let panel else { return }
+        let f = panel.frame, inset = cardInsets
+        let cardFrame = CGRect(x: f.minX + Self.shadowMargin, y: f.minY + inset.bottom,
+                               width: f.width - 2 * Self.shadowMargin,
+                               height: f.height - inset.top - inset.bottom)
         let inside = cardFrame.contains(NSEvent.mouseLocation)
         guard nestedAcceptsMouse != inside else { return }
         nestedAcceptsMouse = inside
@@ -10141,8 +10196,7 @@ private final class MenuCardAnchorView: NSView {
                 // the transparent shadow gutter is click-away and dismisses.
                 if let contentView = panel?.contentView {
                     let point = contentView.convert(event.locationInWindow, from: nil)
-                    let cardBounds = contentView.bounds.insetBy(
-                        dx: Self.shadowMargin, dy: Self.shadowMargin)
+                    let cardBounds = cardRect(in: contentView)
                     if cardBounds.contains(point) { return }
                 }
                 onDismiss(true)
@@ -10176,14 +10230,14 @@ private final class MenuCardAnchorView: NSView {
             // floating a full button-width too far left.
             origin = CGPoint(
                 x: anchor.maxX - size.width + margin,
-                y: anchor.maxY + Self.gap - margin
+                y: anchor.maxY + Self.gap - cardInsets.bottom
             )
         } else if lowerTrailing {
             // Same trailing alignment, opening downward: the card's top-right
             // meets the control's bottom-right.
             origin = CGPoint(
                 x: anchor.maxX - size.width + margin,
-                y: anchor.minY - Self.gap - size.height + margin
+                y: anchor.minY - Self.gap - size.height + cardInsets.top
             )
         } else if trailing {
             // The anchor is a row inside a card; the card's edge is `cardPad`
@@ -10201,20 +10255,183 @@ private final class MenuCardAnchorView: NSView {
             origin = CGPoint(
                 x: (centered ? anchor.midX - (size.width - margin * 2) / 2
                              : anchor.minX) - margin,
-                y: anchor.minY - Self.gap - size.height + margin
+                y: anchor.minY - Self.gap - size.height + cardInsets.top
             )
         }
         // Never let it walk off the bottom of the display it's on.
         if let visible = (host.screen ?? NSScreen.main)?.visibleFrame {
-            origin.y = max(origin.y, visible.minY + 8 - margin)
-            origin.y = min(origin.y, visible.maxY - size.height + margin - 8)
+            origin.y = max(origin.y, visible.minY + 8 - cardInsets.bottom)
+            origin.y = min(origin.y, visible.maxY - size.height + cardInsets.top - 8)
             // Nor off either side — a chip near the island's edge would otherwise
             // hang its card half off the screen.
             origin.x = min(max(origin.x, visible.minX + 8 - margin),
                            visible.maxX - size.width + margin - 8)
         }
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        if grows {
+            let body = hosting.convert(panel.convertFromScreen(anchor), from: nil)
+            growGeometry = (body, cardRect(in: hosting))
+        }
         updateNestedMouseAcceptance()
+    }
+
+    // MARK: - Grow (glass-popup.tsx `opening: 'grow'`)
+
+    /// The padding around the card in its window, top and bottom: the shadow margin,
+    /// plus `growRoom` on the anchor's side.
+    private var cardInsets: (top: CGFloat, bottom: CGFloat) {
+        let m = Self.shadowMargin
+        return upperLeading ? (m, m + growRoom) : (m + growRoom, m)
+    }
+
+    /// The card's rect in `view` (the hosting view), without its padding.
+    private func cardRect(in view: NSView) -> CGRect {
+        let b = view.bounds, i = cardInsets, m = Self.shadowMargin
+        return CGRect(x: b.minX + m, y: b.minY + (view.isFlipped ? i.top : i.bottom),
+                      width: max(b.width - 2 * m, 0), height: max(b.height - i.top - i.bottom, 0))
+    }
+
+    /// The `open` spring stepped at 120 Hz from `from` to its goal: the opening runs
+    /// until it is still, the closing until it is back on the control
+    /// (`open.x <= 0.012 && |open.v| <= 0.15`), as `advance` does upstream.
+    private static func growFrames(from start: LGSpring, open: Bool) -> [LGSpring] {
+        let quick = LGTempo.quick
+        let spec = open
+            ? LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuOpen : LGMenu.open, 0.05),
+                           zeta: 1 - lgClamp(LGMenu.openBounce, 0, 0.95))
+            : LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuClose : LGMenu.close, 0.05),
+                           zeta: 1 - lgClamp(LGMenu.closeBounce, 0, 0.95))
+        var s = start
+        var frames = [s]
+        for _ in 0..<360 {
+            let moving = lgStepSpring(&s, target: open ? 1 : 0, spec: spec, dt: 1.0 / 120.0)
+            if !open && s.x <= 0.012 && abs(s.v) <= 0.15 {
+                frames.append(LGSpring(x: 0, v: 0))
+                break
+            }
+            frames.append(s)
+            if open && !moving { break }
+        }
+        return frames
+    }
+
+    /// `measure`'s grown shape at `p`, in the hosting view: the anchor's outline grows
+    /// into the card's, the side the card lies on (up or down) ahead of the other.
+    private static func growShape(p: Double, body: CGRect, card: CGRect) -> (rect: CGRect, radius: CGFloat) {
+        let ease: (Bool) -> Double = { leads in
+            p >= 1 ? p : (leads ? 1 - pow(1 - max(p, 0), LGMenu.lead) : pow(max(p, 0), LGMenu.follow))
+        }
+        let px = ease(false), py = ease(true)
+        let bhx = Double(body.width) / 2, bhy = Double(body.height) / 2
+        let hx = max(lgLerp(bhx, Double(card.width) / 2, px), 0.5)
+        let hy = max(lgLerp(bhy, Double(card.height) / 2, py), 0.5)
+        let cx = lgLerp(Double(body.midX), Double(card.midX), px)
+        let cy = lgLerp(Double(body.midY), Double(card.midY), py)
+        let half = min(hx, hy)
+        let far = lgClamp(p)
+        let own = lgLerp(min(bhx, bhy), min(24, half), far)
+        let roundR = min(half, max(own, 2 * LGMenu.round * half))
+        let r = min(half, lgLerp(own, roundR, 1 - lgSmooth(LGMenu.roundFrom, max(LGMenu.roundUntil, LGMenu.roundFrom + 0.01), far)))
+        return (CGRect(x: cx - hx, y: cy - hy, width: 2 * hx, height: 2 * hy), CGFloat(r))
+    }
+
+    /// Plays the grow on the card's layer as Core Animation keyframes (one per 120 Hz
+    /// step of the spring): a mask in the growing shape, an edge along it, the card's
+    /// glass coming in over the first 30% (MENU.frostTo) and its shadow as the shape
+    /// leaves the anchor. The render server runs it; SwiftUI draws the card once.
+    /// Returns how long it runs.
+    @discardableResult
+    private func playGrowMotion(on view: NSView, open: Bool) -> TimeInterval {
+        guard let layer = view.layer, let geo = growGeometry else {
+            playCardMotion(on: view, shown: open)
+            return LGCardMotion.exitDuration
+        }
+        // Where the shape is now: part way through the opening, or open.
+        var start = LGSpring(x: open ? 0 : 1, v: 0)
+        if !open, let run = growRun {
+            let i = Int((CACurrentMediaTime() - run.start) * 120)
+            if i < run.frames.count { start = run.frames[max(i, 0)] }
+        }
+        let frames = Self.growFrames(from: start, open: open)
+        if open { growRun = (CACurrentMediaTime(), frames) }
+        growToken += 1
+        let token = growToken
+
+        // Layer space follows the view's unless AppKit did not flip the layer with it.
+        let flip = view.isFlipped != layer.isGeometryFlipped
+        let h = layer.bounds.height
+        func path(_ p: Double) -> CGPath {
+            var (rect, r) = Self.growShape(p: p, body: geo.body, card: geo.card)
+            if flip { rect.origin.y = h - rect.maxY }
+            r = min(r, rect.width / 2, rect.height / 2)
+            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        }
+        let paths = frames.map { path($0.x) }
+        let glass = frames.map { NSNumber(value: lgSmooth(LGMenu.frostFrom, max(LGMenu.frostTo, LGMenu.frostFrom + 0.01), lgClamp($0.x))) }
+        // How far the shape stands out of the anchor: the card's shadow comes with it.
+        let shade = frames.map { f -> NSNumber in
+            let s = Self.growShape(p: f.x, body: geo.body, card: geo.card).rect
+            let out = max(Double(s.width - geo.body.width), Double(s.height - geo.body.height)) / 2
+            return NSNumber(value: lgSmooth(0, 48, 2 * out))
+        }
+        let duration = Double(max(frames.count - 1, 1)) / 120.0
+
+        let mask = (layer.mask as? CAShapeLayer) ?? CAShapeLayer()
+        mask.frame = layer.bounds
+        mask.fillColor = NSColor.black.cgColor
+        // The mask's own shadow lets the card's shadow through around the shape.
+        mask.shadowColor = NSColor.black.cgColor
+        mask.shadowRadius = 14
+        mask.shadowOffset = CGSize(width: 0, height: layer.isGeometryFlipped ? 5 : -5)
+        let edge = (layer.sublayers?.first { $0.name == "lgGrowEdge" } as? CAShapeLayer) ?? {
+            let e = CAShapeLayer()
+            e.name = "lgGrowEdge"
+            e.fillColor = nil
+            e.lineWidth = 1
+            e.zPosition = 1000
+            layer.addSublayer(e)
+            return e
+        }()
+        edge.frame = layer.bounds
+        edge.strokeColor = NSColor.white.withAlphaComponent(light ? 0.9 : 0.22).cgColor
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        view.alphaValue = 1
+        layer.removeAnimation(forKey: "lgCardMotion")
+        layer.mask = mask
+        mask.path = paths.last
+        edge.path = paths.last
+        mask.shadowOpacity = shade.last?.floatValue ?? 1
+        layer.opacity = glass.last?.floatValue ?? 1
+        edge.opacity = glass.last?.floatValue ?? 1
+        func keys(_ keyPath: String, _ values: [Any]) -> CAKeyframeAnimation {
+            let a = CAKeyframeAnimation(keyPath: keyPath)
+            a.values = values
+            a.duration = duration
+            a.calculationMode = .linear
+            if !open {
+                a.fillMode = .forwards
+                a.isRemovedOnCompletion = false
+            }
+            return a
+        }
+        CATransaction.setCompletionBlock { [weak self, weak layer, weak edge] in
+            // Open and still: the card stands on its own (its own edge and shadows).
+            guard open, let self, self.growToken == token, let layer else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.mask = nil
+            edge?.removeFromSuperlayer()
+            CATransaction.commit()
+        }
+        mask.add(keys("path", paths), forKey: "lgGrow")
+        mask.add(keys("shadowOpacity", shade), forKey: "lgGrowShade")
+        edge.add(keys("path", paths), forKey: "lgGrow")
+        edge.add(keys("opacity", glass), forKey: "lgGrowGlass")
+        layer.add(keys("opacity", glass), forKey: "lgGrowGlass")
+        CATransaction.commit()
+        return duration
     }
 
     override func layout() {

@@ -2168,7 +2168,7 @@ private struct JevPinnedChip: View {
             }
             .foregroundStyle(Color.primary.opacity(hovering ? 1 : 0.82))
             .padding(.horizontal, 10)
-            .frame(height: 26)
+            .frame(height: 32)
             .glassCapsule(in: Capsule(style: .continuous), brighter: hovering)
             .contentShape(Capsule(style: .continuous))
         }

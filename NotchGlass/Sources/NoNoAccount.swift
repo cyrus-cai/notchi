@@ -782,19 +782,22 @@ final class NoNoAccount: ObservableObject {
     }
 
     /// Ask whether `message` is worth sending now. `kind` is `reminder`,
-    /// `event` or `followup`; `localTime` is the user's time now ("Thursday
+    /// `event` or `followup`; `incoming` instead asks whether one item that just
+    /// arrived is worth looking at before the next scheduled check, with
+    /// `watching` as what Notchi follows for the user; `localTime` is the user's time now ("Thursday
     /// 14:05"); `sentToday` is how many proactive messages the last 24 hours
     /// already had. Nil on any failure; the caller then sends. The caller
     /// must have run `ClipPrivacy` first.
     func checkProactive(kind: String, message: String, localTime: String,
-                        sentToday: Int) async -> ProactiveVerdict? {
+                        sentToday: Int, watching: String = "") async -> ProactiveVerdict? {
         if DecisionModel.usesOwn {
-            return await OwnDecisionModel.checkProactive(kind: kind, message: message,
-                                                         localTime: localTime, sentToday: sentToday)
+            return await OwnDecisionModel.checkProactive(kind: kind, message: message, localTime: localTime,
+                                                         sentToday: sentToday, watching: watching)
         }
         guard hasToken else { return nil }
-        let body: [String: Any] = ["kind": kind, "message": message,
+        var body: [String: Any] = ["kind": kind, "message": message,
                                    "local_time": localTime, "sent_today": sentToday]
+        if kind == "incoming" { body["watching"] = String(watching.prefix(1000)) }
         guard var request = try? jsonRequest("/proactive", body: body, authorized: true) else { return nil }
         request.timeoutInterval = 4
         return try? await jev("proactive") { try await send(request) as ProactiveVerdict }

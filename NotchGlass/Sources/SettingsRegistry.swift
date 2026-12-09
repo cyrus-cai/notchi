@@ -784,6 +784,25 @@ enum SettingsRegistry {
             }
         ),
         ScalarAppSetting(
+            id: "jev_auto_pin",
+            section: .appearance,
+            titleKey: "general.jevAutoPin",
+            hint: "keep the menu bar card open for answers you might come back to",
+            kind: .bool,
+            defaultsKeys: ["jev.autoPin"],
+            read: { _ in String(NotchModel.jevAutoPinEnabled) },
+            prepare: { value, _ in
+                guard let enabled = parseBoolean(value) else { throw invalidBoolean("jev_auto_pin") }
+                return PreparedAppSetting(
+                    id: "jev_auto_pin",
+                    summary: changeSentence(L("general.jevAutoPin"), localizedToggle(enabled)),
+                    isNoOp: enabled == NotchModel.jevAutoPinEnabled
+                ) {
+                    UserDefaults.standard.set(enabled, forKey: NotchModel.jevAutoPinKey)
+                }
+            }
+        ),
+        ScalarAppSetting(
             id: "force_click_pressure",
             section: .appearance,
             titleKey: "general.forceClickPressure",

@@ -381,7 +381,8 @@ struct LiquidGlassButtonGroup<Content: View>: View {
                             layer, w: w, h: h, padX: Self.pad, padTop: Self.pad,
                             corner: orientation == .vertical ? (cornerRadius ?? 20) : cornerRadius,
                             swell: true, optics: optics, tint: 0.6, surface: tokens.surface,
-                            tinted: fill
+                            tinted: fill,
+                            growCap: orientation == .vertical ? 3 : nil
                         )
                         // Cyrus's tuned group material (values in units of refH / 80, as tuned).
                         let refH = cornerRadius != nil ? min(min(w, h), 40.0) : min(w, h)
@@ -591,10 +592,9 @@ struct LGCardPresenceMotion: ViewModifier {
 /// (`open.x <= 0.012 && |open.v| <= 0.15`), so closing is the same path back.
 @MainActor
 final class LGGrowDriver: ObservableObject {
-    /// `open.x`: 0 on the control, 1 at the menu's box (past it while it lands).
-    @Published private(set) var p: Double = 0
-    /// `out`: how much of the list shows (stepItems, `grows`).
-    @Published private(set) var contentOut: Double = 0
+    /// The per-frame values, on their own object: only the stage reads them, so
+    /// the trigger and the hidden measuring copy of the list are not rebuilt every frame.
+    let phase = LGGrowPhase()
     /// Out of the control and not landed back yet.
     @Published private(set) var mounted = false
 
@@ -619,8 +619,13 @@ final class LGGrowDriver: ObservableObject {
 
     private func start() {
         guard link == nil else { return }
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        // The screen the menu is on (it opens under the pointer), so the link runs at
+        // that display's rate; ProMotion screens are asked for 120 Hz.
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+                ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let l = screen.displayLink(target: self, selector: #selector(tick(_:)))
+        l.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         l.add(to: .main, forMode: .common)
         link = l
         last = 0
@@ -633,7 +638,9 @@ final class LGGrowDriver: ObservableObject {
 
     @objc private func tick(_ l: CADisplayLink) {
         let now = l.timestamp
-        let dt = last == 0 ? 1.0 / 60.0 : min(max(now - last, 0), 1.0 / 20.0)
+        // First frame: one frame of this display, not a fixed 1/60 s.
+        let first = l.targetTimestamp > now ? min(l.targetTimestamp - now, 1.0 / 60.0) : 1.0 / 60.0
+        let dt = last == 0 ? first : min(max(now - last, 0), 1.0 / 20.0)
         last = now
         if !advance(dt: dt, still: false) { stop() }
     }
@@ -679,8 +686,34 @@ final class LGGrowDriver: ObservableObject {
     }
 
     private func publish() {
-        if p != open.x { p = open.x }
-        if contentOut != out { contentOut = out }
+        let next = LGGrowPhase.Value(p: open.x, out: out)
+        if phase.value != next { phase.value = next }
+    }
+}
+
+/// `open.x` (0 on the control, 1 at the menu's box, past it while it lands) and
+/// `out` (how much of the list shows), published together once a frame.
+@MainActor
+final class LGGrowPhase: ObservableObject {
+    struct Value: Equatable { var p: Double = 0; var out: Double = 0 }
+    @Published var value = Value()
+}
+
+/// Reads the per-frame phase so only the stage is rebuilt on each frame.
+private struct LGGrowStageHost<Content: View>: View {
+    @ObservedObject var phase: LGGrowPhase
+    let trigger: CGSize
+    let list: CGSize
+    let gap: CGFloat
+    let panelRadius: CGFloat
+    let hovered: Bool
+    let frameBox: LGGrowFrameBox
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        LGGrowStage(p: phase.value.p, contentOut: phase.value.out,
+                    trigger: trigger, list: list, gap: gap, panelRadius: panelRadius,
+                    hovered: hovered, frameBox: frameBox, content: content)
     }
 }
 
@@ -724,7 +757,7 @@ struct LiquidGlassGrowMenu<Label: View, Content: View>: View {
         .onHover { hovering = $0 }
         .overlay(alignment: .topTrailing) {
             if driver.mounted {
-                LGGrowStage(p: driver.p, contentOut: driver.contentOut,
+                LGGrowStageHost(phase: driver.phase,
                             trigger: CGSize(width: triggerSize, height: triggerSize),
                             list: listSize, gap: gap, panelRadius: panelRadius,
                             hovered: hovering && !isOpen,
@@ -784,6 +817,76 @@ struct LiquidGlassGrowMenu<Label: View, Content: View>: View {
 /// its dismissal monitor.
 final class LGGrowFrameBox { var frame: CGRect? }
 
+/// The list's clip while the glass is smaller than it: the glass's rounded rect in
+/// the stage, or the whole stage once it is not.
+private struct LGGrowClip: InsettableShape {
+    var rect: CGRect?
+    var radius: Double
+    var inset: CGFloat = 0
+    func path(in bounds: CGRect) -> Path {
+        guard let rect else { return Path(bounds) }
+        let r = rect.insetBy(dx: inset, dy: inset)
+        guard r.width > 0, r.height > 0 else { return Path() }
+        return Path(roundedRect: r, cornerRadius: max(CGFloat(radius) - inset, 0), style: .continuous)
+    }
+    func inset(by amount: CGFloat) -> LGGrowClip {
+        var c = self
+        c.inset += amount
+        return c
+    }
+}
+
+/// `LGSurfaceCardBackground` for the growing shape. The native glass stays at the
+/// menu's own box for the whole motion and is cut to the shape: resizing a
+/// `glassEffect` every frame is slow, and the window server moves its geometry on its
+/// own clock, so it trails the shape drawn over it. The veil, sheen, edge and shadow
+/// are paths and follow the shape exactly.
+private struct LGGrowCardGlass: View {
+    let stage: CGSize
+    let shapeRect: CGRect
+    let radius: Double
+    let restRect: CGRect
+    let restRadius: CGFloat
+    let shadowAmount: Double
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let shape = LGGrowClip(rect: shapeRect, radius: radius)
+        let rest = RoundedRectangle(cornerRadius: restRadius, style: .continuous)
+        let H = max(stage.height, 1)
+        let top = UnitPoint(x: 0.5, y: shapeRect.minY / H)
+        let mid = UnitPoint(x: 0.5, y: shapeRect.midY / H)
+        let bottom = UnitPoint(x: 0.5, y: shapeRect.maxY / H)
+        ZStack(alignment: .topLeading) {
+            rest.fill(.clear)
+                .nativeGlass(in: rest,
+                             tintOpacity: GlassMaterial.bakedTint,
+                             tint: dark ? .black : .white,
+                             frosted: !dark)
+                .frame(width: restRect.width, height: restRect.height)
+                .offset(x: restRect.minX, y: restRect.minY)
+                .frame(width: stage.width, height: stage.height, alignment: .topLeading)
+                .clipShape(shape)
+            // The shadow is the veil path's, not the whole group's, so there is no offscreen
+            // pass every frame. A shadow takes its source's alpha: divided back out here.
+            let veil = dark ? 0.56 : 0.55
+            shape.fill(dark ? Color.black.opacity(veil) : Color.white.opacity(veil))
+                .shadow(color: .black.opacity(min(0.18 * shadowAmount / veil, 1)), radius: 12, y: 5)
+            shape.fill(LinearGradient(colors: [Color.white.opacity(dark ? 0.08 : 0.35), .clear],
+                                      startPoint: top, endPoint: mid))
+            shape.strokeBorder(
+                LinearGradient(colors: dark
+                                   ? [Color.white.opacity(0.26), Color.white.opacity(0.08)]
+                                   : [Color.white.opacity(0.92), Color.black.opacity(0.10)],
+                               startPoint: top, endPoint: bottom),
+                lineWidth: 1)
+        }
+        .frame(width: stage.width, height: stage.height, alignment: .topLeading)
+        .allowsHitTesting(false)
+    }
+}
+
 /// glass-popup.tsx `measure` (the `grown` shape), `lensFor` (the control's
 /// glass giving way to the card's by `card`), the card's CSS shadow at `out`,
 /// and `carry` (the list cut to the glass while it is smaller, softened while
@@ -832,37 +935,40 @@ private struct LGGrowStage<Content: View>: View {
                       (ccy + cH / 2) - (cy + hy), (cx - hx) - (ccx - cW / 2) ]
         let cut = out > 0 && inset.contains { $0 > 0.5 }
         let soft = out > 0 && out < 1 ? LGMenu.contentBlur * (1 - out) : 0
-        let shape = RoundedRectangle(cornerRadius: r, style: .continuous)
-
         ZStack(alignment: .topLeading) {
             ZStack {
-                // The control's glass (clear, lit), `strength: 1 - card`.
-                LiquidGlassButtonGroup(orientation: .horizontal, hovered: hovered, cornerRadius: r) {
-                    Color.clear.frame(width: max(2 * hx - 6, 1), height: max(2 * hy - 6, 1))
+                // The control's glass (clear, lit), `strength: 1 - card`. Its Metal view is
+                // resized and redrawn on every frame it is in the tree, so it leaves once the
+                // card's glass covers it (`card` reaches 1 at far = MENU.frostTo).
+                if card < 0.999 {
+                    LiquidGlassButtonGroup(orientation: .horizontal, hovered: hovered, cornerRadius: r) {
+                        Color.clear.frame(width: max(2 * hx - 6, 1), height: max(2 * hy - 6, 1))
+                    }
+                    .opacity(1 - card)
                 }
-                .opacity(1 - card)
-                // The card's glass (SURFACE_CARD), its CSS shadow at `out`.
-                LGSurfaceCardBackground(shape: shape, shadowAmount: shapeOut)
-                    .frame(width: 2 * hx, height: 2 * hy)
-                    .opacity(card)
             }
             .frame(width: 2 * hx, height: 2 * hy)
             .position(x: cx, y: cy)
+
+            // The card's glass (SURFACE_CARD), its CSS shadow at `out`.
+            LGGrowCardGlass(stage: CGSize(width: W, height: H),
+                            shapeRect: CGRect(x: cx - hx, y: cy - hy, width: 2 * hx, height: 2 * hy),
+                            radius: r,
+                            restRect: CGRect(x: ccx - cW / 2, y: ccy - cH / 2, width: cW, height: cH),
+                            restRadius: panelRadius,
+                            shadowAmount: shapeOut)
+                .opacity(card)
 
             // The list stays in its place; the glass opens over it.
             content()
                 .frame(width: list.width, height: list.height)
                 .position(x: ccx, y: ccy)
-                .mask {
-                    if cut {
-                        shape.frame(width: 2 * hx, height: 2 * hy).position(x: cx, y: cy)
-                            .frame(width: W, height: H, alignment: .topLeading)
-                    } else {
-                        Rectangle()
-                    }
-                }
+                // A clip path, not a mask: a mask renders the list and the mask
+                // into offscreen layers on every frame.
+                .clipShape(LGGrowClip(rect: cut ? CGRect(x: cx - hx, y: cy - hy, width: 2 * hx, height: 2 * hy) : nil,
+                                      radius: r))
                 .opacity(out)
-                .blur(radius: soft)
+                .blur(radius: soft > 0.05 ? soft : 0)
                 .allowsHitTesting(out > 0.5)
         }
         .frame(width: W, height: H, alignment: .topLeading)

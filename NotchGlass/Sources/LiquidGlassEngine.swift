@@ -1929,7 +1929,7 @@ func lgLayerUniforms(
     corner: Double? = nil, swell: Bool, optics o: LGOptics, tint: Double,
     surface: SIMD3<Float>, tinted: SIMD3<Float>? = nil,
     stretch: (x: Double, y: Double) = (1, 1), shift: (x: Double, y: Double) = (0, 0),
-    hostScaled: Bool = false
+    hostScaled: Bool = false, growCap: Double? = nil
 ) -> LGEngineUniforms {
     // Upstream the host (and the canvas in it) is scaled by `scale` and the glass divides it back
     // out; here the canvas is not scaled with the host, so the glass carries the whole of it.
@@ -1937,7 +1937,9 @@ func lgLayerUniforms(
     let p = lgClamp(s.press.x, -0.12, 1.15)
     let sc = hostScaled ? max(0.5, s.scale.x) : 1
     let k = lgLerp(1, min(LGLayer.pressScale, maxScale), p) / sc
-    let grow = swell ? (h * LGLayer.hoverGrow) / sc : 0
+    // `growCap`: the most the swell adds per side, pt. A tall card would
+    // otherwise grow by 8% of its height.
+    let grow = swell ? min(h * LGLayer.hoverGrow, growCap ?? .infinity) / sc : 0
     let t = s.hasDroplet ? lgClamp(s.drop.x, 0, 1.06) : 0
     let pull = h * (1 + LGLayer.dropletGap) * t
     let sh = max(1, h)

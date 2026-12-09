@@ -779,7 +779,7 @@ struct InlineSettingsView: View {
                 return ["appearance.primaryMode",
                         "appearance.notchMode", "appearance.showOn",
                         "general.hoverSensitivity",
-                        "general.menuBarIcon", "menuBarCard.position",
+                        "general.menuBarIcon", "menuBarCard.position", "general.jevAutoPin",
                         "appearance.hoverMode", "general.forceClickPressure",
                         "general.appPresence", "appearance.appIcon", "general.dockIcon.toggle",
                         "messageSounds"]
@@ -1011,6 +1011,8 @@ struct InlineSettingsView: View {
                 return ["menubar", "status bar", "top bar", "notch", "菜单栏", "状态栏"]
             case "menuBarCard.position":
                 return ["card", "corner", "top right", "placement", "location", "卡片位置", "弹窗位置"]
+            case "general.jevAutoPin":
+                return ["pin", "sticky", "stay open", "keep open", "自动置顶", "固定"]
             case "messageSounds":
                 return ["sound", "audio", "sfx", "chime", "mute", "volume", "notification", "声音", "音效", "提示音", "静音"]
             case "shortcuts.summon":
@@ -1257,6 +1259,7 @@ struct InlineSettingsView: View {
     @State private var proxyStatus: String = ""
     /// `WeatherCity`'s storage; the row edits it in place.
     @AppStorage("weather.city") private var weatherCity: String = ""
+    @AppStorage("jev.autoPin") private var jevAutoPinEnabled = false
 
     /// Live macOS authorization state for each protected capability the app
     /// uses. Missing entries read as `.checking`. Re-read while the permissions
@@ -1958,6 +1961,9 @@ struct InlineSettingsView: View {
                         childRows {
                             menuBarCardPlacementRow
                                 .searchTarget("menuBarCard.position", active: highlightedSearchKey)
+                            cardDivider
+                            jevAutoPinRow
+                                .searchTarget("general.jevAutoPin", active: highlightedSearchKey)
                         }
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     }
@@ -6316,6 +6322,20 @@ struct InlineSettingsView: View {
         }
     }
 
+
+    /// Whether Jev may pin an answer on the menu bar card
+    /// (`NotchModel.judgeCardPin`). Off by default.
+    private var jevAutoPinRow: some View {
+        settingRow(label: L("general.jevAutoPin"), info: L("general.jevAutoPin.hint"), aligned: true) {
+            Toggle("", isOn: Binding(
+                get: { jevAutoPinEnabled },
+                set: { Haptics.levelChange(); jevAutoPinEnabled = $0 }
+            ))
+            .labelsHidden()
+            .toggleStyle(NotchSwitchToggleStyle())
+            .controlSize(.mini)
+        }
+    }
 
     /// Where the menu bar card opens: under the icon, or flush with the
     /// screen's right edge. Same cards as the icon row above.

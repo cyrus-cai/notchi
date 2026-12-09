@@ -3005,7 +3005,10 @@ final class NotchModel: ObservableObject {
         if !context.since.isEmpty {
             out += "[What the user wrote in the main conversation since your last round, not typed "
                 + "into this loop. Most of it is about other things; act only on what concerns this loop:]\n"
-                + context.since.map(contextLine).joined(separator: "\n") + "\n\n"
+                + context.since.map { turn in
+                    guard let prior = context.answered[turn.id] else { return contextLine(turn) }
+                    return contextLine(turn) + "  (answering the main conversation's line: \"\(prior)\")"
+                }.joined(separator: "\n") + "\n\n"
         }
         if !context.unanswered.isEmpty {
             out += "[This loop's reports that reached the user after they last wrote; no reply yet:]\n"
@@ -11984,6 +11987,7 @@ final class NotchModel: ObservableObject {
         // the sitting) goes the same way: it cannot open the conversation.
         var pendingProactive: [String] = []
         var seenUser = false
+        let lastUserID = kept.last(where: { $0.role == "user" })?.id
         for turn in kept {
             // Reactions the user put on this message go on the next user
             // message, like the other harness notes. They ask for no reply.
@@ -12014,6 +12018,15 @@ final class NotchModel: ObservableObject {
                 pendingProactive.append("[Harness note, not from the user: your last message before this one, "
                     + "sent\(when): \"\(turn.text)\" The message below may be their reply to it.]")
                 continue
+            }
+            // A background report reaches the model in full only in the round
+            // that answers it. After that the user knows only that answer, so
+            // later rounds get a pointer instead of the output: on 2026-12-09
+            // replies named things from task output the user never saw
+            // (a second cart item, "Stripe 会话"), and read as jumps.
+            if turn.role == "user", turn.hidesUserBubble, turn.id != lastUserID,
+               let stub = Self.backgroundReportStub(turn.text) {
+                text = stub
             }
             if turn.role == "user" {
                 seenUser = true
@@ -12064,6 +12077,26 @@ final class NotchModel: ObservableObject {
         let keptFrom = kept.first.flatMap { first in turns.firstIndex(where: { $0.id == first.id }) }
             ?? turns.count
         return (messages, keptFrom)
+    }
+
+    /// The wire text of a background report (`reportTaskInMainThread`, a
+    /// failed loop round) once the round that answered it is over; nil for any
+    /// other hidden turn, which keeps its text.
+    nonisolated static func backgroundReportStub(_ text: String) -> String? {
+        guard text.hasPrefix("[Not from the user.") else { return nil }
+        let title = text.split(separator: "\"", maxSplits: 2, omittingEmptySubsequences: false)
+            .dropFirst().first.map(String.init) ?? ""
+        let what: String
+        if text.contains("round failed") {
+            what = "a round of the loop \"\(title)\" failed"
+        } else if text.contains("ended without a result") {
+            what = "the background task \"\(title)\" ended without a result"
+        } else {
+            what = "the background task \"\(title)\" finished and sent you its output"
+        }
+        return "[Harness note, not from the user: here \(what). The user never saw that output; they saw only "
+            + "your reply that follows, so what is not in that reply is unknown to them. Talk with them from "
+            + "what they have seen; read_task on that task returns the output if you need a detail from it.]"
     }
 
     /// The exchanges this round did not send, one archive row per dated
@@ -13147,6 +13180,7 @@ final class NotchModel: ObservableObject {
                     if onMainThread, loopRound == nil, !taskRound {
                         harness.maxIterations = Self.mainRoundStepCap
                         harness.capWarning = Self.mainRoundCapWarning
+                        harness.lastToolTurnTools = [StartTaskTool.toolName]
                     }
                     // A line from the idle prompt that the model only filed as a
                     // note ends here: no second model turn for a reply that would
@@ -14753,14 +14787,22 @@ final class NotchModel: ObservableObject {
       "memory": { "file": "<filename.md>", "note": "<one concise bullet to remember>" } | null
     }
 
-    Guidelines:
-    1. Choose "reply" when a brief text response genuinely helps:
-       - Dislike (👎): briefly acknowledge what missed the mark, adjust, or ask a focused 1-line follow-up if needed. Never over-apologize.
-       - Strong interest / momentum (👀, 🚀) on a specific link, option, or idea: offer a crisp next step or one-line follow-up.
-       - Warmth / celebration (❤️, 🎉, 🙏) when a short human reply fits naturally.
-       Keep replies concise (1–2 short sentences max), matching the conversation's language and tone.
-    2. Choose "react" when an emoji back on the message the user reacted to feels right and text would be noisy. The same emoji is fine.
-       Choose "react" for a simple acknowledgment / wrap-up (e.g., a casual 👍) too. Always answer with one of the two.
+    Facts about this reply:
+    - It has no tools. It cannot search, open, export, write files or start a task. A reply that says
+      you will do something ("行，那我就按这版导出") is a promise nothing will keep. On 2026-12-08 a ✈️
+      reaction got "那我把这份行程导出…？" and then "行，那我就按这版导出", and nothing was exported.
+    - A reaction is the user's feedback on a message, not a question. The user did not type anything.
+      Text they did not ask for lands in their conversation as a new message. On 2026-12-08 reactions
+      (❤️, 🙏, 👀, 🎉) drew eight unrequested lines such as "嫌太软就直说，我再给你来个…" and
+      "要的话我按一个具体场合给你排个座位示意图…".
+    - A reaction on the user's own message is them marking it, not asking you anything.
+
+    How to choose:
+    1. "reply" only when the reaction tells you something in the last answer was wrong or missed what
+       the user wanted (usually 👎): one sentence that says what you take from it, in the user's language.
+       It may state the corrected fact if the conversation above already contains it. It does not offer
+       or promise work; the user will ask when they want more.
+    2. Every other reaction: "react". Pick one emoji back, or the same one.
     3. Memory linkage (independent of action):
        - Set "memory" ONLY when the reaction reveals a durable preference, taste, or correction worth remembering across future conversations — especially on a dislike (👎) indicating what the user dislikes (style, topic, cadence, type of recommendation) or a clear positive preference.
        - Reuse an existing memory file from the list below when one fits (e.g., "preferences.md"); otherwise use "preferences.md".
@@ -15960,8 +16002,11 @@ final class NotchModel: ObservableObject {
         }
     }
 
-    /// Jev pinning answers on the card. Off; the setting was removed.
-    static let jevAutoPinEnabled = false
+    /// Jev pinning answers on the card (Settings → Appearance). Off by default.
+    static let jevAutoPinKey = "jev.autoPin"
+    static var jevAutoPinEnabled: Bool {
+        UserDefaults.standard.object(forKey: "jev.autoPin") as? Bool ?? false
+    }
 
     /// Sets or removes an automatic pin. A pin the user set is never touched.
     private func setAutoPin(_ pinned: Bool) {
@@ -17478,9 +17523,11 @@ extension NotchModel {
     static let mainRoundStepCap = 6
 
     /// On the last tool turn of a main-thread round (`AgentHarness.capWarning`).
-    static let mainRoundCapWarning = "\n\n[System note] One tool turn is left in this reply. "
-        + "If the work is not finished, use it to call start_task with the goal, context and "
-        + "done_when of what is left, then tell the user in one line that it is running."
+    static let mainRoundCapWarning = "\n\n[System note] One tool turn is left in this reply, and the only "
+        + "tool on it is start_task. Nothing runs after this reply until the user writes again, so a reply "
+        + "that says what you will do next leaves that work undone. If the work is not finished, call "
+        + "start_task with the goal, the context (what you found so far, the exact command or step that is "
+        + "next) and done_when; then tell the user in one line that it is running. If it is finished, answer."
 
     /// How long a task round, or a round of a thread that used an app,
     /// waits for connectors still starting.
@@ -18200,7 +18247,9 @@ extension NotchModel {
             : "[Not from the user. The background task \"\(title)\" you started has finished. Its final output:\n\n\(body.prefix(4000))\n\n"
                 + (told.map { "The task already told the user at \(Self.taskIndexFormatter.string(from: $0.at)): \"\($0.text.prefix(600))\" " }
                    ?? "The user has not seen this output, only what you or the task told them before. ")
-                + "Tell them the result as you would after doing the work yourself. If the user already knows "
+                + "Tell them the result as you would after doing the work yourself. They know only the messages they "
+                + "can see in this conversation: a name, place, number or term from the output that you use needs "
+                + "its own few words in your reply. Later rounds keep only your reply, not this output. If the user already knows "
                 + "everything in the output, reply with exactly SKIP. If something is left undone, do it or "
                 + "start it again yourself rather than asking them to.\(writes)]"
         var seed = main.conversation
@@ -18559,6 +18608,12 @@ extension NotchModel {
     struct MainThreadContext {
         var unanswered: [Turn] = []
         var since: [Turn] = []
+        /// With `usersOnly`: the assistant line each user turn in `since`
+        /// answered, keyed by the user turn's id. On 2026-12-08 the user
+        /// wrote "停掉吧" about a spreadsheet task; the Gmail loop saw that
+        /// line alone, took it as aimed at itself, and asked the user to
+        /// pause it ("这个是什么东西" followed).
+        var answered: [UUID: String] = [:]
         var isEmpty: Bool { unanswered.isEmpty && since.isEmpty }
     }
 
@@ -18596,7 +18651,8 @@ extension NotchModel {
         if let lastReport, lastReport + 1 < convo.endIndex {
             var budget = Self.mainThreadContextLimit
             var picked: [Turn] = []
-            for turn in convo[(lastReport + 1)...].reversed() {
+            for index in convo[(lastReport + 1)...].indices.reversed() {
+                let turn = convo[index]
                 if turn.threadReport || turn.threadLink != nil { continue }
                 if turn.role == "user", turn.hidesUserBubble { continue }
                 if usersOnly, turn.role != "user" { continue }
@@ -18606,6 +18662,14 @@ extension NotchModel {
                 budget -= min(body.count, 800)
                 if budget < 0 { break }
                 picked.append(turn)
+                if usersOnly,
+                   let prior = convo[..<index].last(where: {
+                       $0.role == "assistant" && !$0.isError && !$0.streaming
+                           && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   }) {
+                    let what = prior.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    out.answered[turn.id] = String(what.prefix(160))
+                }
             }
             out.since = picked.reversed()
         }

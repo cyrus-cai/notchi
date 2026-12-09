@@ -111,12 +111,12 @@ enum OwnDecisionModel {
             : await DecisionEndpointClient.checkMemory(question: question, answer: answer)
     }
     static func checkProactive(kind: String, message: String, localTime: String,
-                               sentToday: Int) async -> NoNoAccount.ProactiveVerdict? {
+                               sentToday: Int, watching: String) async -> NoNoAccount.ProactiveVerdict? {
         DecisionModel.current == .jevKey
-            ? await TypeSafeJevClient.checkProactive(kind: kind, message: message,
-                                                     localTime: localTime, sentToday: sentToday)
-            : await DecisionEndpointClient.checkProactive(kind: kind, message: message,
-                                                          localTime: localTime, sentToday: sentToday)
+            ? await TypeSafeJevClient.checkProactive(kind: kind, message: message, localTime: localTime,
+                                                     sentToday: sentToday, watching: watching)
+            : await DecisionEndpointClient.checkProactive(kind: kind, message: message, localTime: localTime,
+                                                          sentToday: sentToday, watching: watching)
     }
 }
 
@@ -258,6 +258,14 @@ enum TypeSafeJevClient {
         "false": "It is vague or trivial, a placeholder or a test entry, routine housekeeping that can wait, something at an hour most people are asleep, or one more message after many already today.",
     ]
 
+    /// `backend/src/proactive.ts` (`incoming`), word for word.
+    private static let incomingInstructions = "An assistant on someone's Mac reads what arrives in their mail and connected apps and checks in on its own schedule. `message` is one item that just arrived. `watching` is what the assistant is following for them right now, and may be empty. `local_time` is their time now. The item is worth the assistant looking at now rather than at its next scheduled check. The text may be in any language."
+
+    private static let incomingCriteria: [String: String] = [
+        "true": "A real person wrote to them or is waiting on them, or the item changes something they set up or depend on: a booking, an order, a delivery, a price they track, an approval, a review request, a deadline, an account or security matter, or anything on the watching list.",
+        "false": "It is a promotion, a newsletter, a digest, an automated summary, or a notification that changes nothing for them and can wait.",
+    ]
+
     static func sense(_ text: String) async -> NoNoAccount.SenseVerdict? {
         let questions: [String: Any] = ["kind": ["type": "choice", "instructions": memoryInstructions,
                                                  "criteria": memoryKinds]]
@@ -323,11 +331,16 @@ enum TypeSafeJevClient {
     }
 
     static func checkProactive(kind: String, message: String, localTime: String,
-                               sentToday: Int) async -> NoNoAccount.ProactiveVerdict? {
-        let questions: [String: Any] = ["worth": ["type": "noul", "instructions": proactiveInstructions,
-                                                  "criteria": proactiveCriteria]]
-        let state: [String: Any] = ["kind": kind, "message": message,
-                                    "local_time": localTime, "sent_today": sentToday]
+                               sentToday: Int, watching: String) async -> NoNoAccount.ProactiveVerdict? {
+        let incoming = kind == "incoming"
+        let questions: [String: Any] = ["worth": [
+            "type": "noul",
+            "instructions": incoming ? incomingInstructions : proactiveInstructions,
+            "criteria": incoming ? incomingCriteria : proactiveCriteria,
+        ]]
+        let state: [String: Any] = incoming
+            ? ["message": message, "watching": watching, "local_time": localTime]
+            : ["kind": kind, "message": message, "local_time": localTime, "sent_today": sentToday]
         guard let answers = await ask(surface: "proactive", state: state, questions: questions, timeout: 4),
               let p = ((answers["worth"] as? [String: Any])?["noul"] as? NSNumber)?.doubleValue
         else { return nil }
@@ -551,7 +564,24 @@ enum DecisionEndpointClient {
     }
 
     static func checkProactive(kind: String, message: String, localTime: String,
-                               sentToday: Int) async -> NoNoAccount.ProactiveVerdict? {
+                               sentToday: Int, watching: String) async -> NoNoAccount.ProactiveVerdict? {
+        if kind == "incoming" {
+            let system = """
+            An assistant on someone's Mac reads what arrives in their mail and connected apps and checks in on its own \
+            schedule. Decide how likely one item that just arrived is worth the assistant looking at now rather than at its \
+            next scheduled check. The text may be in any language.
+            Likely: a real person wrote to them or is waiting on them, or the item changes something they set up or depend \
+            on: a booking, an order, a delivery, a price they track, an approval, a review request, a deadline, an account or \
+            security matter, or anything on the watching list.
+            Unlikely: a promotion, a newsletter, a digest, an automated summary, or a notification that changes nothing for \
+            them and can wait.
+            Answer with only a JSON object: {"probability": <0 to 1, how likely it is worth looking at now>}
+            """
+            let user = "Their time now: \(localTime)\nWatching:\n\(watching.isEmpty ? "(nothing)" : watching)\n\nItem:\n\(message)"
+            guard let reply = await ask(surface: "proactive", system: system, user: user, timeout: 4),
+                  let p = probability(reply["probability"]) else { return nil }
+            return NoNoAccount.ProactiveVerdict(verdict: p >= 0.5 ? "send" : "hold", probability: p)
+        }
         let system = """
         An assistant on someone's Mac is about to write to them without being asked. Decide how likely the message is \
         worth interrupting them for right now. The kind says where it comes from: "reminder" is a reminder of theirs that \

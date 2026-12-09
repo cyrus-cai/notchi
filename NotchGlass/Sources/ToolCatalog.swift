@@ -14,6 +14,13 @@ import Foundation
 // is the same on every question, so a provider's prompt cache keeps matching
 // from one question to the next, and within a run the list only grows.
 
+/// A group's schema can require only `action`, so every other argument reads
+/// as optional to the model. Writes that carry a whole file (`memory_write`,
+/// `write_file`) stay their own tools, where `content` is required: on
+/// 2026-12-04 and 2026-12-09 DeepSeek V4.1 Flash called `files`/`memory`
+/// action=write without `content` two and three times in a row, and the
+/// memory file kept the rule the user had just corrected.
+///
 /// Several tools behind one name. `action` picks the member; the member gets
 /// the input with `action` removed, or kept when it reads `action` itself.
 struct GroupedTool: NotchTool {
@@ -282,27 +289,24 @@ enum ToolCatalog {
             Part(member: GrepFilesTool.toolName, actions: ["grep"], keepsAction: false,
                  copy: "action=grep finds lines matching the regular expression `pattern` in text files under `path` (a folder or a file), with file and line number; `include` keeps files matching a glob.",
                  properties: ["pattern", "path", "include", "ignore_case", "limit"]),
-            Part(member: WriteFileTool.toolName, actions: ["write"], keepsAction: false,
-                 copy: "action=write creates or replaces the text file at `path` with `content`.",
-                 properties: ["path", "content"]),
             Part(member: EditFileTool.toolName, actions: ["edit"], keepsAction: false,
                  copy: "action=edit replaces `old_text`, copied exactly from action=read without the line numbers, with `new_text` in the file at `path`; set replace_all for every occurrence.",
                  properties: ["path", "old_text", "new_text", "replace_all"]),
         ],
-        outro: "Write and edit keep a copy of the file as it was and say where. Never say a file changed until the result says so.",
+        outro: "To create or replace a whole file, use write_file. Edit keeps a copy of the file as it was and says where. Never say a file changed until the result says so.",
         properties: [
             "folder": ["type": "string",
                        "description": "list: downloads, desktop, documents or all (the three). find: any folder path, default ~."],
             "query": ["type": "string", "description": "list: only files whose name contains this."],
             "content": ["type": "string",
-                        "description": "list: words that appear inside the file, including text in a screenshot; several words must all appear. write: the file's full new text."],
+                        "description": "list: words that appear inside the file, including text in a screenshot; several words must all appear."],
             "content_any": ["type": "array", "items": ["type": "string"], "maxItems": 10,
                             "description": "list: alternative wordings of what is inside the file; a file matches if it contains any one."],
             "kind": ["type": "string", "enum": ["pdf", "image", "text", "any"],
                      "description": "list: only this kind of file. Default any."],
             "limit": ["type": "integer", "minimum": 1, "maximum": 1000,
                       "description": "list: how many, up to 50, default 15. find: up to 500, default 100. grep: most lines, up to 1000, default 200."],
-            "path": ["type": "string", "description": "read/write/edit: the file's path, e.g. ~/Downloads/report.pdf. grep: a folder or file, default ~."],
+            "path": ["type": "string", "description": "read/edit: the file's path, e.g. ~/Downloads/report.pdf. grep: a folder or file, default ~."],
             "offset": ["type": "integer", "minimum": 1, "description": "read: first line, 1-based."],
             "lines": ["type": "integer", "minimum": 1, "description": "read: how many lines."],
             "pattern": ["type": "string", "description": "find: a glob such as *.md or **/invoice*.pdf. grep: a regular expression (grep -E)."],
@@ -321,19 +325,15 @@ enum ToolCatalog {
                  copy: "action=list lists the files with size and last update. The prompt already shows each file's opening lines, so call it only when it says there are more; with no memory folder in the prompt, the folder is empty.",
                  properties: []),
             Part(member: MemoryReadTool.toolName, actions: ["read"], keepsAction: false,
-                 copy: "action=read returns one `file` in full, when its opening lines suggest it holds what the answer needs, or before rewriting it.",
+                 copy: "action=read returns one `file` in full, when its opening lines suggest it holds what the answer needs, or before rewriting it with memory_write.",
                  properties: ["file"]),
-            Part(member: MemoryWriteTool.toolName, actions: ["write"], keepsAction: false,
-                 copy: "action=write creates or replaces a `file` with `content`: whatever will help you later, in any shape — who the user is, their work and projects, people they mention, preferences, things they asked you to remember. \(memoryOrganizationRules) `content` replaces the whole file, so read the file first when adding to it. Do not save passwords, account numbers, health or financial details unless they ask. Then answer as usual; mention the save only if they asked for it.",
-                 properties: ["file", "content"]),
             Part(member: MemoryDeleteTool.toolName, actions: ["delete"], keepsAction: false,
-                 copy: "action=delete removes a file when the user asks you to forget what it holds, or when it is no longer true or useful; to drop part of a file, rewrite it instead.",
+                 copy: "action=delete removes a file when the user asks you to forget what it holds, or when it is no longer true or useful; to drop part of a file, rewrite it with memory_write instead. Creating or rewriting a file is memory_write.",
                  properties: ["file"]),
         ],
         outro: "",
         properties: [
             "file": ["type": "string", "description": "The file name, e.g. \"projects.md\"."],
-            "content": ["type": "string", "description": "write: the file's full new text, Markdown."],
         ])
 
     static let clipboard = Group(

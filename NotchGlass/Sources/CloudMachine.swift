@@ -4735,6 +4735,25 @@ class Browser {
 
 // MARK: Run
 
+// The service whose browser-check page is showing in place of the site, or ''.
+// Cloudflare's challenge page defines window._cf_chl_opt; its ordinary-page
+// bot script (/cdn-cgi/challenge-platform/scripts/jsd) does not, so a normal
+// page behind Cloudflare is not counted.
+async function interstitial(b) {
+  try {
+    return await b.eval(`(() => {
+      const t = (document.title || '').trim();
+      if (typeof window._cf_chl_opt === 'object' || document.querySelector('#challenge-running, #cf-challenge-running, #challenge-form')) return 'Cloudflare';
+      if (/^(just a moment|checking your browser|attention required)/i.test(t)) return 'Cloudflare';
+      if (/vercel security checkpoint/i.test(t)) return 'Vercel';
+      if (/ddos-guard/i.test(t)) return 'DDoS-Guard';
+      return '';
+    })()`, 3000) || '';
+  } catch {
+    return '';
+  }
+}
+
 // The kind of bot check on the page, or ''. Turnstile and reCAPTCHA load in
 // cross-site frames, which CDP lists as targets.
 async function captchaOn(b) {
@@ -4891,13 +4910,38 @@ async function run() {
   if (settleMs) await b.settle(settleMs);
   mark('settle');
 
+  // A browser-check page that stands in for the site until its script passes
+  // (Cloudflare "Just a moment...", Vercel Security Checkpoint, DDoS-Guard).
+  // It is quiet while the script runs, so settle returned on it. On 2026-12-08
+  // linux.do/t/topic/3320077 returned after 0.8 s with this page as the
+  // content, and the answer told the user the post returned 403. In Chromium
+  // the check usually passes by itself and reloads the real page: wait for
+  // that, then read. If it stays, the result says the page was not read.
+  let wall = await interstitial(b);
+  if (wall && job.op !== 'state') {
+    const until = Date.now() + 25000;
+    while (wall && Date.now() < until) {
+      await sleep(700);
+      wall = await interstitial(b);
+    }
+    if (!wall) await b.settle(8000);
+    mark('wall');
+  }
+
   let state = await b.snapshot();
   mark('snapshot');
 
   // A bot check on the page. The cloud browser does not pass these, and on
   // 2026-11-27 a sign-up spent four minutes writing CDP scripts around a
   // Turnstile check whose token stayed empty while the form returned 400.
-  const check = await captchaOn(b);
+  const check = wall ? '' : await captchaOn(b);
+  if (wall) {
+    lines.push(`This is ${wall}'s browser check page, not the site's page. It did not pass in this browser `
+      + `within ${job.op === 'state' ? 'the time so far' : '25 seconds'}, so the page's content was not read. `
+      + 'Do not describe the page and do not say it is missing, private or returned an HTTP error. Do not reload '
+      + 'or open it again. Get the same text another way (read_page, a search for its title or words), or give '
+      + 'the user the link and say this site\'s browser check stopped the cloud browser.');
+  }
   if (check) {
     let urlAfter = '';
     try { urlAfter = await b.eval('location.href', 3000); } catch {}

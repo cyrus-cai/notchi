@@ -943,6 +943,14 @@ struct AgentHarness {
     /// Appended to the tool results one turn before the capped one, when set:
     /// the last turn that can still call a tool.
     var capWarning: String? = nil
+    /// The tools the last tool turn before the cap offers, when set (and when
+    /// at least one of them is registered). On 2026-12-09 10:13 a main-thread
+    /// round spent that turn on one more shell command, then had to answer
+    /// "下一条我会执行…" with the work one command from done, and the user had to
+    /// write "那就跑啊". With only `start_task` on that turn, the model either
+    /// answers from what it has or hands the rest on; it cannot start work the
+    /// round has no turn left to finish.
+    var lastToolTurnTools: Set<String>? = nil
 
     /// Every this many tool rounds, the last result carries the run's own
     /// numbers (`runFacts`): rounds, time, which tools ran and how often they
@@ -1196,6 +1204,9 @@ struct AgentHarness {
         // with no tools at all — regardless of where the iteration count stands, and
         // regardless of which ceilings would otherwise still allow one.
         var forceNoTools = false
+        // Hosts whose earlier bot-check stop this run was already told about,
+        // or that this run stopped at itself (`UserOnlyChecks`).
+        var checksNoted = Set<String>()
         var reasoningAcc = ""
         // The last search-service failure this run, and whether any search call
         // came back with results. A failure with no working search means the
@@ -1261,7 +1272,13 @@ struct AgentHarness {
             if forceNoTools || iteration >= maxIterations {
                 toolsThisTurn = []
             } else {
-                toolsThisTurn = registry.specs.filter { !withdrawn.contains($0.name) }
+                let offered = registry.specs.filter { !withdrawn.contains($0.name) }
+                if let only = lastToolTurnTools, iteration + 1 == maxIterations,
+                   offered.contains(where: { only.contains($0.name) }) {
+                    toolsThisTurn = offered.filter { only.contains($0.name) }
+                } else {
+                    toolsThisTurn = offered
+                }
             }
             // A claim-check turn's text waits in `assistantText` until the turn
             // ends; every other turn streams.
@@ -1884,6 +1901,13 @@ struct AgentHarness {
             // answers. On 2026-11-27 a model told to stop by that result went on
             // for 13 minutes and 39 calls (other sites, installing an SDK, the
             // clipboard) before answering with the same hand-off.
+            for call in resultsToSend where call.result.contains(CloudBrowserCDP.handOffMarker) {
+                if let host = UserOnlyChecks.shared.record(call.result) { checksNoted.insert(host) }
+            }
+            if let fact = UserOnlyChecks.shared.fact(for: resultsToSend.filter { $0.name == CloudMachineTool.toolName }
+                .map(\.result).joined(separator: "\n"), skipping: &checksNoted), !resultsToSend.isEmpty {
+                resultsToSend[resultsToSend.count - 1].result += fact
+            }
             if resultsToSend.contains(where: { $0.result.contains(CloudBrowserCDP.handOffMarker) }) {
                 forceNoTools = true
                 resultsToSend[resultsToSend.count - 1].result += "\n\nNo more tools this turn: answer now with what is done, "
@@ -2448,10 +2472,9 @@ struct AgentHarness {
         }
     }
 
+    /// Named from what the calls actually do (tool, site, command, query), not
+    /// from the model's own `activity` phrase, which described its intent.
     private func activityLabel(for calls: [ToolInvocation], isRepeatRound: Bool) -> String {
-        if let authored = ToolActivityParam.label(in: calls) {
-            return authored
-        }
         // Work leaving this Mac is named whatever runs beside it, so it never
         // reads like a local command.
         let cloud = calls.filter { $0.capability == CloudMachineTool.toolName }
@@ -2911,5 +2934,71 @@ private enum LeakedToolCall {
         }
         if !current.isEmpty { tokens.append(current) }
         return tokens.reversed().first(where: isKnownTool)
+    }
+}
+
+/// Sites where a cloud browser run stopped at a check only a person can pass
+/// (`CloudBrowserCDP.handOffMarker`). Each run starts a new browser session,
+/// so the stop note reaches only the run that hit it. On 2026-12-09 ola.cv's
+/// checkout stopped three background tasks in four minutes at the same hCaptcha
+/// box (10:27, 10:29, 10:31); the main thread started the second and third
+/// after reading the first one's report. A later run that touches the same
+/// site gets the earlier stop as a fact and decides itself whether to go on.
+final class UserOnlyChecks: @unchecked Sendable {
+    static let shared = UserOnlyChecks()
+    private struct Stop { let check: String; let url: String; let at: Date; var runs: Int }
+    private var stops: [String: Stop] = [:]
+    private let lock = NSLock()
+    /// Earlier than this, a stop is not reported.
+    private static let keep: TimeInterval = 12 * 3600
+
+    /// Records the stop a cloud_machine result describes; returns its host.
+    @discardableResult
+    func record(_ result: String) -> String? {
+        let url = Self.firstMatch(#"Give the user (https?://\S+?) to open"#, in: result)
+            ?? Self.urls(in: result).first
+        guard let url, let host = Self.host(url) else { return nil }
+        let check = Self.firstMatch(#"has an? (.+?) check, which"#, in: result) ?? "bot check"
+        lock.lock(); defer { lock.unlock() }
+        let runs = (stops[host].map { Date().timeIntervalSince($0.at) < Self.keep ? $0.runs : 0 } ?? 0) + 1
+        stops[host] = Stop(check: check, url: url, at: Date(), runs: runs)
+        return host
+    }
+
+    /// A fact line for the first recorded host these results mention that this
+    /// run has not been told about yet; nil if none.
+    func fact(for results: String, skipping noted: inout Set<String>) -> String? {
+        guard !results.isEmpty else { return nil }
+        let hosts = Set(Self.urls(in: results).compactMap(Self.host))
+        lock.lock(); defer { lock.unlock() }
+        for host in hosts.sorted() where !noted.contains(host) {
+            guard let stop = stops[host], Date().timeIntervalSince(stop.at) < Self.keep else { continue }
+            noted.insert(host)
+            let time = stop.at.formatted(date: .omitted, time: .shortened)
+            let times = stop.runs == 1 ? "a cloud browser run" : "\(stop.runs) cloud browser runs"
+            return "\n\n[Fact, not from the user: \(times) on \(host) stopped at a \(stop.check) the cloud browser "
+                + "cannot pass, the last at \(time) on \(stop.url). Every run opens a new browser session in front of the "
+                + "same check. The step behind it is the user's: they open that site in their own browser.]"
+        }
+        return nil
+    }
+
+    private static func urls(in text: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: #"https?://[^\s)\]>"'`]+"#) else { return [] }
+        return re.matches(in: text, range: NSRange(text.startIndex..., in: text))
+            .compactMap { Range($0.range, in: text).map { String(text[$0]) } }
+    }
+
+    private static func host(_ url: String) -> String? {
+        guard var host = URL(string: url)?.host?.lowercased() else { return nil }
+        if host.hasPrefix("www.") { host.removeFirst(4) }
+        return host
+    }
+
+    private static func firstMatch(_ pattern: String, in text: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[r])
     }
 }

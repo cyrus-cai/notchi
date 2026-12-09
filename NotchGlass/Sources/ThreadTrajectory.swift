@@ -636,6 +636,9 @@ final class TaskResources: @unchecked Sendable {
             guard ["update", "append", "write", "edit", "delete"].contains(action),
                   let id = input["page_id"] as? String else { return [] }
             return [ToolResourceRef(kind: "page", id: id)]
+        case WriteFileTool.toolName:
+            guard let path = input["path"] as? String else { return [] }
+            return [ToolResourceRef(kind: "file", id: (path as NSString).expandingTildeInPath)]
         default:
             break
         }

@@ -125,6 +125,23 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.58",
+            date: "2026-12-09",
+            features: [
+                "Long pastes show in the prompt as one chip, such as \"128 lines pasted\".",
+                "Auto-pin in Settings keeps the menu bar card open for answers you might come back to.",
+            ],
+            improvements: [
+                "Menus now grow out of the button that opens them.",
+                "Proactive mode picks its own next check and looks at important new mail right away.",
+            ],
+            fixes: [
+                "Fixed the prompt freezing after a long paste.",
+                "Fixed Notchi saying a page returned 403 when the site only showed a browser check.",
+                "Fixed Notchi sometimes not saving a memory you had just corrected.",
+            ]
+        ),
+        Entry(
             version: "0.9.57",
             date: "2026-12-08",
             features: [

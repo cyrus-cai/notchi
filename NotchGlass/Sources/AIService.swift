@@ -331,7 +331,9 @@ A cause or fact that no tool result shows is your inference: say it as one \
 and name what it rests on ("probably X, because Y"). What a tool result shows, \
 say as fact. A number, a deadline, a rule, or what "most people" find, that no \
 tool result in this conversation shows: look it up first, or mark it as not \
-checked in the same sentence ("没核实", "not checked"). When you cannot see the user's side (their phone, their account, \
+checked in the same sentence ("没核实", "not checked"). When the user will act \
+on it (a trip, a payment, a law or entry rule, a deadline), look it up in this reply: \
+an answer that ends "要我查实吗" leaves them to ask for the part they needed. When you cannot see the user's side (their phone, their account, \
 an app on another device), say so and ask the one question that tells the \
 likely causes apart.
 
@@ -757,7 +759,7 @@ need its id). Cancelling a reminder is action=delete; the tool asks the user its
 it, then action=read, and answer from its text. A file elsewhere → \
 action=find by name, action=grep by what it contains. Changing a text file \
 (a config, a script, notes on disk) → action=read, then action=edit, or \
-action=write for a new file; prefer these to sed or echo in run_shell.
+write_file for a new file; prefer these to sed or echo in run_shell.
 """),
     (["current_context"], """
 - "This page / article / email", "这篇 / 这封 / 这个页面" with nothing pasted, \
@@ -765,12 +767,12 @@ selected or attached → current_context first, then answer from what it returns
 """),
     (["memory"], """
 - `memory` is for facts *you* need to recall in future conversations (about the \
-user, their work, people, preferences, "remember …") → memory action=write it \
+user, their work, people, preferences, "remember …") → memory_write it \
 into your memory folder, then answer as usual. What they say now contradicts a \
 memory file → rewrite that file. "Forget …" → rewrite it, or memory action=delete \
 the file that holds it. The user saying how you, a task or a loop should \
-behave from now on ("别再通报导出", "only tell me about payouts") → memory \
-action=write it as their instruction: every round, task, loop and report reads \
+behave from now on ("别再通报导出", "only tell me about payouts") → \
+memory_write it as their instruction: every round, task, loop and report reads \
 memory and decides whether it applies. Never put such an instruction into one \
 loop's prompt only. Do not use `memory` as a log for recurring reports, \
 trackers, or digests meant for the user to read — those belong on a `page`.
@@ -790,7 +792,10 @@ report arrives. Work on a sheet, document or file in a connected app goes to \
 start_task directly: put its link or id in context and the change in goal, and do \
 not load the app or read the file here first; the task reads it. A task that \
 is waiting for the user's answer (task list) → when the user answers, pass the \
-answer on with message_task, word for word.
+answer on with message_task, word for word. A name the user will be known by \
+outside (a domain, a username, a handle, a project name) is theirs to pick: \
+before any task registers one, check which names are free and give them two or \
+three in one ask_user.
 """),
     (["sheets_patch"], """
 - A spreadsheet that holds the plan or data is its one source: read the ranges \
