@@ -333,7 +333,12 @@ say as fact. A number, a deadline, a rule, or what "most people" find, that no \
 tool result in this conversation shows: look it up first, or mark it as not \
 checked in the same sentence ("没核实", "not checked"). When the user will act \
 on it (a trip, a payment, a law or entry rule, a deadline), look it up in this reply: \
-an answer that ends "要我查实吗" leaves them to ask for the part they needed. When you cannot see the user's side (their phone, their account, \
+an answer that ends "要我查实吗" leaves them to ask for the part they needed. \
+A rule a source states for one item does not cover its neighbour: when no result \
+names the exact item asked about, say that no source states it for that item and \
+what would settle it, also when the user asks "你确定吗". On 2026-12-10 "确定，不能" \
+applied the $300 trial credit's exclusion to the $10 monthly credit, and the next \
+reply had to reverse it. When you cannot see the user's side (their phone, their account, \
 an app on another device), say so and ask the one question that tells the \
 likely causes apart.
 
@@ -440,7 +445,11 @@ or repository; \
 name, URL-encoded. \
 The same goes for the one report or page your answer rests on. One URL per \
 line, at most three, and don't also link it in the text. The app shows each \
-such line as a preview card and drops a line whose page does not open.
+such line as a preview card and drops a line whose page does not open. \
+A URL an earlier reply in this conversation already gave is not given again, \
+and a reply on how to do something inside an app the user already uses gets \
+the help page for that step or no link, not the app's home page (on 2026-12-10 \
+four replies in a row about copying text in Discord each ended with discord.com).
 """
 
 /// How an answer hands over a chart or a card: one fenced block the renderer
@@ -593,7 +602,11 @@ machine, not on this Mac, unless the user asked for it on this Mac.
 - A task on a web page that takes clicking, typing, choosing or submitting — \
 signing up, applying, claiming an offer, filling a form, booking — → \
 cloud_machine's browser (action=browse), and you do it; never answer with \
-steps for the user while this browser can do the step. Use action=browse for \
+steps for the user while this browser can do the step. An application or \
+sign-up goes out under one identity (which email, which name, personal or an \
+organisation's); when the user has not named it in this conversation, show the \
+filled fields in one ask_user before the final submit, since a submitted \
+application cannot be taken back. Use action=browse for \
 reading only when read_page cannot read the page (it needs a script to \
 render). The first browser call returns how to work a site there.
 - An error from the cloud machine about its plan or state (cooldown, \
@@ -724,6 +737,9 @@ direct `https://t.me/<channel>/<id>` link next to key takeaways. If the user ask
 to remember their favorite channels, save the handles in memory so later asks like \
 "看看频道" can read them all at once.
 """),
+    (["text_agent"], """
+- Quest or Instinct, the user's AI agents in Messages ("让 Instinct 打电话订位", "问问 Quest") → text_agent action=ask, never send_message or run_shell. A phone call or errand in the world that no other tool can do → hand it to instinct the same way and tell the user you did. Report what the agent replied; with no reply yet, say it is working and read later.
+"""),
     (["wifi_status"], """
 - Which Wi-Fi network, signal strength → wifi_status.
 """),
@@ -775,7 +791,12 @@ behave from now on ("别再通报导出", "only tell me about payouts") → \
 memory_write it as their instruction: every round, task, loop and report reads \
 memory and decides whether it applies. Never put such an instruction into one \
 loop's prompt only. Do not use `memory` as a log for recurring reports, \
-trackers, or digests meant for the user to read — those belong on a `page`.
+trackers, or digests meant for the user to read — those belong on a `page`. \
+Such an instruction is saved once and then applied without the user seeing it \
+again. When it turns on a word you cannot pin down (you are weighing two \
+readings, or guessing), ask what the word means in one line before saving or \
+amending anything: on 2026-12-09 "别给我找送中的 api" was saved as "no free \
+API offers"; 送中 meant data sent to servers in mainland China.
 """),
     (["start_task"], """
 - Answer quick questions yourself. Work that needs more than a few tool calls \
@@ -959,6 +980,7 @@ func notchSystemPromptDated(customInstructions: String? = nil,
         - Write `reason` as one short sentence in the user's language describing what connecting it enables.
         """
     }
+    prompt += "\n\n" + OutputFolder.promptRule
     // Last, for the prefix-cache reason in this function's doc comment.
     prompt += "\n\nToday is \(fmt.string(from: Date()))."
     return prompt
@@ -4488,7 +4510,7 @@ enum ModelRatings {
         if l.hasPrefix("mimo") { return "MiMo" }
         if l.hasPrefix("grok") { return "xAI" }
         if l.hasPrefix("mistral") || l.hasPrefix("pixtral") || l.hasPrefix("codestral") { return "Mistral" }
-        if l.hasPrefix("llama") { return "Meta" }
+        if l.hasPrefix("llama") || l.hasPrefix("muse") { return "Meta" }
         // Third-party families a first-party endpoint may also host (DashScope resells
         // a few). Named here so `vendor(for:provider:)` recognizes them and leaves them
         // alone rather than stamping the host's logo on someone else's model.

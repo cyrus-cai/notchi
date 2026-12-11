@@ -2437,6 +2437,43 @@ struct AnswerLineButton: View {
     }
 }
 
+/// "Connection lost; answer may be incomplete." under a cut-off answer: a
+/// light red glass chip with its own icon, apart from the answer's bubbles.
+/// The line is stored at the end of `Turn.text` (`error.interrupted`), in the
+/// language it was written in; `split` takes it off whichever it was.
+struct InterruptedNotice: View {
+    let text: String
+    let font: CGFloat
+
+    private static let suffixes: [String] = [
+        Localization.Locale.en, .zhHans, .zhHant, .ja, .ko, .fr, .es,
+    ].compactMap { Strings.table(for: $0)["error.interrupted"] }
+
+    static func split(_ text: String) -> (body: String, notice: String?) {
+        for suffix in suffixes where text.hasSuffix(suffix) {
+            let line = suffix.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines
+                .union(CharacterSet(charactersIn: "—-")))
+            return (String(text.dropLast(suffix.count)), line)
+        }
+        return (text, nil)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(icon: "wifi.exclamationmark")
+                .sfFont(font - 1, weight: .semibold)
+                .foregroundStyle(Tokens.danger)
+            Text(text)
+                .sfFont(font)
+                .foregroundStyle(Tokens.text2)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: Tokens.Control.rail)
+        .glassCapsule(in: Capsule(style: .continuous), brighter: false, tint: Tokens.danger)
+    }
+}
+
 /// The trailing "open in Notes/Reminders" pill on a capture row — one control
 /// shared by the notch's Recent list and the standalone archive window, so the
 /// jump looks and feels identical wherever the row is read. A quiet tinted glass
@@ -3515,33 +3552,6 @@ struct AssistantTurnView: View {
     /// Optional quoted reference shown at the top of the answer card (e.g. the
     /// reacted message/excerpt a reaction-triggered reply is responding to).
     var replyQuote: String? = nil
-    /// The thread this answer is drawn in (`ReactionResponseContext`), which a
-    /// click on `replyQuote` scrolls to the quoted message in.
-    @Environment(\.reactionResponse) private var quoteJump
-
-    /// The message `replyQuote` quotes: the bubble a reaction reply answers
-    /// (`Turn.reactionSources`), else the latest earlier message whose text
-    /// holds the quote.
-    private var quoteSource: UUID? {
-        guard let quoteJump, let replyQuote else { return nil }
-        let thread = quoteJump.thread()
-        guard let index = thread.firstIndex(where: { $0.id == quoteJump.turnID }) else { return nil }
-        if let key = thread[index].reactionSources.first,
-           let id = UUID(uuidString: String(key.prefix(while: { $0 != "|" }))) {
-            return id
-        }
-        let line = replyQuote.split(separator: "\n").first.map(String.init) ?? replyQuote
-        var probe = line.trimmingCharacters(in: .whitespaces)
-        if let space = probe.firstIndex(of: " "), probe[..<space].unicodeScalars.allSatisfy({ $0.properties.isEmojiPresentation || $0.properties.isEmoji && $0.value > 0xFF || $0.value == 0xFE0F || $0.value == 0x200D }) {
-            probe = String(probe[probe.index(after: space)...])
-        }
-        probe = String(probe.replacingOccurrences(of: "…", with: "").prefix(24))
-            .trimmingCharacters(in: .whitespaces)
-        guard !probe.isEmpty else { return nil }
-        return thread[..<index].last { turn in
-            MarkdownParser.plainText(turn.text).replacingOccurrences(of: "\n", with: " ").contains(probe)
-        }?.id
-    }
     /// Adds or removes one reaction on one bubble. Nil leaves the menu's emoji
     /// row off and the chips inert.
     var onToggleReaction: ReactionToggle? = nil
@@ -3763,7 +3773,7 @@ struct AssistantTurnView: View {
     /// markers — the prose remains unchanged and no fake citation is presented.
     private var renderedText: String {
         CitationMarkup.rendered(
-            ReasoningTags.visible(text),
+            ReasoningTags.visible(InterruptedNotice.split(text).body),
             sources: sources,
             stripUnresolved: CitationMarkup.shouldStripUnresolved(
                 answerModel: answerModel, regenModel: regenModel))
@@ -4237,11 +4247,26 @@ struct AssistantTurnView: View {
             // (or the wait times out). Only while streaming — a settled turn can't
             // be waiting on anyone.
             if streaming, let pendingQuestion {
-                UserQuestionCard(question: pendingQuestion, font: cardFont, flat: flat) { option in
-                    onChooseOption?(pendingQuestion.id, option)
+                Group {
+                    if pendingQuestion.accessCard == MessagesAccessCard.id {
+                        // A tool waiting on Full Disk Access (`text_agent`): the
+                        // connector card, which answers once access is on.
+                        MessagesAccessCard(reason: pendingQuestion.question) {
+                            onChooseOption?(pendingQuestion.id, MessagesAccessCard.grantedOption)
+                        }
+                    } else {
+                        UserQuestionCard(question: pendingQuestion, font: cardFont, flat: flat) { option in
+                            onChooseOption?(pendingQuestion.id, option)
+                        }
+                    }
                 }
                 .padding(.top, hasText ? 2 : 0)
                 .transition(.opacity)
+            }
+
+            if !streaming, let notice = InterruptedNotice.split(text).notice {
+                InterruptedNotice(text: notice, font: waitFont)
+                    .transition(.opacity)
             }
 
             if !streaming, hasText, !typing, let onContinue {
@@ -4354,6 +4379,22 @@ struct AssistantTurnView: View {
     @ViewBuilder
     private var cardContent: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let replyQuote, !replyQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(replyQuote.split(whereSeparator: \.isNewline).joined(separator: " "))
+                    .sfFont(cardFont - 1, weight: .regular)
+                    .tracking(-0.1)
+                    .foregroundStyle(Tokens.text3)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 11)
+                    .overlay(alignment: .leading) {
+                        Capsule(style: .continuous)
+                            .fill(Tokens.text4.opacity(0.8))
+                            .frame(width: 2)
+                            .padding(.vertical, 2)
+                    }
+                    .padding(.bottom, 2)
+            }
             if !agentTrail.isEmpty {
                 AgentWorkTrailView(entries: agentTrail, baseFont: cardFont)
                     .padding(.bottom, hasText ? 6 : 0)
@@ -4374,28 +4415,6 @@ struct AssistantTurnView: View {
                 readingBlock
                     .padding(.bottom, hasLeadText ? 1 : 0)
                     .transition(.opacity)
-            }
-            if let replyQuote, !replyQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(replyQuote)
-                    .sfFont(cardFont - 1, weight: .regular)
-                    .tracking(-0.1)
-                    .foregroundStyle(Tokens.text3)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 11)
-                    .overlay(alignment: .leading) {
-                        Capsule(style: .continuous)
-                            .fill(Tokens.text4.opacity(0.8))
-                            .frame(width: 2)
-                            .padding(.vertical, 2)
-                    }
-                    .padding(.bottom, hasLeadText ? 2 : 0)
-                    .contentShape(Rectangle())
-                    .onTapGesture { quoteSource.map { quoteJump?.jump($0) } }
-                    .onHover { inside in
-                        guard quoteSource != nil else { return }
-                        if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-                    }
             }
             // The answer — the SAME view whether streaming or settled, so the
             // stream→settle edge never rebuilds it. While streaming it reflows in
@@ -6010,6 +6029,11 @@ enum AnswerLinks {
             action: { NSWorkspace.shared.open(URL(fileURLWithPath: app)) }))
     }
 
+    /// Dates filed from the menu since launch, by line, moment and whether
+    /// it was timed, so a second click does not file a duplicate.
+    @MainActor private static var filedReminders: Set<String> = []
+    @MainActor private static var filedEvents: Set<String> = []
+
     /// File the clicked date: a reminder at that moment, or a one-hour event
     /// (all day when no time was said). The title is the line it came from.
     @MainActor
@@ -6021,10 +6045,20 @@ enum AnswerLinks {
         let timed = value("timed") == "1"
         let title = MarkdownParser.plainText(value("line") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        // The same line filed again is not filed twice: on 2026-12-08 one
+        // line became four calendar events and two reminders, and each sent
+        // its own proactive message. A repeat shows the same toast.
+        let filedKey = "\(title)|\(Int(seconds))|\(timed)"
         let runReminder = {
+            if filedReminders.contains(filedKey) {
+                toastFiled(L("feedback.addedReminders", ""), title: title, date: timed ? date : nil,
+                           app: "/System/Applications/Reminders.app")
+                return
+            }
             RemindersService.createReminder(title, due: timed ? date : nil) { result in
                 switch result {
                 case .success:
+                    filedReminders.insert(filedKey)
                     Haptics.confirm()
                     toastFiled(L("feedback.addedReminders", ""), title: title, date: timed ? date : nil,
                                app: "/System/Applications/Reminders.app")
@@ -6037,12 +6071,18 @@ enum AnswerLinks {
             }
         }
         let runEvent = {
+            if filedEvents.contains(filedKey) {
+                toastFiled(L("agent.process.addedEvent"), title: title, date: date, timed: timed,
+                           app: "/System/Applications/Calendar.app")
+                return
+            }
             let start = timed ? date : Calendar.current.startOfDay(for: date)
             let end = Calendar.current.date(byAdding: timed ? .hour : .day, value: 1, to: start) ?? start
             CalendarService.createEvent(CalendarService.Draft(title: title, start: start, end: end,
                                                               allDay: !timed, location: nil, notes: nil)) { result in
                 switch result {
                 case .success:
+                    filedEvents.insert(filedKey)
                     Haptics.confirm()
                     toastFiled(L("agent.process.addedEvent"), title: title, date: date, timed: timed,
                                app: "/System/Applications/Calendar.app")
@@ -9609,7 +9649,8 @@ private struct AgentDiffBody: View {
 enum MenuCard {
     /// The card's padding around its rows, and each row's around its word.
     static let cardPad: CGFloat = 6
-    static let rowPad: CGFloat = 10
+    /// One row for every menu: the model picker's 30pt row and 12pt side padding.
+    static let rowPad: CGFloat = 12
     static let fontSize: CGFloat = Tokens.TypeSize.meta
     /// The trailing accessory's type size, and the minimum gap it keeps from the
     /// word (a row's HStack spacing sits on both sides of the `Spacer`) — both
@@ -9621,7 +9662,7 @@ enum MenuCard {
     /// Rows are a fixed height at a fixed spacing, so a card that glides one wash
     /// across its rows (the agent picker) can do the arithmetic instead of
     /// measuring — and every menu keeps the same rhythm.
-    static let rowHeight: CGFloat = 26
+    static let rowHeight: CGFloat = 30
     static let rowSpacing: CGFloat = 1
     /// Row top to the next row's top.
     static var rowStride: CGFloat { rowHeight + rowSpacing }
@@ -9634,8 +9675,8 @@ enum MenuCard {
     static let pickerCardWidth: CGFloat = 184
     static var pickerWidth: CGFloat { pickerCardWidth - cardPad * 2 }
     static let pickerFontSize: CGFloat = Tokens.TypeSize.meta
-    static let pickerRowPad: CGFloat = 12
-    static let pickerRowHeight: CGFloat = 30
+    static let pickerRowPad: CGFloat = rowPad
+    static let pickerRowHeight: CGFloat = rowHeight
     static var pickerRowStride: CGFloat { pickerRowHeight + rowSpacing }
     static let pickerRuleGap: CGFloat = 3
     static let pickerListRows = 4
@@ -9942,6 +9983,8 @@ struct MenuCardRow: View {
     /// to spend, or any model while Auto is on): the whole row fades and gets
     /// no hover wash.
     var dimmed: Bool = false
+    /// The word's colour in place of the menu ink: red on a destructive row.
+    var tint: Color? = nil
     /// A leading check on the row in effect, for a list whose highlight follows
     /// the pointer rather than the selection. Non-nil holds the slot, so every
     /// row in the list starts its word at the same x; true draws the check.
@@ -10011,8 +10054,8 @@ struct MenuCardRow: View {
                   : .sf(fontSize, weight: emphasized && selected ? .medium : .regular))
             // A step darker on the white light-mode card, where
             // text3 read too faint.
-            .foregroundStyle(selected || (promptShortcutID != nil && hovering)
-                ? Tokens.text1 : (menuCardLight ? Tokens.text2 : Tokens.text3))
+            .foregroundStyle(tint ?? (selected || (promptShortcutID != nil && hovering)
+                ? Tokens.text1 : (menuCardLight ? Tokens.text2 : Tokens.text3)))
     }
 
     var body: some View {

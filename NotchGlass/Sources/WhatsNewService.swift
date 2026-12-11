@@ -125,6 +125,26 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.59",
+            date: "2026-12-11",
+            features: [
+                "Auto update in Settings → General installs new versions when you're not using Notchi.",
+                "Notchi can text Quest and Instinct in Messages and read their replies.",
+                "Files Notchi makes are saved to Documents → Notchi. You can change the folder in Settings → General.",
+                "Connectors now list Mac apps such as Calendar, Notes and Mail.",
+            ],
+            improvements: [
+                "A waiting update shows as Update Available on the prompt's bottom row.",
+                "Settings descriptions are shorter.",
+            ],
+            fixes: [
+                "Fixed answers stopping halfway when the connection dropped.",
+                "Fixed one date from the menu becoming several calendar events.",
+                "Fixed Notchi sending the same reminder message several times.",
+                "Fixed \"Could not connect to the server.\" showing as an answer when a loop lost its connection.",
+            ]
+        ),
+        Entry(
             version: "0.9.58",
             date: "2026-12-09",
             features: [

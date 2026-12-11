@@ -157,8 +157,11 @@ struct LiquidGlassButton<Label: View>: View {
                             }
                             return a || b || c || d || e || f || g
                         }
-                        view.onDrawEngine = { [weak sim] _, _, tokens, isDark, _ in
+                        view.onDrawEngine = { [weak sim] _, _, tokens, isDark, sizePt in
                             guard let s = sim else { return nil }
+                            // Size from the canvas being drawn (see LiquidGlassButtonGroup).
+                            let w = max(Double(sizePt.width) - Self.pad * 2, 20)
+                            let h = max(Double(sizePt.height) - Self.pad * 2, 20)
                             // GlassLayer's lens() (glass-layer.tsx) on the kit's own optics:
                             // clear glass at tint 0.6, or tinted glass in the button's colour.
                             var layer = LGLayerState()
@@ -360,8 +363,14 @@ struct LiquidGlassButtonGroup<Content: View>: View {
                         }
                         return a || b || c || d || g
                     }
-                    view.onDrawEngine = { [weak sim] _, _, tokens, isDark, _ in
+                    view.onDrawEngine = { [weak sim] _, _, tokens, isDark, sizePt in
                         guard let s = sim else { return nil }
+                        // Size the body from the canvas actually being drawn, not the
+                        // GeometryReader size captured at configure time: when the content
+                        // changes width (a back pill whose title changes), the two disagree
+                        // for a frame and the body was drawn past the canvas edge, cut flat.
+                        let w = max(Double(sizePt.width) - Self.pad * 2, 20)
+                        let h = max(Double(sizePt.height) - Self.pad * 2, 20)
                         // GlassLayer's lens() for the group's one body: tinted glass in the
                         // group's colour (white; the app's dark fill as its `bg-*` on dark),
                         // and a stack's shadow brought back to one item's (STACKED).
@@ -487,8 +496,13 @@ struct LGSurfaceCardBackground<S: InsettableShape>: View {
                     lineWidth: 1
                 )
             )
-            .shadow(color: .black.opacity(0.18 * shadowAmount), radius: 12, y: 5)
+            .shadow(color: .black.opacity(Self.shadowOpacity * shadowAmount),
+                    radius: Self.shadowRadius, y: Self.shadowOffset)
     }
+
+    static var shadowOpacity: Double { 0.18 }
+    static var shadowRadius: CGFloat { 12 }
+    static var shadowOffset: CGFloat { 5 }
 }
 
 /// A menu card on `SURFACE_CARD` glass, in glass-menu.tsx's `rounded-3xl`.
@@ -537,6 +551,9 @@ struct LiquidGlassPopupChrome<Content: View>: View {
     /// Set by a window that hosts the card (`MenuCardWindow`): the window plays the motion
     /// once it is on screen (`LGCardPresenceMotion`), so the card does not play its own.
     @Environment(\.lgCardMotionByHost) private var motionByHost
+    /// Set by a window that draws the card's shadow itself (`MenuCardWindow` while it
+    /// grows the card out of its control), so the card draws none.
+    @Environment(\.lgCardShadowByHost) private var shadowByHost
     @State private var appeared = false
 
     var body: some View {
@@ -544,7 +561,7 @@ struct LiquidGlassPopupChrome<Content: View>: View {
         let shown = motionByHost || (appeared && presence.shown)
         content()
             .clipShape(shape)
-            .background { LGSurfaceCardBackground(shape: shape) }
+            .background { LGSurfaceCardBackground(shape: shape, shadowAmount: shadowByHost ? 0 : 1) }
             .scaleEffect(shown ? 1 : LGCardMotion.scale, anchor: anchor)
             .opacity(shown ? 1 : 0)
             .transition(LGCardMotion.transition(anchor: anchor))
@@ -558,6 +575,14 @@ extension EnvironmentValues {
     var lgGrowMenuInactive: Bool {
         get { self[LGGrowMenuInactiveKey.self] }
         set { self[LGGrowMenuInactiveKey.self] = newValue }
+    }
+}
+
+private struct LGCardShadowByHostKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var lgCardShadowByHost: Bool {
+        get { self[LGCardShadowByHostKey.self] }
+        set { self[LGCardShadowByHostKey.self] = newValue }
     }
 }
 
@@ -1186,78 +1211,54 @@ enum LGDropdownEntry: Identifiable {
     }
 }
 
-/// The shared menu list: text-only rows (meta size, 26pt high), red
-/// destructive rows, a `current/15` rule for separators, and the engine pill
-/// on the hovered row.
+/// The shared menu list: `MenuCardRow` rows at the model picker's metrics, red
+/// destructive rows and a `current/15` rule for separators.
 struct LGMenuList: View {
     let entries: [LGDropdownEntry]
     var onClose: () -> Void = {}
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var hoveredID: String? = nil
 
     var body: some View {
         let ink: Color = colorScheme == .dark ? .white : Color(red: 23 / 255, green: 23 / 255, blue: 23 / 255)
         let red: Color = colorScheme == .dark
             ? Color(red: 248 / 255, green: 113 / 255, blue: 113 / 255)   // red-400
             : Color(red: 220 / 255, green: 38 / 255, blue: 38 / 255)     // red-600
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
             ForEach(entries) { entry in
                 switch entry {
                 case .separator:
                     Rectangle()
                         .fill(ink.opacity(0.15))
                         .frame(height: 1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, MenuCard.pickerRowPad)
+                        .padding(.vertical, MenuCard.pickerRuleGap)
                 case .reactions(_, let selected, let toggle):
                     LGReactionRow(ink: ink, selected: selected) { emoji in
                         onClose()
                         DispatchQueue.main.async { toggle(emoji) }
                     }
-                case .item(let id, let title, _, let destructive, let disabled, let action):
-                    let tone = destructive ? red : ink
-                    let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    Button {
-                        guard !disabled else { return }
-                        onClose()
-                        DispatchQueue.main.async { action() }
-                    } label: {
-                        // Text only: menus carry no icons.
-                        HStack(spacing: 0) {
-                            Text(title)
-                                .font(.sf(Tokens.TypeSize.meta, weight: .regular))
-                                .lineLimit(1)
-                                .fixedSize()
-                            Spacer(minLength: 0)
+                case .item(_, let title, _, let destructive, let disabled, let action):
+                    // The menu cards' row (`MenuCardRow` at the picker's metrics), so a
+                    // right-click menu reads like every other menu.
+                    MenuCardRow(
+                        title: title,
+                        dimmed: disabled,
+                        tint: destructive ? red : nil,
+                        fontSize: MenuCard.pickerFontSize,
+                        height: MenuCard.pickerRowHeight,
+                        horizontalPadding: MenuCard.pickerRowPad,
+                        selected: false) {
+                            guard !disabled else { return }
+                            onClose()
+                            DispatchQueue.main.async { action() }
                         }
-                        .foregroundStyle(tone)
-                        .padding(.horizontal, 10)
-                        .frame(height: 26)
-                        .background {
-                            // The sidebar's hover: the engine pill, faded in on the hovered row.
-                            if hoveredID == id && !disabled {
-                                ZStack {
-                                    MenuHighlight()
-                                    if destructive { Capsule(style: .continuous).fill(red.opacity(0.10)) }
-                                }
-                                .transition(.opacity.animation(MenuHighlight.fade))
-                            }
-                        }
-                        .contentShape(shape)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(disabled)
-                    .opacity(disabled ? 0.5 : 1)
-                    .onHover { inside in
-                        if inside { hoveredID = id }
-                        else if hoveredID == id { hoveredID = nil }
-                    }
                 }
             }
         }
-        .padding(6)
-        .frame(minWidth: 150, alignment: .leading)
+        .environment(\.menuCardLight, colorScheme == .light)
+        .padding(MenuCard.cardPad)
+        .frame(minWidth: MenuCard.pickerCardWidth, alignment: .leading)
         .fixedSize()
     }
 }
@@ -1372,6 +1373,8 @@ final class LiquidGlassContextMenuPanel {
     private let presence = LGPresence()
     private var monitors: [Any] = []
     private var closed = false
+    /// Runs once when the menu goes, however it goes.
+    private var onClosed: (() -> Void)?
 
     private init(entries: [LGDropdownEntry], at screenPoint: NSPoint, isDark: Bool) {
         let p = NonKeyDropdownPanel(
@@ -1422,10 +1425,13 @@ final class LiquidGlassContextMenuPanel {
         override var canBecomeMain: Bool { false }
     }
 
-    static func show(entries: [LGDropdownEntry], at screenPoint: NSPoint = NSEvent.mouseLocation, isDark: Bool = true) {
+    static func show(entries: [LGDropdownEntry], at screenPoint: NSPoint = NSEvent.mouseLocation,
+                     isDark: Bool = true, onClosed: (() -> Void)? = nil) {
         active?.close(immediate: true)
-        guard !entries.isEmpty else { return }
-        active = LiquidGlassContextMenuPanel(entries: entries, at: screenPoint, isDark: isDark)
+        guard !entries.isEmpty else { onClosed?(); return }
+        let panel = LiquidGlassContextMenuPanel(entries: entries, at: screenPoint, isDark: isDark)
+        panel.onClosed = onClosed
+        active = panel
     }
 
     static func dismiss() {
@@ -1457,6 +1463,8 @@ final class LiquidGlassContextMenuPanel {
     func close(immediate: Bool = false) {
         guard !closed else { return }
         closed = true
+        onClosed?()
+        onClosed = nil
         InfoPopoverGate.exit()
         for m in monitors { NSEvent.removeMonitor(m) }
         monitors.removeAll()

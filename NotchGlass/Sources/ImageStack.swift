@@ -257,6 +257,8 @@ private struct ImageStackCard: View {
 
     @Environment(\.imageLightboxHostID) private var hostID
     @Environment(\.answerMediaBaseDirectory) private var mediaBase
+    @Environment(\.colorScheme) private var colorScheme
+    private var light: Bool { colorScheme == .light }
 
     @State private var outcome: AnswerMediaLoader.Outcome?
     @State private var hovering = false
@@ -289,15 +291,15 @@ private struct ImageStackCard: View {
                 }
             }
             .frame(width: width - Self.border * 2, height: height - Self.border * 2)
-            .background(Color(white: 0.15))
+            .background(Color(white: light ? 0.92 : 0.15))
             .clipShape(RoundedRectangle(cornerRadius: Self.radius - Self.border,
                                         style: .continuous))
             .padding(Self.border)
             .background(
                 RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
-                    .fill(Color(white: 0.25))
+                    .fill(Color(white: light ? 1 : 0.25))
             )
-            .shadow(color: .black.opacity(0.35), radius: 6, y: 3)
+            .shadow(color: .black.opacity(light ? 0.14 : 0.35), radius: light ? 5 : 6, y: light ? 2 : 3)
             .contentShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
         }
         .buttonStyle(ImageStackCardButtonStyle(hovering: hovering, expanded: expanded))
@@ -529,6 +531,7 @@ private struct ImageLightbox: View {
                                                                   damping: 24)
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var drag: CGSize = .zero
     @State private var dragging = false
@@ -600,7 +603,9 @@ private struct ImageLightbox: View {
             RoundedRectangle(cornerRadius: floating ? Tokens.Radius.shell : 0,
                              style: .continuous)
                 .fill(.ultraThinMaterial)
-                .overlay(Color.black.opacity(floating ? 0.55 : 0.4))
+                .overlay(colorScheme == .light
+                         ? Color.white.opacity(floating ? 0.55 : 0.4)
+                         : Color.black.opacity(floating ? 0.55 : 0.4))
                 .clipShape(RoundedRectangle(cornerRadius: floating ? Tokens.Radius.shell : 0,
                                             style: .continuous))
                 .contentShape(Rectangle())
@@ -730,7 +735,7 @@ private struct ImageLightbox: View {
                     RoundedRectangle.window
                         .strokeBorder(Tokens.hairline, lineWidth: 0.5)
                 )
-                .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
+                .shadow(color: .black.opacity(colorScheme == .light ? 0.18 : 0.45), radius: 24, y: 10)
         } else {
             ProgressView().controlSize(.small).tint(.white.opacity(0.4))
         }

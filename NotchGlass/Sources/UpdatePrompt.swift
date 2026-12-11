@@ -139,11 +139,14 @@ final class UpdatePrompt: ObservableObject {
 
     private func tick() {
         guard showing == nil, let model else { return }
+        updater.checkIfDue()
+        if UpdaterService.autoUpdateEnabled && UpdaterService.autoUpdateChosen {
+            autoUpdateTick(model)
+            return
+        }
         refreshPolicyIfDue()
         let current = UpdaterService.currentVersion
         guard let rule = policy?.rule(for: current) else { return }
-        // A named version checks for releases hourly instead of daily.
-        updater.check(ifOlderThan: 3600)
         guard case .available(let version) = updater.phase else { return }
         guard updater.hasPrefetched(version) else {
             updater.prefetch()
@@ -170,6 +173,39 @@ final class UpdatePrompt: ObservableObject {
         withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
             showing = Showing(display: display, version: version, message: rule.message)
         }
+    }
+
+    /// Auto update: download a new release in the background as soon as it is
+    /// found, then install it only after the Mac has had no input and Notchi
+    /// has had nothing open or running (panel, answer, agent run, first-run
+    /// guide) for `autoInstallIdle`. Replaces the card.
+    private func autoUpdateTick(_ model: NotchModel) {
+        updater.check(ifOlderThan: 6 * 3600)
+        if model.open || model.roundsInFlight > 0
+            || AgentTaskManager.shared.isRunning
+            || OnboardingService.shared.showIntro {
+            lastBusyAt = Date()
+            return
+        }
+        guard case .available(let version) = updater.phase else { return }
+        guard updater.hasPrefetched(version) else {
+            updater.prefetch()
+            return
+        }
+        guard Self.idleSeconds >= Self.autoInstallIdle,
+              Date().timeIntervalSince(lastBusyAt) >= Self.autoInstallIdle
+        else { return }
+        updater.installAutomatically()
+    }
+
+    /// The last tick that saw Notchi in use. Starts at launch.
+    private var lastBusyAt = Date()
+
+    private static let autoInstallIdle: TimeInterval = 10 * 60
+
+    private static var idleSeconds: TimeInterval {
+        guard let any = CGEventType(rawValue: ~0) else { return 0 }
+        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
     }
 
     private func refreshPolicyIfDue() {
@@ -276,5 +312,157 @@ struct UpdatePromptCard: View {
         .allowsHitTesting(!restarting)
         .padding(.top, 2)
         .padding(.trailing, 12)
+    }
+}
+
+// MARK: - Pill
+
+/// The "Update Available" chip on the prompt's bottom row, with the auto
+/// update checkbox beside it, in the model chip's type. The smoked chip fill
+/// shows only on hover. Shown once the build is
+/// downloaded; a tap installs and relaunches. Faces: waiting, installing,
+/// failed.
+struct UpdatePill: View {
+    /// The unified-threads row: drawn like the ⋯ chip beside it, an 8pt
+    /// rounded rect at the inline height. Otherwise a capsule at the chip height.
+    var flat: Bool = false
+    /// The narrow top-right card: the checkbox reads "Auto".
+    var compact: Bool = false
+    @ObservedObject private var updater = UpdaterService.shared
+    @State private var hovered = false
+    @AppStorage("updater.autoUpdate") private var autoUpdate = true
+
+    private var height: CGFloat { flat ? Tokens.Control.inline : Tokens.Control.chip }
+    // The model chip's type and color on the same row (`AgentChipFace`);
+    // only the update button brightens on hover.
+    private var fontSize: CGFloat { flat ? Tokens.TypeSize.meta : Tokens.TypeSize.label }
+    private var fontWeight: Font.Weight { flat ? .regular : .light }
+    private var textColor: Color { hovered ? Tokens.text2 : Tokens.text4 }
+
+    enum Face: Equatable {
+        case ready(String)
+        case installing
+        case failed
+    }
+
+    /// Nil when there is nothing to show. A waiting build shows only once its
+    /// zip is downloaded, so the tap goes straight to the swap and relaunch.
+    static func face(_ updater: UpdaterService) -> Face? {
+        switch updater.phase {
+        // Auto update turned on by the user: the build installs in the
+        // background (`autoUpdateTick`), so nothing asks for a tap.
+        case .available(let v):
+            if UpdaterService.autoUpdateEnabled && UpdaterService.autoUpdateChosen { return nil }
+            return updater.prefetchedVersion == v ? .ready(v) : nil
+        // The build is downloaded before the pill shows, so a tap goes straight
+        // to the install. A fallback download (the cached zip gone) shows as
+        // installing too: the pill never shows a download.
+        case .updating: return .installing
+        case .failed: return .failed
+        case .unknown, .upToDate: return nil
+        }
+    }
+
+    var body: some View {
+        let face = Self.face(updater)
+        ZStack {
+            if let face {
+                pill(face)
+                    .transition(.scale(scale: 0.7).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: face)
+    }
+
+    private func pill(_ face: Face) -> some View {
+        let working: Bool = {
+            switch face {
+            case .installing: return true
+            case .ready, .failed: return false
+            }
+        }()
+        let fill: Double = {
+            switch face {
+            case .ready, .failed: return 0
+            case .installing: return 1
+            }
+        }()
+        let isReady: Bool = { if case .ready = face { return true }; return false }()
+        let shape = RoundedRectangle(cornerRadius: flat ? 8 : height / 2, style: .continuous)
+        return HStack(spacing: 0) {
+            Button {
+                switch face {
+                case .ready:
+                    // Taking the update records the auto update box as the
+                    // user's choice, ticked or not.
+                    UserDefaults.standard.set(autoUpdate, forKey: "updater.autoUpdate")
+                    updater.update()
+                case .failed: updater.retry()
+                case .installing: break
+                }
+            } label: {
+                Text(label(face))
+                    .sfFont(fontSize, weight: fontWeight)
+                    .lineLimit(1)
+                    .foregroundStyle(face == .failed ? Tokens.danger.opacity(0.92) : textColor)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, flat ? 7 : 10)
+                    .frame(height: height)
+                    // No fill at rest; the chips' smoked fill under the
+                    // pointer, on this button only.
+                    .background(SmokedChipFill(shape: shape, hovering: true)
+                        .opacity(hovered && !working ? 1 : 0))
+                    .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .allowsHitTesting(!working)
+
+            // Auto update, ticked by default, beside the update itself.
+            if isReady {
+                Rectangle()
+                    .fill(Color.white.opacity(0.18))
+                    .frame(width: 1, height: 14)
+                Button {
+                    autoUpdate.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        LiquidGlassCheckbox(isOn: $autoUpdate, boxSize: 13, shape: .rounded)
+                            .allowsHitTesting(false)
+                        Text(compact ? L("updatePill.auto") : L("general.autoUpdate"))
+                            .sfFont(fontSize, weight: fontWeight)
+                            .lineLimit(1)
+                            .foregroundStyle(Tokens.text4)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.leading, 8)
+                    .padding(.trailing, flat ? 7 : 10)
+                    .frame(height: height)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity)
+            }
+        }
+        .overlay(alignment: .leading) {
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(.white.opacity(0.13))
+                    .frame(width: max(0, geo.size.width * fill))
+            }
+            .clipShape(shape)
+            .opacity(working ? 1 : 0)
+            .allowsHitTesting(false)
+        }
+        .animation(.easeOut(duration: Tokens.hoverFade), value: hovered)
+        .animation(.spring(response: 0.34, dampingFraction: 0.9), value: face)
+    }
+
+    private func label(_ face: Face) -> String {
+        switch face {
+        case .ready:          return L("updatePill.available")
+        case .installing:     return L("about.installing")
+        case .failed:         return L("about.updateFailed.short")
+        }
     }
 }

@@ -561,12 +561,12 @@ struct LinkCardView: View {
     }
 
     private static func cardCornerRadius(forHeight height: CGFloat) -> CGFloat {
-        // A continuous corner needs ~1.53 × radius per corner; on a compact
-        // 44 pt LPLinkView card, `ChatBubbleChrome.cardRadius` (18 pt) leaves
-        // no straight edge and crowds the 32×32 icon. Scale with height so
-        // 44 pt cards land at ~13 pt (concentric with the icon) and taller
-        // cards grow up to `cardRadius`.
-        min(ChatBubbleChrome.cardRadius, max(12, height / 3.4))
+        // The glass bubbles' wrapped-corner rule, so a link card under an
+        // answer has the same corner as the bubble above it: the glass pill's
+        // radius on a compact 44 pt card, growing to `glassCardRadius`.
+        ChatBubbleChrome.wrappedRadius(ChatBubbleChrome.glassCardRadius,
+                                       pill: ChatBubbleChrome.glassPillRadius,
+                                       height: height)
     }
 
     private var standardCard: some View {
@@ -647,7 +647,7 @@ private struct NotchiPageCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ChatBubbleChrome.glassPillRadius, style: .continuous)
         let ink = Color(red: 0x1D / 255, green: 0x1D / 255, blue: 0x1F / 255)
         let muted = Color(red: 0x7A / 255, green: 0x7A / 255, blue: 0x80 / 255)
         let paperTop = Color(red: 0xFC / 255, green: 0xFB / 255, blue: 0xF8 / 255)
@@ -751,7 +751,7 @@ struct NotchiShareCard: View {
     }
 
     private var cardButton: some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ChatBubbleChrome.glassPillRadius, style: .continuous)
         let ink = Color(red: 0x1D / 255, green: 0x1D / 255, blue: 0x1F / 255)
         let muted = Color(red: 0x7A / 255, green: 0x7A / 255, blue: 0x80 / 255)
         let paperTop = Color(red: 0xFC / 255, green: 0xFB / 255, blue: 0xF8 / 255)

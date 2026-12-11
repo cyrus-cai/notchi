@@ -588,6 +588,24 @@ enum SettingsRegistry {
             }
         ),
         ScalarAppSetting(
+            id: "auto_update",
+            section: .general,
+            titleKey: "general.autoUpdate",
+            kind: .bool,
+            defaultsKeys: ["updater.autoUpdate"],
+            read: { _ in String(UpdaterService.autoUpdateEnabled) },
+            prepare: { value, _ in
+                guard let enabled = parseBoolean(value) else { throw invalidBoolean("auto_update") }
+                return PreparedAppSetting(
+                    id: "auto_update",
+                    summary: changeSentence(L("general.autoUpdate"), localizedToggle(enabled)),
+                    isNoOp: enabled == UpdaterService.autoUpdateEnabled
+                ) {
+                    UserDefaults.standard.set(enabled, forKey: UpdaterService.autoUpdateKey)
+                }
+            }
+        ),
+        ScalarAppSetting(
             id: "note_destination",
             section: .general,
             titleKey: "general.noteDestination",
@@ -626,6 +644,28 @@ enum SettingsRegistry {
                     isNoOp: path == FileNotesService.folderPath
                 ) {
                     FileNotesService.folderPath = path
+                }
+            }
+        ),
+        ScalarAppSetting(
+            id: "output_folder",
+            section: .general,
+            titleKey: "general.outputFolder",
+            fallbackTitle: "Save files to",
+            kind: .path,
+            defaultsKeys: ["outputFolderPath"],
+            read: { _ in OutputFolder.path },
+            prepare: { value, _ in
+                let path = (value as NSString).expandingTildeInPath
+                guard path.hasPrefix("/") else {
+                    throw AppSettingValidationError.message("output_folder must be an absolute path.")
+                }
+                return PreparedAppSetting(
+                    id: "output_folder",
+                    summary: changeSentence("Save files to", confirmationDisplay((path as NSString).abbreviatingWithTildeInPath)),
+                    isNoOp: path == OutputFolder.path
+                ) {
+                    OutputFolder.path = path
                 }
             }
         ),

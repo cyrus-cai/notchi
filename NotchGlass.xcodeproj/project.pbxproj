@@ -54,6 +54,7 @@
 		A1000A09 /* LocalFilesTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A0A /* LocalFilesTools.swift */; };
 		A1000A0B /* ClipboardHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A0C /* ClipboardHistory.swift */; };
 		A1000AF1 /* WeatherTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000AF2 /* WeatherTools.swift */; };
+		A10ACE01 /* TextAgentTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10ACE02 /* TextAgentTools.swift */; };
 		A1000F54 /* TelegramChannelTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000F55 /* TelegramChannelTools.swift */; };
 		A1000C51 /* NotchiSourceTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000C52 /* NotchiSourceTool.swift */; };
 		A1000A0D /* MailService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A0E /* MailService.swift */; };
@@ -144,6 +145,7 @@
 		A1000A0A /* LocalFilesTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalFilesTools.swift; sourceTree = "<group>"; };
 		A1000A0C /* ClipboardHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardHistory.swift; sourceTree = "<group>"; };
 		A1000AF2 /* WeatherTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WeatherTools.swift; sourceTree = "<group>"; };
+		A10ACE02 /* TextAgentTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextAgentTools.swift; sourceTree = "<group>"; };
 		A1000F55 /* TelegramChannelTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramChannelTools.swift; sourceTree = "<group>"; };
 		A1000C52 /* NotchiSourceTool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchiSourceTool.swift; sourceTree = "<group>"; };
 		A1000A0E /* MailService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailService.swift; sourceTree = "<group>"; };
@@ -286,6 +288,7 @@
 				A1000A0A /* LocalFilesTools.swift */,
 				A1000A0C /* ClipboardHistory.swift */,
 				A1000AF2 /* WeatherTools.swift */,
+				A10ACE02 /* TextAgentTools.swift */,
 				A1000F55 /* TelegramChannelTools.swift */,
 				A1000C52 /* NotchiSourceTool.swift */,
 				A1000A0E /* MailService.swift */,
@@ -490,6 +493,7 @@
 				A1000A09 /* LocalFilesTools.swift in Sources */,
 				A1000A0B /* ClipboardHistory.swift in Sources */,
 				A1000AF1 /* WeatherTools.swift in Sources */,
+				A10ACE01 /* TextAgentTools.swift in Sources */,
 				A1000F54 /* TelegramChannelTools.swift in Sources */,
 				A1000C51 /* NotchiSourceTool.swift in Sources */,
 				A1000A0D /* MailService.swift in Sources */,
@@ -649,7 +653,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.58;
+				MARKETING_VERSION = 0.9.59;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -672,7 +676,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.58;
+				MARKETING_VERSION = 0.9.59;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;

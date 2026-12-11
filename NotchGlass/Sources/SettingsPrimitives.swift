@@ -291,9 +291,10 @@ struct SettingsInputBox: ViewModifier {
     var invalid: Bool = false
     var height: CGFloat? = 34
     var multiline: Bool = false
+    var multilineRadius: CGFloat = Tokens.Radius.menu
 
     private var shape: RoundedRectangle {
-        let radius: CGFloat = multiline ? Tokens.Radius.menu : (height ?? 34) / 2
+        let radius: CGFloat = multiline ? multilineRadius : (height ?? 34) / 2
         return RoundedRectangle(cornerRadius: radius, style: .continuous)
     }
 
@@ -334,8 +335,10 @@ struct SettingsInputBox: ViewModifier {
 }
 
 extension View {
-    func settingsInputBox(focused: Bool, invalid: Bool = false, height: CGFloat? = 34, multiline: Bool = false) -> some View {
-        modifier(SettingsInputBox(focused: focused, invalid: invalid, height: height, multiline: multiline))
+    func settingsInputBox(focused: Bool, invalid: Bool = false, height: CGFloat? = 34, multiline: Bool = false,
+                          multilineRadius: CGFloat = Tokens.Radius.menu) -> some View {
+        modifier(SettingsInputBox(focused: focused, invalid: invalid, height: height, multiline: multiline,
+                                  multilineRadius: multilineRadius))
     }
 }
 
@@ -350,6 +353,10 @@ struct SettingsTextField: View {
     var invalid: Bool = false
     var onSubmit: (() -> Void)? = nil
     var onChange: ((String) -> Void)? = nil
+    /// Single-line only: false hides the clear button beside the field.
+    var clearable: Bool = true
+    /// Multi-line only: the box's corner radius.
+    var multilineRadius: CGFloat = Tokens.Radius.menu
 
     @FocusState private var isFocused: Bool
     @State private var multilineFocused = false
@@ -362,7 +369,7 @@ struct SettingsTextField: View {
         if lines == nil {
             ZStack(alignment: .leading) {
                 LiquidGlassFieldChrome(
-                    hasText: !text.isEmpty && !disabled,
+                    hasText: clearable && !text.isEmpty && !disabled,
                     isFocused: effectiveFocused,
                     invalid: invalid,
                     height: 34,
@@ -396,7 +403,7 @@ struct SettingsTextField: View {
                         .onChange(of: text) { _, newValue in onChange?(newValue) }
                     }
                     .padding(.leading, 14)
-                    .padding(.trailing, (!text.isEmpty && !disabled) ? 56 : 14)
+                    .padding(.trailing, (clearable && !text.isEmpty && !disabled) ? 56 : 14)
                 }
             }
             .frame(height: 34)
@@ -443,7 +450,8 @@ struct SettingsTextField: View {
                 focused: effectiveFocused,
                 invalid: invalid,
                 height: lines == nil ? 34 : nil,
-                multiline: lines != nil
+                multiline: lines != nil,
+                multilineRadius: multilineRadius
             )
             .opacity(disabled ? 0.5 : 1)
         }

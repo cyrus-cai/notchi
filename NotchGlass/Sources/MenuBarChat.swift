@@ -30,6 +30,13 @@ struct MenuBarChat: View {
     static let expandedMessagesHeight: CGFloat = 440
     /// The fade older messages scroll into, under the menu bar.
     private static let topFade: CGFloat = 36
+    /// While the messages scroll they show under the header row and fade
+    /// out only over the top `scrollEdgeFade` points. The scroll content
+    /// starts below the header row (10pt inset + 32pt chips), so the first
+    /// message at the top of the list is clear of the chips.
+    private static let headerRowBottom: CGFloat = 42
+    private static let scrollEdgeFade: CGFloat = 22
+    private static var scrollTopInset: CGFloat { headerRowBottom }
     /// Room under the last message while the messages scroll. None: the
     /// column's own 10pt gap is the only space above the composer.
     private static let bottomFade: CGFloat = 0
@@ -204,7 +211,7 @@ struct MenuBarChat: View {
                             Spacer(minLength: 0)
                             if !(model.threadSearchOpen && !showsCopies) {
                                 MenuBarHeaderChipsHost(sidePage: model.sidePage) {
-                                    headerChips
+                                    headerChips()
                                 }
                             }
                         }
@@ -265,7 +272,7 @@ struct MenuBarChat: View {
                 HStack(spacing: 6) {
                     Spacer(minLength: 0)
                     MenuBarHeaderChipsHost(sidePage: model.sidePage, forOpenSidePage: true) {
-                        headerChips
+                        headerChips(sidePageOpen: true)
                     }
                 }
                 .frame(width: NotchMetrics.chatWidth * Self.bubbleWidthFraction)
@@ -300,7 +307,9 @@ struct MenuBarChat: View {
         }
         .onChange(of: isOpen) { _, open in
             if open {
-                openPagesInWindows(whatsNew: false)
+                // What's New shown by the first open after an auto update
+                // moves to the Settings window like one asked for here.
+                openPagesInWindows(whatsNew: model.autoUpdateNotesThisOpen)
                 opened()
             } else {
                 var quiet = Transaction()
@@ -414,7 +423,7 @@ struct MenuBarChat: View {
     /// The panel's header chips on this card: the pin and ⋯
     /// (the cloud machine's status, while it is on). Laid over the top of the messages, right-aligned with the
     /// bubbles. One liquid-glass capsule holds both glyphs.
-    private var headerChips: some View {
+    private func headerChips(sidePageOpen: Bool = false) -> some View {
         HStack(spacing: 6) {
             // History, Release notes and Settings: one ⋯ of its own, left of the
             // pin and sidebar. GlassMenu: its glass grows into the menu.
@@ -430,7 +439,9 @@ struct MenuBarChat: View {
             .zIndex(1)
             // Jev set the pin (`NotchModel.judgeCardPin`): the pin and its
             // label in one capsule, like the Recent chip's "N running".
-            let jevPinned = model.isAnswerPinned && model.pinIsAuto
+            // With the side page open the header has no room for the label:
+            // the plain engaged pin stands in for it.
+            let jevPinned = model.isAnswerPinned && model.pinIsAuto && !sidePageOpen
             if jevPinned {
                 JevPinnedChip {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
@@ -556,7 +567,8 @@ struct MenuBarChat: View {
                                     live: nil, streamingNow: false, askFailed: false,
                                     editable: false, quotable: false,
                                     attachedTaskLinks: grouped.attached[id] ?? [],
-                                    tightTop: grouped.tightTop.contains(id))
+                                    tightTop: grouped.tightTop.contains(id),
+                                    threadBusy: model.isStreaming || model.threadIsAgentRun)
                                 .equatable()
                         }
                     }
@@ -671,7 +683,8 @@ struct MenuBarChat: View {
                                     quotable: !showsCopies,
                                     threadID: activeThreadID,
                                     attachedTaskLinks: grouped.attached[id] ?? [],
-                                    tightTop: grouped.tightTop.contains(id))
+                                    tightTop: grouped.tightTop.contains(id),
+                                    threadBusy: model.isStreaming || model.threadIsAgentRun)
                                 .equatable()
                                 .modifier(ThreadSearchMark(search: model.threadSearch, turnID: id))
                                 .modifier(CullsOffscreenGlass(viewport: glassViewport))
@@ -734,7 +747,7 @@ struct MenuBarChat: View {
                         }
                     }
                 }
-                .padding(.top, overflows ? Self.topFade : 0)
+                .padding(.top, overflows ? Self.scrollTopInset : 0)
                 .padding(.bottom, overflows ? Self.bottomFade + Self.composerOverlap : 0)
                 Color.clear.frame(height: 0).id(Self.bottomID)
               }
@@ -743,13 +756,18 @@ struct MenuBarChat: View {
               .padding(.horizontal, Self.glassGutter)
               .padding(.vertical, overflows ? 0 : Self.glassGutter)
             }
+            // Inside the `.id` below: each new scroll view clears the visible
+            // range on appear. Outside it, the clear ran only for the first
+            // scroll view, and the next thread kept the last thread's range
+            // until it was scrolled, with its messages' glass culled.
+            .modifier(TracksGlassViewport(viewport: glassViewport, scrollRef: scrollRef,
+                                          stackTop: Self.scrollTopInset))
             // A new thread gets a new scroll view, so no offset from the last
             // one carries over.
             .id(turns.first?.id)
             // A reply to a reaction lands below without moving the list.
             .modifier(OpensAtEnd(followsEnd: followsEnd && turns.last?.isReactionReply != true))
             .scrollDisabled(!overflows)
-            .modifier(TracksGlassViewport(viewport: glassViewport))
             .modifier(TrackScrollEnd(position: scroll, changed: { end in
                 if followsEnd != end { followsEnd = end }
             }, reachedTop: {
@@ -908,6 +926,11 @@ struct MenuBarChat: View {
                 && event.window != nil && event.window === scrollRef.view?.window
         }
         heightPull.revealThread = { model.showWholeThreadFromReply() }
+        heightPull.observed = { [scroll, scrollRef] event in
+            if event.window != nil, event.window === scrollRef.view?.window {
+                scroll.lastWheelAt = Date()
+            }
+        }
         heightPull.install()
     }
 
@@ -966,7 +989,7 @@ struct MenuBarChat: View {
                 LinearGradient(
                     stops: [
                         .init(color: .clear, location: 0),
-                        .init(color: .black, location: Self.topFade / h),
+                        .init(color: .black, location: Self.scrollEdgeFade / h),
                         // The bottom fades out behind the composer, so a
                         // message is never cut off by the column's edge.
                         .init(color: .black, location: 1 - Self.composerOverlap / h),
@@ -1209,6 +1232,10 @@ private struct ChatRow: View, Equatable {
     var attachedTaskLinks: [AttachedTaskLink] = []
     /// True when this user bubble immediately follows another visible user bubble.
     var tightTop = false
+    /// The thread is streaming or is an agent run's record. Reactions, Edit
+    /// and Delete are off then. Part of `==` so a row drawn while an answer
+    /// streamed is drawn again when it ends; `model` is not observed here.
+    var threadBusy = false
 
     static func == (a: ChatRow, b: ChatRow) -> Bool {
         a.turn == b.turn && a.onScreen == b.onScreen && a.live == b.live
@@ -1220,6 +1247,7 @@ private struct ChatRow: View, Equatable {
             && a.recentCards == b.recentCards && a.timestamp == b.timestamp
             && a.attachedTaskLinks == b.attachedTaskLinks
             && a.tightTop == b.tightTop
+            && a.threadBusy == b.threadBusy
     }
 
     var body: some View {
@@ -1556,6 +1584,7 @@ final class MessagesScrollRef {
             clipBoundsObserver = nil
             cancelArrivalSpring()
             guard let view else { return }
+            reportVisible()
             view.postsFrameChangedNotifications = true
             // In the layout pass that resizes the scroll view, before it
             // draws: the list never shows a frame away from its end.
@@ -1563,8 +1592,9 @@ final class MessagesScrollRef {
                 forName: NSView.frameDidChangeNotification, object: view, queue: nil
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.holdsEnd else { return }
-                    self.scrollToEnd()
+                    guard let self else { return }
+                    if self.holdsEnd { self.scrollToEnd() }
+                    self.reportVisible()
                 }
             }
             let clip = view.contentView
@@ -1575,6 +1605,7 @@ final class MessagesScrollRef {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    self.reportVisible()
                     if self.isAnimatingArrival {
                         // Prevent SwiftUI's `defaultScrollAnchor(.bottom, for: .sizeChanges)`
                         // from snapping the clip origin to the bottom for 1 frame mid-spring.
@@ -1611,6 +1642,24 @@ final class MessagesScrollRef {
         }
     }
     var canAnimateArrival: () -> Bool = { true }
+    /// The part of the list the clip view shows, in the document's
+    /// coordinates. Read from AppKit: the arrival spring, `holdEnd` and
+    /// `scrollToEnd` move the clip directly, and SwiftUI's scroll geometry
+    /// does not see those moves.
+    var visibleRectChanged: ((CGRect) -> Void)?
+    private var visibleReportQueued = false
+
+    private func reportVisible() {
+        guard visibleRectChanged != nil, !visibleReportQueued else { return }
+        // After the layout pass: the viewport is published state.
+        visibleReportQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.visibleReportQueued = false
+            guard let view = self.view else { return }
+            self.visibleRectChanged?(view.contentView.bounds)
+        }
+    }
     private var frameObserver: NSObjectProtocol?
     private var docFrameObserver: NSObjectProtocol?
     private var clipBoundsObserver: NSObjectProtocol?
@@ -1881,6 +1930,8 @@ final class ChatHeightPull: ObservableObject {
     /// shows the whole thread (`revealThread`) before the height can move.
     var revealsThread: (NSEvent) -> Bool = { _ in false }
     var revealThread: () -> Void = {}
+    /// Every scroll event the pull leaves to the list.
+    var observed: (NSEvent) -> Void = { _ in }
 
     /// Points a swipe up travels at the short height before it closes the card.
     private static let dismissDistance: CGFloat = 24
@@ -1898,7 +1949,10 @@ final class ChatHeightPull: ObservableObject {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self else { return event }
-            return self.handle(event) ? nil : event
+            if self.handle(event) { return nil }
+            // Not taken by the pull: it scrolls the list.
+            self.observed(event)
+            return event
         }
     }
 
@@ -2227,6 +2281,10 @@ private final class ChatScrollEnd {
     var pinned: Bool { Date() < pinnedUntil }
     /// The reader's finger or wheel is moving the messages.
     var userScrolling = false
+    /// The last scroll event over the messages, from the pull's event
+    /// monitor. A mouse wheel has no scroll phase; this tells its moves from
+    /// the ones the app makes.
+    var lastWheelAt = Date.distantPast
     /// Window during which a height increase comes from a discrete bubble
     /// landing (`BubblePacer`) and should animate as a physical push-up.
     var pendingPushUntil = Date.distantPast
@@ -2277,7 +2335,11 @@ private struct TrackScrollEnd: ViewModifier {
                     position.atBottom = false
                 } else if position.pinned {
                     position.atBottom = true
-                } else if new.offset < old.offset - 0.5 {
+                } else if new.offset < old.offset - 0.5,
+                          Date().timeIntervalSince(position.lastWheelAt) < 0.4 {
+                    // Only a wheel. The arrival spring, the end hold and
+                    // SwiftUI's own anchor also move the offset up, and SwiftUI
+                    // reports positions the clip view has already left.
                     position.atBottom = false
                 }
                 changed(position.atBottom)
@@ -2494,19 +2556,20 @@ final class GlassCullViewport: ObservableObject {
 /// Before macOS 15 there is no scroll geometry, and nothing is culled.
 private struct TracksGlassViewport: ViewModifier {
     let viewport: GlassCullViewport
+    let scrollRef: MessagesScrollRef
+    /// Where the message stack starts in the scroll view's document.
+    let stackTop: CGFloat
 
     func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) {
-            content
-                .onScrollGeometryChange(for: CGRect.self) { $0.visibleRect } action: { _, rect in
-                    viewport.update(rect)
-                }
+        content
+            .onAppear {
                 // A new scroll view (a new thread) starts with nothing culled
                 // until it reports.
-                .onAppear { viewport.reset() }
-        } else {
-            content
-        }
+                viewport.reset()
+                scrollRef.visibleRectChanged = { [weak viewport] rect in
+                    viewport?.update(rect.offsetBy(dx: 0, dy: -stackTop))
+                }
+            }
     }
 }
 
@@ -2518,8 +2581,8 @@ private struct TracksGlassViewport: ViewModifier {
 /// before the message scrolls in.
 ///
 /// The message's frame is read in the message stack's coordinates, which
-/// change only with layout, and the visible range comes from the scroll view's
-/// own geometry. Reading the message's bounds in the scroll view's space
+/// change only with layout, and the visible range comes from the AppKit clip
+/// view (`MessagesScrollRef.visibleRectChanged`). Reading the message's bounds in the scroll view's space
 /// instead missed scrolls, and a message on screen kept its glass off.
 private struct CullsOffscreenGlass: ViewModifier {
     @ObservedObject var viewport: GlassCullViewport

@@ -2949,7 +2949,11 @@ final class NotchModel: ObservableObject {
             self?.reportLoopFailure(loop, failure: failure, error: error, next: next)
         }
         manager.onRecovered = { [weak self] loop in
-            self?.loopsRunningAgain.insert(loop.threadID)
+            guard let self else { return }
+            // A network failure was only a line in the task list: the user was
+            // not told, so there is nothing to say about it working again.
+            if self.loopNetworkFailures.removeValue(forKey: loop.threadID) != nil { return }
+            self.loopsRunningAgain.insert(loop.threadID)
         }
         manager.isThreadBusy = { [weak self] id in
             self?.inFlightRounds.contains { $0.threadID == id } ?? false
@@ -5138,6 +5142,8 @@ final class NotchModel: ObservableObject {
         /// type (`request_credential`). What they type never reaches the
         /// model; the card stages it in `CredentialVault`.
         var secureFields: [String] = []
+        /// Draw a connector card instead of options (`MessagesAccessCard.id`).
+        var accessCard: String? = nil
     }
 
     /// Questions currently awaiting an answer, oldest first. Almost always 0 or 1
@@ -5176,6 +5182,7 @@ final class NotchModel: ObservableObject {
     func awaitUserChoice(answerID: UUID, question: String, options: [String],
                          inlineOptions: Bool = false,
                          secureFields: [String] = [],
+                         accessCard: String? = nil,
                          questionID: UUID = UUID(),
                          timeout: TimeInterval = NotchModel.userChoiceTimeout) async throws -> String {
         return try await withTaskCancellationHandler {
@@ -5191,7 +5198,8 @@ final class NotchModel: ObservableObject {
                     id: questionID, answerID: answerID,
                     question: question, options: options,
                     inlineOptions: inlineOptions,
-                    secureFields: secureFields)
+                    secureFields: secureFields,
+                    accessCard: accessCard)
                 pendingUserQuestions.append(pending)
                 updateRuntimeTurn(answerID) { $0.pendingQuestion = pending }
                 // A round no Mac surface draws (a Telegram message, a task, a
@@ -5223,6 +5231,17 @@ final class NotchModel: ObservableObject {
                 self?.resolveUserQuestion(questionID, with: .failure(CancellationError()))
             }
         }
+    }
+
+    /// `text_agent` without Full Disk Access: the answer pauses on the
+    /// Messages card and goes on once the user turns access on.
+    func awaitMessagesAccess(answerID: UUID) async throws -> Bool {
+        if TextAgentStore.canRead() { return true }
+        let choice = try await awaitUserChoice(
+            answerID: answerID, question: L("connector.messages.summary"),
+            options: [MessagesAccessCard.grantedOption], accessCard: MessagesAccessCard.id,
+            timeout: 300)
+        return choice == "The user chose: \"\(MessagesAccessCard.grantedOption)\"" || TextAgentStore.canRead()
     }
 
     /// `credentials action=request`: a card with one hidden field per name.
@@ -6966,6 +6985,21 @@ final class NotchModel: ObservableObject {
 
     /// Write the note once per install. `NOTCH_DEMO_AUDIT_INTRO=1` writes it on
     /// every launch.
+    /// Set on an open that showed What's New after an auto update. The card
+    /// reads it to move that page into the Settings window.
+    private(set) var autoUpdateNotesThisOpen = false
+
+    /// The first open after an auto update installed this version shows its
+    /// What's New.
+    private func maybeShowAutoUpdateNotes() -> Bool {
+        guard mode == .idle, !showSettings, UpdaterService.takeAutoInstalledNotice() else { return false }
+        showWhatsNew = true
+        showHistory = false
+        highlightedHistoryIndex = nil
+        WhatsNewService.shared.markSeen()
+        return true
+    }
+
     func maybeStartAuditIntro() {
         let forced = ProcessInfo.processInfo.environment["NOTCH_DEMO_AUDIT_INTRO"] == "1"
         if !forced {
@@ -7189,6 +7223,14 @@ final class NotchModel: ObservableObject {
     /// Loop threads whose rounds failed and then worked again, waiting for
     /// their next report to say so (`ChatLoopManager.onRecovered`).
     private var loopsRunningAgain: Set<UUID> = []
+
+    /// Loop threads whose rounds fail on no connection, not yet reported in a
+    /// round of their own. A model round run at that moment fails the same
+    /// way: on 2026-12-09 18:21 two loops lost the connection and the main
+    /// thread showed "Could not connect to the server." twice as its answer.
+    /// The failure is a line in the task list (`taskIndexSuffix`) instead,
+    /// which the next main-thread round reads once the user writes again.
+    private var loopNetworkFailures: [UUID: (at: Date, error: String, next: Date?)] = [:]
 
     // MARK: - Channels: a copy of the main thread
 
@@ -9080,6 +9122,7 @@ final class NotchModel: ObservableObject {
             maybeStartUnifiedIntro()
             maybeStartAuditIntro()
             maybePostPaidCutoffNotice()
+            autoUpdateNotesThisOpen = maybeShowAutoUpdateNotes()
             // Defer background account/nudge/announcement refreshes past the open
             // spring so they never contend with the first frames of panel unfurl.
             Task { @MainActor [weak self] in
@@ -9637,18 +9680,16 @@ final class NotchModel: ObservableObject {
     func showCardPositionMenu() {
         // At its default spot there is nothing to restore.
         guard cardMoved() else { return }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        let item = NSMenuItem(title: L("card.restorePosition"),
-                              action: #selector(restoreCardPosition), keyEquivalent: "")
-        item.target = self
-        menu.addItem(item)
+        // The same glass card as every right-click menu.
         isCardPositionMenuOpen = true
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-        isCardPositionMenuOpen = false
+        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        LiquidGlassContextMenuPanel.show(
+            entries: [.item(title: L("card.restorePosition"), action: { [weak self] in
+                self?.onCardPositionReset?()
+            })],
+            isDark: isDark,
+            onClosed: { [weak self] in self?.isCardPositionMenuOpen = false })
     }
-
-    @objc private func restoreCardPosition() { onCardPositionReset?() }
 
     /// Whether `display` draws the top-right card. Set by `AppDelegate`.
     var isCornerDisplay: (CGDirectDisplayID) -> Bool = { _ in false }
@@ -10241,6 +10282,13 @@ final class NotchModel: ObservableObject {
         count > 1
             ? "See the attached images — they describe the task."
             : "See the attached image — it describes the task."
+    }
+
+    /// True when `text` is the stand-in line an image-only send carries. It goes
+    /// to the model but is never shown as the user's bubble.
+    static func isImageOnlyPrompt(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t == agentImageOnlyPrompt(count: 1) || t == agentImageOnlyPrompt(count: 2)
     }
 
     /// The image on the clipboard, or `nil` if it doesn't carry one. Keyed on the
@@ -12900,6 +12948,10 @@ final class NotchModel: ObservableObject {
                     await self?.markCaptureLine(.copied, answerID: answerID)
                 })
                 agentTools.append(SendMessageTool())
+                agentTools.append(TextAgentTool { [weak self] in
+                    guard let self else { return false }
+                    return (try? await self.awaitMessagesAccess(answerID: answerID)) ?? false
+                })
                 agentTools.append(ReadPhotosTool())
                 agentTools.append(OCRTool())
                 agentTools.append(EditNoteTool())
@@ -17634,6 +17686,11 @@ extension NotchModel {
                let summary = TaskProposals.shared.summary(item.id) {
                 status += ", " + summary
             }
+            if let lost = loopNetworkFailures[item.id] {
+                status += ", its rounds have failed since \(f.string(from: lost.at)) with no connection (\"\(lost.error)\")"
+                    + (lost.next.map { ", next round \(f.string(from: $0))" } ?? "")
+                    + "; the user has not been told"
+            }
             let line = status + Self.writesSuffix(item.id)
             lines.append("- \(Self.shortThreadID(item.id)) | \(taskTitle(item.id).prefix(60)) | \(line)")
         }
@@ -17864,7 +17921,10 @@ extension NotchModel {
         TaskGrantStore.shared.set(thread: id, allow: [], userWords: words)
         addTaskLink(id, to: fromAnswerID)
         return "Task \(Self.shortThreadID(id)) (\"\(name)\") started. Its report reaches you and "
-            + "the user when it ends. Tell the user in one line that it is running, then go on."
+            + "the user when it ends. Tell the user in one line that a background task is doing it, "
+            + "then go on. The task has started; what it works on is not done or running yet, so a line "
+            + "like \"在跑了\" reads as the thing they asked for already working (2026-12-10 00:16, "
+            + "port 8790 was still closed)."
     }
 
     /// When a running task other than `except` has written an object the
@@ -18210,6 +18270,10 @@ extension NotchModel {
             return
         }
         guard main.id != loop.threadID else { return }
+        if failure == .network {
+            loopNetworkFailures[loop.threadID] = (Date(), String(error.prefix(120)), next)
+            return
+        }
         let at = Self.taskIndexFormatter.string(from: Date())
         let state = next.map { "will retry at \(Self.taskIndexFormatter.string(from: $0))" }
             ?? "is paused until the user continues it"

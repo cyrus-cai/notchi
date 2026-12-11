@@ -938,7 +938,8 @@ final class TelegramBridge: ObservableObject {
             }
             sawLive = true
             guard let answer = live.first(where: { $0.id == answerID }) else { continue }
-            if let question = answer.pendingQuestion, !askedQuestions.contains(question.id) {
+            if let question = answer.pendingQuestion, !askedQuestions.contains(question.id),
+               question.accessCard == nil {  // the access card is answered on the Mac
                 askedQuestions.insert(question.id)
                 await ask(question, chatID: chatID)
             }

@@ -1332,6 +1332,13 @@ struct SendMessageTool: NotchTool {
     func execute(_ input: [String: Any]) async throws -> String {
         guard let to = PersonalDataFormat.string(input["to"]) else { return "Error: give to." }
         guard let text = PersonalDataFormat.string(input["text"]) else { return "Error: give text." }
+        if let error = await Self.send(text, to: to) { return error }
+        return "Sent to \(to)."
+    }
+
+    /// Sends one message through Messages. Returns nil when Messages took it,
+    /// or the error line for the model.
+    static func send(_ text: String, to: String) async -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", Self.script, text, to]
@@ -1353,7 +1360,7 @@ struct SendMessageTool: NotchTool {
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return "Error: Messages did not send it. \(detail)"
         }
-        return "Sent to \(to)."
+        return nil
     }
 }
 

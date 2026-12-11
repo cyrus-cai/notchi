@@ -512,7 +512,7 @@ enum ToolTrail {
     /// Calls that change something on the Mac or send something off it.
     static func acts(_ call: ToolInvocation) -> Bool {
         switch call.capability {
-        case "run_shell", "send_message", "write_file", "edit_file", "cloud_machine": return true
+        case "run_shell", "send_message", "text_agent", "write_file", "edit_file", "cloud_machine": return true
         default: return false
         }
     }
@@ -1099,6 +1099,9 @@ struct AgentHarness {
     /// Longest opening sentence kept as a lead. Longer pre-tool text is a plan
     /// or a draft, not an acknowledgement, and is taken back as before.
     static let maxLeadLength = 120
+    /// How many turns one run sends again after the connection dropped partway
+    /// through them. Each waits for the network as `StreamRetry` does.
+    static let midTurnDropRetries = 2
 
     /// Run the loop to completion. `onText` receives answer chunks; `onActivity`
     /// receives tool-progress labels; `onSources` receives any web sources a search
@@ -1198,6 +1201,9 @@ struct AgentHarness {
         // model isn't going to speak, and looping on it would only trade a blank
         // answer for a hang. See the empty-close guard below.
         var emptyCloseRetried = false
+        // Turns sent again after the connection dropped partway through them
+        // (`midTurnDropRetries`).
+        var midTurnDrops = 0
         // One round to replace images that do not load (`brokenImagesNote`).
         var imageRetryDone = false
         // Set by that guard. The next turn must be a plain spoken answer, so it runs
@@ -1471,6 +1477,27 @@ struct AgentHarness {
                 if !(error is CancellationError), let searchFailure, !searchWorked {
                     throw searchFailure
                 }
+                // The connection dropped after this turn had started streaming.
+                // The transport only retries before the first token, so without
+                // this the whole run ended on the half-written turn, and the
+                // tool steps it had already taken (a submitted form, a file
+                // written) were reported as "connection lost". On 2026-12-10 a
+                // cloud_machine sign-up ended this way right after fill_form,
+                // with the answer cut at "提交了，Plan A 美国机房，". The tool
+                // results are already in `convo`, so the turn is sent again:
+                // what it showed is taken back, nothing runs twice.
+                if !(error is CancellationError), StreamRetry.isRetryable(error),
+                   midTurnDrops < Self.midTurnDropRetries,
+                   shownThisTurn == 0 || onRetract != nil {
+                    midTurnDrops += 1
+                    if shownThisTurn > 0 {
+                        onRetract?(shownThisTurn)
+                        if spokenText.count >= shownThisTurn { spokenText.removeLast(shownThisTurn) }
+                    }
+                    onActivity(L("agent.activity.thinking"), .composing)
+                    try await StreamRetry.waitBeforeRetry(midTurnDrops, after: error)
+                    continue
+                }
                 throw error
             }
             // Flush any character held back as a possible markup opener: if the
@@ -1642,16 +1669,20 @@ struct AgentHarness {
                     let intent = await Self.replyIntent(service: checkService,
                                                         question: question,
                                                         answer: assistantText)
-                    // Only a reply with no call made at all, and nothing handed
-                    // off still running: on 2026-12-04 22:43 the check fired after
-                    // four device calls in the same answer.
+                    // Also after calls in the same answer: on 2026-12-10 15:57 two
+                    // shell calls measured an image, the reply ended "现在把原图遮掉、
+                    // 做成能点的领券交互" and nothing ran until the user asked seven
+                    // minutes later. The note lists the calls that ran, so a reply
+                    // whose work those calls already did is kept (on 2026-12-04 22:43
+                    // the old note said "you called no tool" after four device calls).
                     let workRunning = await hasRunningWork?() ?? false
-                    if intent == .willDo, ranCalls.isEmpty, !workRunning {
+                    if intent == .willDo, !workRunning {
                         claimCheckDone = true
                         heldReply = assistantText
                         heldReplyStays = true
                         convo.append(AgentMessage(kind: .text(role: "assistant", text: assistantText)))
-                        convo.append(AgentMessage(kind: .text(role: "user", text: Self.unstartedWorkNote)))
+                        convo.append(AgentMessage(kind: .text(role: "user",
+                                                              text: Self.unstartedWorkNote(ranCalls))))
                         onActivity(nil, .composing)
                         iteration += 1
                         continue
@@ -2223,11 +2254,20 @@ struct AgentHarness {
     static let unseenReplyNote = " The user did not see your previous reply. Do not refer "
         + "to it or apologise for it."
 
-    /// The note for a reply that said it would act now and called no tool.
-    static let unstartedWorkNote = "[System note] Your reply says you are doing this now, but "
-        + "you called no tool, so nothing has started and the user is waiting on it. Start "
-        + "it now with a tool. If the reply actually waits for the user to answer first, "
-        + "reply with exactly " + ToolTrail.keepMarker + " and nothing else."
+    /// The note for a reply that ends the run saying it is doing something
+    /// now: what ran in this answer, and that nothing runs after the reply.
+    static func unstartedWorkNote(_ calls: [ToolInvocation]) -> String {
+        let ran = calls.isEmpty
+            ? "you called no tool in this answer, so nothing has started"
+            : "the calls in this answer were:\n"
+                + calls.suffix(6).map { "- " + ToolTrail.line(for: $0) }.joined(separator: "\n")
+                + "\nNothing runs after this reply until the user writes again"
+        return "[System note] Your reply says you are doing something now, but " + ran + ". "
+            + "If the work the reply says is under way is not done by those calls, do it now "
+            + "with a tool and then report what the result shows. If those calls already did "
+            + "it, or the reply waits for the user to answer first, reply with exactly "
+            + ToolTrail.keepMarker + " and nothing else."
+    }
 
     /// Appended to the last tool result before the capped turn (`maxIterations`).
     /// The user's messages sent during the run, as they reach the model.

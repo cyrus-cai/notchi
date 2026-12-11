@@ -73,7 +73,7 @@ enum VisualSpec: Equatable {
         case .donut(_, let items): return items.isEmpty
         case .stat(_, let value, _, _): return value.isEmpty
         case .entity(let e): return e.title.isEmpty
-        case .connector(let id, _): return MCPConnector.find(id) == nil
+        case .connector(let id, _): return id != MessagesAccessCard.id && MCPConnector.find(id) == nil
         }
     }
 }
@@ -157,7 +157,7 @@ enum VisualSpecParser {
         switch type {
         case "connector":
             guard let rawID = clean(payload.id)?.lowercased(),
-                  MCPConnector.find(rawID) != nil else { return nil }
+                  rawID == MessagesAccessCard.id || MCPConnector.find(rawID) != nil else { return nil }
             return .connector(id: rawID, reason: clean(payload.reason) ?? clean(payload.subtitle))
         case "barh", "bar", "rank", "ranking":
             let order: VisualOrder = {
@@ -256,8 +256,14 @@ struct VisualBlockView: View {
             EntityCardView(entity: entity)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .connector(let id, let reason):
-            ConnectorInviteCard(connectorID: id, reason: reason)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if id == MessagesAccessCard.id {
+                    MessagesAccessCard(reason: reason)
+                } else {
+                    ConnectorInviteCard(connectorID: id, reason: reason)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         default:
             boxed
         }
@@ -1144,6 +1150,105 @@ private enum ConnectorBrandPalette {
             buttonInk: useDarkInk ? .white : Color(red: 0x16 / 255, green: 0x16 / 255, blue: 0x18 / 255)
         )
     }
+}
+
+/// The in-chat card for reading Messages (`text_agent`), drawn like
+/// `ConnectorInviteCard`. Connect opens Full Disk Access with the drag guide;
+/// the card checks the grant while it is on screen and turns to Connected.
+struct MessagesAccessCard: View {
+    static let id = "messages"
+    /// The option a waiting tool call receives when access turns on.
+    static let grantedOption = "granted"
+    var reason: String? = nil
+    /// Set when a tool call is waiting on this card.
+    var onGranted: (() -> Void)? = nil
+    @State private var granted = TextAgentStore.canRead()
+    @Environment(\.chatBubbleGlass) private var onDesktop
+
+    private static let palette = ConnectorBrandPalette.Palette(
+        background: Color(red: 0.20, green: 0.74, blue: 0.34),
+        ink: .white,
+        muted: Color.white.opacity(0.84),
+        badgeFill: Color.white.opacity(0.20),
+        buttonFill: .white,
+        buttonInk: Color(red: 0x16 / 255, green: 0x16 / 255, blue: 0x18 / 255))
+
+    var body: some View {
+        let palette = Self.palette
+        let shape = RoundedRectangle(cornerRadius: ChatBubbleChrome.cardRadius, style: .continuous)
+        HStack(alignment: .center, spacing: 11) {
+            Image(nsImage: Self.icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 30, height: 30)
+                .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("permissions.messages"))
+                    .font(.sf(Tokens.TypeSize.form, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                Text(L(granted ? "connector.messages.summary" : "connector.messages.needsAccess"))
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(palette.muted)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if granted {
+                HStack(spacing: 4) {
+                    Image(icon: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                    Text("Connected")
+                        .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                }
+                .foregroundStyle(palette.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(palette.badgeFill, in: Capsule(style: .continuous))
+                .fixedSize()
+            } else {
+                Button {
+                    ScreenPermissionGuideController.shared.showFullDiskAccessGuide()
+                } label: {
+                    Text(L("connector.messages.grant"))
+                        .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                        .foregroundStyle(palette.buttonInk)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(palette.buttonFill, in: Capsule(style: .continuous))
+                        .shadow(color: .black.opacity(0.16), radius: 3, y: 1)
+                }
+                .buttonStyle(PlatePressStyle())
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(shape.fill(palette.background))
+        .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+        .clipShape(shape)
+        .background {
+            if onDesktop { LightGlassShadow(shape: shape) }
+        }
+        .task {
+            // Full Disk Access has no callback; check while the card is shown.
+            while !granted, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                let now = await Task.detached { TextAgentStore.canRead() }.value
+                if now {
+                    withAnimation(.easeOut(duration: 0.18)) { granted = true }
+                    onGranted?()
+                }
+            }
+        }
+    }
+
+    private static let icon: NSImage = {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.MobileSMS") {
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+        return NSImage(systemSymbolName: "message.fill", accessibilityDescription: nil) ?? NSImage()
+    }()
 }
 
 /// Inline card rendered from a ```connector fence inside an answer: solid

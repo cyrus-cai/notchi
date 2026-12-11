@@ -127,10 +127,6 @@ struct NotchBody: View {
     /// wrapped text up to `NotchBody.promptMaxLines`, after which it scrolls inside
     /// itself. The input rows size themselves off these.
     @State private var inputHeight: CGFloat = PromptField.lineHeight(for: NotchBody.idleFontSize)
-    /// Cursor over an "Update to X" chip — one per host (the idle prompt's bucket
-    /// row, the recent list's manage bar); they're never on screen together, but
-    /// separate flags keep the hover honest either way (see `updateCue`).
-    @State private var updateCueIdleHovered = false
     /// Cursor over the bucket row's grant chip (see `giftCue`).
     @State private var giftCueHovered = false
     @State private var licenseCueHovered = false
@@ -138,7 +134,6 @@ struct NotchBody: View {
     @State private var licenseOfferOpen = false
     /// The window this body is drawn in: the passport opens over it.
     @State private var hostWindow = HostWindowBox()
-    @State private var updateCueBarHovered = false
     /// A thread opened by a prompt shortcut keeps its follow-up input folded into a
     /// small floating button (see `followUpChip`) until this flips — the run is a
     /// one-shot on a selection, so an always-open composer would cost a row of
@@ -1572,11 +1567,6 @@ struct NotchBody: View {
                     if !model.hasText && nono.justGrantedUSD > 0.0000005 {
                         giftCue
                             .transition(.scale(scale: 0.7).combined(with: .opacity))
-                    } else if !model.hasText, let pending = updateChipFace {
-                        updateCue(face: pending, height: Tokens.Control.chip,
-                                  flat: model.unifiedThreadsEnabled,
-                                  hovered: $updateCueIdleHovered)
-                            .transition(.scale(scale: 0.7).combined(with: .opacity))
                     }
                     // The island's ⋯ group: Release notes, History and
                     // Settings, each opening in its own window from the card.
@@ -1587,6 +1577,9 @@ struct NotchBody: View {
                     if showsLicenseCue {
                         licenseCue
                             .transition(.scale(scale: 0.7).combined(with: .opacity))
+                    }
+                    if !model.hasText && nono.justGrantedUSD <= 0.0000005 {
+                        UpdatePill(flat: model.unifiedThreadsEnabled, compact: true)
                     }
                     // With messages on the card, its top right holds the pin,
                     // the sidebar and the ⋯ menu (History, Release notes,
@@ -1627,13 +1620,11 @@ struct NotchBody: View {
             // (`composerOnly`) has nothing on this edge.
             if !recentListShown, !composerOnly {
                 let cluster = idleTrailingCluster(flat: model.unifiedThreadsEnabled)
-                // A waiting build says so in words right here, on the home page —
-                // not as a dot behind the ⋯ menu (see `updateCue`).
-                // A grant that landed this launch outranks the update chip: it
-                // holds the edge alone until it is tapped.
+                // A grant that landed this launch holds the edge until it is tapped.
                 let showsGift = !model.hasText && nono.justGrantedUSD > 0.0000005
-                let pending = model.hasText || showsGift ? nil : updateChipFace
-                if !cluster.isEmpty || showsGift || pending != nil || showsLicenseCue {
+                // A downloaded build: "New Version Available" + auto update.
+                let showsUpdate = !model.hasText && !showsGift && UpdatePill.face(updater) != nil
+                if !cluster.isEmpty || showsGift || showsLicenseCue || showsUpdate {
                     Spacer(minLength: 8)
                     // No license yet: the way to one, where the gift chip sits.
                     if showsLicenseCue {
@@ -1644,22 +1635,12 @@ struct NotchBody: View {
                         giftCue
                             .transition(.scale(scale: 0.7).combined(with: .opacity))
                     }
-                    if let pending {
-                        updateCue(face: pending, height: Tokens.Control.chip,
-                                  flat: model.unifiedThreadsEnabled,
-                                  hovered: $updateCueIdleHovered)
-                            .transition(.scale(scale: 0.7).combined(with: .opacity))
-                    }
+                    if showsUpdate { UpdatePill(flat: model.unifiedThreadsEnabled) }
                     if !cluster.isEmpty { cluster }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        // The update chip arrives, changes face, and leaves on this row. Without
-        // a transaction covering the change its `.transition` never runs and the
-        // chip simply blinks out of existence the moment the update is taken —
-        // which is precisely when the user is looking for a sign it worked.
-        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: updateChipFace)
         .animation(.spring(response: 0.38, dampingFraction: 0.86),
                    value: nono.justGrantedUSD > 0.0000005)
         .padding(.top, 10)
@@ -3039,20 +3020,6 @@ struct NotchBody: View {
                 moreEntry
             }
 
-            // A waiting build sits OUTSIDE the menu, next to the ⋯ — spelled out,
-            // one tap, no digging. It stays put while the menu is up (the menu
-            // floats above this row, covering nothing), and the menu drops its own
-            // update row meanwhile (see `updateMenuRow`), so the action lives in
-            // exactly one place.
-            if let pending = updateChipFace {
-                updateCue(face: pending, height: Tokens.Control.rail,
-                          hovered: $updateCueBarHovered)
-                    .transition(
-                        .move(edge: .leading)
-                            .combined(with: .opacity)
-                            .combined(with: .scale(scale: 0.9, anchor: .leading))
-                    )
-            }
 
             // Active-filter chip: visible while a source filter narrows the list
             // and the menu is folded away. Tinted with the source's colour; the ×
@@ -3107,9 +3074,6 @@ struct NotchBody: View {
         .onChange(of: model.agentComposeActive) { _, _ in
             collapseManageMenu()
         }
-        // Same reason as the bucket row: give the update chip's arrival, face
-        // changes, and exit a transaction to ride, or they cut.
-        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: updateChipFace)
         // One inset, both sides: the ⋯ and the Recent chevron sit the same distance
         // from their own edge, so the bar's two corners read as a matched pair. The
         // call site supplies the outward pull (the body's own 15pt is too generous
@@ -3124,7 +3088,7 @@ struct NotchBody: View {
         return nil
     }
 
-    /// What the update chip on the bar is showing, if anything. It stays through
+    /// What the update pill (`UpdatePill`) is showing, if anything. It stays through
     /// the whole story — waiting, downloading, installing, failed — and changes
     /// face in place, so taking the update never leaves the download running with
     /// nothing on screen.
@@ -3149,8 +3113,8 @@ struct NotchBody: View {
     }
 
     /// The ⋯ entry: a single Liquid Glass chip that pops the manage menu up above
-    /// itself. No update badge — a waiting build gets its own chip beside this one
-    /// (see `updateCue`) rather than a dot to decode.
+    /// itself. No update badge — a waiting build shows as `UpdatePill`
+    /// on the bottom row.
     private var moreEntry: some View {
         // ⋯ when closed; × once the menu is up, so the chip reads as "dismiss"
         // while the popup is showing.
@@ -3237,9 +3201,9 @@ struct NotchBody: View {
     /// note, or the Update button land in the About slot built to show them instead
     /// of the menu pantomiming the check in place.
     ///
-    /// Once a build IS waiting the row drops out entirely: the "Update to X" chip
-    /// on the bar outside owns that action now (see `updateCue`), and repeating it
-    /// in here would be the same tap twice.
+    /// Once a build IS waiting the row drops out entirely: the "Update to X" pill
+    /// on the bottom row owns that action (`UpdatePill`), and repeating it in here
+    /// would be the same tap twice.
     @ViewBuilder
     private var updateMenuRow: some View {
         // A failure keeps the row: the chip beside it retries the same build, but
@@ -5243,7 +5207,8 @@ struct NotchBody: View {
                 let live = turn.streaming || turn.id == lastID
                 FarTurnStandIn(id: turn.id, keepsContent: live,
                                heights: turnHeights) {
-                    SettledTurn(turn: turn, live: live) {
+                    SettledTurn(turn: turn, live: live,
+                                busy: model.isStreaming || model.threadIsAgentRun) {
                         turnView(turn)
                     }
                     .equatable()
@@ -5799,10 +5764,14 @@ struct NotchBody: View {
     private struct SettledTurn<Content: View>: View, Equatable {
         let turn: NotchModel.Turn
         let live: Bool
+        /// The thread is streaming or is an agent run's record: the turn's
+        /// menu leaves out Reactions, Edit and Delete. A turn drawn while an
+        /// answer streamed is drawn again when it ends.
+        let busy: Bool
         @ViewBuilder let content: () -> Content
 
         static func == (lhs: Self, rhs: Self) -> Bool {
-            !lhs.live && !rhs.live && lhs.turn == rhs.turn
+            !lhs.live && !rhs.live && lhs.turn == rhs.turn && lhs.busy == rhs.busy
         }
 
         var body: some View { content() }
@@ -7021,7 +6990,7 @@ struct NotchBody: View {
     }
 
     /// This launch's grant, on the bucket row's trailing edge: its name, then
-    /// its amount, in one chip. Same glass capsule and ink as `updateCue`; in
+    /// its amount, in one chip. Glass capsule; in
     /// the unified-threads row it draws like the ⋯ chip beside it instead
     /// (`ClusterChipSurface`, flat). Tapping it opens the wallet card, where
     /// the balance rolls up to include the grant.
@@ -7153,102 +7122,6 @@ struct NotchBody: View {
     private func closeLicenseOffer() {
         licenseOfferOpen = false
         LicenseOfferWindow.shared.close()
-    }
-
-    /// The waiting-update chip: the action promoted OUT of the ⋯
-    /// menu onto the surfaces themselves — the idle prompt's bucket row and the
-    /// recent list's manage bar. A new build is the one thing worth surfacing,
-    /// and a 5pt dot on the ⋯ chip asked the user to go looking for it. Glass
-    /// capsule plus the arrow-up mark
-    /// the About row uses, so the chip reads as the update family wherever it
-    /// lands. Tapping installs and relaunches.
-    ///
-    /// `height` matches whichever row hosts it — 30 on the bucket row, 34 on the
-    /// manage bar — so the chip lines up with the chevron / ⋯ beside it.
-    private func updateCue(face: UpdateChipFace, height: CGFloat, flat: Bool = false,
-                           hovered: Binding<Bool>) -> some View {
-        // Only the two resting faces are actions. A running update ignores taps
-        // (there's nothing a second one would do) but keeps the hover-free glass
-        // it already had, rather than greying out into a disabled control.
-        let working: Bool = {
-            switch face {
-            case .downloading, .installing: return true
-            case .ready, .failed: return false
-            }
-        }()
-        let failed = face == .failed
-        // The fill: 0 while a build only waits, the byte fraction as it arrives,
-        // and full for the swap — so the chip IS the progress bar, and the tap
-        // that starts the update lands on something that visibly begins moving.
-        let fill: Double = {
-            switch face {
-            case .ready, .failed: return 0
-            case .downloading(let f): return max(0.04, min(1, f))
-            case .installing: return 1
-            }
-        }()
-        return Button {
-            switch face {
-            case .ready: updater.update()
-            // A failure retries in place. It deliberately does NOT open the
-            // releases page: the panel shouldn't throw the user out to a browser
-            // on its own — the manual download is still one line away in
-            // Settings → About, where it's spelled out.
-            case .failed: updater.retry()
-            case .downloading, .installing: break
-            }
-        } label: {
-            HStack(spacing: flat ? 4 : 5) {
-                // The same arrow throughout, failure included — the red is
-                // already the signal, and a second mark beside it only adds
-                // something to decode.
-                PhosphorIcon(mark: PhosphorIcons.circleFadingArrowUp, size: flat ? 11 : 12)
-                Text(updateCueLabel(face))
-                    .sfFont(Tokens.TypeSize.meta, weight: flat ? .regular : .medium)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(failed ? Tokens.danger.opacity(0.92)
-                                    : (hovered.wrappedValue ? Tokens.text1 : Tokens.text2))
-            .padding(.horizontal, flat ? 7 : 10)
-            .frame(height: flat ? Tokens.Control.inline : height)
-            // In the unified-threads row it draws like the ⋯ chip beside it,
-            // the same as `giftCue`.
-            .modifier(UpdateCueSurface(flat: flat, hovering: hovered.wrappedValue && !working,
-                                       failed: failed))
-            // The progress wash rides on top of the glass and under nothing —
-            // a brighter run of the same white the capsule is already lit with,
-            // so a filling chip reads as the same object gaining light rather
-            // than a foreign bar dropped inside it.
-            .overlay(alignment: .leading) {
-                GeometryReader { geo in
-                    Rectangle()
-                        .fill(.white.opacity(0.13))
-                        .frame(width: max(0, geo.size.width * fill))
-                }
-                .clipShape(flat ? AnyShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                : AnyShape(Capsule(style: .continuous)))
-                .allowsHitTesting(false)
-                .opacity(working ? 1 : 0)
-            }
-        }
-        .buttonStyle(GlassPressStyle())
-        .allowsHitTesting(!working)
-        .onHover { hovered.wrappedValue = $0 }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hovered.wrappedValue)
-        // The label and the fill are the only things that move between faces:
-        // the capsule itself stays put and re-sizes around the new word, so the
-        // chip morphs in place instead of one chip leaving and another arriving.
-        .animation(.spring(response: 0.34, dampingFraction: 0.9), value: face)
-    }
-
-    /// The word on the update chip for each face.
-    private func updateCueLabel(_ face: UpdateChipFace) -> String {
-        switch face {
-        case .ready(let v):   return L("about.update.to", v)
-        case .downloading:    return L("about.updating")
-        case .installing:     return L("about.installing")
-        case .failed:         return L("about.updateFailed.short")
-        }
     }
 
     private var followUpRow: some View {
@@ -8654,7 +8527,7 @@ struct IdleTrailingCluster: View {
             // open, and clicking it lets go.
             if pinned || alwaysShowsPin {
                 segment(.pin, action: togglePin,
-                        tooltip: pinHelp(pinned: pinned)) {
+                        tooltip: pinHelp(pinned: pinned), smoked: true) {
                     PinStateGlyph(pinned: pinned, size: glyphSize, weight: .semibold)
                 }
                 .transition(.scale(scale: 0.6).combined(with: .opacity))
@@ -8892,25 +8765,6 @@ struct ComposerRoundChip: View {
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-    }
-}
-
-/// The update chip's backing: the cluster chip's surface when flat, otherwise
-/// the glass capsule, red-tinted after a failure.
-private struct UpdateCueSurface: ViewModifier {
-    var flat: Bool
-    var hovering: Bool
-    var failed: Bool
-
-    func body(content: Content) -> some View {
-        if flat {
-            content.modifier(ClusterChipSurface(flat: true, hovering: hovering, shape: Capsule(style: .continuous)))
-        } else {
-            content
-                .glassCapsule(in: Capsule(style: .continuous), brighter: hovering,
-                              tint: failed ? Tokens.danger : nil)
-                .contentShape(Capsule(style: .continuous))
-        }
     }
 }
 
@@ -9255,9 +9109,8 @@ struct UserQuestionBubble: View {
     /// influence the corner shape once they have become a quote).
     private var visibleText: String {
         guard let quote = selectedTextQuote else { return shownText }
-        return quote.instruction.isEmpty
-            ? quote.selection
-            : quote.instruction + "\n" + quote.selection
+        let line = String(quote.selection.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(48))
+        return quote.instruction.isEmpty ? line : line + "\n" + quote.instruction
     }
 
     /// Whether the user tapped to expand a truncated question. Starts collapsed so a
@@ -9314,7 +9167,7 @@ struct UserQuestionBubble: View {
                 return total + 1 + columns / 48
             }
         let lines = expanded ? wrapped : min(wrapped, collapsedLineLimit)
-        return CGFloat(max(2, lines)) * 19 + ChatBubbleChrome.glassVerticalPad * 2
+        return CGFloat(max(2, lines)) * (19 + bubbleFont * 0.6) + ChatBubbleChrome.glassVerticalPad * 2
     }
 
     /// The wrapped notch bubble's height, from the string alone: ~19pt a line
@@ -9328,7 +9181,7 @@ struct UserQuestionBubble: View {
                 return total + 1 + columns / 48
             }
         let lines = expanded ? wrapped : min(wrapped, collapsedLineLimit)
-        return CGFloat(max(2, lines)) * 21 + 20
+        return CGFloat(max(2, lines)) * (21 + bubbleFont * 0.6) + 20
     }
 
     /// Pill only for a genuinely short question; anything that wraps uses the
@@ -9347,28 +9200,12 @@ struct UserQuestionBubble: View {
     private var questionText: some View {
         if let quote = selectedTextQuote {
             VStack(alignment: .leading, spacing: 8) {
-                if !quote.instruction.isEmpty {
-                    Text(quote.instruction)
-                        .sfFont(bubbleFont, weight: .medium)
-                        .tracking(-0.1)
-                        .foregroundStyle(Tokens.text2)
-                        // Reserve at least one collapsed line for the quote itself.
-                        .lineLimit(expanded ? nil : collapsedLineLimit - 1)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Text(quote.selection)
+                Text(quote.selection.split(whereSeparator: \.isNewline).joined(separator: " "))
                     .sfFont(bubbleFont, weight: .medium)
-                    .tracking(-0.1)
+                    .tracking(-0.05)
                     .foregroundStyle(Tokens.text3)
-                    .lineLimit(expanded ? nil : max(
-                        1,
-                        collapsedLineLimit - min(
-                            collapsedLineLimit - 1,
-                            estimatedLineCount(for: quote.instruction)
-                        )
-                    ))
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .padding(.leading, 11)
                     .overlay(alignment: .leading) {
                         Capsule(style: .continuous)
@@ -9376,6 +9213,16 @@ struct UserQuestionBubble: View {
                             .frame(width: 2)
                             .padding(.vertical, 2)
                     }
+
+                if !quote.instruction.isEmpty {
+                    Text(quote.instruction)
+                        .sfFont(bubbleFont, weight: .medium)
+                        .tracking(-0.05)
+                        .lineSpacing(bubbleFont * 0.6)
+                        .foregroundStyle(Tokens.text2)
+                        .lineLimit(expanded ? nil : collapsedLineLimit - 1)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             // The question itself is selectable too — drag to highlight and copy
             // both the instruction and its quote, without the transport tags.
@@ -9383,7 +9230,8 @@ struct UserQuestionBubble: View {
         } else {
             Text(shownText)
                 .sfFont(bubbleFont, weight: .medium)
-                .tracking(-0.1)
+                .tracking(-0.05)
+                .lineSpacing(bubbleFont * 0.6)
                 .foregroundStyle(Tokens.text2)
                 // Collapsed to a fixed cap until the user expands; nil = unlimited.
                 .lineLimit(expanded ? nil : collapsedLineLimit)
@@ -9403,7 +9251,11 @@ struct UserQuestionBubble: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        if flat {
+        // An image-only send carries a stand-in line for the model
+        // (`agentImageOnlyPrompt`); the image itself is the user's message.
+        if NotchModel.isImageOnlyPrompt(shownText) {
+            EmptyView()
+        } else if flat {
             bubble
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
@@ -9682,29 +9534,6 @@ struct AgentComposeChip<Icon: View>: View {
     }
 }
 
-/// A compose chip that opens a picker menu on click (model / effort). The
-/// system menu indicator is hidden — the chip itself is the whole affordance,
-/// like every other capsule in the row.
-struct AgentComposeMenuChip<Icon: View, Items: View>: View {
-    var title: String
-    @ViewBuilder var items: () -> Items
-    @ViewBuilder var icon: () -> Icon
-
-    @State private var hovering = false
-
-    var body: some View {
-        Menu(content: items) {
-            AgentChipFace(icon: icon(), title: title, hovering: hovering)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-    }
-}
-
 /// Hangs a menu card under the view it is attached to, in a window of its OWN —
 /// the reason these menus are true overlays instead of another block in the
 /// panel's stack, and the reason their glass looks like the island's.
@@ -9856,6 +9685,8 @@ private final class MenuCardAnchorView: NSView {
     /// from where the shape is.
     private var growRun: (start: CFTimeInterval, frames: [LGSpring])?
     private var growToken = 0
+    /// A growing card's shadow, beside the card in the panel's content view.
+    private var growShadow: CALayer?
 
     private static func appearance(light: Bool) -> NSAppearance? {
         NSAppearance(named: light ? .aqua : .darkAqua)
@@ -9916,6 +9747,7 @@ private final class MenuCardAnchorView: NSView {
         let inset = cardInsets
         let padded = AnyView(card.environment(\.menuCardLight, light)
             .environment(\.lgCardMotionByHost, true)
+            .environment(\.lgCardShadowByHost, grows)
             .padding(EdgeInsets(top: inset.top, leading: Self.shadowMargin,
                                 bottom: inset.bottom, trailing: Self.shadowMargin)))
         if let hosting {
@@ -9975,7 +9807,27 @@ private final class MenuCardAnchorView: NSView {
         panel.appearance = Self.appearance(light: light)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary,
                                     .stationary, .ignoresCycle]
-        panel.contentView = hosting
+        if grows {
+            // The card's shadow is a layer beside the card, not under its mask: it follows
+            // the growing shape and stays at rest, so no other shadow takes over at the end.
+            let container = NSView(frame: NSRect(origin: .zero, size: hosting.fittingSize))
+            container.wantsLayer = true
+            hosting.frame = container.bounds
+            hosting.autoresizingMask = [.width, .height]
+            let shadow = CALayer()
+            shadow.shadowColor = NSColor.black.cgColor
+            shadow.shadowRadius = LGSurfaceCardBackground<Rectangle>.shadowRadius
+            shadow.shadowOffset = CGSize(width: 0, height: -LGSurfaceCardBackground<Rectangle>.shadowOffset)
+            shadow.shadowOpacity = 0
+            shadow.frame = container.bounds
+            shadow.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            container.layer?.addSublayer(shadow)
+            container.addSubview(hosting)
+            growShadow = shadow
+            panel.contentView = container
+        } else {
+            panel.contentView = hosting
+        }
         panel.alphaValue = 0
         // A CHILD of the island's window: it rides along when that window moves,
         // stays ordered above it whatever level the island is at (the panel drops
@@ -10020,6 +9872,7 @@ private final class MenuCardAnchorView: NSView {
         if Self.current === self { Self.current = nil }
         guard let panel else { return }
         TooltipOverlayGate.exit()
+        let cardView: NSView? = hosting
         self.panel = nil
         self.hosting = nil
         self.isOpen = false
@@ -10027,7 +9880,7 @@ private final class MenuCardAnchorView: NSView {
             panel.ignoresMouseEvents = true
             // The grow played back (its own spring), or LGCardMotion.exit (100 ms); then the window goes.
             var duration = LGCardMotion.exitDuration
-            if let content = panel.contentView {
+            if let content = cardView ?? panel.contentView {
                 if grows, growGeometry != nil, content.alphaValue > 0 {
                     duration = playGrowMotion(on: content, open: false)
                 } else {
@@ -10271,6 +10124,12 @@ private final class MenuCardAnchorView: NSView {
         if grows {
             let body = hosting.convert(panel.convertFromScreen(anchor), from: nil)
             growGeometry = (body, cardRect(in: hosting))
+            if let shadow = growShadow {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                shadow.shadowPath = shadowPath(p: 1, in: hosting)
+                CATransaction.commit()
+            }
         }
         updateNestedMouseAcceptance()
     }
@@ -10285,6 +10144,19 @@ private final class MenuCardAnchorView: NSView {
     }
 
     /// The card's rect in `view` (the hosting view), without its padding.
+    /// The grow shape at `p`, in the coordinates of `growShadow` (the layer of the card
+    /// view's superview).
+    private func shadowPath(p: Double, in view: NSView) -> CGPath? {
+        guard let geo = growGeometry, let container = view.superview else { return nil }
+        var (rect, r) = Self.growShape(p: p, body: geo.body, card: geo.card)
+        r = min(r, rect.width / 2, rect.height / 2)
+        rect = view.convert(rect, to: container)
+        if container.isFlipped != (container.layer?.isGeometryFlipped ?? false) {
+            rect.origin.y = container.bounds.height - rect.maxY
+        }
+        return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+    }
+
     private func cardRect(in view: NSView) -> CGRect {
         let b = view.bounds, i = cardInsets, m = Self.shadowMargin
         return CGRect(x: b.minX + m, y: b.minY + (view.isFlipped ? i.top : i.bottom),
@@ -10360,10 +10232,14 @@ private final class MenuCardAnchorView: NSView {
         // Layer space follows the view's unless AppKit did not flip the layer with it.
         let flip = view.isFlipped != layer.isGeometryFlipped
         let h = layer.bounds.height
-        func path(_ p: Double) -> CGPath {
+        func shape(_ p: Double) -> (rect: CGRect, r: CGFloat) {
             var (rect, r) = Self.growShape(p: p, body: geo.body, card: geo.card)
             if flip { rect.origin.y = h - rect.maxY }
             r = min(r, rect.width / 2, rect.height / 2)
+            return (rect, r)
+        }
+        func path(_ p: Double) -> CGPath {
+            let (rect, r) = shape(p)
             return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
         }
         let paths = frames.map { path($0.x) }
@@ -10379,10 +10255,14 @@ private final class MenuCardAnchorView: NSView {
         let mask = (layer.mask as? CAShapeLayer) ?? CAShapeLayer()
         mask.frame = layer.bounds
         mask.fillColor = NSColor.black.cgColor
-        // The mask's own shadow lets the card's shadow through around the shape.
-        mask.shadowColor = NSColor.black.cgColor
-        mask.shadowRadius = 14
-        mask.shadowOffset = CGSize(width: 0, height: layer.isGeometryFlipped ? 5 : -5)
+        // The card's shadow is `growShadow`, outside the mask, along the same shape.
+        let shadow = growShadow
+        let shadowPaths = frames.compactMap { shadowPath(p: $0.x, in: view) }
+        if let shadow, let host = shadow.superlayer {
+            shadow.frame = host.bounds
+            shadow.shadowOffset = CGSize(width: 0, height: (host.isGeometryFlipped ? 1 : -1) * LGSurfaceCardBackground<Rectangle>.shadowOffset)
+            shadow.shadowOpacity = Float(LGSurfaceCardBackground<Rectangle>.shadowOpacity)
+        }
         let edge = (layer.sublayers?.first { $0.name == "lgGrowEdge" } as? CAShapeLayer) ?? {
             let e = CAShapeLayer()
             e.name = "lgGrowEdge"
@@ -10402,7 +10282,8 @@ private final class MenuCardAnchorView: NSView {
         layer.mask = mask
         mask.path = paths.last
         edge.path = paths.last
-        mask.shadowOpacity = shade.last?.floatValue ?? 1
+        shadow?.shadowPath = shadowPaths.last
+        shadow?.opacity = shade.last?.floatValue ?? 1
         layer.opacity = glass.last?.floatValue ?? 1
         edge.opacity = glass.last?.floatValue ?? 1
         func keys(_ keyPath: String, _ values: [Any]) -> CAKeyframeAnimation {
@@ -10417,16 +10298,19 @@ private final class MenuCardAnchorView: NSView {
             return a
         }
         CATransaction.setCompletionBlock { [weak self, weak layer, weak edge] in
-            // Open and still: the card stands on its own (its own edge and shadows).
+            // Open and still: the card stands on its own (its own edge); the shadow stays.
             guard open, let self, self.growToken == token, let layer else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            layer.mask = nil
             edge?.removeFromSuperlayer()
+            layer.mask = nil
             CATransaction.commit()
         }
         mask.add(keys("path", paths), forKey: "lgGrow")
-        mask.add(keys("shadowOpacity", shade), forKey: "lgGrowShade")
+        if let shadow, shadowPaths.count == frames.count {
+            shadow.add(keys("shadowPath", shadowPaths), forKey: "lgGrow")
+            shadow.add(keys("opacity", shade), forKey: "lgGrowShade")
+        }
         edge.add(keys("path", paths), forKey: "lgGrow")
         edge.add(keys("opacity", glass), forKey: "lgGrowGlass")
         layer.add(keys("opacity", glass), forKey: "lgGrowGlass")
@@ -12260,7 +12144,9 @@ struct RoutinesPanel: View {
                               routine: ScheduledRoutine.on(thread: subID))
                 // A task's proposal, above its conversation, updating live.
                 TaskProposalList(target: subID)
+                // The page is already narrow: bubbles take its full width.
                 subThread(subID)
+                    .environment(\.cardWidthFraction, 1)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } else {
                 threadsHead

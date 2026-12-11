@@ -453,7 +453,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NotchiSourceTool.pruneOldVersions(currentVersion: runningVersion)
                 LinkCardStore.pruneDiskCache()
             }
-            UpdaterService.shared.checkIfDue()
+            // Every launch checks, throttle or not: the running version may
+            // have just changed, and an earlier "up to date" no longer holds.
+            UpdaterService.shared.check()
             // Versions the update policy names get the card from the resting
             // notch (see `UpdatePrompt`).
             UpdatePrompt.shared.start(model: self.model) { [weak self] in

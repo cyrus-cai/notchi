@@ -1908,9 +1908,13 @@ struct CloudMachineTool: NotchTool {
         action=fill_form fills a whole form in one call: `fields` (each {index, text}), \
         `check` (check boxes to tick) and `submit` (the button to press after), and \
         returns each field's value; use it for every form instead of one fill per call. \
+        When the fields include an email address, `submit` is not pressed; the result says why. \
         action=click presses element `index` (buttons, links, check boxes, radio \
         buttons; for a check box the result says whether it is now checked), action=fill types `text` into field `index` (replacing what is there), \
-        action=select chooses option `text` in drop-down `index`, action=type and \
+        action=select chooses option `text` in drop-down `index`, a native one or one the page \
+        draws (a Country box that opens a long list): it opens the list, finds the option by its \
+        words even below the list's fold, clicks it and says what the box shows; use it instead \
+        of clicking, scrolling or typing in the list, action=type and \
         action=key send text or a key (Enter, Tab, ctrl+a) to what has focus, \
         action=scroll moves the page, action=back goes back, and action=page_state reads \
         the page again. action=show_element takes a picture of element `index` (a \
@@ -2124,6 +2128,7 @@ struct CloudMachineTool: NotchTool {
         if let app = Self.text(input, "app") { job["app"] = app }
         let index = (input["index"] as? NSNumber)?.intValue ?? (input["index"] as? String).flatMap { Int($0) }
         if let find = Self.text(input, "find") { job["find"] = find }
+        var heldSubmit: (index: Int, address: String)?
         switch action {
         case "browse":
             guard var url = Self.text(input, "url") else { return "Error: url is required." }
@@ -2149,7 +2154,18 @@ struct CloudMachineTool: NotchTool {
             }
             job["fields"] = fields
             job["check"] = check
-            if let submit { job["submit"] = submit }
+            // A form that carries an email address picks whose name it goes
+            // out under. The press is left to a separate click, with that fact
+            // in the result: on 2026-12-10 16:37 a GoLXC sign-up went out with
+            // the personal address in one fill_form call, and on 12-09 the user
+            // was angry that Instinct submitted an application that way.
+            let address = fields.compactMap { $0["text"] as? String }
+                .first { $0.range(of: #"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$"#, options: .regularExpression) != nil }
+            if let submit, let address {
+                heldSubmit = (submit, address)
+            } else if let submit {
+                job["submit"] = submit
+            }
         case "type":
             guard let text = input["text"] as? String, !text.isEmpty else { return "Error: text is required." }
             job["text"] = text
@@ -2171,6 +2187,13 @@ struct CloudMachineTool: NotchTool {
         } else {
             if action == "fill_form" { return "Error: fill_form works in Chromium only." }
             output = try await CloudDesktopBridge.run(job)
+        }
+        if let held = heldSubmit {
+            return output + "\n\nNot submitted: button \(held.index) was not pressed. This form sends the "
+                + "address \(held.address), which decides whose name it goes out under, and a sent form "
+                + "cannot be taken back. If the user named this address for it in this conversation, "
+                + "press it with action=click index=\(held.index). Otherwise show them the filled values "
+                + "in one ask_user first, then press it."
         }
         return action == "show_element" ? try await Self.bringPicture(output) : output
     }
@@ -2867,7 +2890,7 @@ struct CloudMachineTool: NotchTool {
         }
         let temp = try await CloudMachineAccount.activeMachine.download(path)
         let fm = FileManager.default
-        let folder = fm.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        let folder = URL(fileURLWithPath: OutputFolder.ensure(), isDirectory: true)
         let name = (path as NSString).lastPathComponent
         let stem = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
@@ -4514,6 +4537,45 @@ const LOCATE = String.raw`((n, scroll) => {
            name: (el.getAttribute('aria-label') || el.innerText || el.value || '').trim().slice(0, 60) };
 })`;
 
+// The option whose words match `want` in the drawn list that drop-down `n`
+// opens: the list its aria-controls / aria-owns names, else every open
+// listbox or menu on the page. Returns the option's centre in top-page
+// coordinates after scrolling it into view inside its list, or the count and
+// some of the options' words when none matches.
+const PICK_OPTION = String.raw`((n, want) => {
+  const trig = ${ELEMENT}(n);
+  const doc = trig ? trig.ownerDocument : document;
+  const open = (e) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+  const ids = trig ? [trig, ...trig.querySelectorAll('[aria-controls],[aria-owns]')]
+    .flatMap((e) => ((e.getAttribute('aria-controls') || '') + ' ' + (e.getAttribute('aria-owns') || '')).split(/\s+/))
+    .filter(Boolean) : [];
+  let lists = ids.map((id) => doc.getElementById(id)).filter((e) => e && open(e));
+  if (!lists.length) lists = [...doc.querySelectorAll('[role=listbox],[role=menu],[role=tree],[role=grid]')].filter(open);
+  const OPT = '[role=option],[role=menuitem],[role=menuitemradio],[role=treeitem],[role=gridcell]';
+  let opts = lists.flatMap((l) => [...l.querySelectorAll(OPT)]);
+  if (!opts.length) opts = [...doc.querySelectorAll('[role=option]')].filter(open);
+  opts = opts.filter((o) => getComputedStyle(o).display !== 'none' && o.getAttribute('aria-disabled') !== 'true');
+  const words = (o) => (o.innerText || o.textContent || o.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+  const w = want.replace(/\s+/g, ' ').trim().toLowerCase();
+  const exact = opts.find((o) => words(o).toLowerCase() === w || (o.getAttribute('data-value') || '').toLowerCase() === w);
+  const starts = opts.filter((o) => words(o).toLowerCase().startsWith(w));
+  const part = opts.filter((o) => words(o).toLowerCase().includes(w));
+  const hit = exact || starts[0] || part[0];
+  const field = trig && (trig.matches('input,textarea,[contenteditable=true]') ? trig : trig.querySelector('input'));
+  const active = doc.activeElement;
+  const typable = !!(field || (active && active.matches('input[type=text],input[type=search],input:not([type])')));
+  if (!hit) return { count: opts.length, some: opts.slice(0, 30).map(words), typable };
+  hit.scrollIntoView({ block: 'center', behavior: 'instant' });
+  const r = hit.getBoundingClientRect();
+  let x = r.left + r.width / 2, y = r.top + r.height / 2;
+  let win = hit.ownerDocument.defaultView;
+  while (win && win !== window && win.frameElement) {
+    const fr = win.frameElement.getBoundingClientRect();
+    x += fr.left; y += fr.top; win = win.parent;
+  }
+  return { hit: true, x, y, label: words(hit).slice(0, 80) };
+})`;
+
 // MARK: Operations
 
 // Records what the page writes to the clipboard in window.__notchiCopied:
@@ -4719,17 +4781,48 @@ class Browser {
       e.dispatchEvent(new Event('change', { bubbles: true }));
       return { chose: opt.text.trim() };
     })(${JSON.stringify(String(index))}, ${JSON.stringify(text)})`);
-    if (!r) {
-      // A drawn drop-down: open it, type to move to the option, Enter.
-      await this.click(index);
-      await sleep(200);
-      await this.page.send('Input.insertText', { text });
-      await sleep(200);
-      await this.key('Enter');
-      return `Opened ${index}, typed "${text}" and pressed Enter; check the value below.`;
-    }
+    if (!r) return this.pickDrawn(index, text);
     if (r.options) return `${index} has no option "${text}". Its options: ${r.options.join(' | ')}`;
     return `Chose "${r.chose}" in ${index}.`;
+  }
+
+  // A drop-down the page draws itself (role=combobox / listbox / option, a
+  // country picker). Its options are found in the DOM by their words, also
+  // the ones below the list's fold, which the page state does not list.
+  // On 2026-12-09 an ola.cv Country box took six calls: click, find, scroll in
+  // the list, type, a click on "United Arab Emirates" by mistake, then the
+  // old open-type-Enter select, whose result did not say what was chosen.
+  async pickDrawn(index, text) {
+    const find = async () => this.eval(`${PICK_OPTION}(${JSON.stringify(String(index))}, ${JSON.stringify(text)})`);
+    let r = await find();
+    if (!r.hit) {
+      await this.click(index);
+      await sleep(300);
+      r = await find();
+    }
+    if (!r.hit && r.typable) {
+      // A list that filters as one types: type the words, then look again.
+      await this.page.send('Input.insertText', { text });
+      await sleep(500);
+      r = await find();
+    }
+    if (!r.hit) {
+      await this.key('Escape').catch(() => {});
+      if (!r.count) {
+        return `${index} opened no list of options this tool can read. Read the page below; if a list is open, `
+          + 'click the option by its number.';
+      }
+      return `${index} has no option "${text}" (${r.count} options). Some of them: ${r.some.join(' | ')}`;
+    }
+    await this.mouse(r.x, r.y);
+    await sleep(300);
+    let shows = '';
+    try { shows = await this.eval(`(() => { const e = ${ELEMENT}(${JSON.stringify(String(index))}); `
+      + `return e ? String(('value' in e && e.value) || e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 80) : ''; })()`, 3000); } catch {}
+    if (!shows) return `Chose "${r.label}" in ${index}.`;
+    return shows.toLowerCase().includes(r.label.toLowerCase())
+      ? `Chose "${r.label}" in ${index}.`
+      : `Clicked option "${r.label}", but ${index} now shows "${shows}". Check the value below.`;
   }
 }
 
@@ -4832,14 +4925,26 @@ async function run() {
       case 'fill': lines.push(await b.fill(job.index, job.text ?? '')); settleMs = 400; break;
       case 'select': lines.push(await b.select(job.index, job.text ?? '')); settleMs = 600; break;
       case 'form': {
-        // Fields, then boxes, then the submit button, in one call.
-        for (const f of job.fields || []) lines.push(await b.fill(f.index, f.text ?? ''));
+        // Fields, then boxes, then the submit button, in one call. A field
+        // that fails does not stop the others: on 2026-12-09 a State field
+        // the page drew again after Country changed ended the call at the
+        // first field, and the promotion code after it took another call.
+        const missed = [];
+        const step = async (n, act) => {
+          try { lines.push(await act()); } catch (e) { missed.push(n); lines.push(`${n}: ${e.message}`); }
+        };
+        for (const f of job.fields || []) await step(f.index, () => b.fill(f.index, f.text ?? ''));
         for (const c of job.check || []) {
-          const box = await b.locate(c, false);
-          if (box.checked === true) { lines.push(`${c} was already checked.`); continue; }
-          lines.push(await b.click(c));
+          await step(c, async () => {
+            const box = await b.locate(c, false);
+            return box.checked === true ? `${c} was already checked.` : b.click(c);
+          });
         }
-        if (job.submit !== undefined) {
+        if (job.submit !== undefined && missed.length) {
+          lines.push(`Not submitted: ${missed.join(', ')} failed. Fill ${missed.length === 1 ? 'it' : 'them'} with numbers `
+            + 'from the page below, then submit.');
+          settleMs = 400;
+        } else if (job.submit !== undefined) {
           const bad = await b.eval(`[...document.querySelectorAll('[data-notchi]')].filter((e) => e.willValidate && !e.checkValidity()).map((e) => e.dataset.notchi + ': ' + e.validationMessage).slice(0, 5)`);
           if (bad.length) lines.push(`Not submitted: ${bad.join('; ')}.`);
           else lines.push(await b.click(job.submit));

@@ -87,6 +87,28 @@ final class ToastHostingView<Content: View>: NSHostingView<Content> {
 final class ScreenPermissionGuideController {
     static let shared = ScreenPermissionGuideController()
 
+    /// The Privacy & Security list the guide is for.
+    enum Kind {
+        case screenRecording, fullDiskAccess
+
+        var settingsURL: URL? {
+            switch self {
+            case .screenRecording:
+                return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            case .fullDiskAccess:
+                return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            }
+        }
+
+        var granted: Bool {
+            switch self {
+            case .screenRecording: return CGPreflightScreenCaptureAccess()
+            case .fullDiskAccess:  return TextAgentStore.canRead()
+            }
+        }
+    }
+
+    private var kind: Kind = .screenRecording
     private var panel: NSPanel?
     private var trackTimer: Timer?
     private var sawSettingsWindow = false
@@ -100,11 +122,20 @@ final class ScreenPermissionGuideController {
     private init() {}
 
     func showScreenRecordingGuide() {
-        state.granted = CGPreflightScreenCaptureAccess()
-        sawSettingsWindow = false
-
         _ = CGRequestScreenCaptureAccess()
-        openScreenRecordingSettings()
+        show(.screenRecording)
+    }
+
+    /// Full Disk Access has no system prompt: the only way in is the list.
+    func showFullDiskAccessGuide() {
+        show(.fullDiskAccess)
+    }
+
+    private func show(_ kind: Kind) {
+        self.kind = kind
+        state.granted = kind.granted
+        sawSettingsWindow = false
+        if let url = kind.settingsURL { NSWorkspace.shared.open(url) }
 
         if let existing = panel {
             positionBesideSettings(existing, animated: false)
@@ -162,12 +193,6 @@ final class ScreenPermissionGuideController {
         panel = nil
     }
 
-    private func openScreenRecordingSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
     private func startTracking() {
         trackTimer?.invalidate()
         trackTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -183,7 +208,7 @@ final class ScreenPermissionGuideController {
             return
         }
 
-        if CGPreflightScreenCaptureAccess() {
+        if kind.granted {
             if !state.granted {
                 state.granted = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak self] in

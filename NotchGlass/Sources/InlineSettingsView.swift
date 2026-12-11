@@ -8,10 +8,52 @@ import Photos
 import SwiftUI
 import UserNotifications
 
-/// The protected capabilities Notchi's tools use, as listed in General.
+/// The protected capabilities Notchi uses. The first four are what Notchi
+/// itself runs on and are listed in General; the rest are data sources the
+/// agent reads and writes, listed in Connectors next to the cloud services
+/// that do the same job.
 private enum SystemPermission: CaseIterable, Hashable {
     case accessibility, screenRecording, notifications, location, calendar, reminders, contacts, photos
-    case notes, mail, music
+    case notes, mail, music, messages
+
+    /// Listed in General → System permissions.
+    static let general: [SystemPermission] = [.accessibility, .screenRecording, .notifications, .location]
+
+    /// The Connectors group a data source is listed under, by what it is used
+    /// for. Nil for the ones General lists.
+    var connectorCategory: MCPConnector.Category? {
+        switch self {
+        case .calendar, .mail, .contacts: return .mail
+        case .reminders:                  return .projects
+        case .notes, .photos:             return .docs
+        case .messages:                   return .mail
+        case .music:                      return .media
+        case .accessibility, .screenRecording, .notifications, .location: return nil
+        }
+    }
+
+    /// Data sources shown in the Recommended tab, ahead of the cloud services.
+    static let recommended: [SystemPermission] = [.calendar, .reminders, .notes, .messages]
+
+    static func dataSources(in category: MCPConnector.Category) -> [SystemPermission] {
+        if category == .recommended { return recommended }
+        return allCases.filter { $0.connectorCategory == category }
+    }
+
+    /// The Apple app whose icon the connector row shows.
+    var appBundleID: String? {
+        switch self {
+        case .calendar:  return "com.apple.iCal"
+        case .reminders: return "com.apple.reminders"
+        case .contacts:  return "com.apple.AddressBook"
+        case .photos:    return "com.apple.Photos"
+        case .notes:     return "com.apple.Notes"
+        case .mail:      return "com.apple.mail"
+        case .music:     return "com.apple.Music"
+        case .messages:  return "com.apple.MobileSMS"
+        case .accessibility, .screenRecording, .notifications, .location: return nil
+        }
+    }
 
     var labelKey: String {
         switch self {
@@ -26,6 +68,7 @@ private enum SystemPermission: CaseIterable, Hashable {
         case .notes:           return "permissions.notes"
         case .mail:            return "permissions.mail"
         case .music:           return "permissions.music"
+        case .messages:        return "permissions.messages"
         }
     }
 
@@ -51,7 +94,366 @@ private enum SystemPermission: CaseIterable, Hashable {
         case .contacts:              return "Privacy_Contacts"
         case .photos:                return "Privacy_Photos"
         case .notes, .mail, .music:  return "Privacy_Automation"
+        case .messages:              return "Privacy_AllFiles"
         }
+    }
+}
+
+/// The one reader and writer of the permission states, shared by General's
+/// System permissions list and the Mac rows in Connectors.
+///
+/// Never launches an app. Apple Events has no status query for an app that is
+/// not running, so Notes, Mail and Music are probed only while running; a
+/// dormant one shows its last cached status, and Connect asks the user to open
+/// it first.
+@MainActor
+private final class SystemPermissionCenter: ObservableObject {
+    static let shared = SystemPermissionCenter()
+
+    @Published private(set) var status: [SystemPermission: SettingsPermissionStatus] = [:]
+    /// Automation targets whose Connect was clicked while the app was closed.
+    @Published private(set) var needsAppOpen: Set<SystemPermission> = []
+
+    /// Re-reads every two seconds until the calling view's task is cancelled.
+    func poll() async {
+        refresh()
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            refresh()
+        }
+    }
+
+    /// Writes only a changed value, so the two-second poll does not redraw the
+    /// pane when nothing moved.
+    private func set(_ permission: SystemPermission, _ value: SettingsPermissionStatus) {
+        if status[permission] != value { status[permission] = value }
+        if value == .granted || value == .denied, needsAppOpen.contains(permission) {
+            needsAppOpen.remove(permission)
+        }
+    }
+
+    /// None of this may run on the render path: every TCC probe is a blocking
+    /// round-trip to a system daemon, not a property read.
+    ///
+    /// - `EKEventStore.authorizationStatus` measured **50–70 ms** whenever its
+    ///   in-process cache is cold (it warms after two calls and drops again on
+    ///   any TCC change);
+    /// - `UNUserNotificationCenter.current()` opens its XPC connection on first
+    ///   touch;
+    /// - the Apple Events probe needs a live process and LaunchServices.
+    ///
+    /// Resolve off the main thread and let the pills fill in a beat later. They
+    /// start on `.checking`, so there is nothing to flash. Location is the
+    /// exception: its status lives on `LocationService`'s manager, which
+    /// belongs to the main thread.
+    func refresh() {
+        set(.location, Self.locationStatus(LocationService.shared.authorizationStatus))
+        Task.detached(priority: .userInitiated) {
+            for permission in SystemPermission.allCases {
+                guard let value = Self.queryStatus(permission) else { continue }
+                await MainActor.run { self.set(permission, value) }
+            }
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            let notifications = Self.notificationsStatus(settings.authorizationStatus)
+            await MainActor.run { self.set(.notifications, notifications) }
+        }
+        for permission in SystemPermission.allCases {
+            guard let bundleID = permission.automationTarget else { continue }
+            runningPID(bundleID) { pid in
+                guard let pid else {
+                    self.set(permission, Self.cachedAutomationStatus(for: bundleID))
+                    return
+                }
+                if self.needsAppOpen.contains(permission) {
+                    // The user opened the app after clicking Connect: ask now.
+                    self.needsAppOpen.remove(permission)
+                    PermissionPromptGate.enter()
+                    self.determineAutomation(permission, bundleID: bundleID, pid: pid, ask: true) {
+                        PermissionPromptGate.exit()
+                    }
+                } else {
+                    self.determineAutomation(permission, bundleID: bundleID, pid: pid, ask: false)
+                }
+            }
+        }
+    }
+
+    /// A row's action. A refused or partial grant can only be changed in System
+    /// Settings, and so can Accessibility, which has no in-app prompt that
+    /// grants it; the rest raise the system prompt and re-read the state after.
+    func request(_ permission: SystemPermission) {
+        let current = status[permission] ?? .checking
+        if permission == .screenRecording {
+            ScreenPermissionGuideController.shared.showScreenRecordingGuide()
+            return
+        }
+        if permission == .messages {
+            ScreenPermissionGuideController.shared.showFullDiskAccessGuide()
+            return
+        }
+        if current == .denied || current == .limited || current == .granted || permission == .accessibility {
+            openSettings(for: permission)
+            return
+        }
+        if let bundleID = permission.automationTarget {
+            runningPID(bundleID) { pid in
+                guard let pid else {
+                    // Never launch the app to ask. The row says to open it;
+                    // the poll asks as soon as it is running.
+                    self.needsAppOpen.insert(permission)
+                    return
+                }
+                self.set(permission, .checking)
+                PermissionPromptGate.enter()
+                self.determineAutomation(permission, bundleID: bundleID, pid: pid, ask: true) {
+                    PermissionPromptGate.exit()
+                }
+            }
+            return
+        }
+        set(permission, .checking)
+        // The system prompt sits outside the island; the panel stays open
+        // until it is answered (`PermissionPromptGate`).
+        PermissionPromptGate.enter()
+        let reread: @Sendable () -> Void = {
+            PermissionPromptGate.exit()
+            Task { @MainActor in SystemPermissionCenter.shared.refresh() }
+        }
+        switch permission {
+        case .notifications:
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in reread() }
+        case .location:
+            Task { @MainActor in
+                await LocationService.shared.requestAccess()
+                PermissionPromptGate.exit()
+                self.refresh()
+            }
+        case .calendar:
+            EKEventStore().requestFullAccessToEvents { _, _ in reread() }
+        case .reminders:
+            EKEventStore().requestFullAccessToReminders { _, _ in reread() }
+        case .contacts:
+            CNContactStore().requestAccess(for: .contacts) { _, _ in reread() }
+        case .photos:
+            PHPhotoLibrary.requestAuthorization(for: .readWrite) { _ in reread() }
+        case .accessibility, .screenRecording, .notes, .mail, .music, .messages:
+            PermissionPromptGate.exit()
+        }
+    }
+
+    func openSettings(for permission: SystemPermission) {
+        let pane = permission == .notifications
+            ? "com.apple.Notifications-Settings.extension"
+            : "com.apple.preference.security?\(permission.privacyAnchor)"
+        guard let url = URL(string: "x-apple.systempreferences:\(pane)") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    /// The pid of a running `bundleID`, or nil. Never launches it. The lookup
+    /// is a LaunchServices round-trip, so it runs off the main thread.
+    private func runningPID(_ bundleID: String, _ completion: @escaping @MainActor (pid_t?) -> Void) {
+        Task.detached(priority: .userInitiated) {
+            let pid = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .first?.processIdentifier
+            await MainActor.run { completion(pid) }
+        }
+    }
+
+    /// This call can block behind the secure consent sheet, so it always runs off
+    /// the main thread. The result is then translated back onto the view state.
+    private func determineAutomation(_ permission: SystemPermission,
+                                     bundleID: String,
+                                     pid: pid_t,
+                                     ask: Bool,
+                                     answered: @escaping @Sendable () -> Void = {}) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let target = NSAppleEventDescriptor(processIdentifier: pid)
+            let result = AEDeterminePermissionToAutomateTarget(
+                target.aeDesc,
+                AEEventClass(typeWildCard),
+                AEEventID(typeWildCard),
+                ask)
+            PermissionPromptGate.recordAutomationStatus(result, for: bundleID)
+            let value: SettingsPermissionStatus
+            switch result {
+            case noErr:                              value = .granted
+            case OSStatus(errAEEventNotPermitted):  value = .denied
+            case OSStatus(errAEEventWouldRequireUserConsent): value = .notDetermined
+            default:                                 value = .unavailable
+            }
+            answered()
+            Task { @MainActor in SystemPermissionCenter.shared.set(permission, value) }
+        }
+    }
+
+    private static func cachedAutomationStatus(for bundleID: String) -> SettingsPermissionStatus {
+        switch PermissionPromptGate.cachedAutomationStatus(for: bundleID) {
+        case .granted:       return .granted
+        case .denied:        return .denied
+        case .notDetermined, nil: return .notDetermined
+        }
+    }
+
+    /// The live state of the permissions with a synchronous status query; nil
+    /// for the ones read elsewhere (notifications, location, Apple Events).
+    nonisolated private static func queryStatus(_ permission: SystemPermission) -> SettingsPermissionStatus? {
+        switch permission {
+        case .accessibility:
+            return AXIsProcessTrusted() ? .granted : .notDetermined
+        case .messages:
+            return TextAgentStore.canRead() ? .granted : .notDetermined
+        case .screenRecording:
+            return CGPreflightScreenCaptureAccess() ? .granted : .notDetermined
+        case .calendar:
+            switch EKEventStore.authorizationStatus(for: .event) {
+            case .authorized, .fullAccess: return .granted
+            // Write-only adds events but cannot read the schedule.
+            case .writeOnly:               return .limited
+            case .notDetermined:           return .notDetermined
+            case .denied, .restricted:     return .denied
+            @unknown default:              return .unavailable
+            }
+        case .reminders:
+            switch EKEventStore.authorizationStatus(for: .reminder) {
+            case .authorized, .fullAccess: return .granted
+            case .writeOnly:               return .limited
+            case .notDetermined:           return .notDetermined
+            case .denied, .restricted:     return .denied
+            @unknown default:              return .unavailable
+            }
+        case .contacts:
+            switch CNContactStore.authorizationStatus(for: .contacts) {
+            case .authorized:              return .granted
+            case .limited:                 return .limited
+            case .notDetermined:           return .notDetermined
+            case .denied, .restricted:     return .denied
+            @unknown default:              return .unavailable
+            }
+        case .photos:
+            switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+            case .authorized:              return .granted
+            case .limited:                 return .limited
+            case .notDetermined:           return .notDetermined
+            case .denied, .restricted:     return .denied
+            @unknown default:              return .unavailable
+            }
+        case .notifications, .location, .notes, .mail, .music:
+            return nil
+        }
+    }
+
+    private static func locationStatus(_ status: CLAuthorizationStatus) -> SettingsPermissionStatus {
+        switch status {
+        case .authorizedAlways:        return .granted
+        case .notDetermined:           return .notDetermined
+        // Also what macOS reports while Location Services is off system-wide.
+        case .denied, .restricted:     return .denied
+        @unknown default:              return .unavailable
+        }
+    }
+
+    nonisolated private static func notificationsStatus(
+        _ status: UNAuthorizationStatus
+    ) -> SettingsPermissionStatus {
+        switch status {
+        case .authorized, .provisional, .ephemeral: return .granted
+        case .notDetermined:                       return .notDetermined
+        case .denied:                              return .denied
+        @unknown default:                          return .unavailable
+        }
+    }
+}
+
+/// A Mac data source in the connectors table, laid out like
+/// `ConnectorTableRow`: app icon, name, then the status column. Connect raises
+/// the system prompt; a refused grant opens its Privacy pane. Access can only
+/// be taken back in System Settings, so hovering a connected row offers that.
+private struct MacSourceTableRow: View {
+    let permission: SystemPermission
+    @ObservedObject var center: SystemPermissionCenter
+    @State private var hovering = false
+
+    var body: some View {
+        let status = center.status[permission] ?? .checking
+        let connected = status == .granted || status == .limited
+        HStack(alignment: .center, spacing: 10) {
+            tile
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(L(permission.labelKey))
+                        .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                        .foregroundStyle(Tokens.text1)
+                        .lineLimit(1)
+                    if permission == .messages {
+                        SettingsBadge(text: L("permissions.fullDiskAccess"), variant: .secondary)
+                    }
+                }
+                if center.needsAppOpen.contains(permission) {
+                    note(L("connector.mac.openApp", L(permission.labelKey)), color: Tokens.text3)
+                } else if status == .limited {
+                    note(L("permissions.status.limited"), color: Tokens.text3)
+                } else if status == .denied {
+                    note(L("permissions.status.denied"), color: Tokens.text3)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if connected {
+                    if hovering {
+                        SettingsButton(title: L("permissions.action.settings"), variant: .ghost, size: .sm) {
+                            center.openSettings(for: permission)
+                        }
+                    } else {
+                        Image(icon: "checkmark")
+                            .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                            .foregroundStyle(Tokens.text2)
+                            .padding(.trailing, 10)
+                    }
+                } else if status == .checking {
+                    SettingsBadge(text: status.label, variant: .secondary, height: SettingsUI.heightSM)
+                } else if status == .denied {
+                    SettingsButton(title: L("permissions.action.settings"), variant: .outline, size: .sm) {
+                        center.openSettings(for: permission)
+                    }
+                } else {
+                    SettingsButton(title: L("connector.connect"), variant: .secondary, size: .sm) {
+                        center.request(permission)
+                    }
+                }
+            }
+            .frame(width: 104, alignment: .trailing)
+        }
+        .frame(minHeight: 40)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
+    }
+
+    private func note(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.sf(Tokens.TypeSize.meta))
+            .foregroundStyle(color)
+            .lineLimit(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var tile: some View {
+        Image(nsImage: Self.icon(permission.appBundleID))
+            .resizable()
+            .interpolation(.high)
+            .frame(width: 24, height: 24)
+    }
+
+    /// The app's own icon, looked up without launching it.
+    @MainActor private static var icons: [String: NSImage] = [:]
+    @MainActor private static func icon(_ bundleID: String?) -> NSImage {
+        guard let bundleID else { return NSImage() }
+        if let cached = icons[bundleID] { return cached }
+        let image = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+            .map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSImage()
+        icons[bundleID] = image
+        return image
     }
 }
 
@@ -773,8 +1175,8 @@ struct InlineSettingsView: View {
                 return ["memory.toggle", "clipboardHistory.toggle",
                         "clipboardHistory.retention"]
             case .general:
-                return ["general.appLanguage", "general.launchAtLogin", "general.noteDestination",
-                        "telegram.lid", "permissions.title", "general.advanced", "network.proxy"]
+                return ["general.appLanguage", "general.launchAtLogin", "general.autoUpdate", "telegram.lid",
+                        "general.outputFolder", "general.noteDestination", "permissions.title", "general.advanced", "network.proxy"]
             case .appearance:
                 return ["appearance.primaryMode",
                         "appearance.notchMode", "appearance.showOn",
@@ -977,12 +1379,16 @@ struct InlineSettingsView: View {
                         "语言", "中文", "英文", "翻译"]
             case "general.launchAtLogin":
                 return ["startup", "autostart", "boot", "login", "开机", "自启", "启动"]
+            case "general.autoUpdate":
+                return ["update", "upgrade", "version", "install", "更新", "升级", "版本"]
             case "general.appPresence":
                 return ["dock", "menubar", "icon", "hide", "visibility", "图标", "显示"]
             case "appearance.appIcon":
                 return ["logo", "icon", "badge", "应用图标"]
             case "general.dockIcon.toggle":
                 return ["dock", "hide dock", "程序坞", "底部栏"]
+            case "general.outputFolder":
+                return ["files", "folder", "save", "output", "download", "desktop", "demo", "文件", "保存", "文件夹", "桌面"]
             case "general.noteDestination":
                 return ["notes", "apple notes", "obsidian", "markdown", "folder", "save", "笔记", "保存位置"]
             case "permissions.title":
@@ -1172,6 +1578,7 @@ struct InlineSettingsView: View {
     /// The Markdown folder as shown under the destination row (home-relative);
     /// refreshed when the chooser commits a new pick.
     @State private var notesFolderDisplay: String = FileNotesService.folderDisplayPath
+    @State private var outputFolderDisplay: String = OutputFolder.displayPath
 
     /// All editable shortcuts live together in the Shortcuts category. The
     /// summon chord re-registers globally; product actions are read live by the
@@ -1260,11 +1667,12 @@ struct InlineSettingsView: View {
     /// `WeatherCity`'s storage; the row edits it in place.
     @AppStorage("weather.city") private var weatherCity: String = ""
     @AppStorage("jev.autoPin") private var jevAutoPinEnabled = false
+    @AppStorage("updater.autoUpdate") private var autoUpdate = true
 
     /// Live macOS authorization state for each protected capability the app
     /// uses. Missing entries read as `.checking`. Re-read while the permissions
     /// list is open, so a change made in System Settings shows without a relaunch.
-    @State private var permissionStatus: [SystemPermission: SettingsPermissionStatus] = [:]
+    @ObservedObject private var permissions = SystemPermissionCenter.shared
 
     /// The day the Stats grid's pointer is on. Lives here, not in the pane,
     /// because the readout naming it is drawn in the panel header — the pane's
@@ -1655,6 +2063,9 @@ struct InlineSettingsView: View {
                                   startFade: 18, endFade: 20)
                 ) {
                     VStack(alignment: .leading, spacing: 4) {
+                        ForEach(SystemPermission.dataSources(in: activeConnectorCategory), id: \.self) { permission in
+                            MacSourceTableRow(permission: permission, center: permissions)
+                        }
                         ForEach(MCPConnector.connectors(in: activeConnectorCategory)) { connector in
                             ConnectorTableRow(connector: connector, auth: connectorAuth, hub: mcp) {
                                 connectorAuth.requestConnect(connector)
@@ -1689,6 +2100,9 @@ struct InlineSettingsView: View {
         .onChange(of: activeConnectorCategory) {
             paneScrolledOffTop = false
         }
+        // Keeps the Mac rows current while the pane is open, so a grant made
+        // in System Settings, or an app opened after Connect, shows here.
+        .task { await permissions.poll() }
         .onAppear {
             paneScrolledOffTop = false
         }
@@ -1742,7 +2156,7 @@ struct InlineSettingsView: View {
                 // lets it. The API key stays folded in `keySection` unless the
                 // choice needs one or the user opens it.
                 settingsCard {
-                    sourceHeading(L("model.chat"), info: L("model.chat.hint"), own: chatOwn,
+                    sourceHeading(L("model.chat"), own: chatOwn,
                                   notchi: { selectChatSource(own: false) },
                                   byok: { selectChatSource(own: true) })
                         .searchTarget("model.chat", active: highlightedSearchKey)
@@ -1900,10 +2314,9 @@ struct InlineSettingsView: View {
                 //         externalMemoryCandidates = await ExternalMemoryImporter.detectAll()
                 //     }
             case .general:
-                // App-level settings on one card: language, launch, where notes
-                // are saved, and whether the Mac stays awake. Then what the
-                // system lets it touch, and the escape hatch. The icons are on
-                // Customize.
+                // The app itself, then where Notchi puts what it makes, then
+                // what the system lets it touch, then the escape hatch. The
+                // icons are on Customize.
                 settingsCard {
                     appLanguageRow
                         .searchTarget("general.appLanguage", active: highlightedSearchKey)
@@ -1911,11 +2324,18 @@ struct InlineSettingsView: View {
                     launchAtLoginRow
                         .searchTarget("general.launchAtLogin", active: highlightedSearchKey)
                     cardDivider
-                    noteDestinationRow
-                        .searchTarget("general.noteDestination", active: highlightedSearchKey)
+                    autoUpdateRow
+                        .searchTarget("general.autoUpdate", active: highlightedSearchKey)
                     cardDivider
                     lidClosedRow
                         .searchTarget("telegram.lid", active: highlightedSearchKey)
+                }
+                settingsSection(L("general.section.files")) {
+                    outputFolderRow
+                        .searchTarget("general.outputFolder", active: highlightedSearchKey)
+                    cardDivider
+                    noteDestinationRow
+                        .searchTarget("general.noteDestination", active: highlightedSearchKey)
                 }
                 settingsCard {
                     permissionsSection
@@ -2237,25 +2657,39 @@ struct InlineSettingsView: View {
                     .padding(.bottom, 10)
                     .zIndex(1)
             }
-            ForEach(Array(Section.sidebarGroups.enumerated()), id: \.offset) { index, group in
-                // Groups are separated by a rule, not named: a caption above
-                // four rows is a second hierarchy the list does not need, and
-                // the rule reads quieter against the glass.
-                if index > 0 {
-                    Rectangle()
-                        .fill(Tokens.hairline.opacity(0.7))
-                        .frame(height: 1)
-                        .padding(.horizontal, 10)
-                        .padding(.top, 10)
-                        .padding(.bottom, 8)
-                }
-                ForEach(group.sections) { s in
-                    sidebarItem(s, measuring: measuring)
-                }
-            }
-            if license.showsSettingsEntry && license.showsHeldLicense {
-                sidebarLicenseItem(measuring: measuring)
-            }
+            // The categories are one vertical `LiquidGlassTabs` (glass-tabs.tsx
+            // `orientation="vertical"`): the selection is a lens that slides,
+            // or is dragged, between them. Groups are set apart by a gap, with
+            // no track or rule; an activated license joins the last group.
+            let groupStarts = Set(Section.sidebarGroups.dropFirst().compactMap(\.sections.first))
+            let heldLicense = license.showsSettingsEntry && license.showsHeldLicense
+            let tabItems = Section.sidebarCases + (heldLicense ? [.license] : [])
+            LiquidGlassTabs(
+                items: tabItems,
+                selection: licenseOfferOpen && heldLicense
+                    ? .license
+                    : Section.sidebarCases.first { section == $0 || section.parent == $0 },
+                title: { $0 == .license ? L("license.state.activated") : $0.title },
+                badge: { _ in nil },
+                onSelect: { $0 == .license ? openLicenseOffer() : showSection($0) },
+                vertical: true,
+                rowLabel: { s in AnyView(sidebarRowLabel(s).environment(\.settingsWindowPaneHeight, windowPaneHeight)) },
+                rowAccessory: { s in
+                    guard s == .about, !isUpdateAvailable, let claim = surveyClaim else { return nil }
+                    return AnyView(
+                        Button {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { section = .survey }
+                        } label: {
+                            NewBadge(text: claim, tracking: 0)
+                        }
+                        .buttonStyle(.plain).exemptsDoubleClickPin()
+                    )
+                },
+                separatorBefore: { groupStarts.contains($0) },
+                showsTrack: false,
+                rowHeight: 28,
+                staticOnly: measuring
+            )
             Spacer(minLength: 0)
         }
         .frame(width: sidebarWidth, alignment: .topLeading)
@@ -2711,24 +3145,28 @@ struct InlineSettingsView: View {
         .environment(\.menuCardLight, inWindow && colorScheme == .light)
     }
 
-    private func sidebarItem(_ s: Section, measuring: Bool) -> some View {
-        SidebarItem(
-            title: s.title,
-            icon: s == .about ? nil : s.icon,
-            notchiEyes: s == .about,
-            selected: section == s || section.parent == s,
-            selection: measuring ? nil : sidebarSelection,
-            // The gear's update dot continues here: it leads to settings,
-            // then the About entry carries it the rest of the way to the
-            // update action — a quiet neutral dot, never a coloured one.
-            badged: s == .about && isUpdateAvailable,
-            isNew: false,
-            claim: s == .about && !isUpdateAvailable ? surveyClaim : nil,
-            claimAction: {
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { section = .survey }
+    /// A category's icon and name in the sidebar column. The About row carries
+    /// Notchi's eyes, and the update dot while an update waits.
+    private func sidebarRowLabel(_ s: Section) -> some View {
+        let iconSize: CGFloat = inWindow ? 15 : 13
+        return HStack(spacing: 6) {
+            if s == .about {
+                NotchiSidebarEyes(size: iconSize)
+                    .padding(.trailing, 3)
+            } else {
+                PhosphorIcon(mark: s.icon, size: iconSize)
+                    .padding(.trailing, 3)
             }
-        ) {
-            showSection(s)
+            Text(s == .license ? L("license.state.activated") : s.title)
+                .modifier(SettingsTypeFont(size: SettingsType.label))
+                .lineLimit(1)
+                .layoutPriority(1)
+            if s == .about && isUpdateAvailable {
+                Circle()
+                    .fill(Tokens.text2)
+                    .frame(width: 5, height: 5)
+            }
+            Spacer(minLength: 0)
         }
     }
 
@@ -4143,7 +4581,6 @@ struct InlineSettingsView: View {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     nonoCreditLabel(snapshot)
-                    nonoCreditHint(snapshot)
                 }
                 Spacer(minLength: 10)
                 if nonoRegistering {
@@ -4615,7 +5052,6 @@ struct InlineSettingsView: View {
                     .foregroundStyle(Tokens.text1)
                     .lineLimit(1)
                     .fixedSize()
-                SettingInfo(L("nono.freeModels.hint"))
             }
             Spacer(minLength: 10)
             HStack(spacing: 8) {
@@ -4658,15 +5094,6 @@ struct InlineSettingsView: View {
             .fixedSize()
     }
 
-    /// How the balance is spent — prepaid, per token, no expiry — on the line
-    /// under the credit row.
-    @ViewBuilder
-    private func nonoCreditHint(_ snapshot: NoNoAccount.Snapshot?) -> some View {
-        if let snapshot {
-            SettingInfo(L(snapshot.hasGift ? "nono.lineup.billing.gift" : "nono.lineup.billing"))
-        }
-    }
-
     /// The balance. Opened from the prompt's grant chip, the figure starts at
     /// the balance before the grant and rolls up to the current one (see
     /// `NoNoAccount.claimGrant`). The animation has to ride the Text itself
@@ -4700,7 +5127,6 @@ struct InlineSettingsView: View {
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         nonoCreditLabel(snapshot)
-                        nonoCreditHint(snapshot)
                     }
                     Spacer(minLength: 10)
                     nonoCreditRow(snapshot)
@@ -5699,6 +6125,9 @@ struct InlineSettingsView: View {
     @State private var surveyAlternatives: Set<String> = []
     @State private var surveyAlternativesOther = ""
     @State private var surveyWish = ""
+    @State private var surveyReply = false
+    @State private var surveyReplyName = ""
+    @State private var surveyReplyEmail = ""
     @State private var surveySending = false
     @State private var surveyFailed = false
     @State private var surveySubmitHovering = false
@@ -6426,6 +6855,34 @@ struct InlineSettingsView: View {
         }
     }
 
+    /// Where files Notchi makes for the user are saved (`OutputFolder`).
+    private var outputFolderRow: some View {
+        settingRow(label: L("general.outputFolder")) {
+            HStack(spacing: 10) {
+                Text(outputFolderDisplay)
+                    .font(.sf(Tokens.TypeSize.label))
+                    .foregroundStyle(Tokens.text3)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                SettingActionButton(title: L("general.noteFolder.choose")) { chooseOutputFolder() }
+            }
+        }
+    }
+
+    private func chooseOutputFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: OutputFolder.ensure(), isDirectory: true)
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            OutputFolder.path = url.path
+            outputFolderDisplay = OutputFolder.displayPath
+        }
+    }
+
     private func selectNoteDestination(_ newValue: NoteDestination) {
         guard newValue != noteDestination else { return }
         noteDestination = newValue
@@ -6504,7 +6961,7 @@ struct InlineSettingsView: View {
     /// Memory's master switch, as a plain row; the folder opens in Finder from
     /// the "Manage your memories" link under the group.
     private var memoryEnableRow: some View {
-        settingRow(label: L("memory.toggle"), info: L("memory.info"), aligned: true) {
+        settingRow(label: L("memory.toggle"), aligned: true) {
             memoryToggle
         }
     }
@@ -6767,42 +7224,52 @@ struct InlineSettingsView: View {
         }
     }
 
+    /// Whether a new release downloads and installs on its own while the user
+    /// is away (`UpdatePrompt.autoUpdateTick`).
+    private var autoUpdateRow: some View {
+        settingRow(label: L("general.autoUpdate")) {
+            Toggle("", isOn: Binding(
+                get: { autoUpdate },
+                set: {
+                    Haptics.levelChange()
+                    autoUpdate = $0
+                    if $0 { UpdaterService.shared.check() }
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(NotchSwitchToggleStyle())
+            .controlSize(.mini)
+            .tint(Tokens.switchTint)
+        }
+    }
+
     // MARK: - System permissions
 
-    /// The protected capabilities Notchi currently consumes. Keeping the list in
-    /// General makes the system's invisible TCC state explicit, and the trailing
-    /// action gives every missing permission a recovery path in the same place.
+    /// The capabilities Notchi itself runs on. The data sources (Calendar,
+    /// Notes, Mail…) are listed in Connectors instead.
     private var permissionsSection: some View {
-        let grantedCount = SystemPermission.allCases.filter { permissionStatus[$0] == .granted }.count
-        let summary = permissionStatus.isEmpty ? nil : "\(grantedCount) / \(SystemPermission.allCases.count)"
+        let list = SystemPermission.general
+        let grantedCount = list.filter { permissions.status[$0] == .granted }.count
+        let summary = permissions.status.isEmpty ? nil : "\(grantedCount) / \(list.count)"
         return SettingsCollapsible(
             title: L("permissions.title"),
             summary: summary,
             isOpen: $permissionsSectionOpen
         ) {
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(SystemPermission.allCases, id: \.self) { permission in
+                ForEach(list, id: \.self) { permission in
                     permissionRow(label: L(permission.labelKey),
-                                  status: permissionStatus[permission] ?? .checking) {
-                        requestPermission(permission)
+                                  status: permissions.status[permission] ?? .checking) {
+                        permissions.request(permission)
                     }
                 }
             }
         }
-        // Probes only while the list is open, without launching dormant apps.
-        // Running Automation targets (Notes, Mail, Music) are queried live and
-        // cached; dormant targets show their last cached status or an on-demand
-        // Allow button, and only launch when the user explicitly clicks them.
-        // Re-reads every two seconds so a switch flipped in System Settings
-        // shows here without Notchi having to become the active app.
+        // Re-reads every two seconds while open, so a switch flipped in System
+        // Settings shows here without Notchi having to become the active app.
         .task(id: permissionsSectionOpen) {
             guard permissionsSectionOpen else { return }
-            refreshPermissions()
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                guard !Task.isCancelled else { return }
-                refreshPermissions()
-            }
+            await permissions.poll()
         }
     }
 
@@ -6819,268 +7286,6 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// Writes only a changed value, so the two-second poll does not redraw the
-    /// pane when nothing moved.
-    private func setPermission(_ permission: SystemPermission, _ status: SettingsPermissionStatus) {
-        if permissionStatus[permission] != status { permissionStatus[permission] = status }
-    }
-
-    /// None of this may run on the render path: every TCC probe is a blocking
-    /// round-trip to a system daemon, not a property read.
-    ///
-    /// - `EKEventStore.authorizationStatus` measured **50–70 ms** whenever its
-    ///   in-process cache is cold (it warms after two calls and drops again on
-    ///   any TCC change);
-    /// - `UNUserNotificationCenter.current()` opens its XPC connection on first
-    ///   touch;
-    /// - the Apple Events probes walk LaunchServices and may launch the target.
-    ///
-    /// Same rule `refreshProxyStatus` already follows: resolve off the main
-    /// thread, let the pills fill in a beat later. They start on `.checking`, so
-    /// there is nothing to flash. Location is the exception: its status lives
-    /// on `LocationService`'s manager, which belongs to the main thread.
-    private func refreshPermissions() {
-        setPermission(.location, Self.locationStatus(LocationService.shared.authorizationStatus))
-        Task.detached(priority: .userInitiated) {
-            for permission in SystemPermission.allCases {
-                guard let status = Self.queryStatus(permission) else { continue }
-                await MainActor.run { setPermission(permission, status) }
-            }
-            let settings = await UNUserNotificationCenter.current().notificationSettings()
-            let notifications = Self.notificationsStatus(settings.authorizationStatus)
-            await MainActor.run { setPermission(.notifications, notifications) }
-        }
-        for permission in SystemPermission.allCases {
-            guard let bundleID = permission.automationTarget else { continue }
-            withRunningApp(bundleID, launching: false) { pid in
-                guard let pid else {
-                    // Target is not running: never launch it just to probe.
-                    // Fall back to the last cached status, or `.notDetermined`
-                    // so the user can still trigger an on-demand prompt.
-                    let fallback = Self.cachedAutomationPermissionStatus(for: bundleID)
-                    setPermission(permission, fallback)
-                    return
-                }
-                determineAutomationPermission(permission, bundleID: bundleID, pid: pid, ask: false)
-            }
-        }
-    }
-
-    private static func cachedAutomationPermissionStatus(for bundleID: String) -> SettingsPermissionStatus {
-        switch PermissionPromptGate.cachedAutomationStatus(for: bundleID) {
-        case .granted:       return .granted
-        case .denied:        return .denied
-        case .notDetermined, nil: return .notDetermined
-        }
-    }
-
-    /// The live state of the permissions with a synchronous status query; nil
-    /// for the ones read elsewhere (notifications, location, Apple Events).
-    /// `nonisolated` on purpose: it touches no view state, and
-    /// `refreshPermissions` runs it off the main thread.
-    nonisolated private static func queryStatus(_ permission: SystemPermission) -> SettingsPermissionStatus? {
-        switch permission {
-        case .accessibility:
-            return AXIsProcessTrusted() ? .granted : .notDetermined
-        case .screenRecording:
-            return CGPreflightScreenCaptureAccess() ? .granted : .notDetermined
-        case .calendar:
-            switch EKEventStore.authorizationStatus(for: .event) {
-            case .authorized, .fullAccess: return .granted
-            // Write-only adds events but cannot read the schedule.
-            case .writeOnly:               return .limited
-            case .notDetermined:           return .notDetermined
-            case .denied, .restricted:     return .denied
-            @unknown default:              return .unavailable
-            }
-        case .reminders:
-            switch EKEventStore.authorizationStatus(for: .reminder) {
-            case .authorized, .fullAccess: return .granted
-            case .writeOnly:               return .limited
-            case .notDetermined:           return .notDetermined
-            case .denied, .restricted:     return .denied
-            @unknown default:              return .unavailable
-            }
-        case .contacts:
-            switch CNContactStore.authorizationStatus(for: .contacts) {
-            case .authorized:              return .granted
-            case .limited:                 return .limited
-            case .notDetermined:           return .notDetermined
-            case .denied, .restricted:     return .denied
-            @unknown default:              return .unavailable
-            }
-        case .photos:
-            switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
-            case .authorized:              return .granted
-            case .limited:                 return .limited
-            case .notDetermined:           return .notDetermined
-            case .denied, .restricted:     return .denied
-            @unknown default:              return .unavailable
-            }
-        case .notifications, .location, .notes, .mail, .music:
-            return nil
-        }
-    }
-
-    private static func locationStatus(_ status: CLAuthorizationStatus) -> SettingsPermissionStatus {
-        switch status {
-        case .authorizedAlways:        return .granted
-        case .notDetermined:           return .notDetermined
-        // Also what macOS reports while Location Services is off system-wide.
-        case .denied, .restricted:     return .denied
-        @unknown default:              return .unavailable
-        }
-    }
-
-    nonisolated private static func notificationsStatus(
-        _ status: UNAuthorizationStatus
-    ) -> SettingsPermissionStatus {
-        switch status {
-        case .authorized, .provisional, .ephemeral: return .granted
-        case .notDetermined:                       return .notDetermined
-        case .denied:                              return .denied
-        @unknown default:                          return .unavailable
-        }
-    }
-
-    /// A row's action. A refused or partial grant can only be changed in System
-    /// Settings, and so can Accessibility, which has no in-app prompt that
-    /// grants it; the rest raise the system prompt and re-read the state after.
-    private func requestPermission(_ permission: SystemPermission) {
-        let current = permissionStatus[permission] ?? .checking
-        if permission == .screenRecording {
-            ScreenPermissionGuideController.shared.showScreenRecordingGuide()
-            return
-        }
-        if current == .denied || current == .limited || permission == .accessibility {
-            openSettings(for: permission)
-            return
-        }
-        setPermission(permission, .checking)
-        // The system prompt sits outside the island; the panel stays open
-        // until it is answered (`PermissionPromptGate`).
-        PermissionPromptGate.enter()
-        let reread: @Sendable () -> Void = {
-            PermissionPromptGate.exit()
-            Task { @MainActor in refreshPermissions() }
-        }
-        switch permission {
-        case .accessibility, .screenRecording:
-            PermissionPromptGate.exit()
-        case .notifications:
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in reread() }
-        case .location:
-            Task { @MainActor in
-                await LocationService.shared.requestAccess()
-                PermissionPromptGate.exit()
-                refreshPermissions()
-            }
-        case .calendar:
-            EKEventStore().requestFullAccessToEvents { _, _ in reread() }
-        case .reminders:
-            EKEventStore().requestFullAccessToReminders { _, _ in reread() }
-        case .contacts:
-            CNContactStore().requestAccess(for: .contacts) { _, _ in reread() }
-        case .photos:
-            PHPhotoLibrary.requestAuthorization(for: .readWrite) { _ in reread() }
-        case .notes, .mail, .music:
-            guard let bundleID = permission.automationTarget else {
-                PermissionPromptGate.exit()
-                return
-            }
-            withRunningApp(bundleID, launching: true) { pid in
-                guard let pid else {
-                    PermissionPromptGate.exit()
-                    setPermission(permission, .unavailable)
-                    return
-                }
-                determineAutomationPermission(permission, bundleID: bundleID, pid: pid, ask: true) {
-                    PermissionPromptGate.exit()
-                }
-            }
-        }
-    }
-
-    private func openSettings(for permission: SystemPermission) {
-        if permission == .notifications {
-            openSystemSettings("com.apple.Notifications-Settings.extension")
-        } else {
-            openPrivacySettings(permission.privacyAnchor)
-        }
-    }
-
-    /// Supply a running process of `bundleID` without bringing it to the
-    /// foreground. Apple Events is the one protected API without a public status
-    /// query for a dormant target: `AEDeterminePermission…` requires a live
-    /// process, so an app that is not running is launched without activation
-    /// when `launching` is set, and reported as nil otherwise.
-    ///
-    /// Both lookups are LaunchServices round-trips (`urlForApplication` measured
-    /// ~7 ms cold). They run off the main thread; only the launch and the
-    /// completion come back to it. A `pid` crosses the boundary rather than the
-    /// `NSRunningApplication`, since the pid is all the AE probe wants.
-    private func withRunningApp(_ bundleID: String,
-                                launching: Bool,
-                                _ completion: @escaping @MainActor (pid_t?) -> Void) {
-        Task.detached(priority: .userInitiated) {
-            if let running = NSRunningApplication.runningApplications(
-                withBundleIdentifier: bundleID).first {
-                let pid = running.processIdentifier
-                await MainActor.run { completion(pid) }
-                return
-            }
-            guard launching,
-                  let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-                await MainActor.run { completion(nil) }
-                return
-            }
-            await MainActor.run {
-                let configuration = NSWorkspace.OpenConfiguration()
-                configuration.activates = false
-                configuration.addsToRecentItems = false
-                NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, _ in
-                    let pid = app?.processIdentifier
-                    Task { @MainActor in completion(pid) }
-                }
-            }
-        }
-    }
-
-    /// This call can block behind the secure consent sheet, so it always runs off
-    /// the main thread. The result is then translated back onto the view state.
-    private func determineAutomationPermission(_ permission: SystemPermission,
-                                               bundleID: String,
-                                               pid: pid_t,
-                                               ask: Bool,
-                                               answered: @escaping @Sendable () -> Void = {}) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let target = NSAppleEventDescriptor(processIdentifier: pid)
-            let result = AEDeterminePermissionToAutomateTarget(
-                target.aeDesc,
-                AEEventClass(typeWildCard),
-                AEEventID(typeWildCard),
-                ask)
-            PermissionPromptGate.recordAutomationStatus(result, for: bundleID)
-            let status: SettingsPermissionStatus
-            switch result {
-            case noErr:                              status = .granted
-            case OSStatus(errAEEventNotPermitted):  status = .denied
-            case OSStatus(errAEEventWouldRequireUserConsent): status = .notDetermined
-            default:                                 status = .unavailable
-            }
-            answered()
-            Task { @MainActor in setPermission(permission, status) }
-        }
-    }
-
-    private func openPrivacySettings(_ anchor: String) {
-        openSystemSettings("com.apple.preference.security?\(anchor)")
-    }
-
-    private func openSystemSettings(_ pane: String) {
-        guard let url = URL(string: "x-apple.systempreferences:\(pane)") else { return }
-        NSWorkspace.shared.open(url)
-    }
 
     /// The message tones: sending, each reply bubble landing, and a reaction.
     /// Same flag as the row in the result header's more menu.
@@ -7148,36 +7353,7 @@ struct InlineSettingsView: View {
             .padding(.vertical, SettingsMetrics.cardRowGap)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                let shape = RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius, style: .continuous)
-                shape
-                    .fill(colorScheme == .dark
-                        ? Color(red: 0.115, green: 0.115, blue: 0.122).opacity(0.36)
-                        : Color(white: 0.985).opacity(0.58))
-                    .overlay(
-                        shape.fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(colorScheme == .dark ? 0.045 : 0.35),
-                                    .clear
-                                ],
-                                startPoint: .top,
-                                endPoint: .center
-                            )
-                        )
-                    )
-                    .overlay(
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: colorScheme == .dark
-                                    ? [Color.white.opacity(0.16), Color.white.opacity(0.06)]
-                                    : [Color.white.opacity(0.90), Color.black.opacity(0.08)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.85
-                        )
-                    )
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.05), radius: 10, y: 4)
+                SettingsCardSurface(shape: RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius, style: .continuous))
             }
     }
 
@@ -7338,7 +7514,7 @@ struct InlineSettingsView: View {
     /// Copy history's own switch (`ClipboardHistory.enabled`). Off deletes
     /// every saved copy, so with any saved it asks first.
     private var clipboardHistoryRow: some View {
-        settingRow(label: L("clipboardHistory.toggle"), info: L("clipboardHistory.info"), aligned: true) {
+        settingRow(label: L("clipboardHistory.toggle"), aligned: true) {
             Toggle("", isOn: Binding(
                 get: { clipboardHistory.enabled },
                 set: { on in
@@ -7419,7 +7595,6 @@ struct InlineSettingsView: View {
     /// field. Same flag as `NotchModel.suggestFollowUpEnabled`.
     private var suggestFollowUpRow: some View {
         settingRow(label: L("chat.suggestFollowUp"),
-                   info: L("chat.suggestFollowUp.hint"),
                    aligned: true) {
             Toggle("", isOn: Binding(
                 get: { model.suggestFollowUpEnabled },
@@ -7731,6 +7906,7 @@ struct InlineSettingsView: View {
     private var connectorCategories: [MCPConnector.Category] {
         MCPConnector.Category.allCases.filter { category in
             !MCPConnector.connectors(in: category).isEmpty
+                || !SystemPermission.dataSources(in: category).isEmpty
         }
     }
 
@@ -7751,8 +7927,10 @@ struct InlineSettingsView: View {
             badge: { category in
                 guard category == .recommended else { return nil }
                 let list = MCPConnector.connectors(in: category)
+                let mac = SystemPermission.dataSources(in: category)
                 let connected = list.filter { connectorAuth.connected.contains($0.id) }.count
-                return "\(connected)/\(list.count)"
+                    + mac.filter { [.granted, .limited].contains(permissions.status[$0]) }.count
+                return "\(connected)/\(list.count + mac.count)"
             }
         )
     }
@@ -8463,7 +8641,6 @@ struct InlineSettingsView: View {
     private var hoverSensitivityRow: some View {
         let controlWidth: CGFloat = SettingsMetrics.sliderWidth
         return settingRow(label: L("general.hoverSensitivity"),
-                          info: L("general.hoverSensitivity.hint"),
                           aligned: true,
                           verticalAlignment: .sliderTrack) {
             VStack(spacing: 1) {
@@ -11220,6 +11397,7 @@ struct InlineSettingsView: View {
     private static let surveyUses = ["assistant", "questions", "copied", "coding", "translation", "agent", "other"]
     private static let surveyAlternatives: [(id: String, title: () -> String)] = [
         ("muse", { "Muse" }), ("grokbot", { "GrokBot" }), ("instinct", { "Instinct" }),
+        ("dots", { "Dots" }), ("claude-duet", { "Claude Duet" }),
         ("other", { L("survey.other") }), ("none", { L("survey.alternatives.none") }),
     ]
     private static let surveyWishMin = 20
@@ -11232,6 +11410,12 @@ struct InlineSettingsView: View {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// With the reply switch on, the email is required; the nickname is optional.
+    private var surveyEmailValid: Bool {
+        let email = surveyReplyEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return email.range(of: #"^[^@\s]+@[^@\s]+\.[^@\s]+$"#, options: .regularExpression) != nil
+    }
+
     /// Picking Other asks for the answer in words, and that answer is required.
     private var surveyReady: Bool {
         guard let source = surveySource, let role = surveyRole, surveyFrequency != nil, !surveyUses.isEmpty,
@@ -11241,6 +11425,7 @@ struct InlineSettingsView: View {
         if surveyUses.contains("other") && !surveyFilled(surveyUsesOther) { return false }
         if surveyAlternatives.isEmpty { return false }
         if surveyAlternatives.contains("other") && !surveyFilled(surveyAlternativesOther) { return false }
+        if surveyReply && !surveyEmailValid { return false }
         return true
     }
 
@@ -11293,7 +11478,36 @@ struct InlineSettingsView: View {
                 }
             }
             surveyQuestion(L("survey.q.wish")) {
-                surveyField(L("survey.wish.placeholder", Self.surveyWishMin), text: $surveyWish, lines: 4)
+                surveyField(L("survey.wish.placeholder", Self.surveyWishMin), text: $surveyWish, lines: 4,
+                            radius: 24)
+                    .frame(maxWidth: 420, alignment: .leading)
+            }
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L("survey.reply"))
+                            .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                            .foregroundStyle(Tokens.text1)
+                        Text(L("survey.reply.hint"))
+                            .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                            .foregroundStyle(Tokens.text3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Toggle("", isOn: $surveyReply.animation(Self.modeToggleAnimation))
+                        .labelsHidden()
+                        .toggleStyle(NotchSwitchToggleStyle())
+                        .controlSize(.mini)
+                        .tint(Tokens.switchTint)
+                }
+                if surveyReply {
+                    HStack(spacing: 8) {
+                        surveyField(L("survey.reply.name"), text: $surveyReplyName, lines: 1)
+                            .frame(maxWidth: 160)
+                        surveyField(L("survey.reply.email"), text: $surveyReplyEmail, lines: 1)
+                    }
+                    .transition(.opacity)
+                }
             }
 
             HStack(spacing: 12) {
@@ -11348,12 +11562,15 @@ struct InlineSettingsView: View {
         }
     }
 
-    private func surveyField(_ placeholder: String, text: Binding<String>, lines: Int) -> some View {
+    private func surveyField(_ placeholder: String, text: Binding<String>, lines: Int,
+                             radius: CGFloat = Tokens.Radius.menu) -> some View {
         SettingsTextField(
             placeholder: placeholder,
             text: text,
             lines: lines > 1 ? lines...lines : nil,
-            onChange: { _ in model.noteUserTyping() }
+            onChange: { _ in model.noteUserTyping() },
+            clearable: false,
+            multilineRadius: radius
         )
     }
 
@@ -11370,7 +11587,7 @@ struct InlineSettingsView: View {
     private func submitSurvey() {
         guard surveyReady, !surveySending,
               let source = surveySource, let role = surveyRole, let frequency = surveyFrequency else { return }
-        let answers: [String: Any] = [
+        var answers: [String: Any] = [
             "source": source,
             "sourceDetail": source == "other" ? surveySourceDetail.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             "role": role,
@@ -11384,6 +11601,10 @@ struct InlineSettingsView: View {
                 ? surveyAlternativesOther.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             "wish": surveyWish.trimmingCharacters(in: .whitespacesAndNewlines),
         ]
+        if surveyReply {
+            answers["replyEmail"] = surveyReplyEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            answers["replyName"] = surveyReplyName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         surveySending = true
         surveyFailed = false
         Task {
@@ -13457,3 +13678,42 @@ private struct ThirdPartyConsentHostModifier: ViewModifier {
     }
 }
 
+
+/// The settings cards' surface: a faint fill, a light top wash, a graded rim and
+/// a soft shadow. Shared by the pane's cards and the sidebar's group tracks.
+struct SettingsCardSurface<S: InsettableShape>: View {
+    let shape: S
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        shape
+            .fill(colorScheme == .dark
+                ? Color(red: 0.115, green: 0.115, blue: 0.122).opacity(0.36)
+                : Color(white: 0.985).opacity(0.58))
+            .overlay(
+                shape.fill(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(colorScheme == .dark ? 0.045 : 0.35),
+                            .clear
+                        ],
+                        startPoint: .top,
+                        endPoint: .center
+                    )
+                )
+            )
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [Color.white.opacity(0.16), Color.white.opacity(0.06)]
+                            : [Color.white.opacity(0.90), Color.black.opacity(0.08)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.85
+                )
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.05), radius: 10, y: 4)
+    }
+}

@@ -1345,7 +1345,8 @@ final class SignalBridge: ObservableObject {
             }
             sawLive = true
             if let answer = live.first(where: { $0.id == answerID }),
-               let question = answer.pendingQuestion, !askedQuestions.contains(question.id) {
+               let question = answer.pendingQuestion, !askedQuestions.contains(question.id),
+               question.accessCard == nil {  // the access card is answered on the Mac
                 askedQuestions.insert(question.id)
                 await askPendingQuestion(question)
             }

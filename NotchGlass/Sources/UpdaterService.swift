@@ -95,10 +95,12 @@ final class UpdaterService: ObservableObject {
     /// default timeout when GitHub or a configured proxy is unreachable.
     private static let checkTimeout: TimeInterval = 10
 
-    /// Silent daily check — called at launch and whenever the panel opens, so a
-    /// long-running agent still notices releases. Throttled to once per 24h.
+    /// Silent hourly check: run by `UpdatePrompt`'s minute timer and on every
+    /// panel open, so a release shows within the hour. 24 requests a day stays
+    /// far under GitHub's 60 per hour for unauthenticated calls. Launch runs
+    /// `check()` instead, unthrottled.
     func checkIfDue() {
-        check(ifOlderThan: 24 * 3600)
+        check(ifOlderThan: 3600)
     }
 
     /// Silent check, skipped when the last one landed within `interval`. The idle
@@ -195,8 +197,8 @@ final class UpdaterService: ObservableObject {
     private var demoPinned = false
 
     /// Sim hook (`NOTCH_DEMO_UPDATE_FLOW=<version>`): pin a waiting build and, when
-    /// the chip is actually tapped, play the whole update story — the download
-    /// filling, the install, and the ending — with no real release to fetch and
+    /// the chip is actually tapped, play the update story — the install and the
+    /// ending — with no real release to fetch and
     /// nothing on disk touched. So the flow can be *clicked* through rather than
     /// only posed.
     ///
@@ -227,15 +229,10 @@ final class UpdaterService: ObservableObject {
     private var demoSim: String?
 
     private func runSimulatedUpdate(_ version: String) {
-        stage = .downloading(0)
+        // The build is already downloaded: straight to the install.
+        stage = .installing
         phase = .updating
         Task { @MainActor in
-            // ~7s of download, long enough for the fill to read as a fill.
-            for i in 1...70 {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                stage = .downloading(Double(i) / 70)
-            }
-            stage = .installing
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard demoSimFails else {
                 // The real ending, not a mimed one — the app quits and reopens.
@@ -275,17 +272,16 @@ final class UpdaterService: ObservableObject {
         #if DEBUG
         if let version = demoSim { runSimulatedUpdate(version); return }
         #endif
-        stage = .downloading(0)
+        // A build already fetched in the background goes straight to the
+        // swap, with no download stage on screen.
+        let prefetched = takePrefetchedZip(for: version)
+        stage = prefetched == nil ? .downloading(0) : .installing
         phase = .updating
         Task {
             do {
-                // A build the update prompt already fetched in the background
-                // goes straight to the swap: the download is what the prompt
-                // waited out before it showed.
-                if let zip = takePrefetchedZip(for: version) {
+                if let zip = prefetched {
                     // The swap deletes the zip, whether or not it succeeds.
                     prefetchedVersion = nil
-                    stage = .installing
                     let dest = Bundle.main.bundleURL
                     try await Task.detached(priority: .userInitiated) {
                         try Self.swapBundle(zip: zip, dest: dest)
@@ -327,6 +323,45 @@ final class UpdaterService: ObservableObject {
                 phase = .failed
             }
         }
+    }
+
+    // MARK: - Auto update
+
+    /// Settings → General → Auto update. On: a published release is downloaded
+    /// in the background and installed while the user is away (see
+    /// `UpdatePrompt.autoUpdateTick`). On unless the user turned it off: an
+    /// install that never touched the toggle has no stored value and reads on.
+    static let autoUpdateKey = "updater.autoUpdate"
+    static var autoUpdateEnabled: Bool {
+        UserDefaults.standard.object(forKey: "updater.autoUpdate") as? Bool ?? true
+    }
+    /// Whether the user has made the choice: the Settings toggle, or the
+    /// checkbox on the update chip. Until then a found update is not installed
+    /// silently; the chip shows it with the checkbox ticked (`UpdatePill`).
+    static var autoUpdateChosen: Bool {
+        UserDefaults.standard.object(forKey: "updater.autoUpdate") != nil
+    }
+
+    /// The version an auto update installed, kept until the first panel open
+    /// on that version shows its What's New.
+    private static let autoInstalledKey = "updater.autoInstalledVersion"
+
+    /// Install the already-downloaded build without a tap. Does nothing unless
+    /// the waiting version's zip is on disk.
+    func installAutomatically() {
+        guard case .available(let version) = phase, hasPrefetched(version) else { return }
+        UserDefaults.standard.set(version, forKey: Self.autoInstalledKey) // internal-state: one-shot What's New after an auto update
+        update()
+    }
+
+    /// True once, on the first call after an auto update installed the running
+    /// version.
+    static func takeAutoInstalledNotice() -> Bool {
+        let defaults = UserDefaults.standard // internal-state: one-shot What's New after an auto update
+        guard let installed = defaults.string(forKey: autoInstalledKey),
+              installed == currentVersion else { return false }
+        defaults.removeObject(forKey: autoInstalledKey)
+        return true
     }
 
     // MARK: - Prefetch

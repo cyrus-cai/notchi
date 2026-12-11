@@ -192,6 +192,18 @@ enum FilePaths {
     static func resolve(_ raw: String) -> URL? {
         let expanded = (raw as NSString).expandingTildeInPath
         let base = expanded.hasPrefix("/") ? expanded : NSHomeDirectory() + "/" + expanded
+        return checked(base)
+    }
+
+    /// For a file Notchi creates: a bare name or relative path goes into the
+    /// output folder, not the home folder.
+    static func resolveNew(_ raw: String) -> URL? {
+        let expanded = (raw as NSString).expandingTildeInPath
+        let base = expanded.hasPrefix("/") ? expanded : OutputFolder.path + "/" + expanded
+        return checked(base)
+    }
+
+    private static func checked(_ base: String) -> URL? {
         let url = URL(fileURLWithPath: base).standardizedFileURL.resolvingSymlinksInPath()
         let lowered = url.path.lowercased()
         if ShellRisk.credentialPaths.contains(where: { lowered.contains($0) }) { return nil }
@@ -282,6 +294,39 @@ struct ReadFileTool: NotchTool {
     }
 }
 
+/// Where files Notchi makes for the user go (demos, pages, images, exports)
+/// when they name no place. Defaults to ~/Documents/Notchi; set in
+/// Settings → General. Created on demand.
+enum OutputFolder {
+    static let key = "outputFolderPath"
+
+    static var path: String {
+        get {
+            if let stored = UserDefaults.standard.string(forKey: "outputFolderPath"), !stored.isEmpty { return stored }
+            return (NSHomeDirectory() as NSString).appendingPathComponent("Documents/Notchi")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "outputFolderPath") }
+    }
+
+    static var displayPath: String { (path as NSString).abbreviatingWithTildeInPath }
+
+    /// The folder, created if missing.
+    @discardableResult
+    static func ensure() -> String {
+        try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        return path
+    }
+
+    /// The rule the model reads every turn.
+    static var promptRule: String {
+        """
+        Files you create for the user (demos, HTML pages, images, documents, exports, \
+        scripts) go in \(displayPath) unless they name another place. Never save \
+        to the Desktop unless they ask for it.
+        """
+    }
+}
+
 /// `write_file`: create or replace a text file.
 struct WriteFileTool: NotchTool {
     static let toolName = "write_file"
@@ -293,7 +338,7 @@ struct WriteFileTool: NotchTool {
     let schema: [String: Any] = [
         "type": "object",
         "properties": [
-            "path": ["type": "string", "description": "The file's path, e.g. ~/Desktop/notes.md."],
+            "path": ["type": "string", "description": "The file's path. A bare name such as demo.html is saved in the user's output folder."],
             "content": ["type": "string", "description": "The file's full new text."],
         ],
         "required": ["path", "content"],
@@ -304,7 +349,7 @@ struct WriteFileTool: NotchTool {
               !raw.isEmpty else { return "Error: give the file's path." }
         guard let content = input["content"] as? String else { return "Error: give the content." }
         if let error = FilePaths.cloudPathError(raw, action: "write") { return error }
-        guard let url = FilePaths.resolve(raw) else {
+        guard let url = FilePaths.resolveNew(raw) else {
             return "Error: that path holds credentials and cannot be written."
         }
         let fm = FileManager.default

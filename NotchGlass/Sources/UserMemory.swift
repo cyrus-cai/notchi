@@ -166,6 +166,30 @@ final class UserMemory: ObservableObject {
         }.joined(separator: "\n")
     }
 
+    /// When this app last wrote each file (by path), since launch.
+    private var ownWrites: [String: Date] = [:]
+
+    /// One line on who last changed `name`: the file's modification time and
+    /// this app's own last write to it. On 2026-12-09 22:06 Notchi found a
+    /// file it had failed to write three times already corrected (it was
+    /// edited outside the app) and told the user its failed writes had gone
+    /// through after all.
+    func changeFact(_ name: String) -> String? {
+        guard let url = url(name), FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let f = DateFormatter()
+        f.locale = Foundation.Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let changed = modified(url)
+        var line = "[File last changed \(f.string(from: changed)). "
+        if let own = ownWrites[url.path] {
+            line += "Your last successful write to it: \(f.string(from: own))."
+            if changed.timeIntervalSince(own) > 2 { line += " The change after that was made outside Notchi (the user or another program)." }
+        } else {
+            line += "No write to it by you has succeeded since Notchi started; a write that returned an error did not change it."
+        }
+        return line + "]"
+    }
+
     /// The file's text, or nil when there is no such file.
     func read(_ name: String) -> String? {
         guard let url = url(name) else { return nil }
@@ -190,6 +214,7 @@ final class UserMemory: ObservableObject {
         } catch {
             return "Error: could not write \(relativeName(url))."
         }
+        ownWrites[url.path] = Date()
         reload()
         return nil
     }
@@ -431,7 +456,10 @@ struct MemoryReadTool: NotchTool {
     func execute(_ input: [String: Any]) async throws -> String {
         let file = input["file"] as? String ?? ""
         return await MainActor.run {
-            UserMemory.shared.read(file) ?? "No file named \"\(file)\". Files:\n" + UserMemory.shared.list()
+            guard let text = UserMemory.shared.read(file) else {
+                return "No file named \"\(file)\". Files:\n" + UserMemory.shared.list()
+            }
+            return (UserMemory.shared.changeFact(file).map { $0 + "\n\n" } ?? "") + text
         }
     }
 }

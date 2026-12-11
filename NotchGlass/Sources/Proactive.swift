@@ -837,7 +837,11 @@ final class ProactiveEngine: ObservableObject {
             let time = clock.string(from: item.start)
             let text = item.place.map { L("proactive.event.at", item.title, time, $0) }
                 ?? L("proactive.event", item.title, time)
-            return Candidate(key: "event:\(item.id):\(Int(item.start.timeIntervalSince1970))",
+            // Keyed by what the message says, not the calendar item: on
+            // 2026-12-10 four events and two reminders with one title (the
+            // same line filed again and again) sent six identical messages,
+            // one a minute, 16:50–17:01.
+            return Candidate(key: "event:\(item.title):\(Int(item.start.timeIntervalSince1970))",
                              text: text, glance: item.title, due: item.start.addingTimeInterval(-Self.eventLead),
                              expires: item.start.addingTimeInterval(Self.eventGrace))
         }
@@ -850,7 +854,7 @@ final class ProactiveEngine: ObservableObject {
         var out: [Candidate] = []
         for due in found where due.timed && due.date <= now
             && due.date > now.addingTimeInterval(-Self.reminderGrace) {
-            out.append(Candidate(key: "reminder:\(due.id):\(Int(due.date.timeIntervalSince1970))",
+            out.append(Candidate(key: "reminder:\(due.title):\(Int(due.date.timeIntervalSince1970))",
                                  text: L("proactive.reminder", due.title), glance: due.title,
                                  due: due.date, expires: due.date.addingTimeInterval(Self.reminderGrace)))
         }

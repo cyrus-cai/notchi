@@ -30,19 +30,11 @@ struct PickerModel: Identifiable {
 
 // MARK: - The picker
 
-/// The model chooser is the **system's own menu** — no card, no search field, no
-/// custom list, and no long cross-provider run of rows in an order nobody could
-/// name. The top level is the providers you can call, each one opening its own
-/// models. Families keep their
-/// catalog order while siblings rank by cost efficiency, so comparisons stay local
-/// instead of turning the whole menu into one cross-vendor leaderboard.
+/// The model chooser is the same glass card as the Ask chip's
+/// (`AskRecentModelPickerView`): a search row, then each provider as a folded row
+/// whose models open beside the card. Families keep their catalog order while
+/// siblings rank by cost efficiency (`ModelMenuOrder`).
 ///
-/// Providers with no key live under their own section header; picking one of their
-/// models runs the "Add key" route rather than switching the backend.
-///
-/// The menu is a snapshot taken when it opens: a live-model refresh that lands while
-/// it's up shows on the next open, which is how every other menu on the system
-/// behaves.
 /// An optional leading item in `modelMenu` that resets to following the app's
 /// default (main) model instead of pinning a specific provider/model pair.
 struct ModelMenuDefaultOption {
@@ -71,20 +63,19 @@ extension View {
                    defaultOption: ModelMenuDefaultOption? = nil,
                    onSelect: @escaping (Provider, String) -> Void,
                    onConfigure: @escaping (PickerModel) -> Void) -> some View {
-        background(
-            ModelMenuPresenter(isPresented: isPresented, models: models,
-                               selectedProvider: selectedProvider, selectedID: selectedID,
-                               lockedProvider: lockedProvider, centered: centered,
-                               defaultOption: defaultOption,
-                               onSelect: onSelect, onConfigure: onConfigure)
-        )
+        modifier(GlassModelMenu(isPresented: isPresented, models: models,
+                                selectedProvider: selectedProvider, selectedID: selectedID,
+                                lockedProvider: lockedProvider, centered: centered,
+                                defaultOption: defaultOption,
+                                onSelect: onSelect, onConfigure: onConfigure))
     }
 }
 
-/// The AppKit half: an empty view that matches the anchor's frame (it's a
-/// `.background`) and pops the menu from it. A menu needs a real `NSView` to
-/// position against, which is the only reason this exists.
-private struct ModelMenuPresenter: NSViewRepresentable {
+/// The glass model menu: `AskRecentModelPickerView` (the Ask chip's card) in a
+/// `MenuCardWindow`, so every model chooser is the same card. Each provider is a
+/// folded row whose models open beside the card; a provider with no key is listed
+/// under its own caption, and picking one of its models runs the "Add key" route.
+private struct GlassModelMenu: ViewModifier {
     @Binding var isPresented: Bool
     let models: [PickerModel]
     let selectedProvider: Provider?
@@ -95,462 +86,145 @@ private struct ModelMenuPresenter: NSViewRepresentable {
     let onSelect: (Provider, String) -> Void
     let onConfigure: (PickerModel) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    typealias Row = AskRecentModelPickerView.Row
+    typealias Section = AskRecentModelPickerView.Section
 
-    func makeNSView(context: Context) -> NSView {
-        let v = NSView()
-        // Decoration only — the SwiftUI content in front of it takes every click.
-        v.setAccessibilityElement(false)
-        return v
+    private static func row(_ m: PickerModel) -> Row { Row(provider: m.provider, id: m.info.id) }
+
+    private var sections: [Section] {
+        var order: [Provider] = []
+        var byProvider: [Provider: [PickerModel]] = [:]
+        for m in models {
+            if byProvider[m.provider] == nil { order.append(m.provider) }
+            byProvider[m.provider, default: []].append(m)
+        }
+        func rows(_ p: Provider) -> [Row] {
+            ModelMenuOrder.rankedWithinFamilies(byProvider[p] ?? []).map(Self.row)
+        }
+        if let locked = lockedProvider {
+            return [Section(title: locked.displayName, rows: rows(locked))]
+        }
+        var result: [Section] = []
+        for p in order where p.isFirstParty {
+            result.append(Section(title: p.displayName, rows: rows(p), folded: true, tag: "Notchi"))
+        }
+        let theirs = order.filter { !$0.isFirstParty }
+        for p in theirs where byProvider[p]?.first?.hasKey == true {
+            result.append(Section(title: p.displayName, rows: rows(p), folded: true,
+                                  group: L("model.picker.ownKeys")))
+        }
+        for p in theirs where byProvider[p]?.first?.hasKey != true {
+            result.append(Section(title: p.displayName, rows: rows(p), folded: true,
+                                  group: L("model.picker.unconfigured")))
+        }
+        return result
     }
 
-    func updateNSView(_ view: NSView, context: Context) {
-        context.coordinator.parent = self
-        guard isPresented, !context.coordinator.showing else { return }
-        context.coordinator.showing = true
-        // Never from inside a view update: `popUp` runs its own event loop.
-        DispatchQueue.main.async { context.coordinator.present(from: view) }
-    }
-
-    final class Coordinator: NSObject, NSMenuDelegate {
-        var parent: ModelMenuPresenter
-        /// True from the moment a present is scheduled until the menu closes — a
-        /// re-render while the menu is up must not stack a second one.
-        var showing = false
-        /// The visible height of the display the menu opens on, read at present
-        /// time. A list taller than this is nested (see `addRows`).
-        private var screenHeight: CGFloat = 800
-
-        init(_ parent: ModelMenuPresenter) { self.parent = parent }
-
-        // MARK: Presenting
-
-        func present(from view: NSView) {
-            // ⌘⇧I can arm the menu while the island is still springing open, and a
-            // menu pins to the anchor's frame at present time only — so wait for the
-            // anchor to hold still first (`SettledPopover` does the same for the
-            // popovers, for the same reason).
-            afterSettle(view, frame: view.window?.frame ?? .zero,
-                        deadline: Date().addingTimeInterval(1.2)) { [weak view] in
-                guard let view, view.window != nil else {
-                    self.finish()
-                    return
-                }
-                self.screenHeight = (view.window?.screen ?? NSScreen.main)?
-                    .visibleFrame.height ?? 800
-                let menu = self.buildMenu()
-                let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                MainActor.assumeIsolated {
-                    LiquidGlassNSMenuPanel.show(
-                        menu: menu,
-                        anchoredTo: view,
-                        centered: self.parent.centered,
-                        isDark: isDark
-                    ) {
-                        self.finish()
-                    }
-                }
-            }
-        }
-
-        private func finish() {
-            showing = false
-            if parent.isPresented { parent.isPresented = false }
-        }
-
-        /// Run `action` once the anchor's window has held still for a beat, checking
-        /// on short hops (a spring's tail emits no "done" signal), giving up at
-        /// `deadline` and running anyway.
-        private func afterSettle(_ view: NSView, frame: NSRect, deadline: Date,
-                                 _ action: @escaping () -> Void) {
-            let now = view.window?.frame ?? .zero
-            if now == frame || Date() >= deadline {
-                action()
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak view] in
-                    guard let view else { return action() }
-                    self.afterSettle(view, frame: now, deadline: deadline, action)
-                }
-            }
-        }
-
-        // MARK: Building
-
-        /// Every menu and submenu comes from here so each one reaches the delegate.
-        /// `willHighlightItem` is per-menu, and a model row lives in a submenu two
-        /// levels down — a delegate on the root alone would hear nothing.
-        private func newMenu() -> NSMenu {
-            let menu = NSMenu()
-            menu.delegate = self
-            return menu
-        }
-
-        private func buildMenu() -> NSMenu {
-            let menu = newMenu()
-            let models = parent.models
-            if let def = parent.defaultOption {
-                let item = NSMenuItem(title: def.title, action: #selector(pickDefault(_:)),
-                                      keyEquivalent: "")
-                item.target = self
-                item.state = def.isSelected ? .on : .off
-                if let subtitle = def.subtitle, !subtitle.isEmpty {
-                    if #available(macOS 14.4, *) {
-                        item.subtitle = subtitle
-                    } else {
-                        item.title = "\(def.title)  ·  \(subtitle)"
-                    }
-                }
-                menu.addItem(item)
-                if !models.isEmpty {
-                    menu.addItem(.separator())
-                }
-            }
-            // Locked to one provider: its models, flat. A single-item provider level
-            // would be a step that leads nowhere.
-            if let locked = parent.lockedProvider {
-                fill(menu, with: models.filter { $0.provider == locked })
-                return menu
-            }
-            var order: [Provider] = []
-            var byProvider: [Provider: [PickerModel]] = [:]
-            for m in models {
-                if byProvider[m.provider] == nil { order.append(m.provider) }
-                byProvider[m.provider, default: []].append(m)
-            }
-            // Two blocks, not one list. Notchi ships with the app and spends the
-            // balance in the card above; every other row is an account you hold
-            // with someone else. So it leads the menu, above the separator, under
-            // its own heading — but as one submenu like any other provider: its
-            // lineup on the top level would push every other backend off the
-            // bottom of the menu.
-            let house = order.filter(\.isFirstParty)
-            let houseModels = house.flatMap { byProvider[$0] ?? [] }
-            if !houseModels.isEmpty {
-                menu.addItem(.sectionHeader(title: L("model.picker.official")))
-                for p in house where !(byProvider[p] ?? []).isEmpty {
-                    menu.addItem(providerItem(p, byProvider[p] ?? []))
-                }
-            }
-            let theirs = order.filter { !$0.isFirstParty }
-            let keyed = theirs.filter { byProvider[$0]?.first?.hasKey == true }
-            let keyless = theirs.filter { byProvider[$0]?.first?.hasKey != true }
-            // The backends you brought. Headed only when Notchi is above them —
-            // on its own the run needs no label, and "Configured" over the whole
-            // menu would be naming the only thing there is.
-            if !keyed.isEmpty {
-                if !houseModels.isEmpty {
-                    menu.addItem(.separator())
-                    menu.addItem(.sectionHeader(title: L("model.picker.configured")))
-                }
-                for p in keyed { menu.addItem(providerItem(p, byProvider[p] ?? [])) }
-            }
-            // Providers you'd have to set up first, under their own heading and
-            // below everything callable — a "what a key would unlock" shelf.
-            if !keyless.isEmpty {
-                if !menu.items.isEmpty { menu.addItem(.separator()) }
-                menu.addItem(.sectionHeader(title: L("model.picker.unconfigured")))
-                for p in keyless { menu.addItem(providerItem(p, byProvider[p] ?? [])) }
-            }
-            if menu.items.isEmpty { fill(menu, with: []) }
-            return menu
-        }
-
-        /// One provider: its name, a tick when it's the one in effect, and the model
-        /// it's currently serving as the subtitle — so the active model reads off the
-        /// top level without opening anything.
-        private func providerItem(_ p: Provider, _ models: [PickerModel]) -> NSMenuItem {
-            let item = NSMenuItem(title: p.displayName, action: nil, keyEquivalent: "")
-            item.state = p == parent.selectedProvider ? .on : .off
-            if #available(macOS 14.4, *),
-               p == parent.selectedProvider,
-               let current = models.first(where: { $0.info.id == parent.selectedID }) {
-                item.subtitle = current.displayName
-            }
-            let sub = newMenu()
-            fill(sub, with: models)
-            item.submenu = sub
-            return item
-        }
-
-        /// A provider's models, all of them, in ranked order. Notchi's top
-        /// level holds only the Auto routers; Blend and the named models sit
-        /// under "More models".
-        private func fill(_ menu: NSMenu, with models: [PickerModel]) {
-            guard !models.isEmpty else {
-                let empty = NSMenuItem(title: L("model.picker.empty"), action: nil,
-                                       keyEquivalent: "")
-                empty.isEnabled = false
-                menu.addItem(empty)
-                return
-            }
-            let ranked = rankedWithinFamilies(models)
-            let isAuto = { (m: PickerModel) in m.provider == .nono && m.info.id.hasPrefix("auto-") }
-            let primary = ranked.filter { $0.provider != .nono || isAuto($0) }
-            let moreModels = ranked.filter { $0.provider == .nono && !isAuto($0) }
-            addRows(primary, to: menu)
-            guard !moreModels.isEmpty else { return }
-            if primary.isEmpty {
-                addRows(moreModels, to: menu)
-                return
-            }
-            menu.addItem(.separator())
-            let more = NSMenuItem(title: L("model.picker.moreModels"), action: nil,
-                                  keyEquivalent: "")
-            let sub = newMenu()
-            addRows(moreModels, to: sub)
-            more.submenu = sub
-            menu.addItem(more)
-        }
-
-        /// An aggregator CLI's menu runs its own models first and everything it
-        /// resells after. Label the two runs so the boundary is visible instead of
-        /// implied by ordering. A menu that is all one kind — every single-vendor
-        /// CLI, every keyed vendor — gets no headings.
-        ///
-        /// A run taller than the display leaves rows below the screen's edge, so it
-        /// is nested the way the top level nests providers: one submenu per vendor,
-        /// and a vendor still too tall split by model series ("GPT 5.6", "GPT-6").
-        private func addRows(_ models: [PickerModel], to menu: NSMenu, depth: Int = 0) {
-            let groupings: [(PickerModel) -> (key: String, title: String)] = [vendorGroup, seriesGroup]
-            if depth < groupings.count, models.count > rowsThatFit(models) {
-                var order: [String] = []
-                var titles: [String: String] = [:]
-                var groups: [String: [PickerModel]] = [:]
-                for m in models {
-                    let g = groupings[depth](m)
-                    if groups[g.key] == nil {
-                        order.append(g.key)
-                        titles[g.key] = g.title
-                    }
-                    groups[g.key, default: []].append(m)
-                }
-                guard order.count > 1 else {
-                    addRows(models, to: menu, depth: depth + 1)
-                    return
-                }
-                for key in order {
-                    menu.addItem(groupItem(titles[key] ?? key, groups[key] ?? [], depth: depth + 1))
-                }
-                return
-            }
-            let house = models.filter(isHouseModel)
-            let rest = models.filter { !isHouseModel($0) }
-            guard !house.isEmpty, !rest.isEmpty,
-                  let vendor = house.first?.info.vendor, !vendor.isEmpty else {
-                for m in models { menu.addItem(modelItem(m)) }
-                return
-            }
-            menu.addItem(.sectionHeader(title: L("model.picker.houseModels", vendor)))
-            for m in house { menu.addItem(modelItem(m)) }
-            menu.addItem(.sectionHeader(title: L("model.picker.otherModels")))
-            for m in rest { menu.addItem(modelItem(m)) }
-        }
-
-        /// How many rows fit the display's height. Rows that carry a subtitle
-        /// ("Add key", today's cap) are about twice as tall.
-        private func rowsThatFit(_ models: [PickerModel]) -> Int {
-            let tall: Bool
-            if #available(macOS 14.4, *) {
-                tall = models.contains { !$0.hasKey || $0.provider.isFirstParty }
-            } else {
-                tall = false
-            }
-            return max(8, Int((screenHeight - 40) / (tall ? 38 : 24)))
-        }
-
-        /// One nested group, drawn like `providerItem`: a tick when it holds the
-        /// model in effect, and that model as the subtitle.
-        private func groupItem(_ title: String, _ models: [PickerModel], depth: Int) -> NSMenuItem {
-            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            let current = models.first {
-                $0.provider == parent.selectedProvider && $0.info.id == parent.selectedID
-            }
-            item.state = current == nil ? .off : .on
-            if #available(macOS 14.4, *), let current {
-                item.subtitle = current.displayName
-            }
-            let sub = newMenu()
-            addRows(models, to: sub, depth: depth)
-            item.submenu = sub
-            return item
-        }
-
-        /// The lab behind the row — `OpenAI` for `openai/gpt-6-luna`.
-        private func vendorGroup(_ model: PickerModel) -> (key: String, title: String) {
-            let vendor = model.info.vendor.isEmpty
-                ? ModelRatings.vendor(for: model.info.id, provider: model.provider)
-                : model.info.vendor
-            return (vendor.lowercased(), vendor)
-        }
-
-        /// The model name up to its version number — "GPT 5.6" for "GPT 5.6 Luna
-        /// (Fast)". Hyphens and spaces compare equal, so "GPT-6" and "GPT 6" are
-        /// one series. A name with no number is its own first word.
-        private func seriesGroup(_ model: PickerModel) -> (key: String, title: String) {
-            let title = model.displayName.components(separatedBy: " · ").first
-                ?? model.displayName
-            let normalized = title.lowercased()
-                .replacingOccurrences(of: "-", with: " ")
-                .replacingOccurrences(of: "_", with: " ")
-            if let range = normalized.range(of: #"^[^0-9]*[0-9]+(\.[0-9]+)?"#,
-                                            options: .regularExpression) {
-                let length = normalized.distance(from: range.lowerBound, to: range.upperBound)
-                return (String(normalized[range]), String(title.prefix(length)))
-            }
-            let word = title.split(separator: " ").first.map(String.init) ?? title
-            return (word.lowercased(), word)
-        }
-
-        /// Whether this row is a model its provider stands behind itself, rather
-        /// than one it resells.
-        ///
-        /// Only the keyless CLI backends are asked. A keyed vendor endpoint serves
-        /// a catalog full of things that aren't chat models at all (embeddings,
-        /// TTS, image), which is exactly what the score floor is for — and the
-        /// gateways resell everything, so they have no house model to find.
-        private func isHouseModel(_ model: PickerModel) -> Bool {
-            switch model.provider {
-            // Single-vendor CLI backends: the whole catalog IS that vendor's own
-            // lineup — the Grok CLI serves xAI's models, Codex OpenAI's, Claude
-            // Code Anthropic's. There is no resold tail to fold away, and a
-            // three-row menu behind a "More models" door is absurd.
-            case .codex, .claudeCode, .grokCode:
-                return true
-            // The aggregator CLIs front other people's models too, so only the
-            // ones their own company makes count.
-            case .cursorCode:
-                return CursorCLIService.vendor(forID: model.info.id) == "Cursor"
-            // Notchi resells a lineup and serves Blend entries of its own. They
-            // have no benchmark score to clear the floor with, and the floor
-            // would put the model the app ships with behind "More models".
-            case .nono:
-                return ModelRatings.isNonoBlend(id: model.info.id,
-                                                pricing: model.info.notchiPricing)
-            default:
-                return false
-            }
-        }
-
-        /// Preserve the catalog's family order, but rank siblings by the same
-        /// 1–100 cost-efficiency score shown on the detail card. A missing score is
-        /// normal for an unbenchmarked model, so those rows stay stable at the end
-        /// of their family rather than being assigned a made-up value.
-        private func rankedWithinFamilies(_ models: [PickerModel]) -> [PickerModel] {
-            var familyOrder: [String] = []
-            var families: [String: [(offset: Int, model: PickerModel)]] = [:]
-            for (offset, model) in models.enumerated() {
-                let family = familyKey(model)
-                if families[family] == nil { familyOrder.append(family) }
-                families[family, default: []].append((offset, model))
-            }
-            // A provider's own models lead its menu. Ordering here is otherwise the
-            // catalog's, which for an aggregator puts the house models wherever the
-            // API happened to list them — below a dozen resold families, for the
-            // providers whose own models are the point. A single-vendor CLI has
-            // nothing but house models, so this leaves its order untouched.
-            let house = Set(families.filter { _, rows in
-                rows.contains { isHouseModel($0.model) }
-            }.keys)
-            let order = familyOrder.filter(house.contains)
-                + familyOrder.filter { !house.contains($0) }
-            return order.flatMap { family in
-                (families[family] ?? []).sorted { a, b in
-                    let av = Provider.modelStats(a.model.info.id)?.value
-                    let bv = Provider.modelStats(b.model.info.id)?.value
-                    switch (av, bv) {
-                    case let (x?, y?) where x != y: return x > y
-                    case (_?, nil):                 return true
-                    case (nil, _?):                 return false
-                    default:                        return a.offset < b.offset
-                    }
-                }.map(\.model)
-            }
-        }
-
-        /// The leading product word is the family users scan: Claude, Gemini,
-        /// GPT, Kimi, MiniMax, Qwen, and so on. Stop before a version digit or the
-        /// first separator so Gemini and Gemma remain distinct while every Gemini
-        /// generation still compares together.
-        private func familyKey(_ model: PickerModel) -> String {
-            let title = model.displayName.components(separatedBy: " · ").first
-                ?? model.displayName
-            let lower = title.lowercased()
-            let boundary = lower.firstIndex { $0 == "-" || $0 == " " || $0.isNumber }
-            return boundary.map { String(lower[..<$0]) } ?? lower
-        }
-
-        private func modelItem(_ m: PickerModel) -> NSMenuItem {
-            let item = NSMenuItem(title: m.displayName, action: #selector(pick(_:)),
-                                  keyEquivalent: "")
-            item.target = self
-            item.representedObject = Box(m)
-            item.state = (m.provider == parent.selectedProvider
-                          && m.info.id == parent.selectedID) ? .on : .off
-            // A model whose provider has no key can still be picked — it just routes
-            // to that provider's key setup instead of switching the backend, and says
-            // so rather than sitting there greyed with no explanation. Pre-14.4 has no
-            // subtitle to say it in, so the title carries it.
-            // Ours wears the wallet: NO CREDIT when the balance is empty, or
-            // today's cap.
-            let wallet = m.provider.isFirstParty
-                ? MainActor.assumeIsolated { ModelDetailCard.Wallet.current }
-                : nil
-            var note: String?
-            if !m.hasKey {
-                note = L("model.picker.addKey")
-            } else if wallet?.state == .cappedForToday {
-                note = L("nono.dailyCap")
-            } else if wallet?.state == .empty,
-                      let tagged = titleWithLowTag(m.displayName) {
-                item.attributedTitle = tagged
-            }
-            if let note {
-                if #available(macOS 14.4, *) {
-                    item.subtitle = note
-                } else {
-                    item.title = "\(m.displayName)  ·  \(note)"
-                }
-            }
-            return item
-        }
-
-        /// The row's title with `LowBalanceTag` after it, centred on the menu
-        /// font's cap height.
-        private func titleWithLowTag(_ title: String) -> NSAttributedString? {
-            guard let image = MainActor.assumeIsolated({ LowBalanceTag.menuImage }) else {
-                return nil
-            }
-            let font = NSFont.menuFont(ofSize: 0)
-            let s = NSMutableAttributedString(string: title + "  ", attributes: [.font: font])
-            let chip = NSTextAttachment()
-            chip.image = image
-            chip.bounds = NSRect(x: 0, y: (font.capHeight - image.size.height) / 2,
-                                 width: image.size.width, height: image.size.height)
-            s.append(NSAttributedString(attachment: chip))
-            return s
-        }
-
-        /// `representedObject` is `Any?`; `PickerModel` is a struct, so it rides in a
-        /// class box rather than relying on bridging.
-        private final class Box: NSObject {
-            let model: PickerModel
-            init(_ model: PickerModel) { self.model = model }
-        }
-
-        @objc private func pickDefault(_ sender: NSMenuItem) {
-            parent.defaultOption?.onSelect()
-        }
-
-        @objc private func pick(_ sender: NSMenuItem) {
-            guard let m = (sender.representedObject as? Box)?.model else { return }
-            if m.hasKey {
-                parent.onSelect(m.provider, m.info.id)
-            } else {
-                parent.onConfigure(m)
-            }
-        }
+    func body(content: Content) -> some View {
+        content.modifier(MenuCardWindow(
+            open: isPresented,
+            centered: centered,
+            onDismiss: { _ in isPresented = false },
+            card: {
+                let byRow = Dictionary(models.map { (Self.row($0), $0) }, uniquingKeysWith: { a, _ in a })
+                return AnyView(AskRecentModelPickerView(
+                    sections: isPresented ? sections : [],
+                    selectedProvider: selectedProvider ?? models.first?.provider ?? .nono,
+                    selectedModelID: selectedID ?? "",
+                    leading: defaultOption,
+                    onSelect: { r in
+                        if let m = byRow[r], !m.hasKey { onConfigure(m) }
+                        else { onSelect(r.provider, r.id) }
+                    },
+                    onDone: { isPresented = false })
+                    .menuCardBackground())
+            }))
     }
 }
+
+/// The order a provider's models are listed in: the provider's own models
+/// first, the catalog's family order kept, and siblings ranked by cost efficiency.
+enum ModelMenuOrder {
+    /// Whether this row is a model its provider stands behind itself, rather
+    /// than one it resells.
+    ///
+    /// Only the keyless CLI backends are asked. A keyed vendor endpoint serves
+    /// a catalog full of things that aren't chat models at all (embeddings,
+    /// TTS, image), which is exactly what the score floor is for — and the
+    /// gateways resell everything, so they have no house model to find.
+    static func isHouseModel(_ model: PickerModel) -> Bool {
+        switch model.provider {
+        // Single-vendor CLI backends: the whole catalog IS that vendor's own
+        // lineup — the Grok CLI serves xAI's models, Codex OpenAI's, Claude
+        // Code Anthropic's. There is no resold tail to fold away, and a
+        // three-row menu behind a "More models" door is absurd.
+        case .codex, .claudeCode, .grokCode:
+            return true
+        // The aggregator CLIs front other people's models too, so only the
+        // ones their own company makes count.
+        case .cursorCode:
+            return CursorCLIService.vendor(forID: model.info.id) == "Cursor"
+        // Notchi resells a lineup and serves Blend entries of its own. They
+        // have no benchmark score to clear the floor with, and the floor
+        // would put the model the app ships with behind "More models".
+        case .nono:
+            return ModelRatings.isNonoBlend(id: model.info.id,
+                                            pricing: model.info.notchiPricing)
+        default:
+            return false
+        }
+    }
+
+    /// Preserve the catalog's family order, but rank siblings by the same
+    /// 1–100 cost-efficiency score shown on the detail card. A missing score is
+    /// normal for an unbenchmarked model, so those rows stay stable at the end
+    /// of their family rather than being assigned a made-up value.
+    static func rankedWithinFamilies(_ models: [PickerModel]) -> [PickerModel] {
+        var familyOrder: [String] = []
+        var families: [String: [(offset: Int, model: PickerModel)]] = [:]
+        for (offset, model) in models.enumerated() {
+            let family = familyKey(model)
+            if families[family] == nil { familyOrder.append(family) }
+            families[family, default: []].append((offset, model))
+        }
+        // A provider's own models lead its menu. Ordering here is otherwise the
+        // catalog's, which for an aggregator puts the house models wherever the
+        // API happened to list them — below a dozen resold families, for the
+        // providers whose own models are the point. A single-vendor CLI has
+        // nothing but house models, so this leaves its order untouched.
+        let house = Set(families.filter { _, rows in
+            rows.contains { isHouseModel($0.model) }
+        }.keys)
+        let order = familyOrder.filter(house.contains)
+            + familyOrder.filter { !house.contains($0) }
+        return order.flatMap { family in
+            (families[family] ?? []).sorted { a, b in
+                let av = Provider.modelStats(a.model.info.id)?.value
+                let bv = Provider.modelStats(b.model.info.id)?.value
+                switch (av, bv) {
+                case let (x?, y?) where x != y: return x > y
+                case (_?, nil):                 return true
+                case (nil, _?):                 return false
+                default:                        return a.offset < b.offset
+                }
+            }.map(\.model)
+        }
+    }
+
+    /// The leading product word is the family users scan: Claude, Gemini,
+    /// GPT, Kimi, MiniMax, Qwen, and so on. Stop before a version digit or the
+    /// first separator so Gemini and Gemma remain distinct while every Gemini
+    /// generation still compares together.
+    static func familyKey(_ model: PickerModel) -> String {
+        let title = model.displayName.components(separatedBy: " · ").first
+            ?? model.displayName
+        let lower = title.lowercased()
+        let boundary = lower.firstIndex { $0 == "-" || $0 == " " || $0.isNumber }
+        return boundary.map { String(lower[..<$0]) } ?? lower
+    }
+}
+
+
 // MARK: - Model detail card
 
 /// What one model is, beside the menu that lists it.
@@ -2754,6 +2428,9 @@ struct AskRecentModelPickerView: View {
 
     /// In display order. Empty sections are not drawn.
     let sections: [Section]
+    /// A row above the sections that follows the app's default model rather than
+    /// pinning one (`ModelMenuDefaultOption`). Hidden while a query is typed.
+    let leading: ModelMenuDefaultOption?
     let onSelect: (Row) -> Void
     let onDone: () -> Void
 
@@ -2797,9 +2474,11 @@ struct AskRecentModelPickerView: View {
 
     init(sections: [Section],
          selectedProvider: Provider, selectedModelID: String,
+         leading: ModelMenuDefaultOption? = nil,
          onSelect: @escaping (Row) -> Void,
          onDone: @escaping () -> Void) {
         self.sections = sections.filter { !$0.rows.isEmpty }
+        self.leading = leading
         self.onSelect = onSelect
         self.onDone = onDone
         _current = State(initialValue: Row(provider: selectedProvider, id: selectedModelID))
@@ -2868,8 +2547,10 @@ struct AskRecentModelPickerView: View {
     /// other half of the bottom-edge test (the observer reports the offset, not
     /// the remaining travel).
     private var contentHeight: CGFloat {
-        Self.height(shownSections)
+        Self.height(shownSections) + (showsLeading ? Self.rowStride : 0)
     }
+
+    private var showsLeading: Bool { leading != nil && query.isEmpty }
 
     /// Each section is its caption and rows; a folded one is its row. A rule comes before every section after the
     /// first, except between two folded ones.
@@ -2907,7 +2588,7 @@ struct AskRecentModelPickerView: View {
     /// rows. Measured from the unfiltered sections, so the card keeps its size
     /// while a query narrows the list.
     private var listHeight: CGFloat {
-        min(Self.height(Self.collapse(sections)),
+        min(Self.height(Self.collapse(sections)) + (leading != nil ? Self.rowStride : 0),
             Self.captionHeight + CGFloat(Self.listRows) * Self.rowStride)
     }
 
@@ -2935,6 +2616,23 @@ struct AskRecentModelPickerView: View {
                     // window's ten are on screen.
                     LazyVStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
                         let shown = shownSections
+                        if showsLeading, let leading {
+                            MenuCardRow(
+                                title: leading.title,
+                                accessory: leading.subtitle,
+                                fontSize: Self.fontSize,
+                                height: Self.rowHeight,
+                                horizontalPadding: Self.rowPad,
+                                emphasized: true,
+                                selected: leading.isSelected,
+                                haptic: false) {
+                                    leading.onSelect()
+                                    onDone()
+                                }
+                                .onHover { inside in
+                                    if inside, listAnchor.containsPointer { openSubmenu = nil }
+                                }
+                        }
                         ForEach(Array(shown.enumerated()), id: \.element.title) { idx, section in
                             if section.folded {
                                 if let group = section.group,
@@ -3772,7 +3470,8 @@ struct AgentModelPickerView: View {
     /// list has to avoid.
     @State private var scrollToSelection = false
     /// Hover on the engine row — its wash, matching a model row's.
-    @State private var engineHovering = false
+    /// The engine options' card, beside this one.
+    @State private var engineMenuOpen = false
     /// Which edge of the list is mid-scroll, and so has something to dissolve.
     /// Bools rather than the live offset — see the observer in `body`.
     @State private var scrolledOffTop = false
@@ -4216,47 +3915,41 @@ struct AgentModelPickerView: View {
     /// chevron that surfaces with the hover wash. Borderless on purpose — a chip
     /// here would be the only outlined thing on the card.
     private var engineRow: some View {
-        let shape = Capsule(style: .continuous)
-        return Menu {
-            ForEach(engines, id: \.self) { e in
-                Button { switchEngine(e) } label: {
-                    if e == selectedEngine {
-                        Label(groupTitle(for: e), systemImage: "checkmark")
-                    } else {
-                        Text(groupTitle(for: e))
-                    }
-                }
+        // A folded row, like the Ask picker's "Free models": its options open in
+        // a card beside this one.
+        MenuCardRow(
+            title: groupTitle(for: selectedEngine),
+            disclosure: false,
+            fontSize: MenuCard.pickerFontSize,
+            height: MenuCard.pickerRowHeight,
+            horizontalPadding: MenuCard.pickerRowPad,
+            selected: engineMenuOpen,
+            pinned: engineMenuOpen,
+            haptic: false) {
+                engineMenuOpen.toggle()
             }
-        } label: {
-            // At rest it's just the word, in the quietest ink on the card — the
-            // engine is the thing you change least here, so it reads as a
-            // footnote naming whose models these are. The chevron is the part
-            // that says "this is a control", and it only has to say that once
-            // the pointer is here, so it fades in with the wash. Spelled out
-            // whole, which a full row has the width for ("Command Code").
-            HStack(spacing: 6) {
-                Text(groupTitle(for: selectedEngine))
-                    .font(.sf(MenuCard.pickerFontSize, weight: .regular))
-                    .foregroundStyle(engineHovering ? Tokens.text2 : Tokens.text4)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 0)
-                Image(icon: "chevron.up.chevron.down")
-                    .font(.sf(Tokens.TypeSize.badge, weight: .semibold))
-                    .foregroundStyle(Tokens.text3)
-                    .opacity(engineHovering ? 1 : 0)
-            }
-            .padding(.horizontal, MenuCard.pickerRowPad)
-            .frame(height: MenuCard.pickerRowHeight)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background { if engineHovering { MenuHighlight() } }
-            .contentShape(shape)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .onHover { engineHovering = $0 }
-        .animation(.easeOut(duration: Tokens.rowFade), value: engineHovering)
+            .modifier(MenuCardWindow(
+                open: engineMenuOpen,
+                trailing: true,
+                onDismiss: { _ in engineMenuOpen = false },
+                card: {
+                    AnyView(
+                        VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
+                            ForEach(engines, id: \.self) { e in
+                                MenuCardRow(title: groupTitle(for: e),
+                                            checkmark: e == selectedEngine,
+                                            selected: false) {
+                                    engineMenuOpen = false
+                                    switchEngine(e)
+                                }
+                            }
+                        }
+                        .padding(MenuCard.cardPad)
+                        .frame(width: MenuCard.width(
+                            titles: engines.map { (groupTitle(for: $0), nil) }, max: 260)
+                            + MenuCard.symbolWidth + 6)
+                        .menuCardBackground())
+                }))
     }
 
     /// The thinking-strength dial: one line naming the dial AND where it stands

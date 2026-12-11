@@ -609,10 +609,28 @@ struct LiquidGlassCheckbox: View {
 
 struct LiquidGlassTabs<Item: Hashable>: View {
     let items: [Item]
-    let selection: Item
+    /// nil: no option is selected and no lens shows (glass-tabs.tsx `value={null}`).
+    let selection: Item?
     let title: (Item) -> String
     let badge: (Item) -> String?
     let onSelect: (Item) -> Void
+    /// `orientation="vertical"`: the options are stacked and the lens is dragged up and down.
+    var vertical = false
+    /// Vertical only: an option's contents (icon and label), drawn in the ink the tabs set with
+    /// `.foregroundStyle`. The same view is rendered into the glass's texture, so it bends under the lens.
+    var rowLabel: ((Item) -> AnyView)? = nil
+    /// Vertical only: a view at the option's trailing edge that takes its own clicks.
+    var rowAccessory: ((Item) -> AnyView?)? = nil
+    /// Vertical only: this option starts a new group, which gets its own track background.
+    var separatorBefore: (Item) -> Bool = { _ in false }
+    /// Vertical only: a group's track surface, given its corner radius (nil: the tabs' own faint track).
+    var groupSurface: ((CGFloat) -> AnyView)? = nil
+    /// Vertical only: false draws no track; the groups are set apart by the gap alone.
+    var showsTrack = true
+    /// Vertical only: the option's height.
+    var rowHeight: CGFloat = 28
+    /// Lays out the options with no glass (a hidden copy that only holds the size).
+    var staticOnly = false
 
     // Verbatim constants from glass-lens.tsx
     private static var optionUnits: Double { 80 }
@@ -646,6 +664,13 @@ struct LiquidGlassTabs<Item: Hashable>: View {
         var graceWork: DispatchWorkItem?
         var dragY: Double? = nil
         var downY: Double = 0
+        var vertical = false
+        /// Vertical: each option rendered as (unselected, selected) for the glass's texture.
+        var rowImages: [(back: NSImage, front: NSImage)] = []
+        var rowImagesKey = ""
+        /// Vertical: each group's track, in the tabs' own coordinates.
+        var groupRects: [CGRect] = []
+        var showsTrack = true
 
         var target: Box? = nil
         var active = false
@@ -673,8 +698,33 @@ struct LiquidGlassTabs<Item: Hashable>: View {
             mh = LGSpring(x: b.h, v: 0)
         }
 
+        /// glass-lens.tsx `isColumn`: every option overlaps one x, and they differ in y.
+        var isColumn: Bool {
+            guard boxes.count >= 2 else { return false }
+            let lo = boxes.map { $0.x + $0.w / 2 }.min() ?? 0
+            let hi = boxes.map { $0.x - $0.w / 2 }.max() ?? 0
+            let ys = boxes.map(\.y)
+            return lo > hi && (ys.max() ?? 0) - (ys.min() ?? 0) > 0.5
+        }
+
         func nearest(_ x: Double, _ y: Double) -> Int? {
-            boxes.indices.min(by: { abs(boxes[$0].x - x) + abs(boxes[$0].y - y) * 4 < abs(boxes[$1].x - x) + abs(boxes[$1].y - y) * 4 })
+            let col = vertical && isColumn
+            func dd(_ o: Box) -> Double {
+                vertical
+                    ? abs(o.y - y) + (col ? 0 : max(0, abs(o.x - x) - o.w / 2) * 4)
+                    : abs(o.x - x) + abs(o.y - y) * 4
+            }
+            return boxes.indices.min(by: { dd(boxes[$0]) < dd(boxes[$1]) })
+        }
+
+        /// glass-lens.tsx `clampGoal`: the lens follows the drag along the axis, between the end options.
+        func clampGoal(_ x: Double, _ y: Double, near: Box) -> Box {
+            if vertical {
+                let ys = boxes.map(\.y)
+                return Box(x: near.x, y: lgClamp(y, ys.min() ?? y, ys.max() ?? y), w: near.w, h: near.h)
+            }
+            let xs = boxes.map(\.x)
+            return Box(x: lgClamp(x, xs.min() ?? x, xs.max() ?? x), y: near.y, w: near.w, h: near.h)
         }
 
         /// `stop()` in glass-lens.tsx.
@@ -702,18 +752,18 @@ struct LiquidGlassTabs<Item: Hashable>: View {
         func appear() {
             holdWork = nil
             guard pressed, !active, let target else { return }
+            guard !boxes.isEmpty else { return }
             let x = dragX ?? downX
-            guard let i = nearest(x, downY) else { return }
-            let near = boxes[i]
-            let xs = boxes.map(\.x)
-            place(Box(x: lgClamp(x, xs.min() ?? x, xs.max() ?? x), y: near.y, w: near.w, h: near.h))
+            let y = dragY ?? downY
+            guard let i = nearest(x, y) else { return }
+            place(clampGoal(x, y, near: boxes[i]))
             _ = target
             bud = LGSpring(x: 0, v: 0)
             press = LGSpring(x: 1, v: 0)
             apart = true
             active = true
             dragX = x
-            dragY = downY
+            dragY = y
             // 140 ms ease-out: the highlight is gone before the glass has grown.
             highlightFade = 1
             withAnimation(.timingCurve(0, 0, 0.58, 1, duration: 0.14)) { highlightFade = 0 }
@@ -733,22 +783,190 @@ struct LiquidGlassTabs<Item: Hashable>: View {
 
     private var capsule: Capsule { Capsule(style: .continuous) }
 
+    /// neutral-700 (#404040).
+    private static var darkHighlightWhite: Float { 0.251 }
+    private static func highlightColor(dark: Bool) -> Color {
+        dark ? Color(white: Double(darkHighlightWhite)) : .white
+    }
+
+    /// Track padding (`p-1` in glass-tabs.tsx; 3 here, as the horizontal tabs).
+    private static var trackPad: CGFloat { 3 }
+    /// Vertical: the room between two groups' rows; their tracks stand 8pt apart.
+    private static var groupGap: CGFloat { 12 }
+
+    /// Vertical: one track per group, around its options.
+    private var groupRects: [CGRect] {
+        var rects: [CGRect] = []
+        var current: CGRect? = nil
+        for (idx, item) in items.enumerated() {
+            guard let f = itemFrames[idx] else { continue }
+            if idx > 0 && separatorBefore(item), let c = current {
+                rects.append(c); current = nil
+            }
+            current = current.map { $0.union(f) } ?? f
+        }
+        if let c = current { rects.append(c) }
+        return rects.map { $0.insetBy(dx: -Self.trackPad, dy: -Self.trackPad) }
+    }
+
+    @ViewBuilder
+    private var trackBackground: some View {
+        if vertical && !showsTrack {
+            Color.clear
+        } else if vertical {
+            let r = rowHeight / 2 + Self.trackPad
+            ZStack(alignment: .topLeading) {
+                ForEach(Array(groupRects.enumerated()), id: \.offset) { _, rect in
+                    Group {
+                        if let groupSurface {
+                            groupSurface(r)
+                        } else {
+                            RoundedRectangle(cornerRadius: r, style: .continuous)
+                                .fill(Tokens.ink.opacity(0.05))
+                                .overlay(RoundedRectangle(cornerRadius: r, style: .continuous)
+                                    .strokeBorder(Tokens.ink.opacity(0.09), lineWidth: 0.5))
+                        }
+                    }
+                        .frame(width: rect.width, height: rect.height)
+                        .offset(x: rect.minX, y: rect.minY)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        } else {
+            trackShape.fill(Tokens.ink.opacity(0.05))
+                .overlay(trackShape.stroke(Tokens.ink.opacity(0.09), lineWidth: 0.5))
+        }
+    }
+    /// glass-tabs.tsx `stacked`: the column's corners are concentric with the pill options.
+    private var trackShape: AnyShape {
+        vertical
+            ? AnyShape(RoundedRectangle(cornerRadius: rowHeight / 2 + Self.trackPad, style: .continuous))
+            : AnyShape(Capsule(style: .continuous))
+    }
+
+    private func rowInk(selected: Bool, hover: Bool) -> Color {
+        selected
+            ? (sim.glassTraveling ? Tokens.text3 : Tokens.text1)
+            : (hover ? Tokens.text1 : Tokens.text3)
+    }
+
+    private var highlight: some View {
+        // The fill is glass-tabs.tsx `bg-white dark:bg-neutral-700`, and the lens takes the same colour
+        // (`resolveColor(getComputedStyle(hl).backgroundColor)`), so the frame the lens hands over on
+        // matches. The rim and shadow the lens does not draw come in after it has landed, and go at once
+        // when it starts moving.
+        let resting = sim.highlightFade == nil && !sim.glassMoving
+        return ZStack {
+            capsule
+                .fill(Self.highlightColor(dark: colorScheme == .dark))
+                .opacity(sim.highlightFade ?? (sim.glassMoving ? 0 : 1))
+            capsule
+                .strokeBorder(
+                    colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.06),
+                    lineWidth: 0.5
+                )
+                .background(
+                    capsule
+                        .fill(Self.highlightColor(dark: colorScheme == .dark))
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.12 : 0.05), radius: 2, y: 1)
+                        .mask(capsule.inset(by: -6).fill().overlay(capsule.fill().blendMode(.destinationOut)).compositingGroup())
+                )
+                .opacity(resting ? 1 : 0)
+                .animation(resting ? .easeOut(duration: 0.2) : nil, value: resting)
+        }
+    }
+
+    @ViewBuilder
+    private func verticalRow(_ idx: Int, _ item: Item) -> some View {
+        let active = item == selection
+        let isHover = hovered == item
+        if idx > 0 && separatorBefore(item) {
+            Color.clear.frame(height: Self.groupGap)
+        }
+        let accessory = rowAccessory?(item)
+        HStack(spacing: 6) {
+            (rowLabel?(item) ?? AnyView(Text(title(item))))
+                .foregroundStyle(rowInk(selected: active, hover: isHover))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let accessory { accessory.fixedSize() }
+        }
+            .padding(.leading, 10)
+            .padding(.trailing, accessory == nil ? 10 : 3)
+            .frame(maxWidth: .infinity, minHeight: rowHeight, maxHeight: rowHeight, alignment: .leading)
+            .background { if active { highlight } }
+            .background(
+                GeometryReader { g in
+                    Color.clear.preference(
+                        key: TabFramePrefKey.self,
+                        value: [idx: g.frame(in: .named("lgTabsRoot"))]
+                    )
+                }
+            )
+            .contentShape(capsule)
+            .onHover { inside in
+                if inside { hovered = item }
+                else if hovered == item { hovered = nil }
+            }
+            .animation(.easeOut(duration: 0.2), value: isHover)
+    }
+
+    /// Renders each option's contents in the two inks the glass's texture paints
+    /// (glass-lens.tsx draws the options' own pixels under the lens).
+    private func renderRowImages() {
+        guard vertical, let rowLabel, sim.boxes.count == items.count else { return }
+        let isDark = colorScheme == .dark
+        let key = "\(isDark)|\(sim.boxes.map { "\(Int($0.w * 2))x\(Int($0.h * 2))" }.joined(separator: ","))|\(items.map(title).joined(separator: ","))"
+        guard key != sim.rowImagesKey else { return }
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let back = isDark ? Color(white: 1, opacity: 0.55) : Color(white: 0, opacity: 0.55)
+        let front = isDark ? Color.white : Color.black
+        var out: [(back: NSImage, front: NSImage)] = []
+        for (i, item) in items.enumerated() {
+            let box = sim.boxes[i]
+            func shot(_ ink: Color) -> NSImage {
+                let r = ImageRenderer(content:
+                    rowLabel(item)
+                        .foregroundStyle(ink)
+                        .padding(.horizontal, 10)
+                        .frame(width: box.w, height: box.h, alignment: .leading)
+                        .environment(\.colorScheme, colorScheme)
+                )
+                r.scale = scale
+                return r.nsImage ?? NSImage(size: .zero)
+            }
+            out.append((shot(back), shot(front)))
+        }
+        sim.rowImages = out
+        sim.rowImagesKey = key
+        sim.lastCanvasKey = ""
+        sim.surface?.wake()
+    }
+
     var body: some View {
-        let tall = max(Double(rootSize.height), 24.0)
+        // Vertical: the canvas's margins follow one option's height, not the column's.
+        let tall = vertical ? Double(rowHeight) : max(Double(rootSize.height), 24.0)
         let padTop = round(tall * 0.3 + 6)
         let padBottom = round(tall * 1.1 + 8)
         let canvasW = Double(rootSize.width) + 2 * Self.padX
         let canvasH = Double(rootSize.height) + padTop + padBottom
+        let layout = vertical
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(spacing: 2))
 
-        HStack(spacing: 2) {
+        layout {
             ForEach(Array(items.enumerated()), id: \.element) { idx, item in
+              if vertical {
+                verticalRow(idx, item)
+              } else {
                 let active = item == selection
                 let isHover = hovered == item
                 let badgeText = badge(item).flatMap { $0.isEmpty ? nil : $0 }
 
                 HStack(alignment: .center, spacing: 5) {
                     Text(title(item))
-                        .font(.sf(Tokens.TypeSize.meta, weight: active ? .medium : .regular))
+                        // One weight for every option (glass-tabs.tsx `font-semibold`): a weight that changed with the
+                        // selection re-laid the options out mid-slide, moving the lens's target and redrawing its texture.
+                        .font(.sf(Tokens.TypeSize.meta, weight: .medium))
                         .foregroundStyle(
                             active
                                 ? (sim.glassTraveling ? Tokens.text3 : Tokens.text1)
@@ -772,16 +990,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                 .frame(height: 24)
                 .background {
                     if active {
-                        capsule
-                            .fill(colorScheme == .dark ? Color(white: 0.25) : Color.white)
-                            .overlay(
-                                capsule.strokeBorder(
-                                    colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.06),
-                                    lineWidth: 0.5
-                                )
-                            )
-                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.12 : 0.05), radius: 2, y: 1)
-                            .opacity(sim.highlightFade ?? (sim.glassMoving ? 0 : 1))
+                        highlight
                     }
                 }
                 .background(
@@ -797,11 +1006,11 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                     if inside { hovered = item }
                     else if hovered == item { hovered = nil }
                 }
+              }
             }
         }
-        .padding(3)
-        .background(capsule.fill(Tokens.ink.opacity(0.05)))
-        .overlay(capsule.strokeBorder(Tokens.ink.opacity(0.09), lineWidth: 0.5))
+        .padding(Self.trackPad)
+        .background(trackBackground)
         .coordinateSpace(name: "lgTabsRoot")
         .background(
             GeometryReader { g in
@@ -812,19 +1021,18 @@ struct LiquidGlassTabs<Item: Hashable>: View {
         )
         .onPreferenceChange(TabFramePrefKey.self) { frames in
             itemFrames = frames
-            // The options re-lay out when the selection changes (its label's weight), and this can
-            // arrive before `onChange(of: selection)`: a new selection here still slides the lens.
-            syncBoxes(slide: items.firstIndex(of: selection) != sim.selectedIndex)
+            // This can arrive before `onChange(of: selection)`: a new selection here still slides the lens.
+            syncBoxes(slide: (selection.flatMap { items.firstIndex(of: $0) } ?? -1) != sim.selectedIndex)
         }
         .overlay(alignment: .topLeading) {
-            if canvasW > 2 && canvasH > 2 {
+            if !staticOnly && canvasW > 2 && canvasH > 2 {
                 LiquidGlassCanvasHost(mode: .engine) { view in
                     sim.surface = view
                     view.cursorLightEnabled = true
                     view.shouldRedrawCanvasTextures = { [weak sim] isDark, sizePt in
                         guard let s = sim else { return false }
                         let boxSig = s.boxes.map { "\(Int($0.x * 2)),\(Int($0.w * 2))" }.joined(separator: ";")
-                        let key = "\(isDark)|\(Int(sizePt.width))x\(Int(sizePt.height))|\(s.titles.joined(separator: ","))|\(s.badges.map { $0 ?? "" }.joined(separator: ","))|\(boxSig)"
+                        let key = "\(isDark)|\(Int(sizePt.width))x\(Int(sizePt.height))|\(s.titles.joined(separator: ","))|\(s.badges.map { $0 ?? "" }.joined(separator: ","))|\(boxSig)|\(s.rowImagesKey)|\(s.groupRects.count)"
                         return key != s.lastCanvasKey
                     }
                     view.onStep = { [weak sim] dt, reduced in
@@ -835,21 +1043,21 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                             return false
                         }
                         var goal = target
-                        if let dx = s.dragX, !s.boxes.isEmpty, let ni = s.nearest(dx, s.dragY ?? s.my.x) {
-                            let xs = s.boxes.map(\.x)
-                            let near = s.boxes[ni]
-                            goal = TabsSim.Box(x: lgClamp(dx, xs.min() ?? dx, xs.max() ?? dx), y: near.y, w: near.w, h: near.h)
+                        let dragging = s.dragX != nil || s.dragY != nil
+                        if dragging, !s.boxes.isEmpty,
+                           let ni = s.nearest(s.dragX ?? s.mx.x, s.dragY ?? s.my.x) {
+                            goal = s.clampGoal(s.dragX ?? s.mx.x, s.dragY ?? s.my.x, near: s.boxes[ni])
                         } else if s.apart {
                             // Let go, it stays where it appeared.
                             goal = TabsSim.Box(x: s.mx.x, y: s.my.x, w: s.mw.x, h: s.mh.x)
                         }
-                        let spring = s.dragX != nil ? LGSprings.drag : LGSprings.slide
+                        let spring = dragging ? LGSprings.drag : LGSprings.slide
                         let a = lgStepSpring(&s.mx, target: goal.x, spec: spring, dt: dt)
                         let b = lgStepSpring(&s.my, target: goal.y, spec: spring, dt: dt)
                         let c = lgStepSpring(&s.mw, target: goal.w, spec: spring, dt: dt)
                         let d = lgStepSpring(&s.mh, target: goal.h, spec: spring, dt: dt)
-                        // The lens stays clear until it is within 6 % of an option's width from its target.
-                        let traveling = s.dragX == nil && hypot(s.mx.x - goal.x, s.my.x - goal.y) > target.w * 0.06
+                        // The lens stays clear until it is within 6 % of an option's size along its axis from its target.
+                        let traveling = !dragging && hypot(s.mx.x - goal.x, s.my.x - goal.y) > (s.vertical ? target.h : target.w) * 0.06
                         // A lens that arrives by itself is lit softly as it lands (GLOW_BRIEF at its centre).
                         if s.wasTraveling && !traveling && !s.pressed && !s.apart && !s.leaving {
                             s.flash.fire(x: nil, y: nil, w: Double(s.rootSize.width), h: Double(s.rootSize.height), brief: true)
@@ -901,8 +1109,27 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                         let bevel = lgLerp(Self.optionUnits * 0.42, 62.0 * Self.opticsScale, pc)
 
                         let boxSig = s.boxes.map { "\(Int($0.x * 2)),\(Int($0.w * 2))" }.joined(separator: ";")
-                        let canvasKey = "\(isDark)|\(Int(sizePt.width))x\(Int(sizePt.height))|\(s.titles.joined(separator: ","))|\(s.badges.map { $0 ?? "" }.joined(separator: ","))|\(boxSig)"
-                        if canvasKey != s.lastCanvasKey {
+                        let canvasKey = "\(isDark)|\(Int(sizePt.width))x\(Int(sizePt.height))|\(s.titles.joined(separator: ","))|\(s.badges.map { $0 ?? "" }.joined(separator: ","))|\(boxSig)|\(s.rowImagesKey)|\(s.groupRects.count)"
+                        if canvasKey != s.lastCanvasKey && s.vertical {
+                            s.lastCanvasKey = canvasKey
+                            // The column's track and each option's own pixels, unselected on `back` and
+                            // selected on `front`, so an option half under the lens splits along its contour.
+                            let r = (s.boxes.first.map { CGFloat($0.h) } ?? 28) / 2 + Self.trackPad
+                            for g in s.groupRects where s.showsTrack {
+                                lgDrawRoundRect(bg, x: CGFloat(Self.padX) + g.minX, y: CGFloat(pTop) + g.minY, w: g.width, h: g.height, r: r)
+                                bg.setFillColor(NSColor(white: isDark ? 1 : 0, alpha: 0.05).cgColor)
+                                bg.fillPath()
+                            }
+                            for (i, box) in s.boxes.enumerated() where i < s.rowImages.count {
+                                let rect = CGRect(x: Self.padX + box.x - box.w / 2, y: pTop + box.y - box.h / 2, width: box.w, height: box.h)
+                                for (ctx, img) in [(bg, s.rowImages[i].back), (fg, s.rowImages[i].front)] {
+                                    NSGraphicsContext.saveGraphicsState()
+                                    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+                                    img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                                    NSGraphicsContext.restoreGraphicsState()
+                                }
+                            }
+                        } else if canvasKey != s.lastCanvasKey {
                             s.lastCanvasKey = canvasKey
                             // Paint track & option labels onto `back` (unselected) and `front` (selected)
                             // so labels half-covered by the lens split cleanly along the lens contour!
@@ -982,7 +1209,8 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                         let shOff = 11.0 * Self.opticsScale * lgLerp(0.5, 1, pc)
                         u.sh_soft_off_flush = SIMD4<Float>(Float(shOp), Float(shSoft), Float(shOff), 0)
                         u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0)
-                        let pillRgb: SIMD3<Float> = isDark ? SIMD3<Float>(0.24, 0.25, 0.27) : SIMD3<Float>(1, 1, 1)
+                        // The lens is the highlight's own colour.
+                        let pillRgb: SIMD3<Float> = isDark ? SIMD3<Float>(repeating: Self.darkHighlightWhite) : SIMD3<Float>(1, 1, 1)
                         u.color_textured = SIMD4<Float>(pillRgb.x, pillRgb.y, pillRgb.z, 1)
                         let refr = lgLerp(6, 37, pc) * Self.opticsScale * lgLerp(0.06, 1, pc)
                         u.borderW_outW_ref_mag = SIMD4<Float>(0, 0, Float(refr), Float(0.12 * pc))
@@ -1014,6 +1242,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                         sim.moved = false
                         sim.downX = lx
                         sim.downY = Double(value.location.y)
+                        sim.vertical = vertical
                         // On the selected option the lens opens in place, at once. On another, a quick
                         // click sends the lens travelling; held (HOLD, 100 ms) or dragged, glass appears under it.
                         let idx = sim.nearest(lx, sim.downY)
@@ -1030,9 +1259,10 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                         sim.surface?.wake()
                     } else {
                         // onMove
-                        if !sim.moved && abs(lx - sim.downX) < 4 { return }
+                        let ly = Double(value.location.y)
+                        if !sim.moved && abs(vertical ? ly - sim.downY : lx - sim.downX) < 4 { return }
                         sim.moved = true
-                        sim.dragX = lx
+                        if vertical { sim.dragY = ly } else { sim.dragX = lx }
                         // Dragged before it was held long enough: the glass appears now.
                         if let work = sim.holdWork {
                             work.cancel()
@@ -1049,8 +1279,8 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                     sim.pressed = false
                     sim.surface?.isPointerPressed = false
                     var chosen: Int? = nil
-                    if sim.moved, let dx = sim.dragX {
-                        if let near = sim.nearest(dx, sim.dragY ?? sim.my.x), near != sim.selectedIndex {
+                    if sim.moved, sim.dragX != nil || sim.dragY != nil {
+                        if let near = sim.nearest(sim.dragX ?? sim.mx.x, sim.dragY ?? sim.my.x), near != sim.selectedIndex {
                             chosen = near
                         } else {
                             // Dragged back over the selected option, the glass settles on it like any dragged lens.
@@ -1077,6 +1307,8 @@ struct LiquidGlassTabs<Item: Hashable>: View {
         .onChange(of: selection) { _, _ in
             syncBoxes(slide: true)
         }
+        .onChange(of: colorScheme) { _, _ in renderRowImages() }
+        .onAppear { sim.vertical = vertical }
     }
 
     private func syncBoxes(slide: Bool) {
@@ -1087,10 +1319,20 @@ struct LiquidGlassTabs<Item: Hashable>: View {
             }
         }
         guard newBoxes.count == items.count else { return }
+        sim.vertical = vertical
         sim.boxes = newBoxes
+        sim.groupRects = groupRects
+        sim.showsTrack = showsTrack
         sim.titles = items.map(title)
         sim.badges = items.map(badge)
-        guard let selIdx = items.firstIndex(of: selection) else { return }
+        renderRowImages()
+        guard let selection, let selIdx = items.firstIndex(of: selection) else {
+            // glass-tabs.tsx `value={null}`: no lens.
+            sim.selectedIndex = -1
+            if sim.active { sim.stop() }
+            sim.target = nil
+            return
+        }
         sim.selectedIndex = selIdx
         let next = newBoxes[selIdx]
         let old = sim.target

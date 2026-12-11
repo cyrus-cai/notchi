@@ -1472,7 +1472,7 @@ struct MCPConnector: Identifiable, Sendable {
     }
 
     enum Category: String, CaseIterable {
-        case recommended, docs, mail, social, projects, developer, business, smartHome
+        case recommended, docs, mail, social, projects, media, developer, business, smartHome
     }
 
     /// Top everyday connectors surfaced first under the Recommended tab (each
@@ -1598,7 +1598,7 @@ struct MCPConnector: Identifiable, Sendable {
         composioConnector("discord", "Discord", "Read channels and send Discord messages.", category: .social),
         composioConnector("microsoft_teams", "Microsoft Teams", "Read chats and post updates in Teams.", category: .social),
         composioConnector("whatsapp", "WhatsApp", "Send and manage WhatsApp messages.", category: .social),
-        composioConnector("youtube", "YouTube", "Search videos, channels, and playlists.", category: .social),
+        composioConnector("youtube", "YouTube", "Search videos, channels, and playlists.", category: .media),
         composioConnector("reddit", "Reddit", "Search posts, threads, and subreddits.", category: .social),
 
         // Projects — issue & project tracking, personal tasks, then design & boards

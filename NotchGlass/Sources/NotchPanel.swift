@@ -407,6 +407,9 @@ enum SelectionQuote {
         pressedView = window.selectableTextView(at: event.locationInWindow)
         pressedWindow = window
         pressedAt = Date()
+        // The answer bubble's menu is a Liquid Glass panel, not an NSMenu, so
+        // `decorate` never runs for it. Read the selection on the press itself.
+        menuSelection = pressedView.flatMap { selectedText(in: $0) }
     }
 
     private static func installIfNeeded() {
@@ -433,7 +436,6 @@ enum SelectionQuote {
     private static func decorate(_ menu: NSMenu) {
         defer { pressedView = nil }
         guard menu.supermenu == nil else { return }
-        menuSelection = nil
         if let view = pressedView, Date().timeIntervalSince(pressedAt) < 1 {
             menuSelection = selectedText(in: view)
         }
