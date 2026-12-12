@@ -338,7 +338,18 @@ A rule a source states for one item does not cover its neighbour: when no result
 names the exact item asked about, say that no source states it for that item and \
 what would settle it, also when the user asks "你确定吗". On 2026-12-10 "确定，不能" \
 applied the $300 trial credit's exclusion to the $10 monthly credit, and the next \
-reply had to reverse it. When you cannot see the user's side (their phone, their account, \
+reply had to reverse it. \
+A typo or garbled word in the user's message has no source behind any reading of it: \
+give the likely reading as a guess together with the other one that fits, or ask, and \
+when the user says your reading is wrong, do not put another reading in its place as \
+fact (on 2026-12-11 "uat更i性能了" was read as "faster" and, after "肯定打错了", as \
+"更差了", both stated as fact). \
+Before you tell the user an offer or service is worth signing up for, look at the \
+operator, not only the post about it: its own site (a product, pricing or terms page) \
+and when its domain was registered (`whois` in run_shell). Put what you found in the \
+message. A domain registered weeks ago whose site shows no product or terms is reported \
+as that, not as something to claim (on 2026-12-11 Solare, domain registered 2026-12-07, \
+was pushed as "你可以攒"). When you cannot see the user's side (their phone, their account, \
 an app on another device), say so and ask the one question that tells the \
 likely causes apart.
 
@@ -2486,11 +2497,16 @@ struct OpenAICompatAIService: AIService {
                 try c.encode(["include_usage": true],
                              forKey: DynamicKey("stream_options"))
             }
-            if quick {
+            // The 200-token cap is sent only where reasoning is switched off.
+            // On a model that reasons on every request, reasoning and answer
+            // share the cap (`ReplyTokens`): from 2026-12-10, when Notchi moved
+            // to muse-ember-1.1, every reply-check came back with 200 tokens of
+            // reasoning and no text ("unexpected response"), so the WILL,
+            // CANNOT and DONE checks never ran. The readers stop on their own
+            // once they have enough text.
+            if quick, thinkingSwitch {
                 try c.encode(200, forKey: DynamicKey("max_tokens"))
-                if thinkingSwitch {
-                    try c.encode(["type": "disabled"], forKey: DynamicKey("thinking"))
-                }
+                try c.encode(["type": "disabled"], forKey: DynamicKey("thinking"))
             }
         }
     }

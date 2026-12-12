@@ -859,6 +859,7 @@ struct PagesLibraryCard: View {
     let onDelete: () -> Void
 
     @State private var isHovered = false
+    @State private var confirmingDelete = false
 
     private var cardRadius: CGFloat { compact ? 14 : 22 }
     private var sheetRadius: CGFloat { compact ? 9 : 14 }
@@ -1018,15 +1019,39 @@ struct PagesLibraryCard: View {
                     action: onCopyLink
                 )
 
-                PageCardActionButton(
-                    icon: "trash",
-                    usePhosphor: true,
-                    tint: Tokens.text2,
-                    hoverTint: Tokens.danger,
-                    helpText: "Delete",
-                    disabled: isBusy,
-                    action: onDelete
-                )
+                if confirmingDelete {
+                    Button {
+                        confirmingDelete = false
+                        onDelete()
+                    } label: {
+                        Text("Delete")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .frame(height: 22)
+                            .background(Capsule(style: .continuous).fill(Tokens.danger))
+                            .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                    .accessibilityLabel("Confirm delete")
+                    .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .trailing)))
+                } else {
+                    PageCardActionButton(
+                        icon: "trash",
+                        usePhosphor: true,
+                        tint: Tokens.text2,
+                        hoverTint: Tokens.danger,
+                        helpText: "Delete",
+                        disabled: isBusy,
+                        action: {
+                            Haptics.levelChange()
+                            withAnimation(.easeOut(duration: Tokens.hoverFade)) {
+                                confirmingDelete = true
+                            }
+                        }
+                    )
+                }
             }
             .padding(3)
             .background(
@@ -1039,14 +1064,19 @@ struct PagesLibraryCard: View {
                     .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
             )
             .padding(8)
-            .opacity(isHovered || isCopied || isBusy ? 1 : 0)
-            .scaleEffect(isHovered || isCopied || isBusy ? 1 : 0.95, anchor: .topTrailing)
+            .opacity(isHovered || isCopied || isBusy || confirmingDelete ? 1 : 0)
+            .scaleEffect(isHovered || isCopied || isBusy || confirmingDelete ? 1 : 0.95, anchor: .topTrailing)
             .animation(.easeOut(duration: Tokens.hoverFade), value: isHovered)
             .animation(.easeOut(duration: Tokens.hoverFade), value: isCopied)
             .allowsHitTesting(isHovered || isCopied || isBusy)
         }
         .onHover { hovering in
             isHovered = hovering
+            if !hovering, confirmingDelete {
+                withAnimation(.easeOut(duration: Tokens.hoverFade)) {
+                    confirmingDelete = false
+                }
+            }
         }
     }
 }

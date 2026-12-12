@@ -625,7 +625,7 @@ final class NotchModel: ObservableObject {
                 "unifiedIntro.switched.free", "unifiedIntro.switched", "unifiedIntro.free",
                 "unifiedIntro.end", "unifiedIntro.separate", "unifiedIntro.reply.separate",
                 "autoRetire.invite", "autoRetire.continue", "autoRetire.b1", "autoRetire.choose",
-                "paidCutoff.b1", "paidCutoff.b2",
+                "paidCutoff.b1", "paidCutoff.b1.claim", "paidCutoff.b2",
                 "menuBar.cardTip", "license.thread.thanks", "feedback.issueSent",
             ]
             var map: [String: String] = [
@@ -2117,6 +2117,15 @@ final class NotchModel: ObservableObject {
     func registerRestingEars(left: CGFloat, right: CGFloat) {
         restingEarLeft = left
         restingEarRight = right
+    }
+
+    /// `display`'s island in screen coordinates (bottom-left origin), or nil
+    /// when its geometry isn't known yet. For `NotchPanel`'s cap cover.
+    func islandScreenRect(on display: CGDirectDisplayID) -> CGRect? {
+        guard let panel = panelScreenFrames[display],
+              let island = islandFrames[display] else { return nil }
+        return CGRect(x: panel.minX + island.minX, y: panel.maxY - island.maxY,
+                      width: island.width, height: island.height)
     }
 
     /// Whether the pointer is really over `display`'s island right now.
@@ -7071,7 +7080,7 @@ final class NotchModel: ObservableObject {
         }
 
         var note = Turn.local(role: "assistant", parts: [
-            .key("paidCutoff.b1"),
+            .key(NotchiLicense.shared.claimFree ? "paidCutoff.b1.claim" : "paidCutoff.b1"),
             .key("paidCutoff.b2"),
             .raw(Self.paidCutoffShareURL),
         ])
@@ -18311,6 +18320,9 @@ extension NotchModel {
             : "[Not from the user. The background task \"\(title)\" you started has finished. Its final output:\n\n\(body.prefix(4000))\n\n"
                 + (told.map { "The task already told the user at \(Self.taskIndexFormatter.string(from: $0.at)): \"\($0.text.prefix(600))\" " }
                    ?? "The user has not seen this output, only what you or the task told them before. ")
+                + "When this output says what the task was about to do rather than what it found or made, the task "
+                + "stopped before doing it and what it promised does not exist yet: do not tell the user it is done "
+                + "(on 2026-12-11 a task ended \"查完即成稿\" and the reply began \"文档我整理好了\"). "
                 + "Tell them the result as you would after doing the work yourself. They know only the messages they "
                 + "can see in this conversation: a name, place, number or term from the output that you use needs "
                 + "its own few words in your reply. Later rounds keep only your reply, not this output. If the user already knows "

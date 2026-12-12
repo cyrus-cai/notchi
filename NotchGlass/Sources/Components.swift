@@ -86,6 +86,20 @@ final class PromptTextView: NSTextView {
         (window as? NotchPanel)?.setComposing(hasMarkedText())
     }
 
+    /// Where the input method opens its candidate window: under this rect.
+    /// The candidate window sits at a window layer below the island's, so
+    /// opened over the island it is hidden behind it. In a notch the rect is
+    /// moved down to the island's bottom edge: the candidates open just under
+    /// the island, at the caret's x, and the island never has to drop below
+    /// the menu bar for them (`NotchPanel.applyComposing`).
+    override func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        var rect = super.firstRect(forCharacterRange: range, actualRange: actualRange)
+        guard let island = (window as? NotchPanel)?.islandOnScreen,
+              rect.minY > island.minY, rect.minY <= island.maxY else { return rect }
+        rect.origin.y = island.minY
+        return rect
+    }
+
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
         (window as? NotchPanel)?.setComposing(hasMarkedText())
@@ -4278,7 +4292,7 @@ struct AssistantTurnView: View {
         }
         .animation(ReactionChips.spring, value: userReactions)
         .animation(ReactionChips.spring, value: modelReactions)
-        .animation(.spring(response: 0.36, dampingFraction: 0.84), value: showWait)
+        .animation(Self.reveal, value: showWait)
         .animation(.easeInOut(duration: Self.fade), value: showActivityRow)
         .animation(.easeInOut(duration: 0.12), value: activity != nil)
         // The question card fades in when the model asks and out when the pick (or
@@ -4292,20 +4306,34 @@ struct AssistantTurnView: View {
         .onChange(of: streaming) { _, _ in syncPacer(linkLayout) }
     }
 
-    /// A bubble after the first arrives the way a message does: it grows out of
-    /// its corner by the previous bubble.
+    /// A chat answer is held back while it streams: its bubble keeps the
+    /// wait line until the whole answer is in, then shows it at full height in
+    /// one motion (`reveal`). Words arriving a few at a time regrew the bubble
+    /// and pushed the thread on every chunk. An agent run's work trail, and an
+    /// answer paused on a question to the user, still show as they come.
+    static func holdsText(streaming: Bool, isAgent: Bool, pendingQuestion: NotchModel.PendingUserQuestion?) -> Bool {
+        streaming && !isAgent && pendingQuestion == nil
+    }
+
+    /// The wait bubble growing into the whole answer: the height, the width
+    /// and the crossfade from wait line to text, all on this one curve.
+    /// Critically damped, so the bubble stops at its height without passing it.
+    static let reveal: Animation = .spring(response: 0.55, dampingFraction: 1.0)
+
+    /// A bubble after the first fades in where it stands while the thread
+    /// moves up to make room (`landingSpring`).
     /// A bubble leaving a card unfolded for a reply: up and out.
     private static let leaving: AnyTransition = .asymmetric(
         insertion: .identity,
         removal: .opacity.combined(with: .offset(y: -14)))
     private static let landing: AnyTransition = .asymmetric(
-        insertion: .offset(y: 16)
-            .combined(with: .scale(scale: 0.92, anchor: .bottomLeading))
-            .combined(with: .opacity),
+        insertion: .opacity.animation(MessageArrivalPacer.assistantOpacityCurve),
         removal: .opacity.combined(with: .scale(scale: 0.94, anchor: .bottomLeading))
     )
     /// Also the curve of the thread's scroll to its tail when a bubble lands
     /// (`BubblePacer`), so the rows under the new bubble keep their place.
+    /// A later bubble coming in, and the list moving up for it: the receive
+    /// curve (`MessageArrivalPacer.assistantFlyInSpring`).
     static let landingSpring: Animation = MessageArrivalPacer.assistantFlyInSpring
 
     /// The typing indicator between two bubbles: the waiting mark, or the
@@ -4438,7 +4466,9 @@ struct AssistantTurnView: View {
                 // pop from zero-height to one-line when the first token lands.
                 // Exactly one text line: a one-line question bubble is the same
                 // line plus the same padding, so the waiting card matches it.
-                .frame(height: showWait ? Self.lineHeight(cardFont) : nil, alignment: .leading)
+                // Top-pinned, so when the held answer is shown the text is
+                // uncovered from its first line down as the bubble grows.
+                .frame(height: showWait ? Self.lineHeight(cardFont) : nil, alignment: .topLeading)
                 // The card hugs its ideal width; while the answer is still empty,
                 // that is the wait line's width (measured below).
                 .frame(idealWidth: showWait ? waitRowWidth : nil, alignment: .leading)
@@ -4450,6 +4480,9 @@ struct AssistantTurnView: View {
                 // Vertical clip only: a code block reaches past this column by
                 // the card's horizontal outset (`CodeBlockView`).
                 .clipShape(VerticalClip())
+                // The answer fades in as the wait line fades out, on the same
+                // curve as the bubble's growth (`reveal`).
+                .opacity(showWait ? 0 : 1)
                 // A zero-height row still takes the stack's 6pt spacing, which
                 // left a choice-card-only turn with a 6pt band above the card.
                 .padding(.top, answerCollapsed ? -6 : 0)

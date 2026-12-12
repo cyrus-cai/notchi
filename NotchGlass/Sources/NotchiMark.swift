@@ -351,10 +351,19 @@ enum NotchiForm: CaseIterable {
         switch self {
 
         case .glance:
-            // Three looks, each reached with a quick saccade and held.
+            // A few looks, each one a step to a neighbouring spot (never across
+            // to the opposite side), eased over 0.34s and held.
             let spots: [(Double, Double)] = [(1, -1), (-1, -1), (1, 0), (-1, 0), (0, -1), (1, 1), (-1, 1), (0, 0)]
             func spot(_ i: Int) -> (Double, Double) {
-                spots[Int(Double(spots.count) * Self.hash(seed, i)) % spots.count]
+                var at = (0.0, 0.0)
+                for k in 0...i {
+                    let near = spots.filter { s in
+                        let d = hypot(s.0 - at.0, s.1 - at.1)
+                        return d > 0.1 && d < 1.5
+                    }
+                    at = near[Int(Double(near.count) * Self.hash(seed, k)) % near.count]
+                }
+                return at
             }
             // Holds of 0.6–1.2s, so the looks land on a different beat each play.
             var i = 0, begun = 0.0
@@ -367,7 +376,7 @@ enum NotchiForm: CaseIterable {
             let local = t - begun
             let from = i == 0 ? (0.0, 0.0) : spot(i - 1)
             let to = spot(i)
-            let f = Self.smooth(local / 0.14)
+            let f = Self.smoother(local / 0.34)
             let lx = from.0 + (to.0 - from.0) * f
             let ly = from.1 + (to.1 - from.1) * f
             let lid = Self.blink(t, at: 0.5 + Self.hash(seed, 9) * 1.6)
@@ -417,9 +426,9 @@ enum NotchiForm: CaseIterable {
 
         case .peek:
             // Squash down, then pop up wide-eyed, as if an idea landed.
-            let down = Self.smooth(t / 0.3) * (1 - Self.smooth((t - 0.45) / 0.12))
-            let pop = Self.smooth((t - 0.45) / 0.12)
-            let ring = pop * exp(-4 * max(0, t - 0.57)) * cos(14 * max(0, t - 0.57))
+            let down = Self.smooth(t / 0.3) * (1 - Self.smoother((t - 0.45) / 0.24))
+            let pop = Self.smoother((t - 0.45) / 0.24)
+            let ring = pop * exp(-4 * max(0, t - 0.69)) * cos(9 * max(0, t - 0.69))
             let settle = Self.smooth((t - 1.5) / 0.4)
             let s = 1 + (0.14 * pop + 0.08 * ring) * (1 - settle)
             let lid = 1 - 0.42 * down
@@ -454,7 +463,7 @@ enum NotchiForm: CaseIterable {
             // Each eye flips over into a closing quote mark, one after the
             // other, holds, and flips back.
             func flip(_ t0: Double) -> Double {
-                .pi * (Self.smooth((t - t0) / 0.38) - Self.smooth((t - t0 - 1.5) / 0.38))
+                .pi * (Self.smoother((t - t0) / 0.55) - Self.smoother((t - t0 - 1.4) / 0.55))
             }
             // Flipped, they ride smaller and higher, where quote marks sit.
             func eye(_ x: Double, _ r: Double) -> NotchiBlob {
@@ -590,18 +599,25 @@ enum NotchiForm: CaseIterable {
         return c * c * (3 - 2 * c)
     }
 
+    /// Like `smooth`, but with zero acceleration at both ends too, so a move
+    /// starts and stops without a visible kick.
+    static func smoother(_ x: Double) -> Double {
+        let c = min(max(x, 0), 1)
+        return c * c * c * (c * (c * 6 - 15) + 10)
+    }
+
     /// 0 → 1 → 1 → 0 across four times.
     private static func plateau(_ t: Double, _ a: Double, _ b: Double, _ c: Double, _ d: Double) -> Double {
         smooth((t - a) / (b - a)) * (1 - smooth((t - c) / (d - c)))
     }
 
-    /// The open fraction for a blink starting at `at`: shuts in 0.08s, opens
-    /// in 0.14s.
+    /// The open fraction for a blink starting at `at`: shuts in 0.12s, opens
+    /// in 0.2s, eased at both ends so the lid never snaps.
     private static func blink(_ t: Double, at: Double) -> Double {
         let d = t - at
-        if d < 0 || d > 0.22 { return 1 }
-        if d < 0.08 { return 1 - 0.94 * d / 0.08 }
-        return 0.06 + 0.94 * (d - 0.08) / 0.14
+        if d < 0 || d > 0.32 { return 1 }
+        if d < 0.12 { return 1 - 0.94 * smooth(d / 0.12) }
+        return 0.06 + 0.94 * smooth((d - 0.12) / 0.2)
     }
 
     /// A stable 0..<1 from a seed and an index.
@@ -633,13 +649,19 @@ final class NotchiDirector {
         /// do not run on the same clock.
         let rate: Double
         var duration: Double { form.duration / rate }
+        /// Runs past its own end by up to one blend, so the outgoing form keeps
+        /// moving while the next one takes over instead of freezing mid-motion.
         func blobs(_ t: Double) -> [NotchiBlob] {
-            form.blobs(min(max(t, 0), duration) * rate, seed: seed)
+            form.blobs(min(max(t, 0), duration + NotchiDirector.blend) * rate, seed: seed)
         }
     }
 
     /// How long one form takes to flow into the next.
-    static let blend: Double = 0.45
+    static let blend: Double = 0.6
+    /// The most the animation clock advances in one frame. A stalled main
+    /// thread (a streaming answer laying out) then slows the motion for a
+    /// moment instead of making it jump to where it would have been.
+    static let maxStep: Double = 1.0 / 40
 
     private var rng: SystemRandomNumberGenerator
     private var seedOverride: [Double]
@@ -655,6 +677,9 @@ final class NotchiDirector {
     /// The latest time asked for. Callers on different clocks (a TimelineView,
     /// a Timer) ask a few ms apart; time never runs backwards inside one play.
     private var latest: Double = -.infinity
+    /// The animation clock: wall time with each frame's step capped at
+    /// `maxStep`. Every form is played on this, not on wall time.
+    private var clock: Double = 0
     /// How many forms have started. Lets text elsewhere change with the form.
     private(set) var formsStarted = 0
 
@@ -683,8 +708,11 @@ final class NotchiDirector {
         // playing through every form that would have run meanwhile. Every
         // caller shows the resting eyes while idle, so fresh starts there.
         if time - latest > 1 { current = nil; previous = nil; snapshot = nil; lastDrawn = nil }
-        let time = max(time, latest)
-        latest = time
+        if time > latest {
+            if latest.isFinite { clock += min(time - latest, Self.maxStep) }
+            latest = time
+        }
+        let time = clock
         if current == nil || mood != self.mood {
             // First frame, or the mood changed: start a form of the new mood
             // now, blending from the frame drawn last.
@@ -706,7 +734,7 @@ final class NotchiDirector {
             // the mood changed) while the incoming one takes over.
             let then = snapshot ?? previous.map { $0.blobs(time - $0.start) }
             if let then {
-                let f = NotchiForm.smooth((time - play.start) / Self.blend)
+                let f = NotchiForm.smoother((time - play.start) / Self.blend)
                 out = zip(then, now).map { NotchiBlob.lerp($0, $1, f) }
             }
         }

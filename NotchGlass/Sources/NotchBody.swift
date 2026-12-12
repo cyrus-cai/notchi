@@ -6383,9 +6383,13 @@ struct NotchBody: View {
             let ownsPanelWait = thread.last(where: { $0.role == "assistant" && $0.streaming })?.id == turn.id
             let subReportTarget = turn.threadReport ? turn.threadLink : nil
             let subReportTitle = subReportTarget.flatMap { model.subThreadTitle(for: $0) }
+            let pending = turn.streaming
+                ? (turn.pendingQuestion ?? model.pendingQuestion(for: turn.id)) : nil
+            let holdsText = AssistantTurnView.holdsText(streaming: turn.streaming, isAgent: turn.isAgent,
+                                                        pendingQuestion: pending)
             VStack(alignment: .leading, spacing: 14) {
-              LiveTurnText(live: turn.streaming ? model.liveAnswer : .inert,
-                           id: turn.id, fallback: turn.displayText) { text in
+              LiveTurnText(live: turn.streaming && !holdsText ? model.liveAnswer : .inert,
+                           id: turn.id, fallback: holdsText ? "" : turn.displayText) { text in
                 AssistantTurnView(
                     text: text,
                     streaming: turn.streaming,
@@ -6434,8 +6438,7 @@ struct NotchBody: View {
                         ? (turn.agentLog?.droppingTrailingAnswer(text) ?? []) : [],
                     // The `ask_user` question card, when the model has paused this
                     // still-streaming answer on a choice only the user can make.
-                    pendingQuestion: turn.streaming
-                        ? (turn.pendingQuestion ?? model.pendingQuestion(for: turn.id)) : nil,
+                    pendingQuestion: pending,
                     onChooseOption: { questionID, option in
                         model.chooseUserOption(option, questionID: questionID)
                     },
@@ -7032,18 +7035,23 @@ struct NotchBody: View {
 
     private var licenseCue: some View {
         let flat = model.unifiedThreadsEnabled
-        let inTrial = license.trialFraction != nil
+        let inTrial = license.trialFraction != nil || license.claimFraction != nil
         return Button(action: openLicenseOffer) {
-            // In the trial: "Free Trial" and a green ring of what is left of it
-            // (days left of the trial's days); the last 12 hours also say
-            // when it ends. Otherwise the way to a license.
+            // Claiming before Jan 1: "Claim License before Jan 1" and a ring of
+            // how much of the claim window has passed. In the trial: "Free
+            // Trial" and a green ring of what is left of it (days left of the
+            // trial's days); the last 12 hours also say when it ends.
+            // Otherwise the way to a license.
             HStack(spacing: 6) {
-                if let fraction = license.trialFraction {
+                if let text = license.claimChipText, let fraction = license.claimFraction {
+                    Text(text)
+                    TrialRing(fraction: fraction)
+                } else if let fraction = license.trialFraction {
                     Text(license.trialFinalDayLeft ?? L("license.chip.trial"))
                     TrialRing(fraction: fraction)
                         .help(license.trialLeft ?? "")
                 } else {
-                    Text(L("license.sidebar.buy"))
+                    Text(license.buyTitle)
                 }
             }
                 .sfFont(Tokens.TypeSize.meta, weight: .medium)
@@ -7071,7 +7079,7 @@ struct NotchBody: View {
             if inTrial {
                 content.modifier(ClusterChipSurface(
                     flat: flat, hovering: hovered,
-                    shape: Capsule(style: .continuous)))
+                    shape: Capsule(style: .continuous), smoked: true))
             } else {
                 content
                     .licenseChipSurface(shape, hovered: hovered)
@@ -7093,7 +7101,7 @@ struct NotchBody: View {
                 .allowsHitTesting(false)
             Button(action: openLicenseOffer) {
                 HStack(spacing: 3) {
-                    Text(L("license.sidebar.buy"))
+                    Text(license.buyTitle)
                         .underline()
                     Image(icon: "arrow.up.right")
                         .font(.system(size: fontSize * 0.72, weight: .semibold))
@@ -9080,6 +9088,11 @@ struct UserQuestionBubble: View {
     var flat: Bool = false
     /// When this turn was sent (`Turn.sentAt`), shown quietly on hover.
     var sentAt: Date? = nil
+    /// Lays the text out but does not draw it. The flying copy of a sent
+    /// line (`FlyingUserBubbleOverlay`) draws its own text over the bubble
+    /// for the first part of the flight; two drawn copies 1pt apart read as
+    /// a double image.
+    var hidesText: Bool = false
     @State private var hoveringForwarded = false
 
     /// Set one step under `baseFont`, the same step the answer card takes.
@@ -9321,6 +9334,7 @@ struct UserQuestionBubble: View {
                 } else if !text.isEmpty {
                     // A ⌘↵ message can be pictures alone: no empty line above its note.
                     questionText
+                        .opacity(hidesText ? 0 : 1)
                 }
 
                 // Only shown when the collapsed text is actually cut off. A quiet grey
@@ -11266,9 +11280,9 @@ struct WelcomeLicenseCard: View {
                             .lineLimit(1)
                         if license.needsPurchase {
                             HStack(spacing: 6) {
-                                Text(license.priceText)
+                                Text(license.offerPriceText)
                                     .monospacedDigit()
-                                Text(L("license.oneTime"))
+                                Text(license.offerTermsText)
                             }
                             .sfFont(Tokens.TypeSize.meta)
                             .foregroundStyle(Tokens.text3)

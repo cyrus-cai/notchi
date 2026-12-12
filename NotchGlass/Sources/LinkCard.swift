@@ -1963,6 +1963,17 @@ final class BubblePacer: ObservableObject {
     func sync(_ id: UUID, items: [Item], streaming: Bool) {
         let typingBefore = typing(id)
         var record: Record
+        if let existing = records[id], !streaming, existing.items.isEmpty, existing.shown == 0,
+           !items.isEmpty {
+            // An answer held back while it streamed (`AssistantTurnView.holdsText`)
+            // arrives complete: its bubbles show together with the first, in
+            // the same reveal, with no typing bubble between them.
+            existing.timer?.cancel()
+            records[id] = Record(items: items, ready: items.count, shown: items.count,
+                                 streaming: false, lastLanded: Date())
+            if typing(id) != typingBefore { revision += 1 }
+            return
+        }
         if let existing = records[id] {
             record = existing
             // A regenerate reuses the turn and starts over.
@@ -2077,6 +2088,31 @@ final class BubblePacer: ObservableObject {
     }
 }
 
+/// A CSS-style cubic Bézier timing curve, solved for y at a given x, for the
+/// motion AppKit drives by hand (`MessagesScrollRef`'s clip-view glide).
+struct UnitBezier {
+    let x1, y1, x2, y2: Double
+    init(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double) {
+        self.x1 = x1; self.y1 = y1; self.x2 = x2; self.y2 = y2
+    }
+    private func coord(_ t: Double, _ p1: Double, _ p2: Double) -> Double {
+        let u = 1 - t
+        return 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t
+    }
+    func value(at x: Double) -> Double {
+        if x <= 0 { return 0 }
+        if x >= 1 { return 1 }
+        var lo = 0.0, hi = 1.0, t = x
+        for _ in 0..<24 {
+            let cx = coord(t, x1, x2)
+            if abs(cx - x) < 1e-5 { break }
+            if cx < x { lo = t } else { hi = t }
+            t = (lo + hi) / 2
+        }
+        return coord(t, y1, y2)
+    }
+}
+
 /// Coordinates the IM-style staggered arrival of chat messages so a user's
 /// question flies up and lands first and the assistant's thinking bubble
 /// follows a natural beat later, rather than both popping in as one block.
@@ -2135,22 +2171,40 @@ final class MessageArrivalPacer: ObservableObject {
     /// Recently arrived turn IDs eligible for the upward fly-in entrance.
     private var freshArrivals: [UUID: Arrival] = [:]
 
-    /// Natural IM beat between the user's message launching from the composer
-    /// and Notchi's thinking bubble rising underneath it — gives the user's
-    /// bubble time to finish landing and rest calmly before the reply starts.
-    static let replyBeatDelay: TimeInterval = 0.72
-    /// Duration of the composer-to-thread flight before handing off seamlessly
-    /// to the real row inside the scroll view.
-    static let flightHandoffDelay: TimeInterval = 0.46
+    /// Between the user's message leaving the composer and Notchi's wait
+    /// bubble coming in under it. The sent message sits alone in the thread
+    /// for over a second before anything answers it; at 0.45s the reply
+    /// came up right behind it.
+    static let replyBeatDelay: TimeInterval = 1.5
+    /// The flying copy hands off to the real row once the flight is over.
+    static let flightHandoffDelay: TimeInterval = sendDuration + 0.02
 
-    /// Shared physical springs for IM message motion.
-    /// Sent user bubbles carry a crisp launch with a subtle settle; incoming
-    /// assistant bubbles glide in smoothly without bouncy jitter.
-    static let userFlyInSpring: Animation = .spring(response: 0.40, dampingFraction: 0.76)
-    static let assistantFlyInSpring: Animation = .spring(response: 0.44, dampingFraction: 0.92)
-    static let pushUpSpring: Animation = .spring(response: 0.42, dampingFraction: 0.94)
-    static let opacityCurve: Animation = .easeOut(duration: 0.06)
-    static let assistantOpacityCurve: Animation = .easeOut(duration: 0.18)
+    // Message motion, timed as Telegram Desktop times it
+    // (`message_sending_text_flight.cpp`, `itemRevealDuration`).
+
+    /// A sent message: the flight from the composer and the list making room
+    /// for it, together, on one curve.
+    static let sendDuration: TimeInterval = 0.28
+    static let sendCurve = UnitBezier(0.25, 0.1, 0.25, 1)
+    static let userFlyInSpring: Animation =
+        .timingCurve(0.25, 0.1, 0.25, 1, duration: sendDuration)
+    /// The bubble's fill forming around the sent text, in the flight's first
+    /// 110 ms.
+    static let opacityCurve: Animation = .linear(duration: 0.11)
+    /// A message coming in: it fades in where it lands while the list moves
+    /// up for it, slowing into place (easeOutCubic). At
+    /// Telegram's 150 ms easeOutCirc, with no fade, most of the move fell in
+    /// the first 40 ms and the bubble showed as a flash and a jump.
+    static let receiveDuration: TimeInterval = 0.45
+    static let receiveCurve = UnitBezier(0.33, 1, 0.68, 1)
+    static let assistantFlyInSpring: Animation =
+        .timingCurve(0.33, 1, 0.68, 1, duration: receiveDuration)
+    static let assistantOpacityCurve: Animation = .easeOut(duration: 0.28)
+    /// The list making room: the send curve for a sent message, the receive
+    /// curve for one coming in.
+    static var pushUpSpring: Animation {
+        shared.lastArrivalRole == .user ? userFlyInSpring : assistantFlyInSpring
+    }
 
     /// Launch a flying user bubble overlay from the composer box into the
     /// thread, then hand off seamlessly to the real row once landed.
@@ -2307,9 +2361,13 @@ struct MessageFlyIn: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let startOffset: CGFloat = (reduceMotion || !translatesUpward) ? 0 : (role == .user ? 32 : 24)
-        let startScaleX: CGFloat = reduceMotion ? 1.0 : (role == .user ? 0.94 : 0.95)
-        let startScaleY: CGFloat = reduceMotion ? 1.0 : (role == .user ? 0.88 : 0.90)
+        // A sent message rises from the composer below it. A message coming
+        // in fades in where it lands while the list moves up for it: offset
+        // from below, it opened the gap under the question by 20pt for the
+        // length of its rise.
+        let startOffset: CGFloat = (reduceMotion || !translatesUpward || role != .user) ? 0 : 32
+        let startScaleX: CGFloat = (reduceMotion || role != .user) ? 1.0 : 0.94
+        let startScaleY: CGFloat = (reduceMotion || role != .user) ? 1.0 : 0.88
         content
             .scaleEffect(x: motionLanded ? 1.0 : startScaleX,
                          y: motionLanded ? 1.0 : startScaleY,

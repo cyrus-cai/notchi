@@ -848,14 +848,14 @@ struct NotchIsland: View {
     private var showsPrompt: Bool { promptShowing != nil || licenseShowing != nil || activatedShowing }
 
     /// True when the panel is fully closed (on every display) and background
-    /// work is running or has just finished — a detached Ask round, or an
-    /// agent run working in its folder. The resting notch flexes into the work
-    /// ears. Gated on the GLOBAL `open`, not this display's `isOpen`: while the
+    /// work has just finished — a detached Ask round, or an agent run. The
+    /// resting notch flexes into the work ears to show the verdict. Running
+    /// work shows nothing on the resting notch. Gated on the GLOBAL `open`, not this display's `isOpen`: while the
     /// panel is open anywhere the work is on screen there, and the other
     /// displays' resting notches shouldn't claim it.
     private var busy: Bool {
         !model.open && !showsPrompt && model.liveActivityEnabled
-            && (model.roundsInFlight > 0 || agentRunning || restingResult.item != nil)
+            && restingResult.item != nil
     }
 
     /// An agent run the resting notch reports. Whether it shows AT ALL is

@@ -125,6 +125,18 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.60",
+            date: "2026-12-12",
+            improvements: [
+                "Notchi's eyes move and blink more smoothly.",
+                "The update card stops asking about auto update once you've chosen.",
+            ],
+            fixes: [
+                "Fixed Notchi saying it would do something and then stopping.",
+                "Fixed the Chinese and Japanese typing suggestions being hidden behind the notch.",
+            ]
+        ),
+        Entry(
             version: "0.9.59",
             date: "2026-12-11",
             features: [

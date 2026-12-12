@@ -250,6 +250,60 @@ final class NotchiLicense: ObservableObject {
 
     var priceUSD: Double { gatewayLicense?.priceUSD ?? 19 }
 
+    /// This account claims its license through a $0 checkout before Jan 1
+    /// (a Mac first seen on 0.9.60 or later; the gateway's `claimUntil`).
+    var claimFree: Bool {
+        guard key == nil, let until = gatewayLicense?.claimUntil,
+              let date = ISO8601DateFormatter.withFraction.date(from: until)
+                ?? ISO8601DateFormatter().date(from: until)
+        else { return false }
+        return clock < date
+    }
+
+    /// The claim's deadline, from the gateway (the coupon's `redeem_by`).
+    var claimDeadline: Date? {
+        guard claimFree, let until = gatewayLicense?.claimUntil else { return nil }
+        return Self.isoDate(until)
+    }
+
+    /// "Claim License before Jan 1": the notch chip while claiming.
+    var claimChipText: String? {
+        guard let deadline = claimDeadline else { return nil }
+        return L("license.claim.before", Self.claimDateFormatter.string(from: deadline))
+    }
+
+    /// How much of the claim window has passed, 0…1: from when this account
+    /// or its Mac was first seen to the deadline. Nil outside a claim.
+    var claimFraction: Double? {
+        guard let deadline = claimDeadline,
+              let text = gatewayLicense?.registeredAt, let start = Self.isoDate(text)
+        else { return nil }
+        let total = deadline.timeIntervalSince(start)
+        guard total > 0 else { return 1 }
+        return min(1, max(0, clock.timeIntervalSince(start) / total))
+    }
+
+    private static func isoDate(_ text: String) -> Date? {
+        ISO8601DateFormatter.withFraction.date(from: text) ?? ISO8601DateFormatter().date(from: text)
+    }
+
+    private static let claimDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("MMMd")
+        return f
+    }()
+
+    /// The price the offer shows: Free while claiming, else the list price.
+    var offerPriceText: String { claimFree ? L("license.claim.free") : priceText }
+
+    /// The offer's title: Claim Free License while claiming, else Buy License.
+    var buyTitle: String { claimFree ? L("license.claim.button") : L("license.sidebar.buy") }
+
+    /// The line beside the price: one-time purchase, or the price from Jan 1.
+    var offerTermsText: String {
+        claimFree ? String(format: L("license.claim.until"), priceText) : L("license.oneTime")
+    }
+
     var priceText: String {
         let price = priceUSD
         return price.rounded() == price ? "$\(Int(price))" : String(format: "$%.2f", price)
@@ -617,9 +671,9 @@ final class NotchiLicense: ObservableObject {
                 }
             }()
             let chip: String? = showsNotchChip
-                ? (trialFraction != nil
+                ? (claimChipText ?? (trialFraction != nil
                     ? (trialFinalDayLeft ?? L("license.chip.trial"))
-                    : L("license.sidebar.buy"))
+                    : buyTitle))
                 : nil
             results.append([
                 "id": item.id,
@@ -849,7 +903,7 @@ struct LicensePromptCard: View {
 
     /// The update card's Restart button, busy while Stripe has the browser.
     private var buyButton: some View {
-        BuyButtonFace(title: license.priceText, busy: buying) {
+        BuyButtonFace(title: license.claimFree ? L("license.claim.short") : license.priceText, busy: buying) {
             license.clearFailure()
             Task {
                 await license.buy()
@@ -1280,7 +1334,7 @@ struct LicenseOfferCard: View {
     private var offerContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             Spacer(minLength: 0)
-            Text(L("license.sidebar.buy"))
+            Text(license.buyTitle)
                 .font(.sf(Tokens.TypeSize.form + 2))
                 .foregroundStyle(Tokens.text1)
                 .padding(.horizontal, 8)
@@ -1337,7 +1391,7 @@ struct LicenseOfferCard: View {
                     UnderlineLink(title: L("license.back")) { closeKeyField() }
                         .fixedSize()
                 } else {
-                    BuyButtonFace(title: String(format: L("license.page.buyOnce"), license.priceText),
+                    BuyButtonFace(title: license.claimFree ? L("license.claim.button") : String(format: L("license.page.buyOnce"), license.priceText),
                                   busy: license.phase == .buying, fullWidth: true,
                                   gradient: true) {
                         license.clearFailure()
@@ -2478,6 +2532,11 @@ private struct FoundingShareCard: View {
     private static let arrowWidth: CGFloat = 10
 
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var license = NotchiLicense.shared
+
+    /// This account claims its license before Jan 1: the card says so and
+    /// carries the claim button.
+    private var claiming: Bool { license.claimFree }
 
     private var bubbleShape: FoundingShareBubbleShape {
         FoundingShareBubbleShape(cornerRadius: 28,
@@ -2489,7 +2548,7 @@ private struct FoundingShareCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
-                Text(L("paidCutoff.popover.title"))
+                Text(L(claiming ? "paidCutoff.popover.title.claim" : "paidCutoff.popover.title"))
                     .font(.sf(14, weight: .semibold))
                     .foregroundStyle(Tokens.text1)
                 Spacer(minLength: 8)
@@ -2504,7 +2563,7 @@ private struct FoundingShareCard: View {
             .padding(.bottom, 10)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text(L("paidCutoff.card.p1"))
+                Text(L(claiming ? "paidCutoff.card.p1.claim" : "paidCutoff.card.p1"))
                 Text(L("paidCutoff.card.p2"))
             }
             .font(.sf(12))
@@ -2512,6 +2571,18 @@ private struct FoundingShareCard: View {
             .lineSpacing(3)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.bottom, 16)
+
+            if claiming {
+                BuyButtonFace(title: L("license.claim.button"), busy: license.phase == .buying,
+                              fullWidth: true, gradient: true) {
+                    license.clearFailure()
+                    Task {
+                        await license.buy()
+                        if license.awaitingPayment { onClose() }
+                    }
+                }
+                .padding(.bottom, 12)
+            }
 
             if let shareURL = URL(string: NotchModel.paidCutoffShareURL) {
                 NotchiShareCard(url: shareURL, timestamp: nil, fillWidth: true)

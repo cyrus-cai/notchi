@@ -330,7 +330,13 @@ struct UpdatePill: View {
     var compact: Bool = false
     @ObservedObject private var updater = UpdaterService.shared
     @State private var hovered = false
-    @AppStorage("updater.autoUpdate") private var autoUpdate = true
+    /// The stored auto update choice; nil until the user makes one.
+    @AppStorage("updater.autoUpdate") private var autoUpdateChoice: Bool?
+    /// The pill's checkbox. Saved only when the update is taken.
+    @State private var autoUpdate = true
+    /// The checkbox shows only while no choice is stored: a user who turned
+    /// auto update off is not asked again.
+    private var asksAutoUpdate: Bool { autoUpdateChoice == nil }
 
     private var height: CGFloat { flat ? Tokens.Control.inline : Tokens.Control.chip }
     // The model chip's type and color on the same row (`AgentChipFace`);
@@ -395,7 +401,7 @@ struct UpdatePill: View {
                 case .ready:
                     // Taking the update records the auto update box as the
                     // user's choice, ticked or not.
-                    UserDefaults.standard.set(autoUpdate, forKey: "updater.autoUpdate")
+                    if asksAutoUpdate { autoUpdateChoice = autoUpdate }
                     updater.update()
                 case .failed: updater.retry()
                 case .installing: break
@@ -419,7 +425,7 @@ struct UpdatePill: View {
             .allowsHitTesting(!working)
 
             // Auto update, ticked by default, beside the update itself.
-            if isReady {
+            if isReady && asksAutoUpdate {
                 Rectangle()
                     .fill(Color.white.opacity(0.18))
                     .frame(width: 1, height: 14)

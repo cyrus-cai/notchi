@@ -250,8 +250,22 @@ final class NotchPanel: NSPanel {
 
     private func applyComposing(_ isComposing: Bool) {
         composing = isComposing
-        let want = isComposing ? Self.editingLevel : restLevel
+        // The prompt reports its caret just under the island while composing
+        // (`PromptTextView.firstRect`), so the candidate window opens below
+        // the island's glass and the island can stay above the menu bar.
+        let candidateClear = restLevel == Self.restingLevel && firstResponder is PromptTextView
+        let want = isComposing && !candidateClear ? Self.editingLevel : restLevel
         if level != want { level = want }
+    }
+
+    /// The island's frame on screen (bottom-left origin) for a display, from
+    /// `NotchModel.islandScreenRect`. Set by `AppDelegate`.
+    static var islandScreenRect: ((CGDirectDisplayID) -> CGRect?)?
+
+    /// This panel's island on screen, while it is a notch (not a card).
+    var islandOnScreen: CGRect? {
+        guard restLevel == Self.restingLevel, let display = screen?.displayID else { return nil }
+        return Self.islandScreenRect?(display)
     }
 }
 

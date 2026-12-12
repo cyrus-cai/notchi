@@ -307,6 +307,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         DoubleClickPress.install()
+        NotchPanel.islandScreenRect = { [weak self] display in
+            self?.model.islandScreenRect(on: display)
+        }
         // `current_context` reads the app before Notchi; start watching now.
         _ = FrontAppTracker.shared
         // Register the message tones before the first send needs them.

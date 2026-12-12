@@ -201,6 +201,13 @@ final class NoNoAccount: ObservableObject {
             /// How many Macs the key is active on, of `maxDevices`. Nil without a key.
             var devicesUsed: Int?
             var maxDevices: Int?
+            /// What a checkout costs this account now: 0 while it claims its
+            /// license before the cutoff.
+            var checkoutPriceUSD: Double?
+            /// ISO 8601: until when the claim checkout is free. Nil otherwise.
+            var claimUntil: String?
+            /// ISO 8601: when this account or its Mac was first seen.
+            var registeredAt: String?
         }
 
         var license: License?

@@ -4637,7 +4637,7 @@ struct InlineSettingsView: View {
                     .foregroundStyle(Tokens.text1)
                     .multilineTextAlignment(.center)
                 VStack(spacing: 14) {
-                    BuyButtonFace(title: L("license.sidebar.buy"), busy: false,
+                    BuyButtonFace(title: NotchiLicense.shared.buyTitle, busy: false,
                                   fullWidth: true, gradient: true) {
                         openLicenseOffer()
                     }
@@ -4895,7 +4895,7 @@ struct InlineSettingsView: View {
                     } else {
                         // The price in the Balance figure's type, its action
                         // the chip beside it.
-                        Text(license.priceText)
+                        Text(license.offerPriceText)
                             .font(.sf(Tokens.TypeSize.form + 1))
                             .foregroundStyle(Tokens.text1)
                             .monospacedDigit()
@@ -4903,7 +4903,7 @@ struct InlineSettingsView: View {
                         if license.phase == .buying {
                             ProgressView().controlSize(.small)
                         } else {
-                            ChipLink(title: L("license.buyShort"), license: true) { licenseAction() }
+                            ChipLink(title: license.claimFree ? L("license.claim.short") : L("license.buyShort"), license: true) { licenseAction() }
                                 .padding(.leading, 4)
                         }
                     }

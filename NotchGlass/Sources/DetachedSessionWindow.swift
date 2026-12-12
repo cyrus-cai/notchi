@@ -5255,8 +5255,11 @@ struct DetachedThreadView: View {
     /// actions the panel offers (copy, copy as Markdown, model ⓘ).
     private func assistantTurn(_ turn: NotchModel.Turn) -> some View {
         let isLastTurn = store.turns.last?.id == turn.id
+        let pending = turn.streaming ? turn.pendingQuestion : nil
+        let holdsText = AssistantTurnView.holdsText(streaming: turn.streaming, isAgent: turn.isAgent,
+                                                    pendingQuestion: pending)
         return AssistantTurnView(
-            text: turn.displayText,
+            text: holdsText ? "" : turn.displayText,
             streaming: turn.streaming,
             activity: compactShortcut ? nil : turn.toolActivity,
             orbState: turn.thinkingOrbState ?? .composing,
@@ -5277,7 +5280,7 @@ struct DetachedThreadView: View {
             regenModel: turn.regenModel,
             answerModel: turn.answerModel,
             agentTrail: turn.agentLog?.droppingTrailingAnswer(turn.text) ?? [],
-            pendingQuestion: turn.streaming ? turn.pendingQuestion : nil,
+            pendingQuestion: pending,
             onChooseOption: onChooseOption,
             onReplaceOriginal: onReplaceOriginal != nil && isLastTurn ? { _ = replaceLatestAnswer() } : nil,
             question: store.turns.question(before: turn.id),
