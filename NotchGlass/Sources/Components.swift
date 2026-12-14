@@ -10245,7 +10245,7 @@ struct MenuCardRow: View {
                     FadeTailText { titleText }
                         .layoutPriority(revealsAccessory ? 0 : 1)
                 } else {
-                    MarqueeTailText { titleText }
+                    MarqueeTailText(active: hovering) { titleText }
                 }
                 if lowBalance {
                     Spacer(minLength: 0)
@@ -10367,10 +10367,11 @@ struct FadeTailText<Content: View>: View {
     }
 }
 
-/// A single-line menu label that stays still when it fits and slowly pans
-/// end-to-end in a loop when clipped (e.g. a model name next to a retirement
-/// tag), without widening the menu card.
+/// A single-line menu label that stays still at rest and slowly pans
+/// end-to-end while hovered when clipped (e.g. a model name next to a
+/// retirement tag), without widening the menu card.
 struct MarqueeTailText<Content: View>: View {
+    let active: Bool
     @ViewBuilder let content: () -> Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var fullWidth: CGFloat = 0
@@ -10408,14 +10409,16 @@ struct MarqueeTailText<Content: View>: View {
                         .frame(width: cut && !atEnd ? Self.fade : 0)
                 }
             }
-            .task(id: Int(overflow.rounded())) {
+            .task(id: "\(active)|\(Int(overflow.rounded()))") {
+                guard active, cut, !reduceMotion else {
+                    withAnimation(.easeOut(duration: Tokens.hoverFade)) { offset = 0 }
+                    return
+                }
                 offset = 0
-                guard cut, !reduceMotion else { return }
                 let travel = Double(overflow)
                 let duration = max(1.4, travel / Self.pointsPerSecond)
+                try? await Task.sleep(nanoseconds: 250_000_000)
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 1_600_000_000)
-                    guard !Task.isCancelled else { break }
                     withAnimation(.linear(duration: duration)) {
                         offset = -overflow
                     }
@@ -10424,7 +10427,7 @@ struct MarqueeTailText<Content: View>: View {
                     withAnimation(.easeInOut(duration: 0.6)) {
                         offset = 0
                     }
-                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
                 }
             }
     }
