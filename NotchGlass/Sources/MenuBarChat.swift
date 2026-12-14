@@ -913,7 +913,7 @@ struct MenuBarChat: View {
         }
         // The window's long column moves farther per stroke; the card keeps
         // the system's distance.
-        return Group {
+        let list = Group {
           if Self.tableOff {
             AppKitScrollView(controller: scrollController, scrollEnabled: overflows,
                                 trackpadGain: inWindow ? 1.5 : 1) {
@@ -1001,43 +1001,24 @@ struct MenuBarChat: View {
             // it to the window underneath, and a right-click.
             .background(Color.black.opacity(0.001)
                 .liquidGlassContextMenu(entries: { chatMenuEntries }, fallback: { EmptyView() }))
+        return attachMessageObservers(list, turns: turns, proxy: proxy)
+    }
+
+    private func attachMessageObservers<Content: View>(
+        _ content: Content,
+        turns: [NotchModel.Turn],
+        proxy: NotchScrollController
+    ) -> some View {
+        content
             // A new message (one sent, or the answer starting) always brings
             // the end into view, even after a scroll up.
             .onChange(of: turns.last?.id) { _, newID in
-                // A reply to a reaction stays put: "Made 1 response" leads to it.
-                if turns.last?.isReactionReply == true { return }
-                let isFreshArrival = isOpen && !reduceMotion && (overflowLatched || inWindow)
-                    && (newID.flatMap { arrivalPacer.freshArrival(for: $0) }.map { $0.arrivedAt >= openedAt } ?? false)
-                if isFreshArrival {
-                    scrollRef.armArrivalPush()
-                }
-                scroll.atBottom = true
-                scroll.pinnedUntil = Date().addingTimeInterval(0.8)
-                guard !isFreshArrival else { return }
-                // Not animated. The new message's own spring (`turns.count`,
-                // on the card) already moves the list, and the end stays in
-                // view through it by the size-change anchor. An animated
-                // scroll on top of that put the list 291 pt short of its end
-                // for a frame, which showed as every message jumping away.
-                scrollToEnd(proxy, animated: false)
-                // Again once the new message has laid out: the lazy list's
-                // estimate of its height stops the first scroll short.
-                for delay in [0.15, 0.4, 0.75] {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                        guard !scrollRef.isAnimatingArrival else { return }
-                        scrollToEnd(proxy, animated: false)
-                    }
-                }
+                handleLastTurnChange(newID, turns: turns, proxy: proxy)
             }
             // A streaming answer and a settled one that changed keep the end
             // in view, unless the reader has scrolled up.
             .onReceive(BubblePacer.shared.$revision.dropFirst()) { _ in
-                if scroll.atBottom {
-                    scroll.pendingPushUntil = Date().addingTimeInterval(0.45)
-                    if isOpen, !reduceMotion, overflowLatched || inWindow {
-                        scrollRef.armArrivalPush()
-                    }
-                }
+                handleBubblePacerRevision()
             }
             .onReceive(model.liveAnswer.$text) { _ in
                 if scroll.atBottom, !scrollRef.isAnimatingArrival { scrollToEnd(proxy, animated: false) }
@@ -1050,17 +1031,11 @@ struct MenuBarChat: View {
             // first when it stands in.
             // "Made 1 response": bring Notchi's reply into view.
             .onReceive(model.jumpToTurn) { target in
-                guard !showsCopies, turns.contains(where: { $0.id == target }) else { return }
-                scroll.atBottom = false
-                scroll.pinnedUntil = .distantPast
-                jump(to: target, proxy)
+                handleJumpToTurn(target, turns: turns, proxy: proxy)
             }
             .onReceive(model.threadSearch.position.$target.removeDuplicates()) { target in
-                guard let target, !showsCopies,
-                      turns.contains(where: { $0.id == target }) else { return }
-                scroll.atBottom = false
-                scroll.pinnedUntil = .distantPast
-                jump(to: target, proxy)
+                guard let target else { return }
+                handleJumpToTurn(target, turns: turns, proxy: proxy)
             }
             // Another thread on screen: measure it afresh.
             // Not zeroed here: the new list may already have reported its
@@ -1069,6 +1044,57 @@ struct MenuBarChat: View {
             .onChange(of: turns.first?.id) { _, _ in handleThreadSwitch(turns) }
             .onChange(of: turns.count) { _, _ in prefetchText(turns) }
             .onAppear { handleMessagesAppear(proxy, turns: turns) }
+    }
+
+    private func handleLastTurnChange(
+        _ newID: UUID?,
+        turns: [NotchModel.Turn],
+        proxy: NotchScrollController
+    ) {
+        // A reply to a reaction stays put: "Made 1 response" leads to it.
+        if turns.last?.isReactionReply == true { return }
+        let isFreshArrival = isOpen && !reduceMotion && (overflowLatched || inWindow)
+            && (newID.flatMap { arrivalPacer.freshArrival(for: $0) }.map { $0.arrivedAt >= openedAt } ?? false)
+        if isFreshArrival {
+            scrollRef.armArrivalPush()
+        }
+        scroll.atBottom = true
+        scroll.pinnedUntil = Date().addingTimeInterval(0.8)
+        guard !isFreshArrival else { return }
+        // Not animated. The new message's own spring (`turns.count`,
+        // on the card) already moves the list, and the end stays in
+        // view through it by the size-change anchor. An animated
+        // scroll on top of that put the list 291 pt short of its end
+        // for a frame, which showed as every message jumping away.
+        scrollToEnd(proxy, animated: false)
+        // Again once the new message has laid out: the lazy list's
+        // estimate of its height stops the first scroll short.
+        for delay in [0.15, 0.4, 0.75] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard !scrollRef.isAnimatingArrival else { return }
+                scrollToEnd(proxy, animated: false)
+            }
+        }
+    }
+
+    private func handleBubblePacerRevision() {
+        if scroll.atBottom {
+            scroll.pendingPushUntil = Date().addingTimeInterval(0.45)
+            if isOpen, !reduceMotion, overflowLatched || inWindow {
+                scrollRef.armArrivalPush()
+            }
+        }
+    }
+
+    private func handleJumpToTurn(
+        _ target: UUID,
+        turns: [NotchModel.Turn],
+        proxy: NotchScrollController
+    ) {
+        guard !showsCopies, turns.contains(where: { $0.id == target }) else { return }
+        scroll.atBottom = false
+        scroll.pinnedUntil = .distantPast
+        jump(to: target, proxy)
     }
 
     private func handleThreadSwitch(_ turns: [NotchModel.Turn]) {
