@@ -10245,9 +10245,7 @@ struct MenuCardRow: View {
                     FadeTailText { titleText }
                         .layoutPriority(revealsAccessory ? 0 : 1)
                 } else {
-                    titleText
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    MarqueeTailText { titleText }
                 }
                 if lowBalance {
                     Spacer(minLength: 0)
@@ -10364,6 +10362,69 @@ struct FadeTailText<Content: View>: View {
                     LinearGradient(colors: [.black, .clear],
                                    startPoint: .leading, endPoint: .trailing)
                         .frame(width: cut ? Self.fade : 0)
+                }
+            }
+    }
+}
+
+/// A single-line menu label that stays still when it fits and slowly pans
+/// end-to-end in a loop when clipped (e.g. a model name next to a retirement
+/// tag), without widening the menu card.
+struct MarqueeTailText<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var fullWidth: CGFloat = 0
+    @State private var shownWidth: CGFloat = 0
+    @State private var offset: CGFloat = 0
+
+    private static var fade: CGFloat { 10 }
+    /// Slow, readable pan speed in points per second.
+    private static var pointsPerSecond: Double { 16 }
+
+    private var overflow: CGFloat { max(0, fullWidth - shownWidth) }
+
+    var body: some View {
+        let cut = overflow > 1
+        let scrolled = offset < -0.5
+        let atEnd = cut && -offset >= overflow - 0.5
+        content()
+            .lineLimit(1)
+            .hidden()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shownWidth = $0 }
+            .overlay(alignment: .leading) {
+                content()
+                    .fixedSize()
+                    .offset(x: cut ? offset : 0)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { fullWidth = $0 }
+            }
+            .mask {
+                HStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(width: scrolled ? Self.fade : 0)
+                    Rectangle()
+                    LinearGradient(colors: [.black, .clear],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(width: cut && !atEnd ? Self.fade : 0)
+                }
+            }
+            .task(id: Int(overflow.rounded())) {
+                offset = 0
+                guard cut, !reduceMotion else { return }
+                let travel = Double(overflow)
+                let duration = max(1.4, travel / Self.pointsPerSecond)
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_600_000_000)
+                    guard !Task.isCancelled else { break }
+                    withAnimation(.linear(duration: duration)) {
+                        offset = -overflow
+                    }
+                    try? await Task.sleep(nanoseconds: UInt64((duration + 1.4) * 1_000_000_000))
+                    guard !Task.isCancelled else { break }
+                    withAnimation(.easeInOut(duration: 0.6)) {
+                        offset = 0
+                    }
+                    try? await Task.sleep(nanoseconds: 600_000_000)
                 }
             }
     }

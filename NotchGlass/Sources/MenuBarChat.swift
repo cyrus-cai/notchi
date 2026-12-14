@@ -1066,32 +1066,36 @@ struct MenuBarChat: View {
             // Not zeroed here: the new list may already have reported its
             // height, and a zero would then stick and hide every message.
             // Re-judged on the next turn of the run loop, from the last report.
-            .onChange(of: turns.first?.id) { _, _ in
-                arrivalPacer.clearFlyingUserMessage()
-                scrollRef.resetArrivalPush()
-                scroll.pendingPushUntil = .distantPast
-                scroll.lastPushedTurnID = nil
-                DispatchQueue.main.async {
-                    overflowLatched = scroll.measured > messagesCap
-                    contentHeight = scroll.measured
-                }
-                recentCardsCache.clear()
-                heightPull.reset()
-                prefetchText(turns)
-                scroll.atBottom = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { endRequest += 1 }
-            }
+            .onChange(of: turns.first?.id) { _, _ in handleThreadSwitch(turns) }
             .onChange(of: turns.count) { _, _ in prefetchText(turns) }
-            .onAppear {
-                prefetchText(turns)
-                // Once the first rows have laid out text, its width is known.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { prefetchText(turns) }
-                scrollToEnd(proxy, animated: false)
-                // Again once the answers' text has laid out.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    scrollToEnd(proxy, animated: false)
-                }
-            }
+            .onAppear { handleMessagesAppear(proxy, turns: turns) }
+    }
+
+    private func handleThreadSwitch(_ turns: [NotchModel.Turn]) {
+        arrivalPacer.clearFlyingUserMessage()
+        scrollRef.resetArrivalPush()
+        scroll.pendingPushUntil = .distantPast
+        scroll.lastPushedTurnID = nil
+        DispatchQueue.main.async {
+            overflowLatched = scroll.measured > messagesCap
+            contentHeight = scroll.measured
+        }
+        recentCardsCache.clear()
+        heightPull.reset()
+        prefetchText(turns)
+        scroll.atBottom = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { endRequest += 1 }
+    }
+
+    private func handleMessagesAppear(_ proxy: NotchScrollController, turns: [NotchModel.Turn]) {
+        prefetchText(turns)
+        // Once the first rows have laid out text, its width is known.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { prefetchText(turns) }
+        scrollToEnd(proxy, animated: false)
+        // Again once the answers' text has laid out.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            scrollToEnd(proxy, animated: false)
+        }
     }
 
     /// Hands the pull what it judges a gesture by. Reads the view's state
