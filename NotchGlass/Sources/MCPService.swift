@@ -397,7 +397,7 @@ final class MCPStdioTransport: MCPTransport, @unchecked Sendable {
             if !wasClosed { self.onExit?(reason) }
         }
         do {
-            try process.run()
+            try ShellEnvironment.runService(process)
         } catch {
             throw MCPError("Could not start \(command): \(error.localizedDescription)")
         }

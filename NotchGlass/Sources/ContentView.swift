@@ -89,313 +89,7 @@ struct ContentView: View {
         .animation(.spring(response: 0.34, dampingFraction: 0.78), value: model.thinking)
         .animation(.easeInOut(duration: 0.2), value: model.isOpen(on: metrics.displayID))
         .background(KeyEventCatcher { event in
-            // This catcher is installed when the panel is built, so it runs ahead
-            // of the Shortcuts recorder's monitor and any chord it consumes never
-            // reaches the recorder. While a chord is being recorded the panel
-            // ignores the keyboard entirely — including Esc, which the recorder
-            // uses to cancel.
-            if ShortcutRecording.isActive { return false }
-            // The thread search (⌘F on a conversation) owns Esc and ↑/↓ while
-            // it is open; Return in its field steps forward on its own.
-            if model.threadSearchOpen {
-                switch event.keyCode {
-                case 53: withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.closeThreadSearch() }; return true
-                case 126: model.stepThreadSearch(-1); return true
-                case 125: model.stepThreadSearch(1); return true
-                default: break
-                }
-            }
-            if NotchModel.threadSearchEnabled,
-               AppShortcutStore.matches(.filter, event: event),
-               model.mode == .result, !model.turns.isEmpty,
-               !(metrics.floating && MenuBarChat.takesOver(model)),
-               !model.showSettings, !model.showHistory, !model.showWhatsNew {
-                withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.openThreadSearch() }
-                return true
-            }
-            // ⌘F in the menu bar card opens Recent's window with the caret in
-            // its search field. A search bar inside the card was too cramped.
-            if metrics.floating, MenuBarChat.takesOver(model),
-               AppShortcutStore.matches(.filter, event: event) {
-                HistoryArchiveWindowController.shared.present(model: model, focusSearch: true)
-                return true
-            }
-            // In Agent, ⌘↵ starts this task and opens its live detail page.
-            // Outside Agent it saves the line into the thread without a reply
-            // and leaves the prompt on screen (`submitAndStay`). keyCode 36 is
-            // Return.
-            if ReservedAppShortcut.sendOther.matches(event),
-               model.mode == .idle,
-               !model.showSettings, !model.showWhatsNew, !model.showHistory,
-               model.agentDetailTaskID == nil {
-                if model.agentComposeActive {
-                    return model.submitAgentAndOpenDetail()
-                }
-                if model.hasText || !model.askComposeImages.isEmpty {
-                    model.submitAndStay()
-                    return true
-                }
-            }
-            // In the follow-up field, ⌘↵ adds the line to the thread on screen
-            // without a reply.
-            if ReservedAppShortcut.sendOther.matches(event),
-               model.mode == .result, model.hasText || !model.askComposeImages.isEmpty,
-               !model.threadIsAgentRun,
-               !model.showSettings, !model.showWhatsNew, !model.showHistory,
-               model.agentDetailTaskID == nil,
-               model.saveFollowUpWithoutReply() {
-                return true
-            }
-            // The prompt's two destination switches are customizable too. They
-            // stay scoped to the live composer so the same chord remains free in
-            // settings, history search, and detached task detail fields.
-            if ReservedAppShortcut.cycleIntent.matches(event),
-               !model.showSettings, !model.showWhatsNew,
-               !model.showHistory, model.agentDetailTaskID == nil,
-               fieldEditorIsFirstResponder() {
-                if model.mode == .idle {
-                    if withAnimation(.spring(response: 0.34, dampingFraction: 0.82), {
-                        model.confirmSlashCommand()
-                    }) { return true }
-                    model.toggleSubmitPanel()
-                    return true
-                }
-                if model.mode == .result {
-                    // Empty follow-up field with a predicted next question:
-                    // Tab puts it in the field.
-                    if model.acceptFollowUpSuggestion() { return true }
-                    if model.hasText { model.toggleSubmitPanel() }
-                    return true
-                }
-            }
-            if ReservedAppShortcut.bucket.matches(event),
-               model.mode == .idle, !model.showSettings, !model.showWhatsNew,
-               !model.showHistory, model.agentDetailTaskID == nil,
-               fieldEditorIsFirstResponder() {
-                model.toggleAgentBucket()
-                return true
-            }
-            // ⌘F opens the standalone History window with its search field
-            // focused (same as the menu bar card). The legacy in-notch
-            // immersive Recent list has no filter field, so opening `showHistory`
-            // here only stranded the user in the old list view. The debug
-            // split-history experiment still hosts its own inline search field.
-            if AppShortcutStore.matches(.filter, event: event),
-               !model.showSettings, !model.showWhatsNew {
-                if DebugFeatureFlags.historySplitView {
-                    if model.unifiedHistoryCount > 6 {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                            if !model.showHistory { model.showHistory = true }
-                            model.showHistoryFilter = true
-                        }
-                        return true
-                    }
-                } else {
-                    if model.showHistory {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
-                            _ = model.collapseHistory()
-                        }
-                    }
-                    HistoryArchiveWindowController.shared.present(model: model, focusSearch: true)
-                    return true
-                }
-            }
-            // ⌘⇧I summons the agent's quick picker — model + reasoning effort, the
-            // compose chip's menu unfolded into a card. It is *not* the model-config
-            // card: this chord is the fast dial for the two knobs you actually turn
-            // between runs, wherever you are (idle prompt, a settled answer, bucket
-            // armed or not). In-app only: a global chord would take ⌘⇧I from every
-            // other app. Suppressed over onboarding / what's new / settings — the
-            // first two own the body, and settings already carries the chip.
-            // keyCode 34 is I.
-            //
-            // With no agent CLI installed there are no dials to show, so the chord
-            // falls back to the cross-provider chat picker rather than opening an
-            // empty card.
-            if AppShortcutStore.matches(.picker, event: event),
-               !model.showSettings, !model.showWhatsNew {
-                if model.agentAvailable {
-                    model.showAgentPicker = true
-                } else {
-                    model.showModelPicker = true
-                }
-                return true
-            }
-            // ⌃⇧= splits whatever the panel is showing into its own window —
-            // the keyboard twin of the tear-off drag and of the header's
-            // `macwindow.on.rectangle` chip. It works on all three detachable
-            // faces (a draft prompt, a settled thread, an agent run) because
-            // `detachableSession` is the single gate for every route out; when
-            // it says nil (settings, what's new, an open recent list) the chord
-            // falls through to the system rather than fizzling.
-            //
-            // Deliberately NOT ⌘-based: the panel's ⌘ chords are all in-place
-            // actions on the current answer, and every ⌘⇧ letter is spoken for
-            // by the frontmost app underneath. ⌃⇧ is free, and it never
-            // collides with text editing in the prompt field — which matters,
-            // because pulling out a half-typed draft is this chord's main use.
-            // keyCode 24 is `=`.
-            if AppShortcutStore.matches(.detach, event: event),
-               model.detachableSession != nil {
-                model.openDetachedWindow()
-                return true
-            }
-            // ⌘N starts a fresh conversation from anywhere in a thread — the
-            // keyboard twin of the ← back chevron, but it fires even mid-typing
-            // a follow-up (the ⌘ modifier means it never collides with caret
-            // movement or text entry, so unlike bare ← it needn't gate on an
-            // empty field). No-op on the idle prompt — already a fresh chat.
-            // keyCode 45 is N.
-            if AppShortcutStore.matches(.newChat, event: event),
-               model.mode != .idle, !model.showSettings, !model.showWhatsNew {
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                    model.newChat()
-                }
-                return true
-            }
-            // ⌘⇧S captures an interactive screenshot into the active composer.
-            if AppShortcutStore.matches(.askScreen, event: event),
-               !model.showSettings, !model.showWhatsNew {
-                model.captureScreenshotForCurrentComposer()
-                return true
-            }
-            // ⌘P (and ⌘D) pins/unpins the panel — the keyboard twin of the pin
-            // button, which the result header, the idle prompt and the Settings
-            // header all carry. Pinned → the panel stays open when the pointer
-            // leaves (see NotchModel.collapseOnLeave). Not over What's New (it owns
-            // no pin), so that one falls through to the system. keyCode 35 is P, 2 is D.
-            if AppShortcutStore.matches(.pin, event: event), model.canTogglePin {
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                    model.toggleAnswerPin()
-                }
-                return true
-            }
-            // ← / → walk an opened image's pile (see `ImageLightbox`). Consumed
-            // only while one is open, so the arrows stay the field editor's
-            // everywhere else.
-            if event.keyCode == 123, ImageLightboxCenter.shared.step(-1, in: event.window) { return true }
-            if event.keyCode == 124, ImageLightboxCenter.shared.step(1, in: event.window) { return true }
-            // Esc: if the recent list is open, fold just that back to the input
-            // first (one step "out"); only a second Esc closes the whole panel.
-            // Mid-request the first Esc stops the reply (below).
-            if event.keyCode == 53 {
-                // An opened image is the topmost thing on the glass → first Esc
-                // just puts it back down, before any panel-level step-out.
-                if ImageLightboxCenter.shared.dismiss(in: event.window) { return true }
-                // A flagged link's confirmation is up → first Esc cancels it.
-                if LinkGate.shared.cancel(in: event.window) { return true }
-                // Clear confirmation armed → first Esc dismisses just the dialog,
-                // before any panel-level step-out / close.
-                if model.confirmingClear {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                        model.confirmingClear = false
-                    }
-                    return true
-                }
-                if model.confirmingDisconnect {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                        model.confirmingDisconnect = false
-                    }
-                    return true
-                }
-                if MCPConnectorAuth.shared.pendingThirdPartyConsent != nil {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        MCPConnectorAuth.shared.pendingThirdPartyConsent = nil
-                    }
-                    return true
-                }
-                // `/` menu up → first Esc drops the command word and the menu with
-                // it, landing back on the blank prompt. One step out, like folding
-                // the recent list, not a panel close.
-                if withAnimation(.spring(response: 0.34, dampingFraction: 0.82), {
-                    model.dismissSlashMenu()
-                }) { return true }
-                // A reply streaming, or the open agent run working → first Esc
-                // stops it; the next one steps out as usual.
-                if !model.showSettings {
-                    if model.isStreaming {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                            model.stopStreaming()
-                        }
-                        return true
-                    }
-                    if let id = model.agentDetailTaskID,
-                       AgentTaskManager.shared.tasks.first(where: { $0.id == id })?.isRunning == true {
-                        _ = AgentTaskManager.shared.cancel(taskID: id)
-                        return true
-                    }
-                }
-                // Settings open → first Esc folds back to the prompt, not a full
-                // close (mirrors the recent-list step-out below). A pushed
-                // sub-page (Shortcuts, under About) gets its own step first, so
-                // Esc walks the same floors as the header's back pill.
-                if model.showSettings {
-                    if let parent = InlineSettingsView.Section(rawValue: model.settingsSection)?.parent {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                            model.settingsSection = parent.rawValue
-                        }
-                        return true
-                    }
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                        model.closeSettings()
-                    }
-                    return true
-                }
-                // What's New open → same step-out: first Esc returns to the prompt.
-                if model.showWhatsNew {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                        model.closeWhatsNew()
-                    }
-                    return true
-                }
-                if model.showHistory {
-                    // Stepped Esc while filtering, unwinding the ⌘F summon in reverse:
-                    //   1. non-empty query  → clear the query (keep the field open)
-                    //   2. empty query, field up → close just the filter field
-                    //   3. field down        → fold the list back to the prompt
-                    // Must run before collapseHistory() — this catcher fires ahead of
-                    // SwiftUI's own exit handling.
-                    if !model.historySearchQuery.isEmpty {
-                        model.historySearchQuery = ""
-                        return true
-                    }
-                    if model.showHistoryFilter {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                            model.showHistoryFilter = false
-                        }
-                        return true
-                    }
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                        model.collapseHistory()
-                    }
-                    return true
-                }
-                // Esc never stops a run or a streaming answer: it closes. The
-                // in-flight round finishes detached and lands in Recent.
-                model.beginClose(sequenced: !reduceMotion)
-                return true
-            }
-            // ← goes "back" to a fresh conversation from the thread view — also
-            // while the answer is still loading/streaming (the back chevron is
-            // visible then, and the round finishes detached into Recent). Only
-            // when the follow-up field is empty, so a left-arrow while editing
-            // still just moves the caret instead of leaving the thread. The
-            // agent-detail page renders in `.idle` mode, so admit it explicitly
-            // (via agentDetailTaskID) — otherwise ← is dead there and only the
-            // header chevron backs out.
-            // A *bare* ← only: ⌥←/⌃← are ordinary editing (and recordable) chords,
-            // and the settings / what's new pages own no thread to back out of.
-            if event.keyCode == 123,
-               SummonHotKey.carbonModifiers(from: event.modifierFlags) == 0,
-               !model.showSettings, !model.showWhatsNew,
-               model.mode != .idle || model.agentDetailTaskID != nil,
-               !model.hasText {
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                    model.newChat()
-                }
-                return true
-            }
-            return false
+            PanelKeyHandler(model: model, metrics: metrics, reduceMotion: reduceMotion).handle(event)
         })
     }
 
@@ -405,9 +99,357 @@ struct ContentView: View {
     /// meaning while a field is focused; only when nothing is being edited
     /// do they act on the answer. An `NSText` field editor is what AppKit installs
     /// as first responder for a focused `NSTextField`/`TextEditor`.
-    private func fieldEditorIsFirstResponder() -> Bool {
+    static func fieldEditorIsFirstResponder() -> Bool {
         guard let responder = NSApp.keyWindow?.firstResponder else { return false }
         return responder is NSText
+    }
+}
+
+/// The panel's keyboard: every chord the island, the menu bar card and the
+/// Notchi window answer while their window is key. One handler for every
+/// surface, so a chord does the same thing wherever the conversation is.
+/// `metrics.displayID` says which surface is asking.
+@MainActor
+struct PanelKeyHandler {
+    let model: NotchModel
+    let metrics: NotchMetrics
+    let reduceMotion: Bool
+
+    /// The Notchi window is asking. It keeps its conversation on Esc and has
+    /// room for the thread search, like the island.
+    private var inWindow: Bool { metrics.displayID == NotchModel.workspaceDisplay }
+
+    private func fieldEditorIsFirstResponder() -> Bool {
+        ContentView.fieldEditorIsFirstResponder()
+    }
+
+    func handle(_ event: NSEvent) -> Bool {
+        // This catcher is installed when the panel is built, so it runs ahead
+        // of the Shortcuts recorder's monitor and any chord it consumes never
+        // reaches the recorder. While a chord is being recorded the panel
+        // ignores the keyboard entirely — including Esc, which the recorder
+        // uses to cancel.
+        if ShortcutRecording.isActive { return false }
+        // The thread search (⌘F on a conversation) owns Esc and ↑/↓ while
+        // it is open; Return in its field steps forward on its own.
+        if model.threadSearchOpen {
+            switch event.keyCode {
+            case 53: withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.closeThreadSearch() }; return true
+            case 126: model.stepThreadSearch(-1); return true
+            case 125: model.stepThreadSearch(1); return true
+            default: break
+            }
+        }
+        if NotchModel.threadSearchEnabled,
+           AppShortcutStore.matches(.filter, event: event),
+           model.mode == .result, !model.turns.isEmpty,
+           inWindow || !(metrics.floating && MenuBarChat.takesOver(model)),
+           !model.showSettings, !model.showHistory, !model.showWhatsNew {
+            withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.openThreadSearch() }
+            return true
+        }
+        // ⌘F in the menu bar card opens Recent's window with the caret in
+        // its search field. A search bar inside the card was too cramped.
+        if metrics.floating, !inWindow, MenuBarChat.takesOver(model),
+           AppShortcutStore.matches(.filter, event: event) {
+            HistoryArchiveWindowController.shared.present(model: model, focusSearch: true)
+            return true
+        }
+        // In Agent, ⌘↵ starts this task and opens its live detail page.
+        // Outside Agent it sends the line as ↵ does and pins the panel.
+        if ReservedAppShortcut.sendPin.matches(event),
+           model.mode == .idle,
+           !model.showSettings, !model.showWhatsNew, !model.showHistory,
+           model.agentDetailTaskID == nil {
+            if model.agentComposeActive {
+                return model.submitAgentAndOpenDetail()
+            }
+            if model.hasText || !model.askComposeImages.isEmpty {
+                model.submitAndPin(followUp: false)
+                return true
+            }
+        }
+        if ReservedAppShortcut.sendPin.matches(event),
+           model.mode == .result, model.hasText || !model.askComposeImages.isEmpty,
+           !model.showSettings, !model.showWhatsNew, !model.showHistory,
+           model.agentDetailTaskID == nil {
+            model.submitAndPin(followUp: true)
+            return true
+        }
+        // ⌥↵ saves the line into the thread without a reply and leaves
+        // the prompt on screen (`submitAndStay`). With nothing to save it
+        // falls through to the field, where ⌥↵ breaks the line.
+        if ReservedAppShortcut.sendOther.matches(event),
+           model.mode == .idle, !model.agentComposeActive,
+           !model.showSettings, !model.showWhatsNew, !model.showHistory,
+           model.agentDetailTaskID == nil,
+           model.hasText || !model.askComposeImages.isEmpty {
+            model.submitAndStay()
+            return true
+        }
+        // In the follow-up field, ⌥↵ adds the line to the thread on screen
+        // without a reply.
+        if ReservedAppShortcut.sendOther.matches(event),
+           model.mode == .result, model.hasText || !model.askComposeImages.isEmpty,
+           !model.threadIsAgentRun,
+           !model.showSettings, !model.showWhatsNew, !model.showHistory,
+           model.agentDetailTaskID == nil,
+           model.saveFollowUpWithoutReply() {
+            return true
+        }
+        // The prompt's two destination switches are customizable too. They
+        // stay scoped to the live composer so the same chord remains free in
+        // settings, history search, and detached task detail fields.
+        if ReservedAppShortcut.cycleIntent.matches(event),
+           !model.showSettings, !model.showWhatsNew,
+           !model.showHistory, model.agentDetailTaskID == nil,
+           fieldEditorIsFirstResponder() {
+            if model.mode == .idle {
+                if withAnimation(.spring(response: 0.34, dampingFraction: 0.82), {
+                    model.confirmSlashCommand()
+                }) { return true }
+                model.toggleSubmitPanel()
+                return true
+            }
+            if model.mode == .result {
+                // Empty follow-up field with a predicted next question:
+                // Tab puts it in the field.
+                if model.acceptFollowUpSuggestion() { return true }
+                if model.hasText { model.toggleSubmitPanel() }
+                return true
+            }
+        }
+        if ReservedAppShortcut.bucket.matches(event),
+           model.mode == .idle, !model.showSettings, !model.showWhatsNew,
+           !model.showHistory, model.agentDetailTaskID == nil,
+           fieldEditorIsFirstResponder() {
+            model.toggleAgentBucket()
+            return true
+        }
+        // ⌘F opens the standalone History window with its search field
+        // focused (same as the menu bar card). The legacy in-notch
+        // immersive Recent list has no filter field, so opening `showHistory`
+        // here only stranded the user in the old list view. The debug
+        // split-history experiment still hosts its own inline search field.
+        if AppShortcutStore.matches(.filter, event: event),
+           !model.showSettings, !model.showWhatsNew {
+            if DebugFeatureFlags.historySplitView {
+                if model.unifiedHistoryCount > 6 {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                        if !model.showHistory { model.showHistory = true }
+                        model.showHistoryFilter = true
+                    }
+                    return true
+                }
+            } else {
+                if model.showHistory {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                        _ = model.collapseHistory()
+                    }
+                }
+                HistoryArchiveWindowController.shared.present(model: model, focusSearch: true)
+                return true
+            }
+        }
+        // ⌘⇧I summons the agent's quick picker — model + reasoning effort, the
+        // compose chip's menu unfolded into a card. It is *not* the model-config
+        // card: this chord is the fast dial for the two knobs you actually turn
+        // between runs, wherever you are (idle prompt, a settled answer, bucket
+        // armed or not). In-app only: a global chord would take ⌘⇧I from every
+        // other app. Suppressed over onboarding / what's new / settings — the
+        // first two own the body, and settings already carries the chip.
+        // keyCode 34 is I.
+        //
+        // With no agent CLI installed there are no dials to show, so the chord
+        // falls back to the cross-provider chat picker rather than opening an
+        // empty card.
+        if AppShortcutStore.matches(.picker, event: event),
+           !model.showSettings, !model.showWhatsNew {
+            if model.agentAvailable {
+                model.showAgentPicker = true
+            } else {
+                model.showModelPicker = true
+            }
+            return true
+        }
+        // ⌃⇧= splits whatever the panel is showing into its own window —
+        // the keyboard twin of the tear-off drag and of the header's
+        // `macwindow.on.rectangle` chip. It works on all three detachable
+        // faces (a draft prompt, a settled thread, an agent run) because
+        // `detachableSession` is the single gate for every route out; when
+        // it says nil (settings, what's new, an open recent list) the chord
+        // falls through to the system rather than fizzling.
+        //
+        // Deliberately NOT ⌘-based: the panel's ⌘ chords are all in-place
+        // actions on the current answer, and every ⌘⇧ letter is spoken for
+        // by the frontmost app underneath. ⌃⇧ is free, and it never
+        // collides with text editing in the prompt field — which matters,
+        // because pulling out a half-typed draft is this chord's main use.
+        // keyCode 24 is `=`.
+        if AppShortcutStore.matches(.detach, event: event), !inWindow,
+           model.detachableSession != nil {
+            model.openDetachedWindow()
+            return true
+        }
+        // ⌘N starts a fresh conversation from anywhere in a thread — the
+        // keyboard twin of the ← back chevron, but it fires even mid-typing
+        // a follow-up (the ⌘ modifier means it never collides with caret
+        // movement or text entry, so unlike bare ← it needn't gate on an
+        // empty field). No-op on the idle prompt — already a fresh chat.
+        // keyCode 45 is N.
+        if AppShortcutStore.matches(.newChat, event: event),
+           model.mode != .idle, !model.showSettings, !model.showWhatsNew {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                model.newChat()
+            }
+            return true
+        }
+        // ⌘⇧S captures an interactive screenshot into the active composer.
+        if AppShortcutStore.matches(.askScreen, event: event),
+           !model.showSettings, !model.showWhatsNew {
+            model.captureScreenshotForCurrentComposer()
+            return true
+        }
+        // ⌘P (and ⌘D) pins/unpins the panel — the keyboard twin of the pin
+        // button, which the result header, the idle prompt and the Settings
+        // header all carry. Pinned → the panel stays open when the pointer
+        // leaves (see NotchModel.collapseOnLeave). Not over What's New (it owns
+        // no pin), so that one falls through to the system. keyCode 35 is P, 2 is D.
+        if AppShortcutStore.matches(.pin, event: event), !inWindow, model.canTogglePin {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                model.toggleAnswerPin()
+            }
+            return true
+        }
+        // ← / → walk an opened image's pile (see `ImageLightbox`). Consumed
+        // only while one is open, so the arrows stay the field editor's
+        // everywhere else.
+        if event.keyCode == 123, ImageLightboxCenter.shared.step(-1, in: event.window) { return true }
+        if event.keyCode == 124, ImageLightboxCenter.shared.step(1, in: event.window) { return true }
+        // Esc: if the recent list is open, fold just that back to the input
+        // first (one step "out"); only a second Esc closes the whole panel.
+        // Mid-request the first Esc stops the reply (below).
+        if event.keyCode == 53 {
+            // An opened image is the topmost thing on the glass → first Esc
+            // just puts it back down, before any panel-level step-out.
+            if ImageLightboxCenter.shared.dismiss(in: event.window) { return true }
+            // A flagged link's confirmation is up → first Esc cancels it.
+            if LinkGate.shared.cancel(in: event.window) { return true }
+            // Clear confirmation armed → first Esc dismisses just the dialog,
+            // before any panel-level step-out / close.
+            if model.confirmingClear {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                    model.confirmingClear = false
+                }
+                return true
+            }
+            if model.confirmingDisconnect {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                    model.confirmingDisconnect = false
+                }
+                return true
+            }
+            if MCPConnectorAuth.shared.pendingThirdPartyConsent != nil {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    MCPConnectorAuth.shared.pendingThirdPartyConsent = nil
+                }
+                return true
+            }
+            // `/` menu up → first Esc drops the command word and the menu with
+            // it, landing back on the blank prompt. One step out, like folding
+            // the recent list, not a panel close.
+            if withAnimation(.spring(response: 0.34, dampingFraction: 0.82), {
+                model.dismissSlashMenu()
+            }) { return true }
+            // A reply streaming, or the open agent run working → first Esc
+            // stops it; the next one steps out as usual.
+            if !model.showSettings {
+                if model.isStreaming {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                        model.stopStreaming()
+                    }
+                    return true
+                }
+                if let id = model.agentDetailTaskID,
+                   AgentTaskManager.shared.tasks.first(where: { $0.id == id })?.isRunning == true {
+                    _ = AgentTaskManager.shared.cancel(taskID: id)
+                    return true
+                }
+            }
+            // Settings open → first Esc folds back to the prompt, not a full
+            // close (mirrors the recent-list step-out below). A pushed
+            // sub-page (Shortcuts, under About) gets its own step first, so
+            // Esc walks the same floors as the header's back pill.
+            if model.showSettings {
+                if let parent = InlineSettingsView.Section(rawValue: model.settingsSection)?.parent {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                        model.settingsSection = parent.rawValue
+                    }
+                    return true
+                }
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                    model.closeSettings()
+                }
+                return true
+            }
+            // What's New open → same step-out: first Esc returns to the prompt.
+            if model.showWhatsNew {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                    model.closeWhatsNew()
+                }
+                return true
+            }
+            if model.showHistory {
+                // Stepped Esc while filtering, unwinding the ⌘F summon in reverse:
+                //   1. non-empty query  → clear the query (keep the field open)
+                //   2. empty query, field up → close just the filter field
+                //   3. field down        → fold the list back to the prompt
+                // Must run before collapseHistory() — this catcher fires ahead of
+                // SwiftUI's own exit handling.
+                if !model.historySearchQuery.isEmpty {
+                    model.historySearchQuery = ""
+                    return true
+                }
+                if model.showHistoryFilter {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                        model.showHistoryFilter = false
+                    }
+                    return true
+                }
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                    model.collapseHistory()
+                }
+                return true
+            }
+            // The window keeps its conversation: Esc has nothing left to
+            // close there.
+            if inWindow { return false }
+            // Esc never stops a run or a streaming answer: it closes. The
+            // in-flight round finishes detached and lands in Recent.
+            model.beginClose(sequenced: !reduceMotion)
+            return true
+        }
+        // ← goes "back" to a fresh conversation from the thread view — also
+        // while the answer is still loading/streaming (the back chevron is
+        // visible then, and the round finishes detached into Recent). Only
+        // when the follow-up field is empty, so a left-arrow while editing
+        // still just moves the caret instead of leaving the thread. The
+        // agent-detail page renders in `.idle` mode, so admit it explicitly
+        // (via agentDetailTaskID) — otherwise ← is dead there and only the
+        // header chevron backs out.
+        // A *bare* ← only: ⌥←/⌃← are ordinary editing (and recordable) chords,
+        // and the settings / what's new pages own no thread to back out of.
+        if event.keyCode == 123,
+           SummonHotKey.carbonModifiers(from: event.modifierFlags) == 0,
+           !model.showSettings, !model.showWhatsNew,
+           model.mode != .idle || model.agentDetailTaskID != nil,
+           !model.hasText {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                model.newChat()
+            }
+            return true
+        }
+        return false
     }
 }
 
@@ -735,30 +777,23 @@ struct NotchIsland: View {
     private var topBleed: CGFloat { metrics.floating || capsule ? 0 : 6 }
 
     /// The notch-less style, read live so a Settings change redraws every panel.
-    @AppStorage(NotchlessStyle.key) private var notchlessStyleRaw = NotchlessStyle.notch.rawValue
+    @AppStorage("notchlessStyle") private var notchlessStyleRaw = NotchlessStyle.capsule.rawValue
+
+    /// Whether this screen uses the floating capsule style at rest.
+    private var usesCapsuleStyle: Bool {
+        !metrics.hasHardwareNotch && !metrics.floating
+            && (NotchlessStyle(rawValue: notchlessStyleRaw) ?? .capsule) == .capsule
+    }
 
     /// The glass capsule (`NotchlessStyle.capsule`): on a screen with no
     /// camera housing, the island floats `capsuleGap` below the top edge as a
-    /// translucent capsule instead of hanging from it as a black notch.
+    /// capsule instead of hanging from it as a black notch.
     /// Idle rest only: open, unfolded into a prompt card, or showing ears
-    /// (work, copy sense), it is the notch again, which has room for them.
-    private var capsuleWanted: Bool {
-        !metrics.hasHardwareNotch && !metrics.floating
-            && NotchlessStyle.current == .capsule
-            && !isOpen && !showsPrompt && !busy && !sensing
+    /// (work, copy sense), it morphs directly into the notch in one continuous
+    /// spring with no two-stage pause.
+    private var capsule: Bool {
+        usesCapsuleStyle && !isOpen && !showsPrompt && !busy && !sensing
     }
-
-    /// Whether the capsule is drawn. Follows `capsuleWanted` on its own timing
-    /// so the open and close match the notch's: opening, the capsule turns
-    /// into the resting notch at once and the panel grows from it; closing, the
-    /// panel folds into the resting notch first and only then turns back into
-    /// the capsule (`syncCapsule`).
-    @State private var capsuleSettled = false
-
-    /// The capsule as drawn: never while `capsuleWanted` is false, so an open
-    /// panel can not keep the capsule's tint and round top from a stale
-    /// `capsuleSettled`.
-    private var capsule: Bool { capsuleSettled && capsuleWanted }
 
     /// The resting zone's height: the capsule's own, or the black zone's.
     private var zoneHeight: CGFloat {
@@ -987,6 +1022,8 @@ struct NotchIsland: View {
     /// direction of its own beyond "out".
     private var peekScaleX: CGFloat {
         guard peeking, !isOpen, !showsPrompt else { return 1 }
+        let w = max(width, 1)
+        if capsule { return (w + 8) / w }
         // Measured at the body's STRAIGHT sides, not at its top edge. The peek
         // flare carves `topFlare` off each side of the drawn form, so the plain
         // `(width + out * 2) / width` scale landed those sides back exactly
@@ -995,15 +1032,15 @@ struct NotchIsland: View {
         // against the flared body puts the real `hoverPeekOut` on each side;
         // the shoulders reach a touch further and taper back in, which is the
         // bezel transition they exist for.
-        let w = max(width, 1)
         return (w + NotchModel.hoverPeekOut * 2) / max(w - topFlare * 2, 1)
     }
 
     private var peekScaleY: CGFloat {
         guard peeking, !isOpen, !showsPrompt else { return 1 }
         let h = max(zoneHeight, 1)
-        // The thin capsule dilates about its centre by 2pt top and bottom.
-        if capsule { return (h + 4) / h }
+        // The thin capsule dilates about its centre by 1.5pt top and bottom so
+        // it stays comfortably inside the menu bar without looking puffy.
+        if capsule { return (h + 3) / h }
         return (h + NotchModel.hoverPeekOut) / h
     }
 
@@ -1451,8 +1488,8 @@ struct NotchIsland: View {
         // part of the motion.
         .overlay(IslandRim(shape: islandShape, fullRing: capsule ? 1 : 0)
             .animation(GlassMaterial.capsuleFade(toCapsule: capsule), value: capsule)
-            .animation(.easeOut(duration: 0.14)) {
-            $0.opacity(isOpen || peeking || metrics.floating ? 1 : 0)
+            .animation(.easeOut(duration: 0.16)) {
+            $0.opacity(isOpen || peeking || metrics.floating ? 1 : (capsule ? 0.5 : 0))
         })
         .overlay(alignment: .top) {
             if metrics.floating, isOpen, !model.showSettings, !model.cardAnchored() {
@@ -1526,10 +1563,11 @@ struct NotchIsland: View {
         // spring's scope, so the drop back to the edge rides the same motion.
         .offset(y: capsule ? NotchMetrics.capsuleGap : 0)
         // Spring expand (eased by how hard the cursor arrived — see `openSpring`);
-        // the collapse settles on the overshoot-free `closeSpring`.
+        // the collapse settles on `closeSpring`.
         // The floating card opens and closes at full size; its window moves it
         // (see `AppDelegate.slideCorner`).
         .animation(metrics.floating ? nil : (isOpen ? openSpring : closeSpring), value: isOpen)
+        .animation(metrics.floating ? nil : (capsule ? closeSpring : openSpring), value: capsule)
         // The busy/sense extension's own grow/retract (no open/close involved —
         // e.g. the detached answer lands while the notch rests) must NOT bounce:
         // an underdamped settle undershoots the rest width, and for a beat the
@@ -1541,8 +1579,6 @@ struct NotchIsland: View {
         .animation(busySettle, value: earRight)
         // The kick fires on the open *edge*, reading the entry vector the hover
         // just recorded. Closing lets any residual kick decay on its own.
-        .onAppear { capsuleSettled = capsuleWanted }
-        .onChange(of: capsuleWanted) { _, wanted in syncCapsule(wanted) }
         .onChange(of: isOpen) { _, nowOpen in
             if nowOpen { applyEntryKick() }
         }
@@ -1656,30 +1692,15 @@ struct NotchIsland: View {
     /// (longer response, more damping — an unhurried bloom); a fast entry only
     /// tightens it a little, so momentum shows up as the energetic end of the
     /// range, never as haste.
-    /// Into the notch: at once, on the transaction that opened the panel or
-    /// raised the ears (`capsule` is false whenever `capsuleWanted` is).
-    /// Back to the capsule: 0.1s into the close, on a spring as long as the
-    /// close's, so the two blend into one motion instead of running in turn.
-    private func syncCapsule(_ wanted: Bool) {
-        if !wanted {
-            capsuleSettled = false
-            return
-        }
-        guard !capsuleSettled else { return }
-        let delay = reduceMotion ? 0 : 0.1
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            guard capsuleWanted, !capsuleSettled else { return }
-            withAnimation(reduceMotion ? nil : .spring(response: 0.44, dampingFraction: 0.95)) {
-                capsuleSettled = true
-            }
-        }
-    }
-
     private var openSpring: Animation {
         guard !reduceMotion else {
             return .spring(response: 0.50, dampingFraction: 0.85)
         }
         let s = entryEnergy
+        if usesCapsuleStyle {
+            return .spring(response: 0.46 - 0.06 * s,
+                           dampingFraction: 0.82 - 0.08 * s)
+        }
         return .spring(response: 0.50 - 0.06 * s,
                        dampingFraction: 0.82 - 0.10 * s)
     }
@@ -1693,23 +1714,23 @@ struct NotchIsland: View {
     }
 
     /// The click level's swell, in and out: quick — it is an acknowledgement, and
-    /// a leisurely one reads as the panel starting to open — and overshoot-free,
-    /// so the retract can never render the island narrower than the hardware notch
-    /// it is impersonating (the constraint `busySettle` exists for; the swell hangs
-    /// over live menu bar exactly the same way).
+    /// a leisurely one reads as the panel starting to open — and overshoot-free
+    /// on a hardware notch so the retract can never render narrower than the
+    /// cutout. The floating capsule gets a touch more elastic give.
     private var peekSettle: Animation {
         guard !reduceMotion else { return .easeOut(duration: 0.16) }
+        if capsule { return .spring(response: 0.28, dampingFraction: 0.82) }
         return .spring(response: 0.26, dampingFraction: 0.95)
     }
 
     /// The retract animation. Paced to breathe with the open: leave-to-fold makes
     /// the close a constant companion, and a much faster retract reads as a harsh
-    /// clamp. Critically damped: an underdamped spring dips the island below its
-    /// resting height and climbs back — on a screen where the resting island
-    /// shows below the hardware cutout, that reads as the notch bouncing at the
-    /// end of every fold. Reduce-motion keeps the flat ease.
+    /// clamp. Critically damped on notched screens so it never dips narrower than
+    /// the cutout; on capsule screens a slightly livelier settle gives the pill a
+    /// natural Dynamic Island landing without bouncing.
     private var closeSpring: Animation {
         guard !reduceMotion else { return .easeOut(duration: 0.30) }
+        if usesCapsuleStyle { return .spring(response: 0.42, dampingFraction: 0.92) }
         return .spring(response: 0.46, dampingFraction: 1.0)
     }
 

@@ -62,6 +62,18 @@ final class PromptTextView: NSTextView {
         "〝", "〞", "〟", "「", "」", "『", "』",
     ]
 
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .arrow)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if mods == .command, event.keyCode == 36 /* Return */, onCommandSubmit() {
@@ -900,8 +912,25 @@ struct PromptField: NSViewRepresentable {
                 // Past the cap the box really is a scroller and the caret has to be
                 // chased — after the height is settled (the frame stops changing
                 // at the cap), so it only ever scrolls content that doesn't fit.
+                // Mid-growth after a paste the frame is still shorter than the
+                // text. Pinned to the top, the last line was cut by the bottom
+                // edge as it swept down and read as squashed. While the gap is
+                // more than a line and a half, the text rides the bottom edge
+                // instead, so the last line stays whole and the first lines come
+                // in from the top. A single wrapped line keeps the top anchor:
+                // its frame grows a tick later, and riding the bottom there
+                // moved the whole text up and back on every wrap.
+                let visible = scroll.contentView.bounds.height
+                let doc = tv.frame.height
+                let overflow = doc - visible
                 if scrollable {
                     if chaseCaret { tv.scrollRangeToVisible(tv.selectedRange()) }
+                } else if overflow > line * 1.5 {
+                    let target = NSPoint(x: 0, y: overflow.rounded())
+                    if abs(scroll.contentView.bounds.origin.y - target.y) > 0.5 {
+                        scroll.contentView.scroll(to: target)
+                        scroll.reflectScrolledClipView(scroll.contentView)
+                    }
                 } else if scroll.contentView.bounds.origin.y != 0 {
                     // Re-entrant by design: this posts a bounds change, which calls
                     // back into `report`. It terminates on the next pass — the
@@ -2040,7 +2069,7 @@ struct GlassSegmentCluster: View {
     }
 
     var body: some View {
-        let segmentRow = HStack(spacing: glass ? 2 : 6) {
+        let segmentRow = HStack(spacing: glass ? 0 : 6) {
             ForEach(identifiedSegments) { item in
                 let seg = item.segment
                 if showsTooltips && seg.showsTooltip {
@@ -2053,9 +2082,10 @@ struct GlassSegmentCluster: View {
                 }
             }
         }
+        .padding(.horizontal, glass && segments.count > 1 ? 4 : 0)
         Group {
             if glass {
-                LiquidGlassButtonGroup(orientation: .horizontal, hovered: clusterHovered || segments.contains { $0.engaged }) {
+                LiquidGlassButtonGroup(orientation: .horizontal, hovered: clusterHovered) {
                     segmentRow
                 }
             } else {
@@ -2358,75 +2388,71 @@ extension View {
     }
 }
 
-/// Sub-thread tag above a main-thread report, in `processTag` face like
-/// `CaptureLineLink` / `CloudMachineMark`. Clicking opens the sub-thread.
-struct SubThreadMark: View {
-    let title: String
-    let font: CGFloat
-    let action: () -> Void
+/// What an answer did ("Used cloud machine", "Saved a note", "Updated
+/// memory", …), drawn under the bubble as an emoji in a reaction chip's face
+/// (`ReactionChip`). Hover shows the words; a click opens what it points to.
+struct ProcessChip: View {
+    let emoji: String
+    let tip: String
+    /// An asset image (a product logo) in place of the emoji.
+    var logo: String? = nil
+    var action: (() -> Void)? = nil
     @State private var hovering = false
+    @Environment(\.chatBubbleGlass) private var glass
 
-    private var label: String { L("agent.process.usedSubThread") }
+    @ViewBuilder
+    private var mark: some View {
+        if let logo {
+            Image(logo)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 14, height: 14)
+                .clipShape(RoundedRectangle(cornerRadius: 3.5, style: .continuous))
+        } else {
+            Text(emoji)
+                .font(.system(size: 12))
+        }
+    }
 
     var body: some View {
-        Button(action: action) {
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(label)
-                    .sfFont(font)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if hovering {
-                    Image(icon: "arrow.up.right")
-                        .sfFont(Tokens.TypeSize.badge, weight: .semibold)
-                        .frame(width: 9, height: 9)
-                        .centeredOnTextGlyphs(fontSize: font)
+        let shape = Capsule(style: .continuous)
+        Button { action?() } label: {
+            mark
+                .padding(.horizontal, 7)
+                .frame(height: 22)
+                .background {
+                    if glass {
+                        Color.clear.smokedGlass(radius: 11, tint: nil)
+                    } else {
+                        AnswerBubbleBackground(shape: shape)
+                    }
                 }
-            }
-            .foregroundStyle(hovering ? Tokens.text2 : Tokens.text3)
-            .processTag(hovered: hovering)
+                .brightness(hovering && action != nil ? 0.04 : 0)
+                .contentShape(shape)
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        .accessibilityLabel(label)
-    }
-}
-
-/// "Used cloud machine" above an answer that ran something there. The settled
-/// headline's face, as plain text: it opens nothing.
-struct CloudMachineMark: View {
-    let font: CGFloat
-
-    var body: some View {
-        Text(L("agent.process.usedCloudMachine"))
-            .sfFont(font)
-            .lineLimit(1)
-            .foregroundStyle(Tokens.text3)
-            .processTag()
-    }
-}
-
-/// "Used a folder" above an answer whose file calls worked in a folder on this
-/// Mac; "Used 3 folders" for more than one. Hover shows the paths.
-/// Plain text, like `CloudMachineMark`.
-struct FolderMark: View {
-    let folders: [String]
-    let font: CGFloat
-
-    private var label: String {
-        folders.count == 1 ? L("agent.process.usedOneFolder")
-                           : L("agent.process.usedFolders", folders.count)
+        .notchTooltip(tip, edge: .top, delay: 0.15)
+        .accessibilityLabel(tip)
     }
 
-    var body: some View {
-        Text(label)
-            .sfFont(font)
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .foregroundStyle(Tokens.text3)
-            .processTag()
-            .help(folders.joined(separator: "\n"))
+    static func emoji(for kind: CaptureRequest.Kind) -> String {
+        switch kind {
+        case .note:           return "📝"
+        case .reminder:       return "⏰"
+        case .event:          return "📅"
+        case .memory:         return "🧠"
+        case .reminderUpdate: return "🔔"
+        case .mailDraft:      return "✉️"
+        case .copied:         return "📋"
+        }
     }
+
+    static let cloudMachine = "☁️"
+    static let folder = "📁"
+    static let subThread = "🧵"
 }
 
 /// The action line under an answer: "Continue" on a cut-off answer. The capture
@@ -3681,6 +3707,14 @@ struct AssistantTurnView: View {
     /// card and the island interpolate this instead of cutting to the open or
     /// closed size in one frame.
     @State private var revealedListHeight: CGFloat = 0
+    /// The later bubbles already there when this answer was first drawn; the
+    /// ones that land after it grow in (`landsLive`).
+    @State private var restIDsAtAppear: Set<String>? = nil
+
+    private func landsLive(_ id: String) -> Bool {
+        guard let restIDsAtAppear else { return false }
+        return !restIDsAtAppear.contains(id)
+    }
     /// Chevron and list opacity, flipped in the same transaction as the height.
     @State private var listExpandedVisual = false
     /// The settled "Searched the web" headline, same brighten as the capture
@@ -3710,23 +3744,18 @@ struct AssistantTurnView: View {
         0
     }
 
-    /// Captures shown as pills above the answer. Memory updates stay silent
-    /// and do not render an "Updated memory" tag.
-    private var visibleCaptures: [NotchModel.Turn.Capture] {
-        captures.filter { $0.kind != .memory }
-    }
 
     /// The card holds nothing but a running tool's wait line. It shows no
     /// fill or border then, and the orb sits on the column's left edge.
     private var toolWaitOnly: Bool {
-        showWait && toolRunning && agentTrail.isEmpty && visibleCaptures.isEmpty
+        showWait && toolRunning && agentTrail.isEmpty
     }
 
     /// The card holds nothing but the wait before the first word (no tool
     /// running yet): the mark and the mood word. Same as `toolWaitOnly`: no
     /// fill or border, and the mark sits on the column's left edge.
     private var dotsWaitOnly: Bool {
-        showWait && !toolRunning && agentTrail.isEmpty && visibleCaptures.isEmpty
+        showWait && !toolRunning && agentTrail.isEmpty
     }
 
     /// The card holds nothing but the working reading block ("Reading 6
@@ -3734,7 +3763,7 @@ struct AssistantTurnView: View {
     /// the orb sits on the column's left edge. The chrome returns with the
     /// first answer text.
     private var readingWaitOnly: Bool {
-        showsReadingBlock && streaming && !hasText && agentTrail.isEmpty && visibleCaptures.isEmpty
+        showsReadingBlock && streaming && !hasText && agentTrail.isEmpty
     }
 
     /// The orb's distance from the card's top and left edges in the wait pill.
@@ -4013,18 +4042,7 @@ struct AssistantTurnView: View {
                 .buttonStyle(.plain).exemptsDoubleClickPin()
                 .onHover { headerHovering = $0 }
                 .animation(.easeOut(duration: Tokens.hoverFade), value: headerHovering)
-                // Beside the headline, outside its button: capture links and
-                // marks share the same row instead of wrapping onto a second line.
-                if !visibleCaptures.isEmpty || showsMarks {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        captureLinks
-                        marks
-                    }
-                    .transition(.opacity)
-                }
             }
-            .animation(.easeOut(duration: 0.2), value: showsMarks)
-            .animation(.easeOut(duration: 0.2), value: visibleCaptures.count)
             // Always mounted, opened by HEIGHT — an `if` would insert the list at
             // full size and only crossfade it, which is what made open and shut
             // read as a jump. Clipped so the rows slide out of view under the
@@ -4093,31 +4111,34 @@ struct AssistantTurnView: View {
     /// trail already lists each step, so it gets no second mention.
     private var showsCloudMark: Bool { usedCloudMachine && agentTrail.isEmpty && hasText }
 
-    /// The folder line, under the same rule as `showsCloudMark`.
-    private var showsFolderMark: Bool { !folders.isEmpty && agentTrail.isEmpty && hasText }
-
-    /// Either line is up: they sit in the capture row above the answer.
-    private var showsMarks: Bool { showsCloudMark || showsFolderMark }
-
-    /// Captures of one kind share a tag, which opens the first.
-    @ViewBuilder
-    private var captureLinks: some View {
-        ForEach(Self.captureGroups(visibleCaptures), id: \.first?.kind) { group in
-            if let first = group.first {
-                CaptureLineLink(capture: first, font: waitFont,
-                                action: onOpenCapture.map { open in { open(first) } })
-            }
+    /// The words a capture chip shows on hover. A memory update adds the file.
+    private static func captureTip(_ capture: NotchModel.Turn.Capture) -> String {
+        let label = CaptureLineLink.label(for: capture.kind)
+        if capture.kind == .memory, let data = capture.link?.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let file = obj["file"] as? String {
+            return label + "\n" + file
         }
+        return label
     }
 
-    /// "Used cloud machine" and the folder line.
+    private var hasProcessChips: Bool {
+        !captures.isEmpty || showsCloudMark
+    }
+
+    /// What this answer did, as emoji chips under its first bubble, ahead of
+    /// its reactions. Captures of one kind share a chip, which opens the first.
     @ViewBuilder
-    private var marks: some View {
-        if showsCloudMark {
-            CloudMachineMark(font: waitFont)
+    private var processChips: some View {
+        ForEach(Self.captureGroups(captures), id: \.first?.kind) { group in
+            if let first = group.first {
+                ProcessChip(emoji: ProcessChip.emoji(for: first.kind),
+                            tip: Self.captureTip(first),
+                            action: first.kind == .copied ? nil : onOpenCapture.map { open in { open(first) } })
+            }
         }
-        if showsFolderMark {
-            FolderMark(folders: folders, font: waitFont)
+        if showsCloudMark {
+            ProcessChip(emoji: ProcessChip.cloudMachine, tip: L("agent.process.usedCloudMachine"))
         }
     }
 
@@ -4127,7 +4148,7 @@ struct AssistantTurnView: View {
     /// Whether the card has anything to hold. An `ask_user` card on its own is
     /// already a card; an empty answer card around nothing would be a blank box.
     private var cardHasContent: Bool {
-        hasLeadText || showWait || showsReadingBlock || !visibleCaptures.isEmpty
+        hasLeadText || showWait || showsReadingBlock
             || !agentTrail.isEmpty || (showActivityRow && !linkLayout.hasMore)
             || showsLeadTaskLinks
     }
@@ -4136,7 +4157,7 @@ struct AssistantTurnView: View {
     /// captures or reading block): the table's own box is the bubble.
     private var leadIsTableOnly: Bool {
         hasLeadText && !showWait && !showsReadingBlock && agentTrail.isEmpty
-            && visibleCaptures.isEmpty && !showsMarks && !showActivityRow && !showsLeadTaskLinks
+            && !showActivityRow && !showsLeadTaskLinks
             && MarkdownParser.isTableOnly(linkLayout.lead)
     }
 
@@ -4176,10 +4197,13 @@ struct AssistantTurnView: View {
                            timestamp: streaming ? nil : sentAt) {
                     cardContent
                 }
+                    // Where the wait bubble is, for the row drawn natively once
+                    // the answer is in (`NativeMessageRow.RowView.playGrow`).
+                    .modifier(HeldAnswerFrame(id: turnID, active: showWait))
                     .liquidGlassContextMenu(entries: { answerTurnEntries(segment: "lead", excerpt: layout.lead) },
                                             fallback: { answerTurnMenu })
                     .transition(Self.leaving)
-                reactionChips(on: "lead", excerpt: layout.lead)
+                reactionChips(on: "lead", excerpt: layout.lead, process: true)
             }
 
             // Each later message and each page handed over on its own line is
@@ -4191,6 +4215,7 @@ struct AssistantTurnView: View {
                 case .link(let url, let label):
                     let title = cardTitle(url, label: label)
                     LinkCardView(url: url, title: title, timestamp: streaming ? nil : sentAt)
+                        .environment(\.lgGrowsIn, landsLive(item.id))
                         .liquidGlassContextMenu(
                             entries: {
                                 answerTurnEntries(
@@ -4224,6 +4249,7 @@ struct AssistantTurnView: View {
                                 .textSelection(.enabled)
                         }
                     }
+                    .environment(\.lgGrowsIn, landsLive(item.id))
                     .liquidGlassContextMenu(entries: { answerTurnEntries(segment: item.id, excerpt: body) },
                                             fallback: { answerTurnMenu })
                     .transition(Self.landing)
@@ -4232,8 +4258,10 @@ struct AssistantTurnView: View {
                     let imageURL = ImageMenuActions.firstImageURL(in: body)
                     let bubbleContent: BubbleContent = imageURL.map { .image(url: $0) } ?? .text
                     FractionWidthLayout(fraction: cardWidthFraction) {
+                        // Inside the layout: the grow ends on the images, not the column.
                         MarkdownBlocks(source: body, baseFont: cardFont, color: color,
                                        hoverTimestamp: (!flat && !streaming) ? sentAt : nil)
+                            .modifier(LGGrowOnAppear(active: landsLive(item.id)))
                     }
                     .liquidGlassContextMenu(entries: { answerTurnEntries(segment: item.id, excerpt: "[image]",
                                                                          content: bubbleContent) },
@@ -4246,6 +4274,7 @@ struct AssistantTurnView: View {
                 AnswerCard(flat: flat) {
                     taskLinksFooter
                 }
+                .environment(\.lgGrowsIn, restIDsAtAppear != nil)
                 .liquidGlassContextMenu(entries: { answerTurnEntries(segment: "tasks", excerpt: renderedText) },
                                         fallback: { answerTurnMenu })
                 .transition(Self.landing)
@@ -4253,6 +4282,7 @@ struct AssistantTurnView: View {
             // The next bubble is on its way.
             if typing {
                 typingBubble
+                    .environment(\.lgGrowsIn, restIDsAtAppear != nil)
                     .transition(Self.landing)
             }
 
@@ -4292,7 +4322,7 @@ struct AssistantTurnView: View {
         }
         .animation(ReactionChips.spring, value: userReactions)
         .animation(ReactionChips.spring, value: modelReactions)
-        .animation(Self.reveal, value: showWait)
+        .animation(.lgGrow(.lead, pace: revealPace), value: showWait)
         .animation(.easeInOut(duration: Self.fade), value: showActivityRow)
         .animation(.easeInOut(duration: 0.12), value: activity != nil)
         // The question card fades in when the model asks and out when the pick (or
@@ -4301,7 +4331,10 @@ struct AssistantTurnView: View {
         .animation(.easeOut(duration: Self.fade), value: showsReadingBlock)
         .animation(Self.landingSpring, value: landed)
         .animation(Self.landingSpring, value: typing)
-        .onAppear { syncPacer(layout) }
+        .onAppear {
+            if restIDsAtAppear == nil { restIDsAtAppear = Set(restItems.map(\.id)) }
+            syncPacer(layout)
+        }
         .onChange(of: layout.rest) { _, _ in syncPacer(linkLayout) }
         .onChange(of: streaming) { _, _ in syncPacer(linkLayout) }
     }
@@ -4315,10 +4348,11 @@ struct AssistantTurnView: View {
         streaming && !isAgent && pendingQuestion == nil
     }
 
-    /// The wait bubble growing into the whole answer: the height, the width
-    /// and the crossfade from wait line to text, all on this one curve.
-    /// Critically damped, so the bubble stops at its height without passing it.
-    static let reveal: Animation = .spring(response: 0.55, dampingFraction: 1.0)
+    /// The wait bubble growing into the whole answer the way a select's menu
+    /// grows out of its chip (`LGGrow`): the size on the menu's spring, the
+    /// wait line going over its first 30%, the text coming in from 40% to 90%.
+    static let reveal: Animation = .lgGrow(.lead)
+    private var revealPace: Double { LGGrow.pace(forTextLength: text.count) }
 
     /// A bubble after the first fades in where it stands while the thread
     /// moves up to make room (`landingSpring`).
@@ -4326,8 +4360,10 @@ struct AssistantTurnView: View {
     private static let leaving: AnyTransition = .asymmetric(
         insertion: .identity,
         removal: .opacity.combined(with: .offset(y: -14)))
+    /// A bubble landing grows in itself (`LGGrowOnAppear`, `lgGrowsIn`) once
+    /// it is drawn, so the insertion has no motion of its own.
     private static let landing: AnyTransition = .asymmetric(
-        insertion: .opacity.animation(MessageArrivalPacer.assistantOpacityCurve),
+        insertion: .identity,
         removal: .opacity.combined(with: .scale(scale: 0.94, anchor: .bottomLeading))
     )
     /// Also the curve of the thread's scroll to its tail when a bubble lands
@@ -4427,16 +4463,6 @@ struct AssistantTurnView: View {
                 AgentWorkTrailView(entries: agentTrail, baseFont: cardFont)
                     .padding(.bottom, hasText ? 6 : 0)
             }
-            // What this answer filed, in the settled headline's face. When a
-            // reading block is present, captures and marks sit on its row.
-            if !showsReadingBlock && (!visibleCaptures.isEmpty || showsMarks) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    captureLinks
-                    marks
-                }
-                .padding(.bottom, hasLeadText ? 1 : 0)
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
             // What this answer read (see `readingBlock`) — present from the first
             // result through the settled turn.
             if showsReadingBlock {
@@ -4480,9 +4506,9 @@ struct AssistantTurnView: View {
                 // Vertical clip only: a code block reaches past this column by
                 // the card's horizontal outset (`CodeBlockView`).
                 .clipShape(VerticalClip())
-                // The answer fades in as the wait line fades out, on the same
-                // curve as the bubble's growth (`reveal`).
-                .opacity(showWait ? 0 : 1)
+                // The answer comes in as the menu's rows do, from 40% to 90%
+                // of the bubble's growth (`LGGrow.content`).
+                .animation(.lgGrow(.content, pace: revealPace)) { $0.opacity(showWait ? 0 : 1) }
                 // A zero-height row still takes the stack's 6pt spacing, which
                 // left a choice-card-only turn with a 6pt band above the card.
                 .padding(.top, answerCollapsed ? -6 : 0)
@@ -4529,7 +4555,12 @@ struct AssistantTurnView: View {
                                 .transition(.opacity)
                         }
                     }
-                    .opacity(showWait ? 1 : 0)
+                    // Goes as the chip's label does when its menu grows
+                    // (`LGGrow.labelOut`): over the growth's first 30%, blurring.
+                    .animation(.lgGrow(.label, pace: revealPace)) {
+                        $0.opacity(showWait ? 1 : 0)
+                            .blur(radius: showWait ? 0 : LGMenu.labelBlur)
+                    }
                     .allowsHitTesting(false)
                 }
 
@@ -4611,17 +4642,18 @@ struct AssistantTurnView: View {
 
     /// The emoji the user put on one bubble, right under it.
     @ViewBuilder
-    private func reactionChips(on segment: String, excerpt: String) -> some View {
+    private func reactionChips(on segment: String, excerpt: String, process: Bool = false) -> some View {
         let emoji = reactions(on: segment)
         let notchi = notchiReactions(on: segment)
-        if !streaming, !emoji.isEmpty || !notchi.isEmpty {
-            ReactionChips(reactions: emoji, modelReactions: notchi,
-                          toggle: onToggleReaction.map { toggle in { toggle($0, segment, excerpt) } })
+        let showsProcess = process && hasProcessChips
+        if !streaming, showsProcess || !emoji.isEmpty || !notchi.isEmpty {
+            HStack(spacing: 4) {
+                if showsProcess { processChips }
+                ReactionChips(reactions: emoji, modelReactions: notchi,
+                              toggle: onToggleReaction.map { toggle in { toggle($0, segment, excerpt) } })
+            }
                 .padding(.top, ReactionChips.gap - 6)
                 .transition(ReactionChips.appear)
-        }
-        if !streaming {
-            ReactionResponseLine(segment: segment)
         }
     }
 
@@ -5226,6 +5258,8 @@ struct AnswerCard<Content: View>: View {
     @Environment(\.cardWidthFraction) private var widthFraction
     @Environment(\.chatBubbleGlass) private var glass
     @Environment(\.colorScheme) private var colorScheme
+    /// Just arrived: the bubble grows in as a select's menu does (`LGGrowOnAppear`).
+    @Environment(\.lgGrowsIn) private var growsIn
 
     private var radius: CGFloat {
         guard visible else { return 0 }
@@ -5264,6 +5298,7 @@ struct AnswerCard<Content: View>: View {
                 .padding(.horizontal, pad ? ChatBubbleChrome.glassHorizontalPad : 0)
                 .padding(.vertical, pad ? ChatBubbleChrome.glassVerticalPad : 0)
                 .modifier(OptionalSmokedGlass(radius: radius, on: showsGlass))
+                .modifier(LGGrowOnAppear(active: growsIn && showsGlass))
                 .contentShape(shape)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     cardHeight = $0
@@ -5292,6 +5327,7 @@ struct AnswerCard<Content: View>: View {
                         .opacity(chrome && pad ? 1 : 0)
                         .animation(.easeOut(duration: 0.2), value: chrome)
                 }
+                .modifier(LGGrowOnAppear(active: growsIn && pad))
                 .contentShape(shape)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     cardHeight = $0
@@ -5369,19 +5405,9 @@ struct BubbleHoverTimestamp: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.chatBubbleGlass) private var glass
     @State private var hovering = false
-    @State private var trailingSpace: CGFloat = 0
 
     func body(content: Content) -> some View {
         content
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                guard let sv = proxy.bounds(of: .scrollView) else { return 0 }
-                // In `MenuBarChat`, `trailingSlack` extends past the right edge
-                // of the screen when right-aligned, and `glassGutter` pads the
-                // scroll view outside the chat frame — subtract both so we
-                // measure only the visible room inside the bubbles' column.
-                let offscreen = glass ? (MenuBarChat.trailingSlack + MenuBarChat.glassGutter) : 0
-                return floor(max(0, sv.maxX - proxy.frame(in: .scrollView).maxX - offscreen))
-            } action: { trailingSpace = $0 }
             .onHover { over in
                 guard date != nil, enabled else {
                     if hovering { hovering = false }
@@ -5394,39 +5420,34 @@ struct BubbleHoverTimestamp: ViewModifier {
             .overlay(alignment: .bottomTrailing) {
                 if let date, hovering, enabled {
                     let label = messageTimeStamp(date)
-                    if trailingSpace >= Self.neededTrailingWidth(for: label) {
-                        Color.clear
-                            .frame(width: 0, height: 0)
-                            .overlay(alignment: .bottomLeading) {
-                                Text(label)
-                                    .sfFont(Tokens.TypeSize.caption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(Tokens.text4)
-                                    .lineLimit(1)
-                                    .fixedSize()
-                                    .padding(.leading, 8)
-                                    .padding(.bottom, 4)
-                                    .transition(.opacity)
-                            }
-                            .allowsHitTesting(false)
-                    } else {
+                    // On the bubble's trailing corner when the bubble is wider
+                    // than the pill. Under a narrower bubble ("在"), trailing
+                    // put the pill past the bubble's leading edge, where the
+                    // list's clip cut it off; it starts at that edge instead.
+                    ViewThatFits(in: .horizontal) {
                         timestampPill(for: label)
-                            .offset(y: 7)
-                            .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottomTrailing)))
-                            .allowsHitTesting(false)
+                        timestampPill(for: label)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     }
+                        .offset(y: 7)
+                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottomTrailing)))
+                        .allowsHitTesting(false)
                 }
             }
     }
 
-    private static func neededTrailingWidth(for text: String) -> CGFloat {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: Tokens.TypeSize.caption, weight: .regular)
-        let textWidth = (text as NSString).size(withAttributes: [.font: font]).width
-        // 8pt leading gap + text width + 6pt margin from the scroll view edge.
-        return ceil(textWidth) + 14
-    }
-
     private func timestampPill(for label: String) -> some View {
+        TimestampPill(label: label)
+    }
+}
+
+/// The hover timestamp's capsule (`BubbleHoverTimestamp`); `NativeMessageRow`
+/// draws the same one.
+struct TimestampPill: View {
+    let label: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
         let shape = Capsule(style: .continuous)
         let isLight = colorScheme == .light
         return Text(label)
@@ -5466,6 +5487,9 @@ struct BubbleHoverTimestamp: ViewModifier {
 struct FractionWidthLayout: Layout {
     let fraction: CGFloat
     var hugs: Bool = false
+    /// The child stands at the trailing edge of the width it is given
+    /// (`ownMessagesTrailing`).
+    var trailing: Bool = false
     /// A width the child's ideal width is known to reach. Once it reaches the
     /// limit the child gets the limit and its ideal width is never measured.
     var idealAtLeast: CGFloat = 0
@@ -5545,7 +5569,8 @@ struct FractionWidthLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
                        subviews: Subviews, cache: inout Ideal) {
         guard let child = subviews.first else { return }
-        child.place(at: bounds.origin, anchor: .topLeading,
+        child.place(at: trailing ? CGPoint(x: bounds.maxX, y: bounds.minY) : bounds.origin,
+                    anchor: trailing ? .topTrailing : .topLeading,
                     proposal: ProposedViewSize(width: childWidth(available: bounds.width,
                                                                  subviews: subviews, cache: cache),
                                                height: bounds.height))
@@ -5700,16 +5725,17 @@ extension EnvironmentValues {
     }
 }
 
-private struct ChatGlassCulledKey: EnvironmentKey {
+private struct OwnMessagesTrailingKey: EnvironmentKey {
     static let defaultValue = false
 }
 
 extension EnvironmentValues {
-    /// The message is far from the visible part of the list, so its glass is
-    /// not drawn (`CullsOffscreenGlass` in `MenuBarChat`).
-    var chatGlassCulled: Bool {
-        get { self[ChatGlassCulledKey.self] }
-        set { self[ChatGlassCulledKey.self] = newValue }
+    /// The user's own messages stand at the column's trailing edge, as in a
+    /// chat app. The Notchi window sets it; its column is wide enough for the
+    /// two sides to read as two people.
+    var ownMessagesTrailing: Bool {
+        get { self[OwnMessagesTrailingKey.self] }
+        set { self[OwnMessagesTrailingKey.self] = newValue }
     }
 }
 
@@ -5770,6 +5796,10 @@ struct InlineMarkdownText: View {
         cache.countLimit = 512
         return cache
     }()
+
+    /// The cached inline parse of `raw`, links marked but not yet painted
+    /// (`MessageText` paints them in AppKit). Safe off the main thread.
+    static func inlineParse(_ raw: String) -> AttributedString { parsed(raw).text }
 
     private static func parsed(_ raw: String) -> Parsed {
         let key = raw as NSString
@@ -7651,17 +7681,27 @@ struct MarkdownBlockRow: View, Equatable {
                 length: Self.fadeLength(block)))
     }
 
+    /// Settled text is drawn by AppKit from a layout made ahead of time
+    /// (`MessageText`); the growing tail of a streaming answer stays a `Text`,
+    /// for its per-glyph fade.
+    private var native: Bool { !fadeTail && !isStreamingTail }
+
     @ViewBuilder
     private var rowContent: some View {
         switch block {
         case .heading(let level, let text):
             let size = max(baseFont, baseFont + CGFloat(7 - min(level, 5)) * 1.5)
-            InlineMarkdownText(text, linkColor: color)
-                .sfFont(size, weight: .semibold)
-                .tracking(-0.1)
-                .foregroundStyle(color)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            if native {
+                MessageText(raw: text, size: size, weight: .semibold, tracking: -0.1,
+                            color: color, linkColor: color)
+            } else {
+                InlineMarkdownText(text, linkColor: color)
+                    .sfFont(size, weight: .semibold)
+                    .tracking(-0.1)
+                    .foregroundStyle(color)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
 
         case .bullet(let text, let indent):
             listRow(text: text, indent: indent) {
@@ -7679,13 +7719,20 @@ struct MarkdownBlockRow: View, Equatable {
             }
 
         case .quote(let text):
-            InlineMarkdownText(text, linkColor: color.opacity(0.8))
-                .sfFont(baseFont)
-                .tracking(-0.05)
-                .lineSpacing(baseFont * 0.45)
-                .foregroundStyle(color.opacity(0.8))
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            Group {
+                if native {
+                    MessageText(raw: text, size: baseFont, tracking: -0.05, lineSpacing: baseFont * 0.45,
+                                color: color.opacity(0.8), linkColor: color.opacity(0.8))
+                } else {
+                    InlineMarkdownText(text, linkColor: color.opacity(0.8))
+                        .sfFont(baseFont)
+                        .tracking(-0.05)
+                        .lineSpacing(baseFont * 0.45)
+                        .foregroundStyle(color.opacity(0.8))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
                 .padding(.leading, 13)
                 .overlay(alignment: .leading) {
                     // The accent bar that marks the island as quoted speech.
@@ -7696,13 +7743,18 @@ struct MarkdownBlockRow: View, Equatable {
                 .padding(.vertical, 2)
 
         case .paragraph(let text):
-            InlineMarkdownText(text, linkColor: color)
-                .sfFont(baseFont)
-                .tracking(-0.05)
-                .lineSpacing(baseFont * 0.6)
-                .foregroundStyle(color)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            if native {
+                MessageText(raw: text, size: baseFont, tracking: -0.05, lineSpacing: baseFont * 0.6,
+                            color: color, linkColor: color)
+            } else {
+                InlineMarkdownText(text, linkColor: color)
+                    .sfFont(baseFont)
+                    .tracking(-0.05)
+                    .lineSpacing(baseFont * 0.6)
+                    .foregroundStyle(color)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
 
         case .code(let language, let text):
             // A `viz` / `card` fence is a visual block, not code. While the
@@ -7765,13 +7817,20 @@ struct MarkdownBlockRow: View, Equatable {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             marker()
                 .frame(minWidth: 16, alignment: .trailing)
-            InlineMarkdownText(text, linkColor: color.opacity(textOpacity))
-                .sfFont(baseFont)
-                .tracking(-0.05)
-                .lineSpacing(baseFont * 0.5)
-                .foregroundStyle(color.opacity(textOpacity))
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            Group {
+                if native {
+                    MessageText(raw: text, size: baseFont, tracking: -0.05, lineSpacing: baseFont * 0.5,
+                                color: color.opacity(textOpacity), linkColor: color.opacity(textOpacity))
+                } else {
+                    InlineMarkdownText(text, linkColor: color.opacity(textOpacity))
+                        .sfFont(baseFont)
+                        .tracking(-0.05)
+                        .lineSpacing(baseFont * 0.5)
+                        .foregroundStyle(color.opacity(textOpacity))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.leading, CGFloat(indent) * 16)
@@ -7819,10 +7878,21 @@ private struct MarkdownTableView: View {
 
     private var columnCount: Int { header.count }
 
-    /// Four or more columns don't fit the panel's width without squeezing each
-    /// into a sliver of wrapped words: such a table keeps a readable width per
-    /// column and scrolls sideways instead.
-    private var scrolls: Bool { columnCount >= 4 }
+    /// The width the table is given (the text column's).
+    @State private var width: CGFloat = 0
+    /// The narrowest a column can be and still read as words.
+    private static let minColumn: CGFloat = 96
+
+    /// A table whose columns cannot each have `minColumn` in the text column
+    /// keeps a readable width per column and scrolls sideways inside the
+    /// column; one that can fills the column and wraps its cells. Before the
+    /// first layout, four or more columns scroll.
+    private var scrolls: Bool {
+        guard width > 0 else { return columnCount >= 4 }
+        let need = CGFloat(columnCount) * Self.minColumn
+            + CGFloat(max(columnCount - 1, 0)) * 14 + 24
+        return need > width
+    }
 
     var body: some View {
         Group {
@@ -7841,6 +7911,7 @@ private struct MarkdownTableView: View {
                 .strokeBorder(Tokens.hairline, lineWidth: 0.5)
         )
         .modifier(OptionalSmokedGlass(radius: Tokens.Radius.control, on: onDesktop))
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .overlay(alignment: .topTrailing) {
             if hovering || copied { copyButton.padding(6).transition(.opacity) }
         }
@@ -8460,7 +8531,25 @@ struct CodeBlockView: View {
     private static let foldOver = 30
     private static let foldTo = 12
 
+    /// Long lines wrap (the default) or run on and scroll sideways. Offered
+    /// only when a line is wider than the block (`overflows`).
+    @State private var wraps = true
+    /// The block's drawn width, which `overflows` measures lines against.
+    @State private var blockWidth: CGFloat = 0
+
     private var lineCount: Int { text.reduce(1) { $1 == "\n" ? $0 + 1 : $0 } }
+    /// A line of the shown text is wider than the room for it. Estimated from
+    /// the longest line's character count in the monospaced font, so the
+    /// block is laid out once.
+    private var overflows: Bool {
+        guard !isDraft, blockWidth > 0 else { return false }
+        let longest = shownText.split(separator: "\n", omittingEmptySubsequences: false)
+            .reduce(0) { max($0, $1.count) }
+        let room = blockWidth - 20 - Self.side * 2
+        return CGFloat(longest) * (baseFont - 1) * 0.6 > room
+    }
+    /// Room kept clear on the right for the buttons in the corner.
+    private var trailingRoom: CGFloat { overflows ? Self.side * 2 : Self.side }
     /// A `draft` fence holds a piece the user will paste whole (an email, a
     /// post): it reads as body text, never folds, and copies as written.
     private var isDraft: Bool { language?.lowercased() == "draft" }
@@ -8497,15 +8586,22 @@ struct CodeBlockView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     // Keeps the first line clear of the copy chip.
                     .padding(.trailing, Self.side)
-            } else {
-                Text(CodeHighlighter.highlighted(shownText, language: language))
-                    .font(.system(size: baseFont - 1, weight: .regular, design: .monospaced))
-                    .foregroundStyle(color)
+            } else if wraps || !overflows {
+                codeText
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     // Keeps the line clear of the copy button.
-                    .padding(.trailing, Self.side)
+                    .padding(.trailing, trailingRoom)
+            } else {
+                // Lines run on and the block scrolls sideways, inside the
+                // text column (the table's scroller, `MarkdownTableView`).
+                NotchScrollView(.horizontal) {
+                    codeText
+                        .textSelection(.enabled)
+                        .fixedSize()
+                        .padding(.trailing, trailingRoom)
+                }
             }
             // The question bubble's Show more toggle, in its quiet text4.
             if folds {
@@ -8532,16 +8628,17 @@ struct CodeBlockView: View {
             )
             .overlay(alignment: singleLine ? .trailing : .topTrailing) {
                 if singleLine {
-                    copyButton
+                    cornerButtons
                         .padding(.trailing, Self.inset)
                 } else {
-                    copyButton
+                    cornerButtons
                         .padding(Self.inset)
                         .offset(y: stickyY)
                 }
             }
             .padding(.horizontal, -horizontalOutset)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { blockHeight = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { blockWidth = $0 }
             // Read on every scroll frame, but the button only redraws when the
             // clamped offset changes — a block fully in view or off screen keeps
             // the same value, so a long thread's other blocks stay put while one
@@ -8549,6 +8646,40 @@ struct CodeBlockView: View {
             // on every frame).
             .onGeometryChange(for: CGFloat.self) { stickyOffset(in: $0) } action: { stickyY = $0 }
             .onHover { hovering = $0 }
+    }
+
+    private var codeText: Text {
+        Text(CodeHighlighter.highlighted(shownText, language: language))
+            .font(.system(size: baseFont - 1, weight: .regular, design: .monospaced))
+            .foregroundStyle(color)
+    }
+
+    /// The wrap toggle, when a line overflows, then copy.
+    private var cornerButtons: some View {
+        HStack(spacing: 0) {
+            if overflows { wrapButton }
+            copyButton
+        }
+    }
+
+    /// Same bare glyph as the copy button. Full strength while lines run on,
+    /// so the block shows it is not in its default state.
+    private var wrapButton: some View {
+        Button {
+            withAnimation(.easeOut(duration: Tokens.hoverFade)) { wraps.toggle() }
+        } label: {
+            Image(icon: "text.alignleft")
+                .sfFont(Tokens.TypeSize.label, weight: .regular)
+                .foregroundStyle(hovering || !wraps ? Tokens.text1 : Tokens.text3)
+                .frame(width: Self.side, height: Self.side)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .exemptsDoubleClickPin()
+        .opacity(hovering || !wraps ? 1.0 : 0.6)
+        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
+        .notchTooltip(L(wraps ? "code.wrap.off" : "code.wrap.on"))
+        .accessibilityLabel(L(wraps ? "code.wrap.off" : "code.wrap.on"))
     }
 
     private var copyButton: some View {
@@ -10344,3 +10475,40 @@ extension View {
 }
 
 
+
+
+// MARK: - The answer as an AppKit row
+
+extension AssistantTurnView {
+    /// The blocks of a settled answer that is one bubble of text and nothing
+    /// else, which `NativeMessageRow` draws; nil for any other answer.
+    var nativeBlocks: [MarkdownBlock]? {
+        guard !streaming, !isAgent, !flat, pendingQuestion == nil, agentTrail.isEmpty,
+              onContinue == nil, attachedTaskLinks.isEmpty, subThreadTitle == nil,
+              (replyQuote ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              InterruptedNotice.split(text).notice == nil,
+              !hasProcessChips,
+              reactions(on: "lead").isEmpty, notchiReactions(on: "lead").isEmpty
+        else { return nil }
+        let layout = linkLayout
+        guard !layout.hasMore, hasLeadText else { return nil }
+        let blocks = MarkdownParser.parseCached(layout.lead)
+        guard !blocks.isEmpty, blocks.allSatisfy({ block in
+            switch block {
+            case .paragraph, .heading, .bullet, .ordered, .quote, .divider: return true
+            default: return false
+            }
+        }) else { return nil }
+        return blocks
+    }
+
+    /// The first bubble's markdown (`linkLayout.lead`).
+    var nativeSource: String { linkLayout.lead }
+    var nativeFont: CGFloat { cardFont }
+    var nativeColor: Color { color }
+
+    /// The bubble's context menu, as the SwiftUI card builds it.
+    func nativeMenuEntries() -> [LGDropdownEntry] {
+        answerTurnEntries(segment: "lead", excerpt: linkLayout.lead)
+    }
+}

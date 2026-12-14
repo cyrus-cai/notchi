@@ -298,7 +298,7 @@ private final class DetachedWindow: NSPanel, SelectionQuoteTarget {
         // `AppKitTextInteractionView` that `hitTest` never returns (the hosting
         // view answers for it). Found by frame instead, so a drag across the
         // question or the answer selects rather than moving the window.
-        return selectableTextView(at: event.locationInWindow) == nil
+        return selectableTextView(at: event.locationInWindow, native: true) == nil
     }
 
     /// LSUIElement app: there is no menu-bar Close item to catch ⌘W, so the
@@ -4568,12 +4568,6 @@ struct DetachedThreadView: View {
                             VStack(alignment: .leading, spacing: 14) {
                                 ForEach(renderedTurns) { turn in
                                     turnView(turn)
-                                        .environment(\.reactionResponse, model.map { model in
-                                            ReactionResponseContext(
-                                                model: model, turnID: turn.id,
-                                                thread: { [store] in store.turns },
-                                                jump: { model.jumpToTurn.send($0) })
-                                        })
                                         .modifier(MessageFlyIn(turnID: turn.id, enabled: true))
                                 }
                                 Color.clear.frame(height: 1)
@@ -5178,20 +5172,26 @@ struct DetachedThreadView: View {
                 UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
                                    savedOnly: turn.savedOnly, flat: compactShortcut,
-                                   sentAt: store.turns.timestamp(for: turn.id))
+                                   sentAt: store.turns.timestamp(for: turn.id), showsChannelChip: false)
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: replyAction(for: turn),
                                                             onDelete: deleteAction(for: turn),
                                                             reactions: turn.messageReactions,
                                                             onToggleReaction: ReactionChips.whole(reactAction(for: turn), turn)) },
                         fallback: { EmptyView() })
-                if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
-                    ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
-                                  userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(reactAction(for: turn), turn))
-                        .padding(.top, ReactionChips.gap - 5)
-                        .transition(ReactionChips.appear)
+                // The channel mark and the reactions share one line.
+                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                    || !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                    HStack(spacing: 6) {
+                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                        if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                            ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                                          userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(reactAction(for: turn), turn))
+                                .transition(ReactionChips.appear)
+                        }
+                    }
+                    .padding(.top, ReactionChips.gap - 5)
                 }
-                ReactionResponseLine(segment: "message")
             }
             .animation(ReactionChips.spring, value: turn.userReactions)
             .animation(ReactionChips.spring, value: turn.reaction)

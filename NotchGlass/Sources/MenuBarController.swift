@@ -28,6 +28,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         var closeCard: () -> Void
         /// Open the card if it is closed and pin it.
         var pinCard: () -> Void
+        /// Open the Notchi window with the conversation in it.
+        var openWindow: () -> Void
         var openNotch: () -> Void
         var openHistory: () -> Void
         var openSettings: () -> Void
@@ -54,13 +56,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var workMood: NotchiMark.Mood?
     /// Ticks while the eyes move, at `eyeFrameRate`.
     private var displayLink: CADisplayLink?
-    /// The eyes' frame rate. Every new image makes AppKit redraw the status
-    /// item into a bitmap for each screen's menu bar, on the main thread; at
-    /// the display's rate that took a fifth of the main thread and dropped
-    /// frames from the panel's open and close.
+    /// The eyes' frame rate.
     private static let eyeFrameRate: Float = 20
-    /// The blobs last drawn, so an unchanged frame sets no image.
+    /// The blobs last drawn, so an unchanged frame draws nothing.
     private var lastBlobs: [NotchiBlob]?
+    /// While the eyes move they are a layer on the button, filled with the
+    /// menu bar's label color through a mask of the current frame. Setting
+    /// `button.image` every frame made AppKit redraw the status item for each
+    /// screen's menu bar on the main thread; a new mask image only changes the
+    /// layer's contents. The button holds a blank image of the same size so
+    /// its width does not change.
+    private var eyesLayer: CALayer?
+    private var eyesMask: CALayer?
+    private var eyesAppearance: NSAppearance.Name?
     /// Carries the eyes from their last frame back to rest when the work ends.
     private let outro = NotchiOutro()
     /// When the last left click landed, to tell a double-click from a single one.
@@ -88,7 +96,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if MenuBarIconVisibility.current == .shown || actions.isForceTouchDisabled()
             || actions.isRequired() {
             install()
-            statusItem?.button?.image = Self.statusIcon(MenuBarIconStyle.current)
+            statusItem?.button?.image = eyesLayer == nil
+                ? Self.statusIcon(MenuBarIconStyle.current) : Self.blankFaceIcon
         } else {
             remove()
         }
@@ -128,6 +137,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         link.invalidate()
         displayLink = nil
         lastBlobs = nil
+        removeEyesLayer()
         statusItem?.button?.image = Self.statusIcon(MenuBarIconStyle.current)
     }
 
@@ -139,9 +149,53 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
         if blobs != lastBlobs {
             lastBlobs = blobs
-            statusItem?.button?.image = Self.faceIcon(blobs)
+            showEyes(blobs)
         }
         if mood == nil && outro.isSettled { stopAnimation() }
+    }
+
+    private func showEyes(_ blobs: [NotchiBlob]) {
+        guard let button = statusItem?.button else { return }
+        if eyesLayer == nil {
+            button.wantsLayer = true
+            guard let host = button.layer else { return }
+            button.image = Self.blankFaceIcon
+            let tint = CALayer()
+            let mask = CALayer()
+            let size = Self.faceSize
+            tint.frame = CGRect(x: ((button.bounds.width - size.width) / 2).rounded(),
+                                y: ((button.bounds.height - size.height) / 2).rounded(),
+                                width: size.width, height: size.height)
+            tint.autoresizingMask = [.layerMinXMargin, .layerMaxXMargin,
+                                     .layerMinYMargin, .layerMaxYMargin]
+            mask.frame = tint.bounds
+            tint.mask = mask
+            host.addSublayer(tint)
+            eyesLayer = tint
+            eyesMask = mask
+            eyesAppearance = nil
+        }
+        guard let tint = eyesLayer, let mask = eyesMask else { return }
+        let scale = button.window?.backingScaleFactor ?? 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let appearance = button.effectiveAppearance
+        if appearance.name != eyesAppearance {
+            eyesAppearance = appearance.name
+            appearance.performAsCurrentDrawingAppearance {
+                tint.backgroundColor = NSColor.labelColor.cgColor
+            }
+        }
+        mask.contentsScale = scale
+        mask.contents = Self.faceMask(blobs, scale: scale, flipped: mask.contentsAreFlipped())
+        CATransaction.commit()
+    }
+
+    private func removeEyesLayer() {
+        eyesLayer?.removeFromSuperlayer()
+        eyesLayer = nil
+        eyesMask = nil
+        eyesAppearance = nil
     }
 
     private func install() {
@@ -154,13 +208,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             button.setAccessibilityLabel("Notchi")
             button.target = self
             button.action = #selector(statusItemClicked)
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
         statusItem = item
     }
 
     private func remove() {
         guard let item = statusItem else { return }
+        removeEyesLayer()
         NSStatusBar.system.removeStatusItem(item)
         statusItem = nil
     }
@@ -221,28 +276,56 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// the same image can show any frame of a `NotchiDirector` run; the canvas
     /// is 26×22pt so side-looking forms (`glance`, `ponder`, `roll`, up to
     /// ±12.25pt) never clip horizontally and the item keeps a constant width.
+    private static let faceSize = CGSize(width: 26, height: 22)
+
     private static func faceIcon(_ blobs: [NotchiBlob] = NotchiForm.restingEyes) -> NSImage {
-        let unit: CGFloat = 10
-        let width: CGFloat = 26
-        let height: CGFloat = 22
-        let icon = NSImage(size: NSSize(width: width, height: height), flipped: true) { rect in
+        let icon = NSImage(size: faceSize, flipped: true) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            let c = CGPoint(x: rect.midX, y: rect.midY)
-            for b in blobs.sorted(by: { $0.z < $1.z }) {
-                let w = CGFloat(b.w) * unit, h = CGFloat(b.h) * unit
-                guard w > 0.05, h * CGFloat(b.squash) > 0.05, b.alpha > 0.01 else { continue }
-                let shape = b.path(unit: unit)
-                let move = CGAffineTransform(translationX: c.x + CGFloat(b.x) * unit,
-                                             y: c.y + CGFloat(b.y) * unit)
-                    .rotated(by: CGFloat(b.rot))
-                ctx.addPath(shape.applying(move).cgPath)
-                ctx.setFillColor(NSColor.black.withAlphaComponent(b.alpha).cgColor)
-                ctx.fillPath()
-            }
+            drawFace(blobs, in: ctx, rect: rect)
             return true
         }
         icon.isTemplate = true
         return icon
+    }
+
+    /// Holds the face's width in the button while the eyes layer draws them.
+    private static let blankFaceIcon: NSImage = {
+        let icon = NSImage(size: faceSize, flipped: false) { _ in true }
+        icon.isTemplate = true
+        return icon
+    }()
+
+    /// One frame of the face as an alpha mask for the eyes layer.
+    private static func faceMask(_ blobs: [NotchiBlob], scale: CGFloat, flipped: Bool) -> CGImage? {
+        let w = Int(faceSize.width * scale), h = Int(faceSize.height * scale)
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return nil }
+        if !flipped {
+            // The bitmap's y grows upward; the shapes are laid out y-down.
+            ctx.translateBy(x: 0, y: CGFloat(h))
+            ctx.scaleBy(x: 1, y: -1)
+        }
+        ctx.scaleBy(x: scale, y: scale)
+        drawFace(blobs, in: ctx, rect: CGRect(origin: .zero, size: faceSize))
+        return ctx.makeImage()
+    }
+
+    /// The shapes, y-down, in black at each shape's alpha.
+    private static func drawFace(_ blobs: [NotchiBlob], in ctx: CGContext, rect: CGRect) {
+        let unit: CGFloat = 10
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        for b in blobs.sorted(by: { $0.z < $1.z }) {
+            let w = CGFloat(b.w) * unit, h = CGFloat(b.h) * unit
+            guard w > 0.05, h * CGFloat(b.squash) > 0.05, b.alpha > 0.01 else { continue }
+            let shape = b.path(unit: unit)
+            let move = CGAffineTransform(translationX: c.x + CGFloat(b.x) * unit,
+                                         y: c.y + CGFloat(b.y) * unit)
+                .rotated(by: CGFloat(b.rot))
+            ctx.addPath(shape.applying(move).cgPath)
+            ctx.setFillColor(NSColor.black.withAlphaComponent(b.alpha).cgColor)
+            ctx.fillPath()
+        }
     }
 
     // MARK: - Clicks
@@ -252,7 +335,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// menu is on right-click and control-click only.
     @objc private func statusItemClicked() {
         let event = NSApp.currentEvent
-        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+        if event?.type == .rightMouseDown || event?.type == .rightMouseUp
+            || event?.modifierFlags.contains(.control) == true {
             showMenu()
             return
         }
@@ -284,6 +368,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         // What you came here to do.
         menu.addItem(item(L("menuBar.open"), #selector(openNotch)))
+        if NotchModel.workspaceEnabled {
+            menu.addItem(item(MenuBarChat.bare(L("detached.open")), #selector(openWindow)))
+        }
         menu.addItem(item(L("menuBar.history"), #selector(openHistory)))
 
         menu.addItem(.separator())
@@ -350,6 +437,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     // MARK: - Actions
 
     @objc private func openNotch() { actions.openNotch() }
+    @objc private func openWindow() { actions.openWindow() }
     @objc private func openHistory() { actions.openHistory() }
     @objc private func openSettings() { actions.openSettings() }
     @objc private func openModelSettings() { actions.openModelSettings() }

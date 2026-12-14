@@ -2095,3 +2095,249 @@ final class LiquidGlassNSMenuPanel {
     }
 }
 
+
+// MARK: - The grow, shared (glass-popup.tsx `opening: 'grow'`)
+
+/// The GlassMenu grow as plain functions, for everything that opens the way a
+/// select's menu does: the menu card (`MenuCardWindow`), an answer shown out of
+/// its wait bubble (`NativeMessageRow.RowView.playGrow`, `AssistantTurnView.reveal`)
+/// and a question bubble's Show more.
+///
+/// One spring, `open`, from 0 (the shape that opened it) to 1 (the full shape),
+/// stepped at 120 Hz. The side the shape grows towards leads (`MENU.lead`), the
+/// other follows (`MENU.follow`); the content shows from `MENU.contentFrom` to
+/// `MENU.contentTo` of the way, and the opener's label goes over `MENU.labelFrom`
+/// to `MENU.labelTo`.
+enum LGGrow {
+    static func spec(open: Bool) -> LGSpringSpec {
+        let quick = LGTempo.quick
+        return open
+            ? LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuOpen : LGMenu.open, 0.05),
+                           zeta: 1 - lgClamp(LGMenu.openBounce, 0, 0.95))
+            : LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuClose : LGMenu.close, 0.05),
+                           zeta: 1 - lgClamp(LGMenu.closeBounce, 0, 0.95))
+    }
+
+    /// The `open` spring stepped at 120 Hz from `start` to its goal: the opening
+    /// runs until it is still, the closing until it is back on the control
+    /// (`open.x <= 0.012 && |open.v| <= 0.15`), as `advance` does upstream.
+    static func frames(from start: LGSpring, open: Bool) -> [LGSpring] {
+        let spec = spec(open: open)
+        var s = start
+        var frames = [s]
+        for _ in 0..<360 {
+            let moving = lgStepSpring(&s, target: open ? 1 : 0, spec: spec, dt: 1.0 / 120.0)
+            if !open && s.x <= 0.012 && abs(s.v) <= 0.15 {
+                frames.append(LGSpring(x: 0, v: 0))
+                break
+            }
+            frames.append(s)
+            if open && !moving { break }
+        }
+        return frames
+    }
+
+    /// The opening from the opener, still, to the full shape.
+    static let openFrames: [LGSpring] = frames(from: LGSpring(x: 0, v: 0), open: true)
+    static var openDuration: Double { Double(max(openFrames.count - 1, 1)) / 120.0 }
+
+    /// Longer answer bubbles grow slightly gentler than short pills:
+    /// 1.0 up to ~2 lines (72pt), easing up to 1.38 at 240pt+.
+    static func pace(forHeight height: CGFloat) -> Double {
+        let t = lgClamp(Double((height - 72) / (240 - 72)))
+        return lgLerp(1.0, 1.38, t)
+    }
+
+    /// Approximate pace from text length when height isn't measured yet:
+    /// 1.0 up to ~40 chars, easing up to 1.38 at 180+ chars.
+    static func pace(forTextLength length: Int) -> Double {
+        let t = lgClamp(Double(length - 40) / 140.0)
+        return lgLerp(1.0, 1.38, t)
+    }
+
+    /// `open.x` at `t` seconds into the opening; nil once it is still.
+    static func progress(at t: Double) -> Double? {
+        let f = t * 120
+        let i = Int(f)
+        guard i < openFrames.count - 1 else { return nil }
+        let a = openFrames[max(i, 0)].x, b = openFrames[max(i, 0) + 1].x
+        return lgLerp(a, b, f - Double(max(i, 0)))
+    }
+
+    /// The leading side ahead of the spring, the other behind it; past 1 both
+    /// are the spring itself.
+    static func ease(_ p: Double, leads: Bool) -> Double {
+        p >= 1 ? p : (leads ? 1 - pow(1 - max(p, 0), LGMenu.lead) : pow(max(p, 0), LGMenu.follow))
+    }
+
+    /// How much of the content shows at `p`.
+    static func content(_ p: Double) -> Double {
+        lgSmooth(LGMenu.contentFrom, max(LGMenu.contentTo, LGMenu.contentFrom + 0.01), lgClamp(p))
+    }
+
+    /// How far the opener's label has gone at `p` (0 there, 1 gone).
+    static func labelOut(_ p: Double) -> Double {
+        lgSmooth(LGMenu.labelFrom, max(LGMenu.labelTo, LGMenu.labelFrom + 0.01), lgClamp(p))
+    }
+
+    /// `measure`'s grown shape at `p`: the opener's outline (`body`) grows into the
+    /// full one (`card`), vertically ahead of horizontally, its corners going from
+    /// the opener's round to `cardRadius`.
+    static func shape(p: Double, body: CGRect, card: CGRect, cardRadius: CGFloat = 24) -> (rect: CGRect, radius: CGFloat) {
+        let px = ease(p, leads: false), py = ease(p, leads: true)
+        let bhx = Double(body.width) / 2, bhy = Double(body.height) / 2
+        let hx = max(lgLerp(bhx, Double(card.width) / 2, px), 0.5)
+        let hy = max(lgLerp(bhy, Double(card.height) / 2, py), 0.5)
+        let cx = lgLerp(Double(body.midX), Double(card.midX), px)
+        let cy = lgLerp(Double(body.midY), Double(card.midY), py)
+        let half = min(hx, hy)
+        let far = lgClamp(p)
+        let own = lgLerp(min(bhx, bhy), min(Double(cardRadius), half), far)
+        let roundR = min(half, max(own, 2 * LGMenu.round * half))
+        let r = min(half, lgLerp(own, roundR, 1 - lgSmooth(LGMenu.roundFrom, max(LGMenu.roundUntil, LGMenu.roundFrom + 0.01), far)))
+        return (CGRect(x: cx - hx, y: cy - hy, width: 2 * hx, height: 2 * hy), CGFloat(r))
+    }
+}
+
+/// The grow's opening as a SwiftUI animation, for views SwiftUI lays out: a
+/// size on the leading side's curve (`lead`) or the following side's
+/// (`follow`), content showing (`content`), the opener's label going
+/// (`label`).
+struct LGGrowAnimation: CustomAnimation {
+    /// `raw`: the spring itself, for a value that eases on its own (`LGGrowEffect`).
+    enum Part: Hashable { case lead, follow, content, label, raw }
+    var part: Part
+    var pace: Double = 1
+
+    func animate<V: VectorArithmetic>(value: V, time: TimeInterval, context: inout AnimationContext<V>) -> V? {
+        guard let p = LGGrow.progress(at: time / max(pace, 0.01)) else { return nil }
+        let f: Double
+        switch part {
+        case .lead: f = LGGrow.ease(p, leads: true)
+        case .follow: f = LGGrow.ease(p, leads: false)
+        case .content: f = LGGrow.content(p)
+        case .label: f = LGGrow.labelOut(p)
+        case .raw: f = p
+        }
+        return value.scaled(by: f)
+    }
+}
+
+extension Animation {
+    /// The select menu's opening (`LGGrow`), for `part`.
+    static func lgGrow(_ part: LGGrowAnimation.Part = .lead, pace: Double = 1) -> Animation {
+        Animation(LGGrowAnimation(part: part, pace: pace))
+    }
+}
+
+// MARK: - The grow on a SwiftUI view
+
+/// The grown shape at `p` inside the view's own rect: from `start` (in the
+/// view's coordinates; nil is a one-line pill at its top-leading corner) to
+/// the whole bubble. Settled (`p == 1`) it covers everything around the view,
+/// so nothing outside the bubble (a hover pill, a code block's outset) is cut.
+struct LGGrowShape: Shape {
+    var p: Double
+    var start: CGRect?
+    var animatableData: Double {
+        get { p }
+        set { p = newValue }
+    }
+
+    static let pill: CGFloat = 36
+
+    static func shape(p: Double, start: CGRect?, in rect: CGRect) -> (rect: CGRect, radius: CGFloat) {
+        let from = start ?? CGRect(x: rect.minX, y: rect.minY,
+                                   width: min(pill, rect.width), height: min(pill, rect.height))
+        let (r, cr) = LGGrow.shape(p: p, body: from, card: rect,
+                                   cardRadius: ChatBubbleChrome.glassRadius(forHeight: rect.height))
+        return (r, min(cr, r.width / 2, r.height / 2))
+    }
+
+    func path(in rect: CGRect) -> Path {
+        if p == 1 { return Path(rect.insetBy(dx: -400, dy: -400)) }
+        let (r, cr) = Self.shape(p: p, start: start, in: rect)
+        return Path(roundedRect: r, cornerRadius: cr, style: .continuous)
+    }
+}
+
+/// A bubble growing the way a select's menu grows out of its chip (`LGGrow`):
+/// cut to the growing shape, with an edge along it until it is whole.
+struct LGGrowEffect: ViewModifier, Animatable {
+    var p: Double
+    var start: CGRect? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    var animatableData: Double {
+        get { p }
+        set { p = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .mask { LGGrowShape(p: p, start: start) }
+            .overlay {
+                GeometryReader { geo in
+                    let (r, cr) = LGGrowShape.shape(p: p, start: start,
+                                                    in: CGRect(origin: .zero, size: geo.size))
+                    RoundedRectangle(cornerRadius: cr, style: .continuous)
+                        .strokeBorder(Color.white.opacity(scheme == .light ? 0.9 : 0.22), lineWidth: 1)
+                        .frame(width: r.width, height: r.height)
+                        .offset(x: r.minX, y: r.minY)
+                        .opacity(p == 1 ? 0 : 1)
+                }
+                .allowsHitTesting(false)
+            }
+    }
+}
+
+/// Inserting a bubble: it grows out of a one-line pill at its top-leading corner.
+struct LGGrowTransition: Transition {
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        content.modifier(LGGrowEffect(p: phase == .willAppear ? 0 : 1))
+    }
+}
+
+extension AnyTransition {
+    /// A bubble coming in, grown the select menu's way.
+    static var lgGrow: AnyTransition { AnyTransition(LGGrowTransition()).animation(.lgGrow(.raw)) }
+}
+
+/// A view that arrives grown (`lgGrowsIn` in its environment): it grows once,
+/// as it first appears.
+struct LGGrowOnAppear: ViewModifier {
+    @State private var p: Double
+    @State private var pending: Bool
+    @State private var bubbleHeight: CGFloat = 0
+
+    init(active: Bool) {
+        let on = active && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        _p = State(initialValue: on ? 0 : 1)
+        _pending = State(initialValue: on)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bubbleHeight = $0 }
+            .modifier(LGGrowEffect(p: p))
+            .onAppear {
+                guard pending else { return }
+                pending = false
+                // After the bubble's first frames are drawn, as the menu card
+                // waits (`MenuCardAnchorView.openMenu`): started at once, its
+                // first frames went to building the bubble and the grow stuck.
+                LGFrameWait.after(frames: 2) {
+                    withAnimation(.lgGrow(.raw, pace: LGGrow.pace(forHeight: bubbleHeight))) { p = 1 }
+                }
+            }
+    }
+}
+
+private struct LGGrowsInKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    /// The message this view is in has just arrived: its bubbles grow in.
+    var lgGrowsIn: Bool {
+        get { self[LGGrowsInKey.self] }
+        set { self[LGGrowsInKey.self] = newValue }
+    }
+}

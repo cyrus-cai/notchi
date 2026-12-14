@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// A tiny, local-only diagnostics ring for *failures* — so when an Ask falls over
@@ -759,4 +760,78 @@ final class ClientPerfMonitor: NSObject {
     private static func round2(_ v: Double) -> Double {
         (v * 100.0).rounded() / 100.0
     }
+}
+
+// MARK: - Render counter
+
+/// Per-second counts of named work (view body evaluations, model publishes,
+/// trackpad frames), written to `~/Library/Application Support/Notchi/render-counts.log`.
+/// DEBUG builds only, and only when launched with `NOTCH_RENDER_COUNTS=1` or the
+/// `debug.renderCounts` default set. A window is written by the first tick after it
+/// closes, so an idle app writes nothing and runs no timer.
+enum RenderCounter {
+#if DEBUG
+    static let enabled: Bool =
+        ProcessInfo.processInfo.environment["NOTCH_RENDER_COUNTS"] == "1"
+        || UserDefaults.standard.bool(forKey: "debug.renderCounts") // internal-state: DEBUG-only probe switch
+
+    private static let lock = NSLock()
+    private static var counts: [String: Int] = [:]
+    private static var windowStart = ProcessInfo.processInfo.systemUptime
+    private static let queue = DispatchQueue(label: "com.notchglass.render-counter")
+    private static let fileURL: URL? = {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory,
+                                                 in: .userDomainMask).first
+        else { return nil }
+        let appDir = dir.appendingPathComponent("Notchi", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        return appDir.appendingPathComponent("render-counts.log")
+    }()
+    private static var willChangeWatch: AnyCancellable?
+
+    @inline(__always)
+    static func tick(_ name: String) {
+        guard enabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        var closed: [String: Int]?
+        var span: Double = 0
+        if now - windowStart >= 1 {
+            closed = counts
+            span = now - windowStart
+            counts = [:]
+            windowStart = now
+        }
+        counts[name, default: 0] += 1
+        lock.unlock()
+        if let closed, !closed.isEmpty { write(closed, span: span) }
+    }
+
+    /// Count every `objectWillChange` of the shared model, once per process.
+    static func watch(_ model: NotchModel) {
+        guard enabled, willChangeWatch == nil else { return }
+        willChangeWatch = model.objectWillChange.sink { _ in tick("model.willChange") }
+    }
+
+    private static func write(_ closed: [String: Int], span: Double) {
+        guard let fileURL else { return }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let body = closed.sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+        let line = "\(stamp) span=\(String(format: "%.2f", span)) \(body)\n"
+        queue.async {
+            guard let data = line.data(using: .utf8) else { return }
+            if let handle = try? FileHandle(forWritingTo: fileURL) {
+                handle.seekToEndOfFile()
+                handle.write(data)
+                try? handle.close()
+            } else {
+                try? data.write(to: fileURL)
+            }
+        }
+    }
+#else
+    @inline(__always) static func tick(_ name: String) {}
+    static func watch(_ model: NotchModel) {}
+#endif
 }

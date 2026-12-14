@@ -14,6 +14,48 @@ import SwiftUI
 struct MenuBarChat: View {
     @ObservedObject var model: NotchModel
     let isOpen: Bool
+    /// Where the chat is drawn. One list and one composer for both, so a
+    /// message, a menu or a fix looks and works the same in each.
+    var surface: Surface = .card
+
+    enum Surface: Equatable {
+        /// Hanging under the menu bar icon, at `NotchMetrics.chatWidth`.
+        case card
+        /// The Notchi window's conversation column, `width` across and
+        /// `height` tall. The messages fill it above the composer, and the
+        /// window draws the header row itself.
+        case window(width: CGFloat, height: CGFloat)
+    }
+
+    private var inWindow: Bool { surface != .card }
+
+    /// The column the messages and the composer stand in.
+    private var columnWidth: CGFloat {
+        switch surface {
+        case .card: return NotchMetrics.chatWidth
+        case .window(let width, _): return width
+        }
+    }
+
+    /// The composer's width, and the header row's. On the card it is the
+    /// bubbles' widest, so the column has one right edge; in the window the
+    /// composer spans the column, as a message field does in a chat app.
+    private var composerWidth: CGFloat {
+        inWindow ? columnWidth : columnWidth * Self.bubbleWidthFraction
+    }
+
+    /// The widest a bubble gets, as a share of the column.
+    private var bubbleFraction: CGFloat {
+        inWindow ? Self.windowBubbleWidthFraction : Self.bubbleWidthFraction
+    }
+
+    /// In the window a line of text would run past what reads comfortably at
+    /// the card's share, so bubbles stop at a little over three quarters of
+    /// the column, as in Messages.
+    static let windowBubbleWidthFraction: CGFloat = 0.78
+    /// In the window the messages scroll under the titlebar, which holds the
+    /// traffic lights and the header chips.
+    static let windowTopInset: CGFloat = 52
 
     /// Whether this view draws the card for what the model shows now. Recent
     /// and What's New open in their own windows from here (`openPagesInWindows`),
@@ -63,6 +105,12 @@ struct MenuBarChat: View {
     static var trailingSlack: CGFloat { NotchMetrics.chatWidth * (1 - bubbleWidthFraction) }
     /// The chat sets its messages one size under the panel's (`baseFont`).
     static let baseFont: CGFloat = Tokens.TypeSize.form
+    /// NOTCH_NO_NATIVE_ROWS=1: every message is a SwiftUI row (to compare
+    /// against `NativeMessageRow`).
+    static var nativeRowsOff = ProcessInfo.processInfo.environment["NOTCH_NO_NATIVE_ROWS"] == "1"
+    /// NOTCH_NO_TABLE=1: the messages in a SwiftUI stack (`VirtualStack`)
+    /// instead of an `NSTableView` (`MessageTable`), to compare.
+    static var tableOff = ProcessInfo.processInfo.environment["NOTCH_NO_TABLE"] == "1"
     /// The size message text ends up in, and the prompt with it.
     static let answerFont: CGFloat = Tokens.TypeSize.stepDown(baseFont)
     /// An answer paragraph's line spacing (`baseFont * 0.6` in the markdown view).
@@ -76,11 +124,19 @@ struct MenuBarChat: View {
     /// The messages' cap: `maxMessagesHeight`, or less when a tall composer
     /// would otherwise push the card past the canvas's bottom edge.
     private var messagesCap: CGFloat {
+        if case .window(_, let height) = surface {
+            // The column's height above the composer, less the gap between
+            // them and the window's bottom margin.
+            return max(120, height - 10 - shownComposerHeight - Self.windowBottomMargin)
+        }
         let room = NotchMetrics.canvasHeight - NotchMetrics.chatTopGap - 10 - shownComposerHeight - 12
         return max(120, min(Self.maxMessagesHeight, room))
     }
+    /// Under the composer, to the window's bottom edge.
+    static let windowBottomMargin: CGFloat = 16
     /// The messages' taller height (`expandedMessagesHeight`).
     private var expandedCap: CGFloat {
+        if inWindow { return messagesCap }
         let room = NotchMetrics.canvasHeight - NotchMetrics.chatTopGap - 10 - shownComposerHeight - 12
         return max(messagesCap, min(Self.expandedMessagesHeight, room))
     }
@@ -96,6 +152,8 @@ struct MenuBarChat: View {
     @State private var overflowLatched = false
     /// Between the two heights: 0 `messagesCap`, 1 `expandedCap`.
     @StateObject private var heightPull = ChatHeightPull()
+    /// Drives the AppKit-scrolled message list (`AppKitScrollView`).
+    @State private var scrollController = NotchScrollController()
     /// The messages' AppKit scroll view, held at its end while the height
     /// moves.
     @State private var scrollRef = MessagesScrollRef()
@@ -104,22 +162,17 @@ struct MenuBarChat: View {
     /// The messages are scrolled to their end. A streaming answer keeps them
     /// there only while they are.
     @State private var scroll = ChatScrollEnd()
-    /// The visible part of each message list, for `CullsOffscreenGlass`.
-    @StateObject private var glassViewport = GlassCullViewport()
     /// `scroll.atBottom` as view state, for the size-change anchor. It changes
     /// only when the reader leaves or returns to the end.
     @State private var followsEnd = true
     @State private var recentCardsCache = RecentCardsCache()
-    /// The oldest message mounted. A long thread opens with its newest
-    /// `mountBatch`; scrolling to the top mounts the next batch above. Back to
-    /// one batch on each open and on a thread change.
-    ///
-    /// An id, not a count of the newest: counted from the end, every message
-    /// sent pushed the two oldest out of the list. The lazy list then took
-    /// their height off its own while the scroll offset stayed, and the
-    /// messages left the viewport until the next scroll to the end.
-    @State private var mountedFromID: UUID?
-    static let mountBatch = 24
+    /// Each message's native row, worked out once per state of the row
+    /// (`NativeRowCache`).
+    @State private var nativeRows = NativeRowCache()
+    /// Shows the expanded "Pinned by Jev" pill briefly when Jev auto-pins,
+    /// then folds back into the engaged pin icon inside the cluster.
+    @State private var jevPinLabelVisible = false
+    @State private var jevPinCollapseTask: Task<Void, Never>?
     /// The card is drawn. False while it is closed, so the window comes up
     /// empty and `fold` unfolds the card into it.
     @State private var revealed = false
@@ -142,6 +195,7 @@ struct MenuBarChat: View {
     /// The header's side-page mark has its menu down.
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.textScale) private var textScale
 
     // MARK: - What is shown
 
@@ -187,11 +241,17 @@ struct MenuBarChat: View {
     /// The thread is the one `model.turns` holds, so its messages take actions.
     private var onScreen: Bool { !showsCopies && !model.turns.isEmpty }
 
-    private var overflows: Bool { overflowLatched || contentHeight > messagesCap }
+    /// In the window the messages always take the column's height and
+    /// scroll in it.
+    private var overflows: Bool { inWindow || overflowLatched || contentHeight > messagesCap }
+
+    /// The space the scrolling messages leave above their first bubble.
+    private var scrollTopInset: CGFloat { inWindow ? Self.windowTopInset : Self.scrollTopInset }
 
     // MARK: - Body
 
     var body: some View {
+        let _ = RenderCounter.tick("MenuBarChat.body")
         let turns = shownTurns
         VStack(alignment: .leading, spacing: 10) {
             if !turns.isEmpty {
@@ -214,20 +274,26 @@ struct MenuBarChat: View {
                                 .transition(.opacity.combined(with: .move(edge: .top)))
                             }
                             Spacer(minLength: 0)
-                            if !(model.threadSearchOpen && !showsCopies) {
+                            // The window draws its chips in its titlebar.
+                            if !inWindow, !(model.threadSearchOpen && !showsCopies) {
                                 MenuBarHeaderChipsHost(sidePage: model.sidePage) {
                                     headerChips()
                                 }
                             }
                         }
-                        .frame(width: NotchMetrics.chatWidth * Self.bubbleWidthFraction)
+                        .frame(width: composerWidth)
                         // Toasts stand under this row (`GlassToastCenter`).
-                        .background(GlassToastAnchor())
-                        .padding(.top, 10)
+                        // The window's stand under its titlebar's chips.
+                        .background { if !inWindow { GlassToastAnchor() } }
+                        .padding(.top, inWindow ? 12 : 10)
                     }
                     .padding(.bottom, overflows && showsComposer ? -Self.composerOverlap : 0)
                     .transition(.opacity)
                     .transaction(stillWhileClosed)
+            } else if inWindow {
+                // No messages yet: the composer still sits at the window's
+                // bottom, where it is in every other state.
+                Color.clear.frame(height: messagesCap)
             }
             if let feedback = noteFeedback {
                 feedbackBubble(feedback)
@@ -240,7 +306,8 @@ struct MenuBarChat: View {
                     .transaction(stillWhileClosed)
             }
         }
-        .frame(width: NotchMetrics.chatWidth)
+        .padding(.bottom, inWindow ? Self.windowBottomMargin : 0)
+        .frame(width: columnWidth)
         // Unclipped composer-to-thread launch overlay (iMessage / Telegram
         // `ChatMessageTransitionNode` pattern): the sent user bubble visibly
         // flies out of the composer box across the gap into its landing slot
@@ -255,7 +322,10 @@ struct MenuBarChat: View {
                // row was still hidden, and the row then appeared at once.
                turns.suffix(4).contains(where: { $0.id == flying.id }) {
                 FlyingUserBubbleOverlay(message: flying, composerHeight: composerHeight,
-                                        below: flightBelow.values.reduce(0) { $0 + $1 + Self.bubbleGap })
+                                        below: flightBelow.values.reduce(0) { $0 + $1 + Self.bubbleGap },
+                                        width: columnWidth,
+                                        bottomInset: inWindow ? Self.windowBottomMargin : 0,
+                                        trailing: false)
                     .id(flying.id)
                     .allowsHitTesting(false)
             }
@@ -263,73 +333,105 @@ struct MenuBarChat: View {
         // Unified right-side translucent overlay covering BOTH messages and
         // composer underneath (without removing the composer or re-rendering
         // MenuBarChat), matching NotchBody's SidePageOverlay.
+        // The window docks the side page beside the conversation instead.
         .overlay(alignment: .topLeading) {
-            MenuBarSidePageOverlay(
-                model: model,
-                sidePage: model.sidePage,
-                disabled: showsCopies,
-                width: NotchMetrics.chatWidth * Self.bubbleWidthFraction,
-                copies: { AnyView(copyThreadTab) },
-                subThread: { id in AnyView(subThreadTab(id)) }
-            )
-            .transaction(stillWhileClosed)
+            if !inWindow {
+                MenuBarSidePageOverlay(
+                    model: model,
+                    sidePage: model.sidePage,
+                    disabled: showsCopies,
+                    width: composerWidth,
+                    copies: { AnyView(copyThreadTab) },
+                    subThread: { id in AnyView(subThreadTab(id)) }
+                )
+                .transaction(stillWhileClosed)
+            }
         }
         // Keep the existing pin + sidebar cluster in its exact top-right slot
         // above the open side drawer, so there is no separate × button.
         .overlay(alignment: .topLeading) {
-            if !turns.isEmpty, !(model.threadSearchOpen && !showsCopies) {
+            if !inWindow, !turns.isEmpty, !(model.threadSearchOpen && !showsCopies) {
                 HStack(spacing: 6) {
                     Spacer(minLength: 0)
                     MenuBarHeaderChipsHost(sidePage: model.sidePage, forOpenSidePage: true) {
                         headerChips(sidePageOpen: true)
                     }
                 }
-                .frame(width: NotchMetrics.chatWidth * Self.bubbleWidthFraction)
+                .frame(width: composerWidth)
                 .padding(.top, 10)
             }
         }
-        .opacity(revealed ? 1 : 0)
+        .opacity(revealed || inWindow ? 1 : 0)
         .background(CardFoldAnchor(fold: fold))
-        .padding(.top, NotchMetrics.chatTopGap)
+        .padding(.top, inWindow ? 0 : NotchMetrics.chatTopGap)
         .environment(\.chatBubbleGlass, true)
         .environment(\.bubblesGone, model.replyOnly ? model.replyBubblesGone : 0)
-        .environment(\.cardWidthFraction, Self.bubbleWidthFraction)
+        .environment(\.cardWidthFraction, bubbleFraction)
+        .environment(\.ownMessagesTrailing, false)
         .animation(!reduceMotion && !overflows ? MessageArrivalPacer.pushUpSpring : nil, value: turns.count)
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: noteFeedback)
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: showsComposer)
         .onChange(of: arrivalPacer.flyingUserMessage?.id) { _, _ in flightBelow = [:] }
         .onChange(of: model.pointerInside) { _, inside in
-            model.replyCardHovered(inside)
+            if !inWindow { model.replyCardHovered(inside) }
         }
         .onAppear {
+            scroll.isOpen = isOpen
             if isOpen { opened() }
+            if model.isAnswerPinned && model.pinIsAuto {
+                updateJevPinLabel(active: true)
+            }
+        }
+        .onChange(of: model.isAnswerPinned && model.pinIsAuto) { _, active in
+            updateJevPinLabel(active: active)
+        }
+        .onDisappear {
+            jevPinCollapseTask?.cancel()
+            jevPinCollapseTask = nil
         }
         .onChange(of: isOpen) { _, open in
+            scroll.isOpen = open
             if open {
                 // What's New shown by the first open after an auto update
                 // moves to the Settings window like one asked for here.
                 openPagesInWindows(whatsNew: model.autoUpdateNotesThisOpen)
                 opened()
             } else {
-                var quiet = Transaction()
-                quiet.disablesAnimations = true
-                withTransaction(quiet) {
-                    revealed = false
-                    heightPull.uninstall()
-                    heightPull.reset()
-                    // Like leaving the thread in the panel: the next open
-                    // shows the chat, not the side page.
-                    model.showRoutines = false
-                    model.closeThreadSearch()
+                let handoffToWorkspace = !inWindow
+                    && model.activeDisplay == NotchModel.workspaceDisplay
+                    && !reduceMotion
+                let finishClose = {
+                    var quiet = Transaction()
+                    quiet.disablesAnimations = true
+                    withTransaction(quiet) {
+                        revealed = false
+                        heightPull.uninstall()
+                        heightPull.reset()
+                        // Like leaving the thread in the panel: the next open
+                        // shows the chat, not the side page.
+                        model.showRoutines = false
+                        model.closeThreadSearch()
+                    }
+                    arrivalPacer.clearFlyingUserMessage()
+                    fold.reset()
                 }
-                arrivalPacer.clearFlyingUserMessage()
-                fold.reset()
+                if handoffToWorkspace {
+                    // Keep the card visible while `AppDelegate` fades the
+                    // panel out into the opening workspace window.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+                        guard !isOpen else { return }
+                        finishClose()
+                    }
+                } else {
+                    finishClose()
+                }
             }
         }
         .onAppear { openPagesInWindows(whatsNew: false) }
         .onChange(of: model.showHistory) { _, _ in openPagesInWindows() }
         .onChange(of: model.showWhatsNew) { _, _ in openPagesInWindows() }
         .onChange(of: model.cardRetracting) { _, retracting in
+            guard !inWindow else { return }
             if retracting {
                 fold.fold(duration: NotchModel.cardFlightDuration * 0.9, reduceMotion: reduceMotion)
             } else if isOpen, fold.isFolding {
@@ -351,10 +453,12 @@ struct MenuBarChat: View {
                 scroll.streamingID = last.id
             } else if scroll.streamingID == last.id {
                 scroll.streamingID = nil
-                scroll.revealUntil = Date().addingTimeInterval(1.0)
+                scroll.revealUntil = Date().addingTimeInterval(1.2)
             }
         }
-        return Date() < scroll.revealUntil
+        // A bubble growing the select menu's way (a question's Show more):
+        // the list moves with it as with a reveal.
+        return Date() < scroll.revealUntil || LGGrow.laysOut
     }
 
     /// While the card is closed the thread under it can change (a new chat,
@@ -375,14 +479,17 @@ struct MenuBarChat: View {
         }
         scroll.atBottom = true
         heightPull.reset()
-        installHeightPull()
-        model.judgeCardPinOnOpen(thread: thread)
+        // The window's messages already take its height, and it stays open
+        // whatever the pointer does: no pull, no pin, no fold out of the icon.
+        if !inWindow {
+            installHeightPull()
+            model.judgeCardPinOnOpen(thread: thread)
+        }
         // The open scrolls to the end after the first layout; until then the
         // top of the list is in view, and must not read as a reader there.
         scroll.pinnedUntil = Date().addingTimeInterval(0.6)
-        pinMountedBatch()
         endRequest += 1
-        unfold()
+        if inWindow { show() } else { unfold() }
     }
 
     /// Recent, asked for from the card (its ⋯ menu, ↓ on the prompt, the menu bar
@@ -392,8 +499,9 @@ struct MenuBarChat: View {
     /// the notch stays there; only a request made from the card moves it.
     private func openPagesInWindows(whatsNew: Bool = true) {
         // The card's view stays mounted while the card is closed; the island's
-        // own Recent and What's New pages are not this view's to move.
-        guard isOpen else { return }
+        // own Recent and What's New pages are not this view's to move. The
+        // window's stays mounted while the island holds the conversation.
+        guard isOpen, !inWindow || model.holdsWorkspace else { return }
         if model.showHistory {
             model.showHistory = false
             HistoryArchiveWindowController.shared.present(model: model)
@@ -407,22 +515,14 @@ struct MenuBarChat: View {
 
     /// Unfold down out of the menu bar icon, from folded.
     private func unfold() {
-        var quiet = Transaction()
-        quiet.disablesAnimations = true
-        withTransaction(quiet) { revealed = false }
+        // Hold the layer folded while SwiftUI commits the card for the first
+        // time since it was hidden, then start the spring on the very next
+        // turn once the draw finishes (no extra timer hop).
+        fold.holdFolded()
+        show()
         DispatchQueue.main.async {
-            // The layer is held folded while SwiftUI draws the card for the
-            // first time since it was hidden. That draw blocks the main
-            // thread, so the timer below fires once it is done, and the
-            // spring starts on a card that is already on the layer. Started
-            // here, the spring ran while the card was still being drawn and
-            // was over by the time it showed.
-            fold.holdFolded()
-            show()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
-                guard isOpen else { return }
-                fold.unfold(fromCurrent: false, reduceMotion: reduceMotion)
-            }
+            guard isOpen else { return }
+            fold.unfold(fromCurrent: false, reduceMotion: reduceMotion)
         }
     }
 
@@ -434,15 +534,37 @@ struct MenuBarChat: View {
     }
 
 
+    private func updateJevPinLabel(active: Bool) {
+        jevPinCollapseTask?.cancel()
+        jevPinCollapseTask = nil
+        guard active else {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                jevPinLabelVisible = false
+            }
+            return
+        }
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+            jevPinLabelVisible = true
+        }
+        jevPinCollapseTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                jevPinLabelVisible = false
+            }
+        }
+    }
+
     // MARK: - Header chips
 
-    /// The panel's header chips on this card: the pin and ⋯
-    /// (the cloud machine's status, while it is on). Laid over the top of the messages, right-aligned with the
-    /// bubbles. One liquid-glass capsule holds both glyphs.
+    /// The panel's header chips on this card: ⋯ and one glass cluster for
+    /// maximize, pin and sidebar. When Jev auto-pins, the "Pinned by Jev" pill
+    /// peeks out briefly then folds back into the cluster's engaged pin icon.
     private func headerChips(sidePageOpen: Bool = false) -> some View {
-        HStack(spacing: 6) {
+        let jevPinned = model.isAnswerPinned && model.pinIsAuto && jevPinLabelVisible && !sidePageOpen
+        return HStack(spacing: 6) {
             // History, Release notes and Settings: one ⋯ of its own, left of the
-            // pin and sidebar. GlassMenu: its glass grows into the menu.
+            // cluster. GlassMenu: its glass grows into the menu.
             LiquidGlassGrowMenu(isOpen: $model.isCardMoreMenuOpen, triggerSize: 32) {
                 Image(icon: "ellipsis")
                     .foregroundStyle(Tokens.ink)
@@ -453,11 +575,8 @@ struct MenuBarChat: View {
             // which then shows as the composer's update chip.
             .onHover { if $0 { UpdaterService.shared.check(ifOlderThan: 60) } }
             .zIndex(1)
-            // Jev set the pin (`NotchModel.judgeCardPin`): the pin and its
-            // label in one capsule, like the Recent chip's "N running".
-            // With the side page open the header has no room for the label:
-            // the plain engaged pin stands in for it.
-            let jevPinned = model.isAnswerPinned && model.pinIsAuto && !sidePageOpen
+            // Jev set the pin (`NotchModel.judgeCardPin`): briefly shows the
+            // label pill, then folds back into the cluster's engaged pin icon.
             if jevPinned {
                 JevPinnedChip {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
@@ -468,38 +587,52 @@ struct MenuBarChat: View {
                 // into it.
                 .transition(.scale(scale: 0.3, anchor: .trailing).combined(with: .opacity))
             }
-            GlassSegmentCluster(segments: (jevPinned ? [] : [
-                .init(id: "pin",
-                      engaged: model.isAnswerPinned,
-                      tooltip: shortcutHelp(model.isAnswerPinned ? "result.unpin" : "result.pin",
-                                            action: .pin),
-                      action: {
-                          withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                              model.toggleAnswerPin()
-                          }
-                      }) {
-                    PinStateGlyph(pinned: model.isAnswerPinned, size: 12, weight: .light)
-                },
-            ]) + [
-                .init(id: "sidebar",
-                      engaged: false,
-                      tooltip: L("copyThread.tab"),
-                      action: {
-                          withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                              if model.sidePage.isOpen {
-                                  model.sidePage.isOpen = false
-                              } else {
-                                  if model.sidePage.tab == .websites { model.sidePage.tab = .copies }
-                                  model.sidePage.isOpen = true
-                              }
-                          }
-                      }) {
+            GlassSegmentCluster(segments: {
+                var segs: [GlassSegmentCluster.Segment] = []
+                if NotchModel.workspaceEnabled {
+                    segs.append(.init(id: "maximize",
+                                      engaged: false,
+                                      tooltip: shortcutHelp("detached.open", action: .detach),
+                                      action: { model.openWorkspace() }) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 11, weight: .medium))
+                    })
+                }
+                if !jevPinned {
+                    segs.append(.init(id: "pin",
+                                      engaged: model.isAnswerPinned,
+                                      tooltip: model.isAnswerPinned && model.pinIsAuto
+                                          ? L("result.jevPinned")
+                                          : shortcutHelp(model.isAnswerPinned ? "result.unpin" : "result.pin",
+                                                         action: .pin),
+                                      action: {
+                                          withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                              model.toggleAnswerPin()
+                                          }
+                                      }) {
+                        PinStateGlyph(pinned: model.isAnswerPinned, size: 12, weight: .light)
+                    })
+                }
+                segs.append(.init(id: "sidebar",
+                                  engaged: false,
+                                  tooltip: L("copyThread.tab"),
+                                  action: {
+                                      withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                          if model.sidePage.isOpen {
+                                              model.sidePage.isOpen = false
+                                          } else {
+                                              if model.sidePage.tab == .websites { model.sidePage.tab = .copies }
+                                              model.sidePage.isOpen = true
+                                          }
+                                      }
+                                  }) {
                     SidebarGlyph(open: false, size: 12.5)
-                },
-            ], glass: true)
+                })
+                return segs
+            }(), glass: true)
         }
         .animation(.spring(response: 0.34, dampingFraction: 0.82),
-                   value: model.isAnswerPinned && model.pinIsAuto)
+                   value: jevPinned)
         .padding(.horizontal, 4)
     }
 
@@ -509,17 +642,36 @@ struct MenuBarChat: View {
     /// notch's ⋯ menu (`ResultTrailingCluster.cloudMenu`).
     /// The ⋯ menu's list; `LiquidGlassGrowMenu` draws the glass under it.
     private var cardMoreMenu: some View {
-        LGMenuList(entries: [
+        LGMenuList(entries: Self.moreMenuEntries(model: model, opensWindow: false),
+                   onClose: { model.isCardMoreMenuOpen = false })
+    }
+
+    /// The ⋯ menu's rows, shared by the card and the Notchi window's
+    /// titlebar: the window, History, Release notes and Settings.
+    static func moreMenuEntries(model: NotchModel, opensWindow: Bool) -> [LGDropdownEntry] {
+        var entries: [LGDropdownEntry] = []
+        if opensWindow, NotchModel.workspaceEnabled {
+            entries.append(.item(title: bare(L("detached.open")), systemImage: "ph.browsers", action: {
+                model.openWorkspace()
+            }))
+        }
+        entries += [
             .item(title: L("history.window.title"), systemImage: "ph.clock", action: {
                 HistoryArchiveWindowController.shared.present(model: model)
             }),
             .item(title: L("recent.menu.releaseNotes"), systemImage: "ph.calendar-star", action: {
-                model.showWhatsNew = true
+                if model.holdsWorkspace {
+                    model.settingsSection = InlineSettingsView.Section.whatsNew.rawValue
+                    SettingsWindowController.shared.present(model: model)
+                } else {
+                    model.showWhatsNew = true
+                }
             }),
             .item(title: L("recent.menu.settings"), systemImage: "ph.gear-six", action: {
                 model.openSettings()
             }),
-        ], onClose: { model.isCardMoreMenuOpen = false })
+        ]
+        return entries
     }
 
     private func openSidePage(_ tab: NotchModel.SidePageTab) {
@@ -554,46 +706,8 @@ struct MenuBarChat: View {
                height: sidePageHeight)
     }
 
-    @ViewBuilder
     private func subThreadTab(_ id: UUID) -> some View {
-        let subTurns = model.subThreadConversation(for: id).filter(\.isDrawn)
-        if subTurns.isEmpty {
-            VStack(spacing: 0) {
-                Text(L("subThread.empty"))
-                    .sfFont(Tokens.TypeSize.label)
-                    .foregroundStyle(Tokens.text4)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 8)
-                Spacer(minLength: 0)
-            }
-        } else {
-            let grouped = Self.groupTaskLinks(in: subTurns[...])
-            let byID = Dictionary(subTurns.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            let index = Dictionary(subTurns.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { _, b in b })
-            NotchScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(grouped.ids, id: \.self) { id in
-                        if let turn = byID[id], let i = index[id] {
-                            ChatRow(turn: turn, model: model,
-                                    isLast: i == subTurns.count - 1,
-                                    question: subTurns.question(at: i),
-                                    recentCards: subTurns.recentCards(at: i),
-                                    timestamp: subTurns.timestamp(at: i),
-                                    onScreen: false,
-                                    live: nil, streamingNow: false, askFailed: false,
-                                    editable: false, quotable: false,
-                                    attachedTaskLinks: grouped.attached[id] ?? [],
-                                    tightTop: grouped.tightTop.contains(id),
-                                    threadBusy: model.isStreaming || model.threadIsAgentRun)
-                                .equatable()
-                        }
-                    }
-                }
-                .padding(.bottom, 12)
-            }
-            // The gaps between bubbles take the wheel, as in `messages`.
-            .background(Color.black.opacity(0.001))
-        }
+        SubThreadMessages(model: model, id: id)
     }
 
     /// The messages' own height, so opening the page moves neither the card
@@ -647,176 +761,221 @@ struct MenuBarChat: View {
     // MARK: - Messages
 
     private func messages(_ turns: [NotchModel.Turn]) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) { // raw-scrollview: PulledHeight owns the unified fadeMask for this pulled container
-              VStack(spacing: 0) {
-                Color.clear.frame(height: 0).id(Self.topID)
-                // Not lazy. Only `mountBatch` messages are mounted, so all of
-                // them are built. A lazy stack built the ones near the offset
-                // it was closed at, and when the card reopened and jumped to
-                // the end it did not build the ones there: the messages area
-                // stayed empty until something else laid the list out again.
-                // Keyed by id alone: diffing `[Turn]` compared every message's
-                // full text on each update, which froze long threads for
-                // seconds mid-scroll.
-                let thread = self.thread
-                let byID = Dictionary(turns.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-                let index = Dictionary(thread.enumerated().map { ($1.id, $0) },
-                                       uniquingKeysWith: { _, b in b })
-                let lastID = turns.last?.id
-                let start = mountedStart(in: turns)
-                let grouped = Self.groupTaskLinks(in: turns[start...])
-                let shown = grouped.ids
-                if #unavailable(macOS 15.0) {
-                  if start > 0, let firstShown = shown.first {
-                    // Without scroll geometry: mounts the next batch when the
-                    // view is inserted. On macOS 15 `TrackScrollEnd` reports
-                    // the reader reaching the top instead; this view sits in a
-                    // plain VStack, so its onAppear ran once, at the bottom,
-                    // and older messages never mounted.
-                    Color.clear.frame(height: 1)
-                        .onAppear { loadOlder(proxy, keeping: firstShown) }
-                  }
-                }
-                let flyingIndex = arrivalPacer.flyingUserMessage.flatMap { shown.firstIndex(of: $0.id) }
-                VStack(alignment: .leading, spacing: Self.bubbleGap) {
-                    ForEach(shown, id: \.self) { id in
-                        if let turn = byID[id] {
-                            ChatRow(turn: turn, model: model,
-                                    isLast: id == thread.last?.id,
-                                    question: index[id].map { thread.question(at: $0) } ?? "",
-                                    recentCards: turn.role == "assistant"
-                                        ? recentCardsCache.cards(for: turn, at: index[id], in: thread,
-                                                                 fresh: id == lastID)
-                                        : [],
-                                    timestamp: index[id].flatMap { thread.timestamp(at: $0) } ?? turn.sentAt,
-                                    onScreen: onScreen,
-                                    live: turn.streaming && !showsCopies ? model.chatLiveStatus : nil,
-                                    streamingNow: !showsCopies && id == lastID && model.isStreaming,
-                                    askFailed: !showsCopies && id == lastID && model.visibleAskError != nil,
-                                    holdsAnswer: model.welcomeHeldAnswers.contains(id),
-                                    holdsLink: model.welcomeHeldLinks.contains(id),
-                                    editable: !showsCopies && !model.turns.isEmpty,
-                                    quotable: !showsCopies,
-                                    threadID: activeThreadID,
-                                    attachedTaskLinks: grouped.attached[id] ?? [],
-                                    tightTop: grouped.tightTop.contains(id),
-                                    threadBusy: model.isStreaming || model.threadIsAgentRun)
-                                .equatable()
-                                .modifier(ThreadSearchMark(search: model.threadSearch, turnID: id))
-                                .modifier(CullsOffscreenGlass(viewport: glassViewport))
-                                .modifier(MessageFlyIn(
-                                    turnID: id,
-                                    enabled: isOpen && arrivalPacer.flyingUserMessage?.id != id,
-                                    openedAt: openedAt,
-                                    translatesUpward: !overflows))
-                                .opacity(isOpen && !reduceMotion && showsComposer && noteFeedback == nil
-                                         && composerHeight > 0 && arrivalPacer.flyingUserMessage?.id == id
-                                         ? 0 : 1)
-                                .background {
-                                    if let flyingIndex, let at = shown.firstIndex(of: id), at > flyingIndex {
-                                        Color.clear
-                                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
-                                                flightBelow[id] = $0
-                                            }
-                                    }
+        #if DEBUG
+        BenchCount.hit("chatBody")
+        #endif
+        let proxy = scrollController
+        // Keyed by id alone: diffing `[Turn]` compared every message's full
+        // text on each update, which froze long threads for seconds mid-scroll.
+        let thread = self.thread
+        let byID = Dictionary(turns.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let index = Dictionary(thread.enumerated().map { ($1.id, $0) },
+                               uniquingKeysWith: { _, b in b })
+        let lastID = turns.last?.id
+        let grouped = Self.groupTaskLinks(in: turns[...])
+        let shown = grouped.ids
+        let flyingIndex = arrivalPacer.flyingUserMessage.flatMap { shown.firstIndex(of: $0.id) }
+        // Read once for the whole list, not once a row: the list runs
+        // this closure for every built row on each change, and the
+        // thread ID walks the history (`mainThreadPeek`) while the
+        // window shows the main thread, the agent check the whole
+        // conversation.
+        let threadID = activeThreadID
+        let busy = model.isStreaming || model.threadIsAgentRun
+        let streaming = model.isStreaming
+        let askError = model.visibleAskError != nil
+        let editable = !showsCopies && !model.turns.isEmpty
+        let lastThreadID = thread.last?.id
+        // The SwiftUI row of message `id`.
+        let makeRow: (UUID) -> ChatRow? = { id in
+            guard let turn = byID[id] else { return nil }
+            return ChatRow(turn: turn, model: model,
+                    isLast: id == lastThreadID,
+                    question: index[id].map { thread.question(at: $0) } ?? "",
+                    recentCards: turn.role == "assistant"
+                        ? recentCardsCache.cards(for: turn, at: index[id], in: thread,
+                                                 fresh: id == lastID)
+                        : [],
+                    timestamp: index[id].flatMap { thread.timestamp(at: $0) } ?? turn.sentAt,
+                    onScreen: onScreen,
+                    live: turn.streaming && !showsCopies ? model.chatLiveStatus : nil,
+                    streamingNow: !showsCopies && id == lastID && streaming,
+                    askFailed: !showsCopies && id == lastID && askError,
+                    holdsAnswer: model.welcomeHeldAnswers.contains(id),
+                    holdsLink: model.welcomeHeldLinks.contains(id),
+                    editable: editable,
+                    quotable: !showsCopies,
+                    threadID: threadID,
+                    attachedTaskLinks: grouped.attached[id] ?? [],
+                    tightTop: grouped.tightTop.contains(id),
+                    threadBusy: busy)
+        }
+        // A settled message of plain text is one AppKit view
+        // (`NativeMessageRow`). The newest message, and one still arriving,
+        // keep the SwiftUI row and its motion.
+        let nativeContent: (UUID) -> NativeMessageRow.Content? = { id in
+            guard !Self.nativeRowsOff, id != lastID, let row = makeRow(id) else { return nil }
+            let arriving = flyingIndex != nil || arrivalPacer.flyingUserMessage?.id == id
+                || (arrivalPacer.freshArrival(for: id).map { $0.arrivedAt >= openedAt } ?? false)
+            return arriving ? nil : nativeRows.content(for: row)
+        }
+        let swiftUIRow: (UUID) -> AnyView = { id in
+            guard let row = makeRow(id) else { return AnyView(EmptyView()) }
+            return AnyView(
+                row
+                    .equatable()
+                    .modifier(ThreadSearchMark(search: model.threadSearch, turnID: id))
+                    .modifier(MessageFlyIn(
+                        turnID: id,
+                        enabled: isOpen && arrivalPacer.flyingUserMessage?.id != id,
+                        openedAt: openedAt,
+                        translatesUpward: !overflows))
+                    .opacity(isOpen && !reduceMotion && showsComposer && noteFeedback == nil
+                             && composerHeight > 0 && arrivalPacer.flyingUserMessage?.id == id
+                             ? 0 : 1)
+                    .background {
+                        if let flyingIndex, let at = shown.firstIndex(of: id), at > flyingIndex {
+                            Color.clear
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                                    flightBelow[id] = $0
                                 }
                         }
                     }
-                }
-                .coordinateSpace(name: GlassCullViewport.space)
-                .background(EnclosingScrollViewReporter { [scrollRef] in
-                    scrollRef.canAnimateArrival = { isOpen && !reduceMotion && overflowLatched && scroll.atBottom }
-                    scrollRef.isRevealing = { revealInProgress() }
-                    scrollRef.view = $0
-                })
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                    let previousHeight = scroll.measured
-                    scroll.measured = height
-                    let revealing = revealInProgress()
-                    let delta = height - previousHeight
-                    let freshTurnPush: Bool = {
-                        guard let lastID, lastID != scroll.lastPushedTurnID,
-                              let arrival = arrivalPacer.freshArrival(for: lastID),
-                              arrival.arrivedAt >= openedAt else { return false }
-                        return Date().timeIntervalSince(arrival.arrivedAt) < 0.6
-                    }()
-                    let pacerPush = Date() < scroll.pendingPushUntil
-                    let shouldPush = isOpen && !reduceMotion && delta > 4 && (freshTurnPush || pacerPush)
-                    if shouldPush, freshTurnPush {
-                        scroll.lastPushedTurnID = lastID
+            )
+        }
+        // The rows' height, as they lay out: keeps the end in view while it
+        // grows, and sizes the card around a thread that fits.
+        let rowsHeightChanged: (CGFloat) -> Void = { height in
+            let previousHeight = scroll.measured
+            scroll.measured = height
+            let revealing = revealInProgress()
+            let delta = height - previousHeight
+            let freshTurnPush: Bool = {
+                guard let lastID, lastID != scroll.lastPushedTurnID,
+                      let arrival = arrivalPacer.freshArrival(for: lastID),
+                      arrival.arrivedAt >= openedAt else { return false }
+                return Date().timeIntervalSince(arrival.arrivedAt) < 0.6
+            }()
+            let pacerPush = Date() < scroll.pendingPushUntil
+            let shouldPush = isOpen && !reduceMotion && delta > 4 && (freshTurnPush || pacerPush)
+            if shouldPush, freshTurnPush {
+                scroll.lastPushedTurnID = lastID
+            }
+            // Any growth (streamed text, a settled answer's layout,
+            // cards) keeps the end in view while the reader is there.
+            if overflowLatched || inWindow {
+                if scroll.atBottom, turns.last?.isReactionReply != true {
+                    if shouldPush {
+                        scrollRef.armArrivalPush()
                     }
-                    // Any growth (streamed text, a settled answer's layout,
-                    // cards) keeps the end in view while the reader is there.
-                    if overflowLatched {
-                        if scroll.atBottom, turns.last?.isReactionReply != true {
-                            if shouldPush {
-                                scrollRef.armArrivalPush()
-                            }
-                            // A held answer being shown: the clip view glides
-                            // to the new end on the reveal's curve
-                            // (`MessagesScrollRef.documentFrameChanged`).
-                            if !scrollRef.isAnimatingArrival && !revealing {
-                                scrollToEnd(proxy, animated: false)
-                            }
-                        }
-                        return
-                    }
-                    if height > messagesCap {
-                        if revealing {
-                            withAnimation(AssistantTurnView.reveal) { overflowLatched = true }
-                        } else {
-                            overflowLatched = true
-                        }
-                        // The scroll view just took its capped height: put the
-                        // end back in view.
-                        if scroll.atBottom { endRequest += 1 }
-                    } else if height != contentHeight {
-                        if revealing {
-                            // The scroll view grows with the bubble. Its
-                            // content stays pinned at the top meanwhile, so the
-                            // bubble opens downward from where the wait bubble
-                            // was; anchored at the bottom, the whole list
-                            // shifted up by the answer's height and slid back.
-                            scrollRef.pinTop(for: 0.7)
-                            withAnimation(AssistantTurnView.reveal) { contentHeight = height }
-                        } else if shouldPush {
-                            withAnimation(MessageArrivalPacer.pushUpSpring) {
-                                contentHeight = height
-                            }
-                        } else {
-                            contentHeight = height
-                        }
+                    // A held answer being shown: the clip view glides
+                    // to the new end on the reveal's curve
+                    // (`MessagesScrollRef.documentFrameChanged`).
+                    if !scrollRef.isAnimatingArrival && !revealing {
+                        scrollToEnd(proxy, animated: false)
                     }
                 }
-                .padding(.top, overflows ? Self.scrollTopInset : 0)
+                return
+            }
+            if height > messagesCap {
+                if revealing {
+                    let pace = LGGrow.laysOut ? LGGrow.activePace : LGGrow.pace(forHeight: max(0, height - contentHeight))
+                    withAnimation(.lgGrow(.lead, pace: pace)) { overflowLatched = true }
+                } else {
+                    overflowLatched = true
+                }
+                // The scroll view just took its capped height: put the
+                // end back in view.
+                if scroll.atBottom { endRequest += 1 }
+            } else if height != contentHeight {
+                if revealing {
+                    // The scroll view grows with the bubble. Its
+                    // content stays pinned at the top meanwhile, so the
+                    // bubble opens downward from where the wait bubble
+                    // was; anchored at the bottom, the whole list
+                    // shifted up by the answer's height and slid back.
+                    let pace = LGGrow.laysOut ? LGGrow.activePace : LGGrow.pace(forHeight: max(0, height - contentHeight))
+                    scrollRef.pinTop(for: 0.7 * pace)
+                    withAnimation(.lgGrow(.lead, pace: pace)) { contentHeight = height }
+                } else if shouldPush {
+                    withAnimation(MessageArrivalPacer.pushUpSpring) {
+                        contentHeight = height
+                    }
+                } else {
+                    contentHeight = height
+                }
+            }
+        }
+        let scrollViewReady: (NSScrollView) -> Void = { [scrollRef] view in
+            scrollRef.canAnimateArrival = { scroll.isOpen && !reduceMotion && (overflowLatched || inWindow) && scroll.atBottom }
+            scrollRef.isRevealing = { revealInProgress() }
+            scrollRef.view = view
+        }
+        // The window's long column moves farther per stroke; the card keeps
+        // the system's distance.
+        return Group {
+          if Self.tableOff {
+            AppKitScrollView(controller: scrollController, scrollEnabled: overflows,
+                                trackpadGain: inWindow ? 1.5 : 1) {
+              VStack(spacing: 0) {
+                Color.clear.frame(height: 0).id(Self.topID)
+                // Every message is in the stack; only the ones near the
+                // viewport are built (`VirtualStack`), the others stand in at
+                // their measured height.
+                VirtualStack(ids: shown, spacing: Self.bubbleGap, startsAtEnd: true,
+                             estimate: { byID[$0].map(Self.estimatedHeight) }) { id in
+                    if let native = nativeContent(id) {
+                        NativeRowSearch(search: model.threadSearch, content: native)
+                    } else {
+                        swiftUIRow(id)
+                    }
+                }
+                .modifier(PausesPointerWhileScrolling())
+                .background(EnclosingScrollViewReporter(report: scrollViewReady))
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { rowsHeightChanged($0) }
+                .padding(.top, overflows ? scrollTopInset : 0)
                 .padding(.bottom, overflows ? Self.bottomFade + Self.composerOverlap : 0)
                 Color.clear.frame(height: 0).id(Self.bottomID)
               }
+              // In the window a short thread sits on the composer, as in a
+              // chat app, and grows up from it.
+              .frame(minHeight: inWindow ? messagesCap + Self.composerOverlap : nil, alignment: .bottom)
               // Room for the glass's lit edge, which the scroll view would
               // otherwise cut flat at the column's sides.
               .padding(.horizontal, Self.glassGutter)
               .padding(.vertical, overflows ? 0 : Self.glassGutter)
             }
-            // Inside the `.id` below: each new scroll view clears the visible
-            // range on appear. Outside it, the clear ran only for the first
-            // scroll view, and the next thread kept the last thread's range
-            // until it was scrolled, with its messages' glass culled.
-            .modifier(TracksGlassViewport(viewport: glassViewport, scrollRef: scrollRef,
-                                          stackTop: Self.scrollTopInset))
+          } else {
+            // The same rows in an `NSTableView` (`MessageTable`).
+            MessageTable(controller: scrollController, ids: shown, gap: Self.bubbleGap,
+                         topInset: overflows ? scrollTopInset : Self.glassGutter,
+                         bottomInset: overflows ? Self.bottomFade + Self.composerOverlap : Self.glassGutter,
+                         sideInset: Self.glassGutter,
+                         minHeight: inWindow ? messagesCap + Self.composerOverlap : nil,
+                         scrollEnabled: overflows, trackpadGain: inWindow ? 1.5 : 1,
+                         search: model.threadSearch,
+                         estimate: { byID[$0].map(Self.estimatedHeight) ?? 80 },
+                         native: nativeContent, row: swiftUIRow,
+                         rowsHeightChanged: rowsHeightChanged, scrollViewReady: scrollViewReady)
+          }
+        }
+            // Bubbles wear a fixed fill instead of system glass while in a
+            // scrolling list (`ChatGlassStatic`).
+            .environment(\.chatGlassStatic, inWindow ? .window : .card)
             // A new thread gets a new scroll view, so no offset from the last
             // one carries over.
             .id(turns.first?.id)
-            // A reply to a reaction lands below without moving the list.
-            .modifier(OpensAtEnd(followsEnd: followsEnd && turns.last?.isReactionReply != true))
-            .scrollDisabled(!overflows)
-            .modifier(TrackScrollEnd(position: scroll, changed: { end in
+            // Opens at the end; a reply to a reaction lands below without
+            // moving the list.
+            .onAppear {
+                scrollController.opensAtEnd = true
+                scrollController.keepsEndOnResize = followsEnd && turns.last?.isReactionReply != true
+            }
+            .onChange(of: followsEnd && turns.last?.isReactionReply != true) { _, keeps in
+                scrollController.keepsEndOnResize = keeps
+            }
+            .modifier(TrackScrollEnd(position: scroll, controller: scrollController, changed: { end in
                 if followsEnd != end { followsEnd = end }
-            }, reachedTop: {
-                let turns = shownTurns
-                let start = mountedStart(in: turns)
-                guard start > 0 else { return }
-                loadOlder(proxy, keeping: turns[start].id)
             }, userScrolled: {
                 scrollRef.cancelArrivalSpring()
             }))
@@ -847,7 +1006,7 @@ struct MenuBarChat: View {
             .onChange(of: turns.last?.id) { _, newID in
                 // A reply to a reaction stays put: "Made 1 response" leads to it.
                 if turns.last?.isReactionReply == true { return }
-                let isFreshArrival = isOpen && !reduceMotion && overflowLatched
+                let isFreshArrival = isOpen && !reduceMotion && (overflowLatched || inWindow)
                     && (newID.flatMap { arrivalPacer.freshArrival(for: $0) }.map { $0.arrivedAt >= openedAt } ?? false)
                 if isFreshArrival {
                     scrollRef.armArrivalPush()
@@ -875,7 +1034,7 @@ struct MenuBarChat: View {
             .onReceive(BubblePacer.shared.$revision.dropFirst()) { _ in
                 if scroll.atBottom {
                     scroll.pendingPushUntil = Date().addingTimeInterval(0.45)
-                    if isOpen, !reduceMotion, overflowLatched {
+                    if isOpen, !reduceMotion, overflowLatched || inWindow {
                         scrollRef.armArrivalPush()
                     }
                 }
@@ -887,37 +1046,21 @@ struct MenuBarChat: View {
                 if scroll.atBottom, !scrollRef.isAnimatingArrival { scrollToEnd(proxy, animated: false) }
             }
             .onChange(of: endRequest) { _, _ in scrollToEnd(proxy, animated: false) }
-            // ⌘F: bring the current match into view, mounting older
-            // messages first when it lies above the mounted ones.
+            // ⌘F: bring the current match into view, building its row
+            // first when it stands in.
             // "Made 1 response": bring Notchi's reply into view.
             .onReceive(model.jumpToTurn) { target in
-                guard !showsCopies, let index = turns.firstIndex(where: { $0.id == target }) else { return }
+                guard !showsCopies, turns.contains(where: { $0.id == target }) else { return }
                 scroll.atBottom = false
                 scroll.pinnedUntil = .distantPast
-                let mounted = index >= mountedStart(in: turns)
-                if !mounted { mountedFromID = target }
-                DispatchQueue.main.async {
-                    if mounted {
-                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .center) }
-                    } else {
-                        proxy.scrollTo(target, anchor: .center)
-                    }
-                }
+                jump(to: target, proxy)
             }
             .onReceive(model.threadSearch.position.$target.removeDuplicates()) { target in
                 guard let target, !showsCopies,
-                      let index = turns.firstIndex(where: { $0.id == target }) else { return }
+                      turns.contains(where: { $0.id == target }) else { return }
                 scroll.atBottom = false
                 scroll.pinnedUntil = .distantPast
-                let mounted = index >= mountedStart(in: turns)
-                if !mounted { mountedFromID = target }
-                DispatchQueue.main.async {
-                    if mounted {
-                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .center) }
-                    } else {
-                        proxy.scrollTo(target, anchor: .center)
-                    }
-                }
+                jump(to: target, proxy)
             }
             // Another thread on screen: measure it afresh.
             // Not zeroed here: the new list may already have reported its
@@ -934,18 +1077,21 @@ struct MenuBarChat: View {
                 }
                 recentCardsCache.clear()
                 heightPull.reset()
-                pinMountedBatch()
+                prefetchText(turns)
                 scroll.atBottom = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { endRequest += 1 }
             }
+            .onChange(of: turns.count) { _, _ in prefetchText(turns) }
             .onAppear {
+                prefetchText(turns)
+                // Once the first rows have laid out text, its width is known.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { prefetchText(turns) }
                 scrollToEnd(proxy, animated: false)
                 // Again once the answers' text has laid out.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                     scrollToEnd(proxy, animated: false)
                 }
             }
-        }
     }
 
     /// Hands the pull what it judges a gesture by. Reads the view's state
@@ -976,50 +1122,56 @@ struct MenuBarChat: View {
         heightPull.install()
     }
 
-    /// The index of the oldest mounted message: `mountedFromID`'s, or with
-    /// none pinned (or one that left the thread) the newest batch's first.
-    private func mountedStart(in turns: [NotchModel.Turn]) -> Int {
-        if let id = mountedFromID, let index = turns.lastIndex(where: { $0.id == id }) {
-            return index
-        }
-        return max(0, turns.count - Self.mountBatch)
-    }
-
-    /// Mount the newest batch, and hold its first message as the list's start.
-    private func pinMountedBatch() {
-        let turns = shownTurns
-        mountedFromID = turns.isEmpty ? nil : turns[max(0, turns.count - Self.mountBatch)].id
-    }
-
-    /// Mount the next batch of older messages above the ones shown, and keep
-    /// the message that was at the top where it was.
-    private func loadOlder(_ proxy: ScrollViewProxy, keeping anchor: UUID) {
-        guard overflowLatched, !scroll.pinned else { return }
-        if #available(macOS 15.0, *), scroll.atBottom { return }
-        let turns = shownTurns
-        guard !turns.isEmpty else { return }
-        mountedFromID = turns[max(0, mountedStart(in: turns) - Self.mountBatch)].id
+    /// Brings message `target` to the middle of the list: builds the rows
+    /// around it first when it stands in (`VirtualStack`), then scrolls again
+    /// once they have their own heights.
+    private func jump(to target: UUID, _ proxy: NotchScrollController) {
+        proxy.reveal(target)
         DispatchQueue.main.async {
-            proxy.scrollTo(anchor, anchor: .top)
+            DispatchQueue.main.async {
+                proxy.scrollTo(target, anchor: .center)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
+            }
         }
+    }
+
+    /// Lays out the answers' text on a background queue
+    /// (`MessageTextCache.prefetchMarkdown`), so a row built as the list
+    /// scrolls only draws it.
+    private func prefetchText(_ turns: [NotchModel.Turn]) {
+        // Newest first: the reader is at the end, and scrolls up from it.
+        let sources = turns.reversed().lazy.filter { $0.role == "assistant" && !$0.streaming }.map(\.displayText)
+        MessageTextCache.shared.prefetchMarkdown(Array(sources),
+                                                 baseFont: Tokens.TypeSize.stepDown(Self.baseFont),
+                                                 scale: textScale)
+    }
+
+    /// A message's height before it was ever built, from its length. Built
+    /// once, it stands in at its measured height instead.
+    static func estimatedHeight(_ turn: NotchModel.Turn) -> CGFloat {
+        // UTF-8 bytes, not characters: counting characters walks grapheme
+        // breaks. A CJK character is three bytes and about two Latin widths.
+        var bytes = 0, breaks = 0
+        for byte in turn.text.utf8 {
+            bytes += 1
+            if byte == 10 { breaks += 1 }
+        }
+        let lines = bytes / 90 + breaks + 1
+        return min(40 + CGFloat(lines) * 20, 4000)
     }
 
     /// Messages that fit are not scrolled: the scroll view is disabled then,
     /// so an offset it was given would never be taken back, and the messages
     /// would sit out of view. They are held at the top instead.
-    private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool) {
+    private func scrollToEnd(_ proxy: NotchScrollController, animated: Bool) {
         DispatchQueue.main.async {
             guard overflows else {
-                proxy.scrollTo(Self.topID, anchor: .top)
+                proxy.scrollToTop()
                 return
             }
-            if animated {
-                withAnimation(.spring(response: 0.38, dampingFraction: 0.9)) {
-                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
-                }
-            } else {
-                proxy.scrollTo(Self.bottomID, anchor: .bottom)
-            }
+            proxy.scrollToEnd(animated: animated)
         }
     }
 
@@ -1031,7 +1183,7 @@ struct MenuBarChat: View {
                 LinearGradient(
                     stops: [
                         .init(color: .clear, location: 0),
-                        .init(color: .black, location: Self.scrollEdgeFade / h),
+                        .init(color: .black, location: (inWindow ? Self.windowTopInset - 8 : Self.scrollEdgeFade) / h),
                         // The bottom fades out behind the composer, so a
                         // message is never cut off by the column's edge.
                         .init(color: .black, location: 1 - Self.composerOverlap / h),
@@ -1073,7 +1225,10 @@ struct MenuBarChat: View {
     private var composer: some View {
         let shape = NotchShape(bottomRadius: Tokens.Radius.shell,
                                topCornerRadius: Tokens.Radius.shell)
-        return NotchBody(model: model, composerOnly: true, showsBottomRow: composerHovering || bottomRowMenuOpen)
+        // The window has the room to keep the bottom row (model, attach)
+        // in view, as a chat app's field keeps its buttons.
+        return NotchBody(model: model, composerOnly: true,
+                         showsBottomRow: inWindow || composerHovering || bottomRowMenuOpen)
             .background(GlassMaterial(bottomRadius: Tokens.Radius.shell,
                                       topCornerRadius: Tokens.Radius.shell,
                                       expanded: true,
@@ -1088,7 +1243,7 @@ struct MenuBarChat: View {
             .onHover { hovering in
                 withAnimation(.easeOut(duration: Tokens.hoverFade)) { composerHovering = hovering }
             }
-            .frame(width: NotchMetrics.chatWidth * Self.bubbleWidthFraction)
+            .frame(width: composerWidth)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
     }
 
@@ -1096,7 +1251,7 @@ struct MenuBarChat: View {
     /// message onto that message's bubble so they don't float bare over the
     /// desktop in menu mode. Also skips non-drawn turns (such as unstarted
     /// queued assistant slots) and flags consecutive user bubbles for tight spacing.
-    private static func groupTaskLinks(
+    static func groupTaskLinks(
         in slice: ArraySlice<NotchModel.Turn>
     ) -> (ids: [UUID], attached: [UUID: [AttachedTaskLink]], tightTop: Set<UUID>) {
         var ids: [UUID] = []
@@ -1156,7 +1311,7 @@ extension MenuBarChat {
                     model.toggleAnswerPin()
                 }
             }
-            if NotchModel.detachedWindowsEnabled {
+            if NotchModel.popOutEnabled, !inWindow {
                 Button(Self.bare(L("detached.open"))) { model.openDetachedWindow() }
             }
         }
@@ -1181,7 +1336,7 @@ extension MenuBarChat {
                     model.toggleAnswerPin()
                 }
             })
-            if NotchModel.detachedWindowsEnabled {
+            if NotchModel.popOutEnabled, !inWindow {
                 list.append(.item(title: Self.bare(L("detached.open"))) { model.openDetachedWindow() })
             }
         }
@@ -1213,37 +1368,88 @@ extension MenuBarChat {
 /// same inset within 2pt), its glass clear. While it rises to its slot the
 /// glass fades in around the text and the plain copy of the text fades out,
 /// so the line the user typed is what becomes the bubble.
+/// A sub-thread's messages, drawn by the thread's own rows (`ChatRow`). The
+/// card's side page and the Notchi window's Threads column both show it.
+struct SubThreadMessages: View {
+    @ObservedObject var model: NotchModel
+    let id: UUID
+
+    var body: some View {
+        let subTurns = model.subThreadConversation(for: id).filter(\.isDrawn)
+        if subTurns.isEmpty {
+            VStack(spacing: 0) {
+                Text(L("subThread.empty"))
+                    .sfFont(Tokens.TypeSize.label)
+                    .foregroundStyle(Tokens.text4)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 8)
+                Spacer(minLength: 0)
+            }
+        } else {
+            let grouped = MenuBarChat.groupTaskLinks(in: subTurns[...])
+            let byID = Dictionary(subTurns.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            let index = Dictionary(subTurns.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { _, b in b })
+            NotchScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    ForEach(grouped.ids, id: \.self) { id in
+                        if let turn = byID[id], let i = index[id] {
+                            ChatRow(turn: turn, model: model,
+                                    isLast: i == subTurns.count - 1,
+                                    question: subTurns.question(at: i),
+                                    recentCards: subTurns.recentCards(at: i),
+                                    timestamp: subTurns.timestamp(at: i),
+                                    onScreen: false,
+                                    live: nil, streamingNow: false, askFailed: false,
+                                    editable: false, quotable: false,
+                                    attachedTaskLinks: grouped.attached[id] ?? [],
+                                    tightTop: grouped.tightTop.contains(id),
+                                    threadBusy: model.isStreaming || model.threadIsAgentRun)
+                                .equatable()
+                        }
+                    }
+                }
+                .padding(.bottom, 12)
+            }
+            // The gaps between bubbles take the wheel, as in `messages`.
+            .background(Color.black.opacity(0.001))
+        }
+    }
+}
+
 private struct FlyingUserBubbleOverlay: View {
     let message: MessageArrivalPacer.FlyingUserMessage
     let composerHeight: CGFloat
     /// The messages under its slot, with their gaps: Notchi's wait bubble,
     /// which comes in while the line is still rising. A change moves the
-    /// landing point, and the spring carries on to it without a stop.
+    /// landing point, and the motion carries on to it without a stop.
     var below: CGFloat = 0
-    @State private var landed = false
+    /// The chat column's width.
+    var width: CGFloat = NotchMetrics.chatWidth
+    /// Room under the composer, to the column's bottom edge.
+    var bottomInset: CGFloat = 0
+    /// The line lands on the trailing side (`ownMessagesTrailing`): it also
+    /// glides across from where it was typed.
+    var trailing = false
     @State private var height: CGFloat = 0
-    /// The plain copy has handed the text to the bubble. Exactly one copy of
-    /// the text is drawn at any moment, so it never shows double.
-    @State private var textHandedOver = false
+    @State private var bubbleWidth: CGFloat = 0
+    /// The grow's spring, 0 at the composer, 1 at the line's place.
+    @State private var p: Double = 0
+    /// The bubble itself: the row it sits in runs the column's width.
+    @State private var bubble: CGSize = .zero
 
-    /// Telegram Desktop's text flight: 280 ms on one curve, the list making
-    /// room on the same one (`MessageArrivalPacer.userFlyInSpring`).
-    static let flight: Animation = MessageArrivalPacer.userFlyInSpring
-    /// The bubble's fill forms in the flight's first 110 ms.
-    static let chromeFade: Animation = MessageArrivalPacer.opacityCurve
-
-    /// The composer's text sits `composerPadding` under its top; the bubble's
-    /// text sits `glassVerticalPad` under its own. This lines the two up.
-    private var startOffset: CGFloat {
-        -composerHeight + height + (NotchBody.composerPadding - ChatBubbleChrome.glassVerticalPad)
+    /// Where the glass ends: the bubble, at its side of the row.
+    private var card: CGRect {
+        CGRect(x: trailing ? bubbleWidth - bubble.width : 0, y: 0,
+               width: bubble.width, height: bubble.height)
     }
 
-    /// The line as the composer showed it. A quoted selection draws as a quote
-    /// in the bubble, so it gets no plain copy.
-    private var plainText: String? {
-        guard NotchModel.quoteEnvelope(in: message.text) == nil,
-              NotchModel.fileEnvelopeQuote(in: message.text) == nil else { return nil }
-        return message.text
+    /// The list making room, on the grow's curve (`MessageArrivalPacer.userFlyInSpring`).
+    static let flight: Animation = MessageArrivalPacer.userFlyInSpring
+
+    /// The composer, in the bubble's own coordinates: the bubble grows out of
+    /// it the way a select's menu grows out of its chip (`LGGrow`).
+    private var composer: CGRect {
+        CGRect(x: 0, y: height + 10 + below, width: bubbleWidth, height: composerHeight)
     }
 
     var body: some View {
@@ -1252,47 +1458,56 @@ private struct FlyingUserBubbleOverlay: View {
             baseFont: MenuBarChat.baseFont,
             isAgent: message.isAgent,
             savedOnly: message.savedOnly,
-            hidesText: plainText != nil && !textHandedOver
+            glassOpacity: 0,
+            onBubbleSize: { bubble = $0 }
         )
-        .opacity(landed || plainText == nil ? 1 : 0)
-        .animation(Self.chromeFade, value: landed)
-        .overlay(alignment: .topLeading) {
-            if let plainText, !textHandedOver {
-                // Set exactly as the bubble sets its text, and the only drawn
-                // copy until the glass has formed: only the glass is seen to
-                // fade in. With the bubble's own text drawn under it as well,
-                // the two copies sat up to 1pt apart and the line showed
-                // double for the whole flight.
-                Text(plainText)
-                    .sfFont(MenuBarChat.answerFont, weight: .medium)
-                    .tracking(-0.05)
-                    .lineSpacing(MenuBarChat.answerLineSpacing)
-                    .foregroundStyle(Tokens.text2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, ChatBubbleChrome.glassHorizontalPad)
-                    .padding(.top, ChatBubbleChrome.glassVerticalPad)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: {
+            height = $0.height
+            bubbleWidth = $0.width
+        }
+        .modifier(GrowingGlass(p: p, start: composer, card: card,
+                               tint: message.isAgent ? Tokens.agentTint : NotchModel.Panel.chat.intentTint))
+        // Not drawn until measured: the composer's place depends on the height.
+        .opacity(height > 0 ? 1 : 0)
+        .frame(width: width, alignment: trailing ? .trailing : .leading)
+        .offset(y: -(composerHeight + 10 + below) - bottomInset)
+        .animation(Self.flight, value: below)
+        .onChange(of: height > 0) { _, measured in
+            guard measured, p == 0 else { return }
+            LGFrameWait.after(frames: 2) {
+                withAnimation(.lgGrow(.raw)) { p = 1 }
             }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
-        // Not drawn until measured: the start position depends on the height,
-        // and a first frame at height 0 put the bubble in the wrong place.
-        .opacity(height > 0 ? 1 : 0)
-        .frame(width: NotchMetrics.chatWidth, alignment: .leading)
-        .offset(y: landed ? -(composerHeight + 10 + below) : startOffset)
-        .animation(landed ? Self.flight : nil, value: below)
-        .onChange(of: height > 0) { _, measured in
-            guard measured, !landed else { return }
-            DispatchQueue.main.async {
-                withAnimation(Self.flight) { landed = true }
-                // Once the glass is fully in, the bubble draws the text
-                // itself, in one frame and without a fade.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
-                    var quiet = Transaction()
-                    quiet.disablesAnimations = true
-                    withTransaction(quiet) { textHandedOver = true }
+    }
+}
+
+/// The sent line's glass growing out of the composer (`LGGrow`): the glass
+/// is the growing shape itself, from the composer's box to the bubble's; the
+/// text, already in its place, comes in from 40% to 90% of the way, as a
+/// select menu's rows do.
+private struct GrowingGlass: ViewModifier, Animatable {
+    var p: Double
+    var start: CGRect
+    var card: CGRect
+    var tint: Color
+
+    var animatableData: Double {
+        get { p }
+        set { p = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(LGGrow.content(p))
+            .background(alignment: .topLeading) {
+                if card.width > 0 {
+                    let (r, cr) = LGGrowShape.shape(p: p, start: start, in: card)
+                    SmokedGlassDrawing(radius: cr, tint: tint)
+                        .frame(width: r.width, height: r.height)
+                        .offset(x: r.minX, y: r.minY)
+                        .allowsHitTesting(false)
                 }
             }
-        }
     }
 }
 
@@ -1337,6 +1552,8 @@ private struct ChatRow: View, Equatable {
     /// and Delete are off then. Part of `==` so a row drawn while an answer
     /// streamed is drawn again when it ends; `model` is not observed here.
     var threadBusy = false
+    /// The user's own messages stand on the trailing side (the window).
+    @Environment(\.ownMessagesTrailing) private var ownTrailing
 
     static func == (a: ChatRow, b: ChatRow) -> Bool {
         a.turn == b.turn && a.onScreen == b.onScreen && a.live == b.live
@@ -1352,12 +1569,8 @@ private struct ChatRow: View, Equatable {
     }
 
     var body: some View {
-        let model = model
-        let threadID = threadID
-        content.environment(\.reactionResponse, ReactionResponseContext(
-            model: model, turnID: turn.id,
-            thread: { threadID.map { model.turnsOfThread($0) } ?? model.turns },
-            jump: { model.jumpToTurn.send($0) }))
+        let _ = RenderCounter.tick("ChatRow.body")
+        content
     }
 
     @ViewBuilder
@@ -1373,7 +1586,7 @@ private struct ChatRow: View, Equatable {
         } else if let media = turn.media {
             WelcomeMediaCard(media: media)
         } else if turn.role == "user" {
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: ownTrailing ? .trailing : .leading, spacing: 5) {
                 if !turn.imageFiles.isEmpty {
                     SavedTurnImages(files: turn.imageFiles, menu: { url in
                         QuestionTurnMenu.entries(onReply: onReply, onDelete: onDelete,
@@ -1392,24 +1605,30 @@ private struct ChatRow: View, Equatable {
                                    isAgent: turn.isAgent,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
                                    savedOnly: turn.savedOnly,
-                                   sentAt: timestamp)
+                                   sentAt: timestamp, showsChannelChip: false)
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete,
                                                             reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn)) },
                         fallback: { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
                     )
-                if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
-                    ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
-                                  userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(onReact, turn))
-                        .padding(.top, ReactionChips.gap - 5)
-                        .transition(ReactionChips.appear)
+                // The channel mark and the reactions share one line.
+                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                    || !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                    HStack(spacing: 6) {
+                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                        if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                            ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                                          userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(onReact, turn))
+                                .transition(ReactionChips.appear)
+                        }
+                    }
+                    .padding(.top, ReactionChips.gap - 5)
                 }
-                ReactionResponseLine(segment: "message")
             }
             .animation(ReactionChips.spring, value: turn.userReactions)
             .animation(ReactionChips.spring, value: turn.reaction)
             .animation(ReactionChips.spring, value: turn.modelReactions)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: ownTrailing ? .trailing : .leading)
             .padding(.top, tightTop ? -2 : 0)
         } else {
             assistantRow
@@ -1429,8 +1648,15 @@ private struct ChatRow: View, Equatable {
             model.toggleUserReaction(emoji, segment: segment, excerpt: excerpt, turnID: turn.id, threadID: targetID)
         }
     }
+    /// Read off the thread this card shows. `model.isStreaming` and
+    /// `model.threadIsAgentRun` describe the notch's on-screen conversation,
+    /// which can be another thread: a round running there, or an agent turn
+    /// anywhere in it, took Delete off every message here.
     private var onDelete: (() -> Void)? {
-        guard let targetID = threadID, !model.threadIsAgentRun, !model.isStreaming else { return nil }
+        guard let targetID = threadID, model.canDeleteTurns(in: targetID) else { return nil }
+        let thread = model.turnsOfThread(targetID)
+        // An agent run's record is rebuilt from its exchanges (`NotchBody.turnView`).
+        guard !thread.contains(where: { $0.streaming || $0.isAgent }) else { return nil }
         return {
             withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
                 model.deleteTurn(turn.id, threadID: targetID)
@@ -1452,58 +1678,114 @@ private struct ChatRow: View, Equatable {
                                                     pendingQuestion: pending)
         return LiveText(live: turn.streaming && !holdsText ? model.liveAnswer : .inert,
                         id: turn.id, fallback: holdsText ? "" : turn.displayText) { text in
-            AssistantTurnView(
-                text: text,
-                streaming: turn.streaming,
-                activity: turn.streaming ? (turn.toolActivity ?? live?.activity) : nil,
-                orbState: turn.streaming
-                    ? (turn.thinkingOrbState ?? live?.orb ?? .composing) : .composing,
-                thinkingWord: turn.thinkingWord ?? live?.word ?? "",
-                thinkingSince: turn.streaming
-                    ? (turn.thinkingStartedAt ?? live?.since) : nil,
-                sources: turn.sources,
-                baseFont: MenuBarChat.baseFont,
-                isAgent: turn.isAgent,
-                completedAt: turn.isAgent && isLast && editable ? model.currentThreadCompletedAt : nil,
-                showsFooterMetadata: !turn.isAgent,
-                onInAppCopy: { model.rebaselineClipboardAfterInAppWrite() },
-                onReply: onReply,
-                onQuote: quotable ? { quote in model.beginReply(quote: quote) } : nil,
-                onDelete: onDelete,
-                userReactions: turn.userReactions,
-                modelReactions: turn.modelReactions,
-                replyQuote: turn.replyQuote,
-                onToggleReaction: onReact,
-                regenModel: turn.regenModel,
-                answerModel: turn.answerModel,
-                agentTrail: turn.isAgent
-                    ? (turn.agentLog?.droppingTrailingAnswer(text) ?? []) : [],
-                pendingQuestion: pending,
-                onChooseOption: { questionID, option in
-                    model.chooseUserOption(option, questionID: questionID)
-                },
-                onContinue: onScreen && turn.interrupted && isLast && !streamingNow
-                    ? { model.continueAnswer(turnID: turn.id) } : nil,
-                question: question,
-                sharedLinks: turn.sharedLinks,
-                recentCards: recentCards,
-                captures: turn.captures,
-                usedCloudMachine: turn.usedCloudMachine,
-                folders: turn.folders,
-                subThreadTitle: subReportTitle,
-                onOpenSubThread: subReportTarget.map { target in { model.openSubThread(target) } },
-                onOpenCapture: { model.openTurnCapture($0) },
-                onUndoCapture: { model.undoTurnCapture($0) },
-                turnID: turn.id,
-                sentAt: timestamp,
-                attachedTaskLinks: attachedTaskLinks,
-                taskLinkRow: attachedTaskLinks.isEmpty ? nil : { link in
-                    AnyView(TaskLinkLine(model: model, target: link.target, title: link.title, inBubble: true))
-                },
-                lastProgressAt: turn.streaming ? (turn.lastProgressAt ?? turn.thinkingStartedAt ?? live?.since) : nil,
-                waitingOnBackgroundJob: turn.streaming && BackgroundJobs.shared.isWaiting,
-                onStopStalled: turn.streaming && editable ? { model.stopAnswer(answerID: turn.id) } : nil)
+            assistantTurn(text, pending: pending, subReportTarget: subReportTarget, subReportTitle: subReportTitle)
         }
+    }
+
+    /// This message as an AppKit row (`NativeMessageRow`): a settled answer
+    /// that is one bubble of text, or a plain question. Nil for every other
+    /// message, which the SwiftUI row draws.
+    func nativeRow() -> NativeMessageRow.Content? {
+        guard turn.threadLink == nil || turn.threadReport, turn.example == nil, !turn.licenseCard,
+              turn.settingsCard == nil, turn.media == nil,
+              !turn.streaming, !streamingNow, !askFailed, live == nil, !holdsAnswer, !holdsLink
+        else { return nil }
+        if turn.role == "user" {
+            guard turn.imageFiles.isEmpty, !turn.usedClipboard,
+                  !MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal),
+                  turn.notchiMessageReactions.isEmpty, turn.messageReactions.isEmpty else { return nil }
+            let bubble = UserQuestionBubble(text: turn.displayText, baseFont: MenuBarChat.baseFont,
+                                            isAgent: turn.isAgent,
+                                            fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
+                                            savedOnly: turn.savedOnly,
+                                            sentAt: timestamp, showsChannelChip: false)
+            guard let look = bubble.nativeLook else { return nil }
+            // The menu's actions are read when it opens.
+            let row = self
+            return .init(id: turn.id,
+                         kind: .question(text: look.text, radius: look.radius, tint: look.tint),
+                         font: look.font, color: Tokens.text2, sentAt: timestamp, tightTop: tightTop,
+                         menu: {
+                             QuestionTurnMenu.entries(onReply: row.onReply, onEdit: row.onEdit, onDelete: row.onDelete,
+                                                      reactions: row.turn.messageReactions,
+                                                      onToggleReaction: ReactionChips.whole(row.onReact, row.turn))
+                         })
+        }
+        guard turn.role == "assistant" else { return nil }
+        let subReportTarget = turn.threadReport ? turn.threadLink : nil
+        let subReportTitle = subReportTarget.flatMap { model.subThreadTitle(for: $0) }
+        let view = assistantTurn(turn.displayText, pending: nil, subReportTarget: subReportTarget,
+                                 subReportTitle: subReportTitle, withActions: false)
+        guard let blocks = view.nativeBlocks else { return nil }
+        let row = self
+        return .init(id: turn.id,
+                     kind: .answer(blocks: blocks, source: view.nativeSource),
+                     font: view.nativeFont, color: view.nativeColor, sentAt: timestamp, tightTop: false,
+                     menu: {
+                         row.assistantTurn(row.turn.displayText, pending: nil, subReportTarget: subReportTarget,
+                                           subReportTitle: subReportTitle).nativeMenuEntries()
+                     })
+    }
+
+    /// The answer view for `text`: drawn by the row, and asked by
+    /// `nativeRow` whether it is plain text and for its menu.
+    /// `withActions` false leaves out the menu's actions (Reply, Quote,
+    /// Delete, reactions): `onDelete` reads the whole thread, and the native
+    /// row only asks the view what it draws until its menu opens.
+    private func assistantTurn(_ text: String, pending: NotchModel.PendingUserQuestion?,
+                               subReportTarget: UUID?, subReportTitle: String?,
+                               withActions: Bool = true) -> AssistantTurnView {
+        return AssistantTurnView(
+            text: text,
+            streaming: turn.streaming,
+            activity: turn.streaming ? (turn.toolActivity ?? live?.activity) : nil,
+            orbState: turn.streaming
+                ? (turn.thinkingOrbState ?? live?.orb ?? .composing) : .composing,
+            thinkingWord: turn.thinkingWord ?? live?.word ?? "",
+            thinkingSince: turn.streaming
+                ? (turn.thinkingStartedAt ?? live?.since) : nil,
+            sources: turn.sources,
+            baseFont: MenuBarChat.baseFont,
+            isAgent: turn.isAgent,
+            completedAt: turn.isAgent && isLast && editable ? model.currentThreadCompletedAt : nil,
+            showsFooterMetadata: !turn.isAgent,
+            onInAppCopy: { model.rebaselineClipboardAfterInAppWrite() },
+            onReply: withActions ? onReply : nil,
+            onQuote: withActions && quotable ? { quote in model.beginReply(quote: quote) } : nil,
+            onDelete: withActions ? onDelete : nil,
+            userReactions: turn.userReactions,
+            modelReactions: turn.modelReactions,
+            replyQuote: turn.replyQuote,
+            onToggleReaction: withActions ? onReact : nil,
+            regenModel: turn.regenModel,
+            answerModel: turn.answerModel,
+            agentTrail: turn.isAgent
+                ? (turn.agentLog?.droppingTrailingAnswer(text) ?? []) : [],
+            pendingQuestion: pending,
+            onChooseOption: { questionID, option in
+                model.chooseUserOption(option, questionID: questionID)
+            },
+            onContinue: onScreen && turn.interrupted && isLast && !streamingNow
+                ? { model.continueAnswer(turnID: turn.id) } : nil,
+            question: question,
+            sharedLinks: turn.sharedLinks,
+            recentCards: recentCards,
+            captures: turn.captures,
+            usedCloudMachine: turn.usedCloudMachine,
+            folders: turn.folders,
+            subThreadTitle: subReportTitle,
+            onOpenSubThread: subReportTarget.map { target in { model.openSubThread(target) } },
+            onOpenCapture: { model.openTurnCapture($0) },
+            onUndoCapture: { model.undoTurnCapture($0) },
+            turnID: turn.id,
+            sentAt: timestamp,
+            attachedTaskLinks: attachedTaskLinks,
+            taskLinkRow: attachedTaskLinks.isEmpty ? nil : { link in
+                AnyView(TaskLinkLine(model: model, target: link.target, title: link.title, inBubble: true))
+            },
+            lastProgressAt: turn.streaming ? (turn.lastProgressAt ?? turn.thinkingStartedAt ?? live?.since) : nil,
+            waitingOnBackgroundJob: turn.streaming && BackgroundJobs.shared.isWaiting,
+            onStopStalled: turn.streaming && editable ? { model.stopAnswer(answerID: turn.id) } : nil)
     }
 }
 
@@ -1693,7 +1975,6 @@ final class MessagesScrollRef {
             clipBoundsObserver = nil
             cancelArrivalSpring()
             guard let view else { return }
-            reportVisible()
             view.postsFrameChangedNotifications = true
             // In the layout pass that resizes the scroll view, before it
             // draws: the list never shows a frame away from its end.
@@ -1704,7 +1985,6 @@ final class MessagesScrollRef {
                     guard let self else { return }
                     if self.pinsTop { self.holdTop(in: view) }
                     else if self.holdsEnd { self.scrollToEnd() }
-                    self.reportVisible()
                 }
             }
             let clip = view.contentView
@@ -1715,7 +1995,6 @@ final class MessagesScrollRef {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    self.reportVisible()
                     if self.pinsTop {
                         guard !self.isApplyingSpringBounds else { return }
                         self.holdTop(in: view)
@@ -1760,24 +2039,6 @@ final class MessagesScrollRef {
     /// A held answer is being shown whole (`MenuBarChat.revealInProgress`):
     /// its growth glides the clip to the end however tall it is.
     var isRevealing: () -> Bool = { false }
-    /// The part of the list the clip view shows, in the document's
-    /// coordinates. Read from AppKit: the arrival spring, `holdEnd` and
-    /// `scrollToEnd` move the clip directly, and SwiftUI's scroll geometry
-    /// does not see those moves.
-    var visibleRectChanged: ((CGRect) -> Void)?
-    private var visibleReportQueued = false
-
-    private func reportVisible() {
-        guard visibleRectChanged != nil, !visibleReportQueued else { return }
-        // After the layout pass: the viewport is published state.
-        visibleReportQueued = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.visibleReportQueued = false
-            guard let view = self.view else { return }
-            self.visibleRectChanged?(view.contentView.bounds)
-        }
-    }
     private var frameObserver: NSObjectProtocol?
     private var docFrameObserver: NSObjectProtocol?
     private var clipBoundsObserver: NSObjectProtocol?
@@ -1786,7 +2047,7 @@ final class MessagesScrollRef {
     private var lastRestingClipY: CGFloat = 0
     private var pushArmedUntil: Date = .distantPast
     private var lastConsumedArrivalToken: Int = 0
-    private var arrivalTicker: Timer?
+    private var arrivalTicker: ThreadPullDisplayLink?
     private var arrivalGeneration = 0
     private var arrivalFromY: Double = 0
     private var arrivalToY: Double = 0
@@ -1808,8 +2069,16 @@ final class MessagesScrollRef {
             ? (MessageArrivalPacer.sendCurve, MessageArrivalPacer.sendDuration)
             : (MessageArrivalPacer.receiveCurve, MessageArrivalPacer.receiveDuration)
     }
+    /// The glide is a reveal's: the grow's leading curve (`LGGrow`), the
+    /// curve the bubble's bottom edge moves on.
+    private var arrivalGrows = false
+    private var arrivalGrowPace: Double = 1
     /// The clip's position `t` seconds into the running glide.
     private func arrivalY(at t: Double, to target: Double) -> Double {
+        if arrivalGrows {
+            let p = LGGrow.progress(at: t / max(arrivalGrowPace, 0.01)) ?? 1
+            return arrivalFromY + (target - arrivalFromY) * LGGrow.ease(p, leads: true)
+        }
         if let arrivalCurve {
             let p = arrivalCurve.curve.value(at: t / arrivalCurve.duration)
             return arrivalFromY + (target - arrivalFromY) * p
@@ -1881,14 +2150,20 @@ final class MessagesScrollRef {
         // position and velocity without restarting or jumping.
         if isAnimatingArrival {
             lastConsumedArrivalToken = pacer.lastArrivalToken
+            // A reveal's glide reads the live end every frame: it keeps its curve.
+            if arrivalGrows {
+                arrivalToY = Double(targetY)
+                return
+            }
             let now = CACurrentMediaTime()
             let elapsed = now - arrivalStartTime
             let currentY = arrivalY(at: elapsed, to: arrivalToY)
-            let currentV = arrivalCurve == nil
+            let currentV = arrivalCurve == nil && !arrivalGrows
                 ? arrivalSpring.velocity(fromValue: arrivalFromY, toValue: arrivalToY,
                                          initialVelocity: arrivalVelocity, time: elapsed)
                 : 0
             if isRevealing() {
+                // Retargeted mid-glide: carries on from here on the reveal's spring.
                 startArrivalSpring(from: currentY, to: Double(targetY),
                                    initialVelocity: currentV, spring: Self.revealSpring)
             } else {
@@ -1900,8 +2175,8 @@ final class MessagesScrollRef {
         }
 
         let revealing = isRevealing()
-        guard hasPendingArrival || revealing, canAnimateArrival(), delta > 4,
-              delta < 260 || revealing else {
+        // Any length: a long message moves the list on the same grow as a short one.
+        guard hasPendingArrival || revealing, canAnimateArrival(), delta > 4 else {
             lastRestingClipY = clip.bounds.minY
             return
         }
@@ -1918,11 +2193,14 @@ final class MessagesScrollRef {
         applyClipY(CGFloat(startY), in: view)
         startArrivalSpring(from: startY, to: Double(targetY), initialVelocity: 0,
                            spring: Self.revealSpring,
-                           curve: revealing ? nil : Self.curve(for: pacer.lastArrivalRole))
+                           curve: revealing ? nil : Self.curve(for: pacer.lastArrivalRole),
+                           // Every message moves the list on the select menu's grow.
+                           grows: true)
     }
 
     private func startArrivalSpring(from: Double, to: Double, initialVelocity: Double, spring: Spring,
-                                    curve: (curve: UnitBezier, duration: TimeInterval)? = nil) {
+                                    curve: (curve: UnitBezier, duration: TimeInterval)? = nil,
+                                    grows: Bool = false) {
         arrivalGeneration += 1
         let gen = arrivalGeneration
         arrivalTicker?.invalidate()
@@ -1932,26 +2210,33 @@ final class MessagesScrollRef {
         arrivalExpectedY = from
         arrivalSpring = spring
         arrivalCurve = curve
+        arrivalGrows = grows
+        let pace = grows
+            ? (LGGrow.laysOut ? LGGrow.activePace : LGGrow.pace(forHeight: CGFloat(abs(to - from))))
+            : 1
+        arrivalGrowPace = pace
         arrivalStartTime = CACurrentMediaTime()
         isAnimatingArrival = true
 
-        let duration = curve?.duration
+        let duration = grows ? LGGrow.openDuration * pace : curve?.duration
             ?? spring.settlingDuration(fromValue: from, toValue: to,
                                        initialVelocity: initialVelocity, epsilon: 0.25)
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] timer in
-            MainActor.assumeIsolated {
+        // On the display's own frame clock. A free-running 120 Hz `Timer`
+        // drifted against the refresh: some frames got two clip moves and some
+        // none, so the list stepped while the bubble above it, animated by
+        // SwiftUI on the display clock, moved smoothly.
+        arrivalTicker = ThreadPullDisplayLink(screen: view?.window?.screen ?? NSScreen.main) { [weak self] now in
                 guard let self, self.arrivalGeneration == gen,
                       let view = self.view, let doc = view.documentView else {
-                    timer.invalidate()
-                    return
+                    return false
                 }
                 let clip = view.contentView
-                let t = CACurrentMediaTime() - self.arrivalStartTime
+                let t = now - self.arrivalStartTime
                 let liveTarget = Double(max(0, doc.frame.height - clip.bounds.height))
                 let y = self.arrivalY(at: t, to: liveTarget)
                 self.arrivalExpectedY = y
-                if t >= duration || (self.arrivalCurve == nil && abs(y - liveTarget) < 0.35 && t > 0.24) {
-                    timer.invalidate()
+                if t >= duration || (self.arrivalCurve == nil && !self.arrivalGrows
+                                     && abs(y - liveTarget) < 0.35 && t > 0.24) {
                     self.arrivalTicker = nil
                     self.isAnimatingArrival = false
                     self.arrivalVelocity = 0
@@ -1960,15 +2245,13 @@ final class MessagesScrollRef {
                     view.reflectScrolledClipView(clip)
                     self.isApplyingSpringBounds = false
                     self.lastRestingClipY = CGFloat(liveTarget)
-                    return
+                    return false
                 }
                 // `setBoundsOrigin`, unlike `scroll(to:)`, is not clamped
                 // while the document is still growing under the spring.
                 self.applyClipY(CGFloat(y), in: view)
-            }
+                return true
         }
-        arrivalTicker = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
 
     /// Until this time the clip stays at the top of the list, whatever the
@@ -2006,7 +2289,7 @@ final class MessagesScrollRef {
         if let frameObserver { NotificationCenter.default.removeObserver(frameObserver) }
         if let docFrameObserver { NotificationCenter.default.removeObserver(docFrameObserver) }
         if let clipBoundsObserver { NotificationCenter.default.removeObserver(clipBoundsObserver) }
-        arrivalTicker?.invalidate()
+        // The frame driver stops itself on its next frame: `self` is gone.
     }
 
     /// Whether the scroll view is physically at its bottom right now.
@@ -2400,20 +2683,6 @@ private struct JevPinnedChip: View {
     }
 }
 
-private struct OpensAtEnd: ViewModifier {
-    let followsEnd: Bool
-
-    func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) {
-            content
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .defaultScrollAnchor(followsEnd ? .bottom : nil, for: .sizeChanges)
-        } else {
-            content.defaultScrollAnchor(.bottom)
-        }
-    }
-}
-
 /// Each answer's `recentCards`, kept per message. Working them out parses the
 /// links of the messages before it, and doing that for every row on every
 /// rebuild of the list was most of the time a scroll froze for. A settled
@@ -2438,6 +2707,10 @@ private final class RecentCardsCache {
 /// re-rendered the whole card at that moment.
 private final class ChatScrollEnd {
     var atBottom = true
+    /// The card is open (or the view is the window's). Kept here because
+    /// the scroll callbacks hold a copy of the view from when they were
+    /// installed, and a copy's `isOpen` does not change.
+    var isOpen = false
     /// The last message, while it was an answer still streaming. When it
     /// settles, the growth that follows is its reveal (`revealUntil`).
     var streamingID: UUID?
@@ -2473,58 +2746,67 @@ private struct ScrollSample: Equatable {
 }
 
 /// Keeps `ChatScrollEnd` current, so a growing answer only follows when the
-/// reader has not scrolled up. Without the scroll geometry API the answer
-/// always follows.
+/// reader has not scrolled up. Reads the AppKit list's controller: every
+/// offset change, trackpad strokes (live scroll) and mouse-wheel events.
 private struct TrackScrollEnd: ViewModifier {
     let position: ChatScrollEnd
+    let controller: NotchScrollController
     var changed: (Bool) -> Void = { _ in }
-    /// The reader scrolled to within `topReach` of the top.
-    var reachedTop: () -> Void = {}
+    /// A scroll by the reader ended: a trackpad stroke's momentum stopped,
+    /// or a mouse wheel went quiet.
+    var settled: () -> Void = {}
     /// The reader began an active scroll gesture.
     var userScrolled: () -> Void = {}
-    static let topReach: CGFloat = 240
 
     func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) {
-            content.onScrollGeometryChange(for: ScrollSample.self) { geo in
-                ScrollSample(offset: geo.contentOffset.y,
-                             end: geo.contentOffset.y + geo.containerSize.height
-                                 >= geo.contentSize.height - 24)
-            } action: { old, new in
-                // Once per crossing: the batch it mounts moves the offset
-                // back down past the line.
-                if position.userScrolling, new.offset < Self.topReach,
-                   old.offset >= Self.topReach {
-                    reachedTop()
-                }
-                // Only the reader's own scroll lets go of the end. Content
-                // growing or shrinking under the offset (an answer streaming,
-                // settling, a message laying out) is not the reader leaving.
-                // An active user scroll away from the end wins over `pinned`,
-                // and an upward offset move without a scroll phase (mouse wheel
-                // or phase-order race) also releases auto-follow once unpinned.
-                if new.end {
-                    position.atBottom = true
-                } else if position.userScrolling {
-                    position.atBottom = false
-                } else if position.pinned {
-                    position.atBottom = true
-                } else if new.offset < old.offset - 0.5,
-                          Date().timeIntervalSince(position.lastWheelAt) < 0.4 {
-                    // Only a wheel. The arrival spring, the end hold and
-                    // SwiftUI's own anchor also move the offset up, and SwiftUI
-                    // reports positions the clip view has already left.
-                    position.atBottom = false
-                }
-                changed(position.atBottom)
+        content.onAppear { install() }
+    }
+
+    private func install() {
+        var last = controller.geometry.map { ScrollSample(offset: $0.offset, end: $0.atEnd) }
+        var reported: Bool?
+        var wheelGeneration = 0
+        let position = position
+        let controller = controller
+        let changed = changed
+        let settled = settled
+        let userScrolled = userScrolled
+        controller.liveScrollChanged = { live in
+            position.userScrolling = live
+            if live { userScrolled() } else { DispatchQueue.main.async { settled() } }
+        }
+        controller.wheeled = {
+            position.lastWheelAt = Date()
+            userScrolled()
+            // A wheel has no end: quiet for 0.3 s is the end.
+            wheelGeneration += 1
+            let generation = wheelGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                if generation == wheelGeneration, !controller.isLiveScrolling { settled() }
             }
-            .onScrollPhaseChange { _, phase in
-                position.userScrolling = phase == .interacting || phase == .decelerating
-                    || phase == .tracking
-                if position.userScrolling { userScrolled() }
+        }
+        controller.geometryChanged = { geo in
+            let new = ScrollSample(offset: geo.offset, end: geo.atEnd)
+            let old = last ?? new
+            last = new
+            guard new != old || reported == nil else { return }
+            let byReader = position.userScrolling
+                || Date().timeIntervalSince(position.lastWheelAt) < 0.4
+            // Only the reader's own scroll lets go of the end. Content
+            // growing or shrinking under the offset (an answer streaming,
+            // settling, a message laying out) is not the reader leaving.
+            if new.end {
+                position.atBottom = true
+            } else if byReader, new.offset < old.offset - 0.5 || position.userScrolling {
+                position.atBottom = false
+            } else if position.pinned {
+                position.atBottom = true
             }
-        } else {
-            content
+            let atBottom = position.atBottom
+            guard atBottom != reported else { return }
+            reported = atBottom
+            // Out of AppKit's scroll pass, as a state write.
+            DispatchQueue.main.async { changed(atBottom) }
         }
     }
 }
@@ -2705,81 +2987,6 @@ private final class BackdropBlurView: NSView {
     }
 }
 
-/// The visible part of a message list, in the coordinates of its message
-/// stack (`space`), rounded out to `step` so a scroll republishes it once per
-/// `step` points instead of every frame. `nil` until the scroll view reports,
-/// which draws every message's glass.
-final class GlassCullViewport: ObservableObject {
-    static let space = "chatGlassCull"
-    private static let step: CGFloat = 80
-    @Published private(set) var visible: ClosedRange<CGFloat>?
-
-    func update(_ rect: CGRect) {
-        guard rect.height > 0 else { return }
-        let lo = (rect.minY / Self.step).rounded(.down) * Self.step
-        let hi = (rect.maxY / Self.step).rounded(.up) * Self.step
-        if visible != lo...hi { visible = lo...hi }
-    }
-
-    func reset() {
-        if visible != nil { visible = nil }
-    }
-}
-
-/// Feeds a message list's scroll view's visible rect to its `GlassCullViewport`.
-/// Before macOS 15 there is no scroll geometry, and nothing is culled.
-private struct TracksGlassViewport: ViewModifier {
-    let viewport: GlassCullViewport
-    let scrollRef: MessagesScrollRef
-    /// Where the message stack starts in the scroll view's document.
-    let stackTop: CGFloat
-
-    func body(content: Content) -> some View {
-        content
-            .onAppear {
-                // A new scroll view (a new thread) starts with nothing culled
-                // until it reports.
-                viewport.reset()
-                scrollRef.visibleRectChanged = { [weak viewport] rect in
-                    viewport?.update(rect.offsetBy(dx: 0, dy: -stackTop))
-                }
-            }
-    }
-}
-
-/// Draws a message's glass only while the message is within `margin` of the
-/// visible part of the list. Each bubble's glass is a platform view that the
-/// scroll view moves on every frame, and on a long thread moving all of them
-/// took most of each scroll frame. Messages out of view are not seen, so
-/// dropping their glass changes nothing on screen; the margin puts it back
-/// before the message scrolls in.
-///
-/// The message's frame is read in the message stack's coordinates, which
-/// change only with layout, and the visible range comes from the AppKit clip
-/// view (`MessagesScrollRef.visibleRectChanged`). Reading the message's bounds in the scroll view's space
-/// instead missed scrolls, and a message on screen kept its glass off.
-private struct CullsOffscreenGlass: ViewModifier {
-    @ObservedObject var viewport: GlassCullViewport
-    @State private var span: ClosedRange<CGFloat>?
-    private static let margin: CGFloat = 320
-
-    private var culled: Bool {
-        guard let visible = viewport.visible, let span else { return false }
-        return span.upperBound < visible.lowerBound - Self.margin
-            || span.lowerBound > visible.upperBound + Self.margin
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .environment(\.chatGlassCulled, culled)
-            .onGeometryChange(for: CGRect.self) { geo in
-                geo.frame(in: .named(GlassCullViewport.space))
-            } action: { frame in
-                span = frame.minY...max(frame.minY, frame.maxY)
-            }
-    }
-}
-
 /// Hands `headerChips` off between the messages layer (closed) and the overlay
 /// above `MenuBarSidePageOverlay` (open) without making `MenuBarChat` observe
 /// `SidePageStore`.
@@ -2886,5 +3093,33 @@ private struct MenuBarSidePageOverlay: View {
                 }
             }
         }
+    }
+}
+
+
+/// A native row's ⌘F highlight: the query where the row is a match
+/// (`ThreadSearchMark` for the SwiftUI row).
+private struct NativeRowSearch: View {
+    @ObservedObject var search: ThreadSearchState
+    let content: NativeMessageRow.Content
+
+    var body: some View {
+        NativeMessageRow(content: content,
+                         highlight: search.matchSet.contains(content.id) ? search.query : "")
+    }
+}
+
+/// `ChatRow.nativeRow()` for each message, kept while the row is equal: every
+/// change to the built rows runs the list's row closure for all of them, and
+/// working out a native row reads the answer's layout each time.
+final class NativeRowCache {
+    private var entries: [UUID: (row: ChatRow, content: NativeMessageRow.Content?)] = [:]
+
+    fileprivate func content(for row: ChatRow) -> NativeMessageRow.Content? {
+        if let hit = entries[row.turn.id], hit.row == row { return hit.content }
+        let content = row.nativeRow()
+        if entries.count > 2000 { entries.removeAll() }
+        entries[row.turn.id] = (row, content)
+        return content
     }
 }

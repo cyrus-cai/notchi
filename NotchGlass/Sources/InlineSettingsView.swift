@@ -781,6 +781,7 @@ struct InlineSettingsView: View {
     /// instructions above it.
     @ObservedObject private var memory = UserMemory.shared
     @ObservedObject private var proactive = ProactiveEngine.shared
+    @State private var proactiveUsageShare: Double?
     @ObservedObject private var mcp = MCPHub.shared
     @ObservedObject private var connectorAuth = MCPConnectorAuth.shared
     @ObservedObject private var telegram = TelegramBridge.shared
@@ -2366,6 +2367,9 @@ struct InlineSettingsView: View {
                         childRows {
                             placementRow
                                 .searchTarget("appearance.showOn", active: highlightedSearchKey)
+                            cardDivider
+                            notchlessStyleRow
+                                .searchTarget("appearance.notchlessStyle", active: highlightedSearchKey)
                             cardDivider
                             hoverSensitivityRow
                                 .searchTarget("general.hoverSensitivity", active: highlightedSearchKey)
@@ -5274,6 +5278,9 @@ struct InlineSettingsView: View {
                     if let line = row.pricing?.saleLine {
                         SettingInfo(line)
                     }
+                    if let line = row.pricing?.retireLine {
+                        SettingInfo(line)
+                    }
                     if showOrigin {
                         SettingInfo(L(pricingOriginKey(row)))
                     }
@@ -5398,6 +5405,9 @@ struct InlineSettingsView: View {
                         SettingInfo(L("nono.pricing.blendTagline"))
                     }
                     if let line = row.pricing?.saleLine {
+                        SettingInfo(line)
+                    }
+                    if let line = row.pricing?.retireLine {
                         SettingInfo(line)
                     }
                 }
@@ -7615,7 +7625,9 @@ struct InlineSettingsView: View {
     /// How deeply Notchi gathers context and writes first (`ProactiveLevel`).
     /// Picking a level other than Off asks for Calendar and Reminders access.
     private var proactiveRow: some View {
-        settingRow(label: L("proactive.title"), info: proactive.level.hint, aligned: true) {
+        settingRow(label: L("proactive.title"),
+                   info: proactive.level.hint(usageShare: proactiveUsageShare),
+                   aligned: true) {
             GlassMenu(title: proactive.level.label, items: ProactiveLevel.allCases.map { level in
                 GlassMenuItem(title: level.label, selected: proactive.level == level) {
                     guard proactive.level != level else { return }
@@ -7624,6 +7636,19 @@ struct InlineSettingsView: View {
                     if level != .off { proactive.requestAccess() }
                 }
             })
+        }
+        .onAppear { refreshProactiveUsageShare() }
+        .onReceive(NotificationCenter.default.publisher(for: RequestAudit.didChange)) { _ in
+            refreshProactiveUsageShare()
+        }
+    }
+
+    private func refreshProactiveUsageShare() {
+        Task.detached(priority: .utility) {
+            let share = RequestAudit.shared.proactiveUsageShare(days: 7)
+            await MainActor.run {
+                proactiveUsageShare = share
+            }
         }
     }
 
@@ -11281,7 +11306,7 @@ struct InlineSettingsView: View {
                     .font(.sf(Tokens.TypeSize.label))
                     .foregroundStyle(Tokens.text3)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if balanceLines.isEmpty && license.purchasedAt == nil {
+            } else if balanceLines.isEmpty {
                 Text(L("nono.balances.empty"))
                     .font(.sf(Tokens.TypeSize.label))
                     .foregroundStyle(Tokens.text3)
@@ -11308,22 +11333,6 @@ struct InlineSettingsView: View {
             .padding(.bottom, 8)
 
             Divider().overlay(Tokens.hairline).gridCellColumns(5)
-
-            // The license is a purchase too, though not credit: its own line,
-            // in the same cells, never expiring.
-            if let bought = license.purchasedAt {
-                GridRow {
-                    usageCell(L("license.balances.name"), color: Tokens.text1)
-                    usageCell(Self.moneyCharged(license.priceUSD), color: Tokens.text1)
-                    balanceKindTag(.purchase)
-                    usageCell(bought.formatted(.dateTime.month(.abbreviated).day()), color: Tokens.text2)
-                    usageCell("—", color: Tokens.text2)
-                }
-                .padding(.vertical, 9)
-                if !balanceLines.isEmpty {
-                    Divider().overlay(Tokens.hairline.opacity(0.6)).gridCellColumns(5)
-                }
-            }
 
             ForEach(Array(balanceLines.enumerated()), id: \.element.id) { index, line in
                 balanceRow(line)
@@ -11401,9 +11410,67 @@ struct InlineSettingsView: View {
         ("other", { L("survey.other") }), ("none", { L("survey.alternatives.none") }),
     ]
     private static let surveyWishMin = 20
+    /// The server's `WISH_MAX`, counted in UTF-16 units as the server counts.
+    private static let surveyWishMax = 4000
+
+    private var surveyWishLength: Int {
+        surveyWish.trimmingCharacters(in: .whitespacesAndNewlines).utf16.count
+    }
 
     private var surveyWishReady: Bool {
         surveyWish.trimmingCharacters(in: .whitespacesAndNewlines).count >= Self.surveyWishMin
+            && surveyWishLength <= Self.surveyWishMax
+    }
+
+    /// The answers typed so far, kept in UserDefaults until the survey is sent,
+    /// so closing the panel does not lose them.
+    private struct SurveyDraft: Codable, Equatable {
+        var source: String?
+        var sourceDetail = ""
+        var role: String?
+        var roleOther = ""
+        var frequency: String?
+        var uses: [String] = []
+        var usesOther = ""
+        var alternatives: [String] = []
+        var alternativesOther = ""
+        var wish = ""
+        var reply = false
+        var replyName = ""
+        var replyEmail = ""
+    }
+
+    private static let surveyDraftKey = "surveyDraft"
+
+    private var surveyDraft: SurveyDraft {
+        SurveyDraft(source: surveySource, sourceDetail: surveySourceDetail, role: surveyRole,
+                    roleOther: surveyRoleOther, frequency: surveyFrequency, uses: surveyUses.sorted(),
+                    usesOther: surveyUsesOther, alternatives: surveyAlternatives.sorted(),
+                    alternativesOther: surveyAlternativesOther, wish: surveyWish, reply: surveyReply,
+                    replyName: surveyReplyName, replyEmail: surveyReplyEmail)
+    }
+
+    private func saveSurveyDraft() {
+        guard let data = try? JSONEncoder().encode(surveyDraft) else { return }
+        UserDefaults.standard.set(data, forKey: Self.surveyDraftKey) // internal-state: unsent survey draft
+    }
+
+    private func loadSurveyDraft() {
+        guard let data = UserDefaults.standard.data(forKey: Self.surveyDraftKey), // internal-state: unsent survey draft
+              let draft = try? JSONDecoder().decode(SurveyDraft.self, from: data) else { return }
+        surveySource = draft.source
+        surveySourceDetail = draft.sourceDetail
+        surveyRole = draft.role
+        surveyRoleOther = draft.roleOther
+        surveyFrequency = draft.frequency
+        surveyUses = Set(draft.uses)
+        surveyUsesOther = draft.usesOther
+        surveyAlternatives = Set(draft.alternatives)
+        surveyAlternativesOther = draft.alternativesOther
+        surveyWish = draft.wish
+        surveyReply = draft.reply
+        surveyReplyName = draft.replyName
+        surveyReplyEmail = draft.replyEmail
     }
 
     private func surveyFilled(_ text: String) -> Bool {
@@ -11511,7 +11578,11 @@ struct InlineSettingsView: View {
             }
 
             HStack(spacing: 12) {
-                if surveyFailed {
+                if surveyWishLength > Self.surveyWishMax {
+                    Text(L("survey.wish.tooLong", Self.surveyWishMax, surveyWishLength))
+                        .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                        .foregroundStyle(Tokens.danger.opacity(0.92))
+                } else if surveyFailed {
                     Text(L("survey.failed"))
                         .font(.sf(Tokens.TypeSize.meta, weight: .regular))
                         .foregroundStyle(Tokens.danger.opacity(0.92))
@@ -11525,6 +11596,8 @@ struct InlineSettingsView: View {
                 surveySubmitButton
             }
         }
+        .onAppear(perform: loadSurveyDraft)
+        .onChange(of: surveyDraft) { _, _ in saveSurveyDraft() }
     }
 
     /// Several may be picked, except None, which stands alone.
@@ -11611,6 +11684,7 @@ struct InlineSettingsView: View {
             do {
                 try await nono.submitSurvey(answers)
                 surveySending = false
+                UserDefaults.standard.removeObject(forKey: Self.surveyDraftKey) // internal-state: unsent survey draft
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { section = .about }
             } catch {
                 surveySending = false

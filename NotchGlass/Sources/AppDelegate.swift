@@ -512,8 +512,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         rebuildPanels()
         model.installThreadPullMonitor()
+        // Services a previous instance left running when it died (Signal
+        // daemon, MCP servers) end before this instance starts its own.
+        ShellEnvironment.reapOrphanedServices()
         // The user's own Telegram bot, when one is set up (`TelegramBridge`).
         TelegramBridge.shared.model = model
+        RenderCounter.watch(model)
         TelegramBridge.shared.start()
         // Signal channel via local `signal-cli`, when linked (`SignalBridge`).
         SignalBridge.shared.model = model
@@ -574,6 +578,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             SettingsWindowController.shared.present(model: self.model)
         }
+        // The Notchi window is an ordinary window: while it is up Notchi is in
+        // the Dock and ⌘Tab, so it can be found behind other windows. After
+        // it closes the Dock follows the user's setting again.
+        WorkspaceWindowController.shared.onVisibilityChange = { [weak self] shown in
+            guard let self else { return }
+            if shown {
+                if NSApp.activationPolicy() != .regular {
+                    // Switching from `.accessory` to `.regular` does a synchronous
+                    // Dock / WindowServer handshake; defer it past the window's
+                    // first orderFront so opening feels instant.
+                    DispatchQueue.main.async {
+                        guard WorkspaceWindowController.shared.isVisible else { return }
+                        if NSApp.activationPolicy() != .regular {
+                            NSApp.setActivationPolicy(.regular)
+                        }
+                        NSApp.activate(ignoringOtherApps: true)
+                        DispatchQueue.main.async { self.applyAppIconStyle() }
+                    }
+                }
+            } else {
+                self.applyDockIconVisibility()
+            }
+        }
         model.onCardDrag = { [weak self] ended in self?.dragCard(ended: ended) }
         model.onCardPositionReset = { [weak self] in self?.resetCardPosition() }
         model.cardMoved = { [weak self] in self?.cardOffset != .zero }
@@ -628,6 +655,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 DispatchQueue.main.async {
                     guard self.model.open else { return }
+                    if self.model.activeDisplay == NotchModel.workspaceDisplay {
+                        self.focusWorkspaceWindow()
+                        return
+                    }
                     let target = self.model.activeDisplay.flatMap { self.panels[$0] }
                         ?? self.preferredScreen()?.displayID.flatMap { self.panels[$0] }
                         ?? self.panels.values.first
@@ -652,6 +683,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // An open for a reply leaves the keyboard with the app
                     // the user is in.
                     let takesKey = !self.openWithoutKey
+                        && !(active == NotchModel.workspaceDisplay
+                             && WorkspaceWindowController.shared.quietReclaim)
                     // This fires synchronously inside the hover handler ($open
                     // publishes on willSet) — BEFORE SwiftUI commits the open
                     // animation's first frame. The key-window dance does
@@ -662,6 +695,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // focus at +0.08s).
                     DispatchQueue.main.async {
                         guard self.model.open, takesKey else { return }
+                        // The Notchi window takes the keyboard itself: it is an
+                        // ordinary window of an app that is active while it is up.
+                        if active == NotchModel.workspaceDisplay {
+                            self.focusWorkspaceWindow()
+                            return
+                        }
                         // Debug paths set `open` without claiming a display; fall
                         // back to the preferred screen's panel so they still key.
                         let target = active.flatMap { self.panels[$0] }
@@ -711,6 +750,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         prev.activate()
                     }
                     self.appToRestoreOnClose = nil
+                    // The island or the card closed while the Notchi window is
+                    // up: the conversation goes back to the window.
+                    DispatchQueue.main.async {
+                        WorkspaceWindowController.shared.reclaimAfterClose()
+                    }
                 }
             }
 
@@ -749,6 +793,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "dark":  NSApp.appearance = NSAppearance(named: .darkAqua)
         default: break
         }
+        // NOTCH_OPEN_WINDOW=1 opens the Notchi window a second after launch.
+        // Screenshot aid only.
+        if env["NOTCH_OPEN_WINDOW"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.model.openWorkspace()
+            }
+        }
+        #if DEBUG
+        // NOTCH_WS_SCENARIO=/path/log walks the conversation between the
+        // window, the island and the card (`debugRunScenario`).
+        // NOTCH_SCROLLBENCH=<out> NOTCH_SCROLLBENCH_SURFACE=<name>: scroll
+        // timing for one surface (`ScrollBench`, `scripts/scroll-bench.sh`).
+        // `scripts/scroll-bench.sh`: scroll timing off screen, in this
+        // running app (`OffscreenScrollBench`).
+        OffscreenScrollBench.install(model: model)
+        if let out = env["NOTCH_SCROLLBENCH"] {
+            let surface = env["NOTCH_SCROLLBENCH_SURFACE"] ?? "window"
+            let island = NSScreen.screens.first { CGDisplayIsBuiltin($0.displayID ?? 0) != 0 }?.displayID
+            ScrollBench.run(path: out, surface: surface, delay: Double(env["NOTCH_SCROLLBENCH_DELAY"] ?? "") ?? 3) { [weak self] in
+                guard let self else { return }
+                switch surface {
+                case "card": self.toggleMenuBarCard(tip: false)
+                case "island": self.model.openPanel(on: island ?? self.preferredScreen()?.displayID)
+                case "history":
+                    self.model.openPanel(on: island ?? self.preferredScreen()?.displayID)
+                    self.model.showHistory = true
+                case "archive": HistoryArchiveWindowController.shared.present(model: self.model)
+                case "settings": self.model.presentSettingsWindow?()
+                default: self.model.openWorkspace()
+                }
+            }
+        }
+        if let log = env["NOTCH_WS_SCENARIO"] {
+            WorkspaceWindowController.shared.debugRunScenario(model: model, log: log)
+        }
+        // NOTCH_SNAPSHOT_WINDOW=/path/prefix draws the Notchi window into
+        // prefix-<n>.png at the seconds listed in NOTCH_SNAPSHOT_AT ("3,6").
+        if let prefix = env["NOTCH_SNAPSHOT_WINDOW"] {
+            let times = (env["NOTCH_SNAPSHOT_AT"] ?? "3").split(separator: ",").compactMap { Double($0) }
+            for (i, t) in times.enumerated() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + t) {
+                    WorkspaceWindowController.shared.debugSnapshot(to: "\(prefix)-\(i).png")
+                }
+            }
+        }
+        #endif
         if env["NOTCH_OPEN_CARD"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 self?.toggleMenuBarCard(tip: false)
@@ -968,6 +1058,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 NotchiLicense.shared._debugAudit(dir: dir, model: self.model)
                 exit(0)
+            }
+        }
+        // NOTCH_DEMO_LICENSE=passport opens Settings with the purchase popup.
+        if env["NOTCH_DEMO_LICENSE"] == "passport" {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                NotchiLicense.shared.wantsOffer = true
+                self.model.settingsSection = InlineSettingsView.Section.model.rawValue
+                self.model.openSettings()
             }
         }
         if let kind = env["NOTCH_DEMO_LICENSE"], kind == "offer" || kind == "activated" {
@@ -1884,6 +1983,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildPanels()
     }
 
+    /// Give the keyboard to the Notchi window, which holds the conversation.
+    private func focusWorkspaceWindow() {
+        guard let window = WorkspaceWindowController.shared.nsWindow, window.isVisible else { return }
+        for p in panels.values where p.isKeyWindow { p.resignKey() }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
     /// Apply the persisted Dock-icon choice by setting the app's activation
     /// policy. Called at launch and whenever the Settings → General toggle flips.
     ///
@@ -1979,7 +2086,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar = MenuBarController(actions: MenuBarController.Actions(
             toggleCard: { [weak self] in self?.toggleMenuBarCard(tip: true) },
             closeCard: { [weak self] in
-                guard let self, self.model.open else { return }
+                guard let self, self.model.open, !self.model.holdsWorkspace else { return }
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
                     self.model.fullClose()
                 }
@@ -1994,6 +2101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.model.toggleAnswerPin()
                 }
             },
+            openWindow: { [weak self] in self?.model.openWorkspace() },
             openNotch: { [weak self] in
                 guard let self else { return }
                 // Open, never toggle: a menu item labelled "Open Notch" that
@@ -2174,7 +2282,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // narrowed mid-use, or notch mode turned off), migrate it to a surviving
         // surface instead of dropping the user's conversation / half-edited
         // settings on the floor.
-        if let active = model.activeDisplay, panels[active] == nil {
+        if let active = model.activeDisplay, active != NotchModel.workspaceDisplay,
+           panels[active] == nil {
             if model.showSettings, let presentSettingsWindow = model.presentSettingsWindow {
                 model.fullClose()
                 presentSettingsWindow()
@@ -2201,6 +2310,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Corner panels
 
+    private var cornerFadeOutGen: [CGDirectDisplayID: Int] = [:]
+
     /// Show a corner panel only while it is open; there is no resting island to
     /// keep on screen. Same per-display rule as `NotchModel.isOpen(on:)`, but
     /// fed the values being published, since `$open` fires before it changes.
@@ -2212,6 +2323,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let shows = isOpen && (active == id
                 || (active == nil && id != NotchModel.menuBarCardDisplay))
             if shows {
+                cornerFadeOutGen[id, default: 0] += 1
+                panel.contentView?.layer?.removeAnimation(forKey: "workspaceHandoff")
+                panel.contentView?.layer?.transform = CATransform3DIdentity
                 if !panel.isVisible {
                     cornerFlight.stop()
                     panel.alphaValue = 1
@@ -2225,9 +2339,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // After the open state's first commit, so a slow first build
                     // does not eat the flight.
                     if flies { DispatchQueue.main.async { self.slideCorner(id, out: false) } }
+                } else if panel.alphaValue < 1 {
+                    panel.alphaValue = 1
                 }
             } else if panel.isVisible {
-                panel.orderOut(nil)
+                if active == NotchModel.workspaceDisplay,
+                   !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    let gen = cornerFadeOutGen[id, default: 0] + 1
+                    cornerFadeOutGen[id] = gen
+                    panel.contentView?.wantsLayer = true
+                    if let layer = panel.contentView?.layer {
+                        let bounds = layer.bounds
+                        let cx = bounds.midX, cy = bounds.midY
+                        let pivot = CGPoint(x: bounds.width * layer.anchorPoint.x,
+                                            y: bounds.height * layer.anchorPoint.y)
+                        var end = CATransform3DMakeTranslation(cx - pivot.x, cy - pivot.y, 0)
+                        end = CATransform3DScale(end, 0.96, 0.96, 1)
+                        end = CATransform3DTranslate(end, pivot.x - cx, pivot.y - cy, 0)
+                        let anim = CABasicAnimation(keyPath: "transform")
+                        anim.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+                        anim.toValue = NSValue(caTransform3D: end)
+                        anim.duration = 0.18
+                        anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        anim.fillMode = .forwards
+                        anim.isRemovedOnCompletion = false
+                        layer.add(anim, forKey: "workspaceHandoff")
+                    }
+                    NSAnimationContext.runAnimationGroup({ ctx in
+                        ctx.duration = 0.18
+                        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        panel.animator().alphaValue = 0
+                    }, completionHandler: { [weak self, weak panel] in
+                        DispatchQueue.main.async {
+                            guard let self, let panel, self.cornerFadeOutGen[id] == gen else { return }
+                            panel.orderOut(nil)
+                            panel.alphaValue = 1
+                            panel.contentView?.layer?.removeAnimation(forKey: "workspaceHandoff")
+                            panel.contentView?.layer?.transform = CATransform3DIdentity
+                        }
+                    })
+                } else {
+                    panel.orderOut(nil)
+                }
             }
         }
     }
@@ -2694,7 +2847,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let frame = NSRect(x: x, y: y,
                            width: canvasWidth,
                            height: canvasHeight + Self.canvasTopOverreach)
-        panel.setFrame(frame, display: true)
+        if panel.frame != frame {
+            panel.setFrame(frame, display: panel.isVisible)
+        }
         cornerFrames[id] = corner ? frame : nil
         // Tell the model where this canvas sits on screen and how tall its
         // resting notch is — the ground-truth pointer test that filters
@@ -2921,12 +3076,13 @@ enum NotchlessStyle: String, CaseIterable, Identifiable {
     }
 
     static let key = "notchlessStyle"
-    /// Capsule option was removed from Settings; always render as `.notch` so
-    /// existing installs aren't stranded in capsule mode.
     static var current: NotchlessStyle {
-        get { .notch }
+        get {
+            UserDefaults.standard.string(forKey: "notchlessStyle")
+                .flatMap(NotchlessStyle.init) ?? .capsule
+        }
         set {
-            UserDefaults.standard.set(NotchlessStyle.notch.rawValue, forKey: key)
+            UserDefaults.standard.set(newValue.rawValue, forKey: "notchlessStyle")
         }
     }
 }

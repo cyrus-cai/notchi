@@ -349,9 +349,12 @@ private struct HistoryArchiveView: View {
     }
 
     private func list(items: [NotchModel.HistoryItem]) -> some View {
-        NotchScrollView(fade: .custom(start: true, end: true, startFade: 32, endFade: 64)) {
-            LazyVStack(spacing: 4) {
-                ForEach(items) { item in
+        let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // Scrolled by AppKit, and only the rows near the viewport built
+        // (`VirtualStack`); the same list as the chat's messages.
+        return AppKitScrollView {
+            VirtualStack(ids: items.map(\.id), alignment: .center, spacing: 4) { id in
+                if let item = byID[id] {
                     HistoryArchiveRow(
                         item: item,
                         selected: selection == item.id,
@@ -370,6 +373,7 @@ private struct HistoryArchiveView: View {
             .padding(.top, 32)
             .padding(.bottom, 64)
         }
+        .modifier(ScrollEdgeFade(top: true, bottom: true, topFade: 32, bottomFade: 64))
     }
 
     private var emptyList: some View {
@@ -535,14 +539,15 @@ private struct HistoryDetailView: View {
     }
 
     private var transcript: some View {
-        NotchScrollView(fade: .custom(start: true, end: true, startFade: 32, endFade: 64)) {
-            // Lazy, like the master list beside it: a long agent thread is dozens
-            // of bubbles and only a few fit the pane, so selecting a row shouldn't
-            // pay to build and lay out the ones below the fold. Nothing here pins
-            // to the tail (the pane opens at the top), so the lazy stack never has
-            // to realize the whole transcript to find an anchor.
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(item.conversation) { turn in
+        let turns = item.conversation
+        let byID = Dictionary(turns.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // Like the list beside it: a long agent thread is dozens of bubbles
+        // and only a few fit the pane, so only those near the viewport are
+        // built (`VirtualStack`). The pane opens at the top.
+        return AppKitScrollView {
+            VirtualStack(ids: turns.map(\.id), spacing: 14,
+                         estimate: { byID[$0].map(MenuBarChat.estimatedHeight) }) { id in
+                if let turn = byID[id] {
                     TranscriptBubble(turn: turn)
                 }
             }
@@ -553,6 +558,9 @@ private struct HistoryDetailView: View {
             .padding(.top, 32)
             .padding(.bottom, 64)
         }
+        .modifier(ScrollEdgeFade(top: true, bottom: true, topFade: 32, bottomFade: 64))
+        // Another conversation opens at its own top.
+        .id(item.id)
     }
 
     private var capture: some View {
@@ -781,12 +789,17 @@ enum StandaloneWindowStyle {
                                       light: .white.withAlphaComponent(0.6))
 
     /// `root` hosted over the material and the veil.
-    static func content<V: View>(_ root: V) -> NSView {
+    /// `sizing` limits what the content's size may impose on the window. A
+    /// root that fills whatever it is given (a `GeometryReader`) has no size
+    /// of its own to offer, so it passes `.minSize` and leaves the window its
+    /// own frame.
+    static func content<V: View>(_ root: V, sizing: NSHostingSizingOptions? = nil) -> NSView {
         let material = AppearanceMaterialView()
         material.blendingMode = .behindWindow
         material.state = .active
         let hosting = NSHostingView(rootView: root
             .background(veil.ignoresSafeArea()))
+        if let sizing { hosting.sizingOptions = sizing }
         hosting.translatesAutoresizingMaskIntoConstraints = false
         material.addSubview(hosting)
         NSLayoutConstraint.activate([

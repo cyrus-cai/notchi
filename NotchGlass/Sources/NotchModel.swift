@@ -1417,7 +1417,7 @@ final class NotchModel: ObservableObject {
         OnboardingService.firstRunDefault("suggestFollowUpEnabled", fresh: true, existing: false) {
         didSet {
             UserDefaults.standard.set(suggestFollowUpEnabled, forKey: "suggestFollowUpEnabled")
-            if !suggestFollowUpEnabled { nextQuestions = [:] }
+            if !suggestFollowUpEnabled { nextQuestions = [:]; quickReplies = [:] }
         }
     }
 
@@ -2212,6 +2212,10 @@ final class NotchModel: ObservableObject {
     /// panel over it. See `MouseVelocityTracker.cursorMoved` and `isMenuBarSweep`.
     func hoverEntered(on display: CGDirectDisplayID?, velocity: CGVector) {
         ClickOpenProbe.shared.hover("entered display=\(display.map(String.init) ?? "nil") open=\(open)")
+        // Working in the Notchi window: the island would only show the same
+        // conversation again. A click on the notch still takes it there.
+        if holdsWorkspace, display != Self.workspaceDisplay,
+           WorkspaceWindowController.shared.isKey { return }
         if open, !cardOpenElsewhere(than: display) {
             if cardFlyingOut { return }
             if pointerInsideIsland(on: display, slop: 16) == false { return }
@@ -2494,7 +2498,15 @@ final class NotchModel: ObservableObject {
     /// Tear-off into its own window. Off for now; the window code stays so this
     /// can come back by flipping the flag. Compact shortcut windows are a
     /// different path and are not gated here.
-    static let detachedWindowsEnabled = false
+    nonisolated static let detachedWindowsEnabled = false
+
+    /// The routes out of the island (the window chip, ⌃⇧=, the tear-off drag)
+    /// open the Notchi window while separate session windows are parked.
+    nonisolated static let workspaceEnabled = true
+
+    /// Some route out of the island is on: a session window or the Notchi
+    /// window. Gates the chips, the chord and the grips that lead out.
+    nonisolated static var popOutEnabled: Bool { detachedWindowsEnabled || workspaceEnabled }
 
     /// The live tear-off drag, while the ghost card is still attached to the
     /// island: set by the header drag gesture (NotchBody), rendered as the ghost
@@ -2541,7 +2553,7 @@ final class NotchModel: ObservableObject {
     /// Nil only on the pages that own the whole body (settings, What's New),
     /// which have nothing to carry.
     var detachableSession: DetachedSession? {
-        guard Self.detachedWindowsEnabled else { return nil }
+        guard Self.popOutEnabled, !holdsWorkspace else { return nil }
         guard open, !showSettings, !showWhatsNew else { return nil }
         if let id = agentDetailTaskID { return .agentTask(id: id) }
         if mode != .idle, !turns.isEmpty, !showHistory {
@@ -2618,6 +2630,16 @@ final class NotchModel: ObservableObject {
         guard let drag = detachDrag else { return }
         detachHandedOff = true
         Haptics.alignment()
+        if !Self.detachedWindowsEnabled {
+            // The whole conversation goes to the Notchi window, which grows
+            // out of the island's glass where the pull let go of it.
+            let from = detachWindowSpawnRect()
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) { detachDrag = nil }
+            WorkspaceWindowController.shared.present(model: self, from: from)
+            return
+        }
         let session = drag.session
         let face = drag.face
         if let spawnRect = detachWindowSpawnRect() {
@@ -2639,6 +2661,10 @@ final class NotchModel: ObservableObject {
     /// over the panel.
     func openDetachedWindow() {
         guard let session = detachableSession else { return }
+        if !Self.detachedWindowsEnabled {
+            WorkspaceWindowController.shared.present(model: self, from: detachWindowSpawnRect())
+            return
+        }
         let face = detachedFace(for: session)
         DetachedSessionWindowController.present(
             session: session, face: face, model: self,
@@ -3028,6 +3054,16 @@ final class NotchModel: ObservableObject {
                 + context.unanswered.map(contextLine).joined(separator: "\n")
                 + "\nIf one of them asked the user to do or decide something, do not ask again: "
                 + "look for a way to do it with your own tools.\n\n"
+        }
+        if let first = context.recentReports.first {
+            let answered = context.recentReports.filter(\.answered)
+            out += "[This loop's reports in the user's main conversation over the last 7 days: "
+                + "\(context.recentReports.count), the first at \(taskIndexFormatter.string(from: first.at)). "
+                + "The user quoted or reacted on \(answered.count) of them"
+                + (answered.last.map { "; the last one at \(taskIndexFormatter.string(from: $0.at))" } ?? "")
+                + ".] When the user has answered none of them for days, say so in one line in your next "
+                + "report and ask whether to change what it reports or when. You keep running unless "
+                + "the user says otherwise.\n\n"
         }
         return out
     }
@@ -4696,7 +4732,7 @@ final class NotchModel: ObservableObject {
             }
             NSWorkspace.shared.open(UserMemory.folder)
         }
-        fullClose()
+        if !holdsWorkspace { fullClose() }
     }
 
     private func mergeCaptures(into thread: inout [Turn]) {
@@ -5502,6 +5538,25 @@ final class NotchModel: ObservableObject {
     /// later, still shows its suggestion. The follow-up field's placeholder
     /// shows the entry for the last answer on screen; Tab or Enter takes it.
     @Published private(set) var nextQuestions: [UUID: String] = [:]
+
+    /// Tap-to-send replies for an answer that waits on the user's decision
+    /// ("领 | 不领"), keyed like `nextQuestions`. Written by
+    /// `predictNextQuestion` in place of a predicted question.
+    @Published private(set) var quickReplies: [UUID: [String]] = [:]
+
+    /// The quick replies for the settled last answer on screen, if any.
+    var followUpQuickReplies: [String] {
+        guard !threadIsAgentRun, let last = turns.last, last.role == "assistant",
+              !last.streaming, !last.isError else { return [] }
+        return quickReplies[last.id] ?? []
+    }
+
+    /// Send a quick reply as the user's next message.
+    func sendQuickReply(_ reply: String) {
+        guard mode == .result, !LicenseLock.isLocked else { return }
+        text = reply
+        submitCurrent()
+    }
 
     /// The suggestion for the settled last answer on screen, if any.
     var followUpSuggestion: String? {
@@ -9024,6 +9079,34 @@ final class NotchModel: ObservableObject {
     /// Not a real display ID; `AppDelegate` picks the card's screen on each open.
     static let menuBarCardDisplay: CGDirectDisplayID = .max - 1
 
+    /// The key of the Notchi window (`WorkspaceWindowController`): the
+    /// conversation in a window of its own, the same session the island and the
+    /// card show. Not a real display ID.
+    static let workspaceDisplay: CGDirectDisplayID = .max - 2
+
+    /// The Notchi window is on screen. Kept by `WorkspaceWindowController`.
+    @Published var workspaceShown = false
+
+    /// The Notchi window holds the conversation: leaving, resigning key and
+    /// the close beats do not fold it. Only closing the window does.
+    var holdsWorkspace: Bool { open && activeDisplay == Self.workspaceDisplay }
+
+    /// Opens the Notchi window, or brings it forward, with the conversation on
+    /// screen in it.
+    func openWorkspace() {
+        WorkspaceWindowController.shared.present(model: self)
+    }
+
+    /// Moves the conversation into the Notchi window. A session open on the
+    /// island or the card moves with everything on it; a closed one reopens the
+    /// way a hover would (the parked page, a live round, else the idle prompt).
+    func claimWorkspace() {
+        if showSettings { closeSettings() }
+        if showWhatsNew { showWhatsNew = false }
+        if !open { mode = .idle }
+        openPanel(on: Self.workspaceDisplay)
+    }
+
     /// Whether the island on `display` should render expanded. A `nil` active
     /// display means "no specific screen claimed the panel" (debug launch paths
     /// set `open` directly) and unfurls everywhere; otherwise only the claiming
@@ -9036,8 +9119,8 @@ final class NotchModel: ObservableObject {
     /// that notch opens it with the card's content, through the same gates as
     /// an entry on a closed notch.
     func cardOpenElsewhere(than display: CGDirectDisplayID?) -> Bool {
-        open && activeDisplay == Self.menuBarCardDisplay
-            && display != nil && display != Self.menuBarCardDisplay && !cardFlyingOut
+        open && (activeDisplay == Self.menuBarCardDisplay || activeDisplay == Self.workspaceDisplay)
+            && display != nil && display != activeDisplay && !cardFlyingOut
     }
 
     /// Point the panel at `display`, or keep the current screen; a panel that
@@ -9208,6 +9291,12 @@ final class NotchModel: ObservableObject {
     /// through `openPanel` (idle prompt, clipboard baseline preserved) on the open
     /// edge and a hard `fullClose` on the close edge — no hover required.
     func toggleSummon(on display: CGDirectDisplayID?) {
+        // The Notchi window holds the conversation: the hot key puts it away
+        // while it is in front, and brings it back to the front otherwise.
+        if holdsWorkspace {
+            WorkspaceWindowController.shared.toggleFromHotKey()
+            return
+        }
         if open {
             fullClose()
         } else {
@@ -9220,6 +9309,10 @@ final class NotchModel: ObservableObject {
     /// (they share the same slot below the prompt) and drops any keyboard
     /// highlight; closing returns to the bare idle prompt.
     func toggleSettings() {
+        if !showSettings, holdsWorkspace, let presentSettingsWindow {
+            presentSettingsWindow()
+            return
+        }
         if !showSettings, let active = activeDisplay, isCornerDisplay(active),
            let presentSettingsWindow {
             if open { fullClose() }
@@ -9239,6 +9332,12 @@ final class NotchModel: ObservableObject {
     /// `display` says which screen should host it (AppDelegate passes the screen
     /// under the mouse when ⌘, fires from anywhere); nil keeps the current one.
     func openSettings(on display: CGDirectDisplayID? = nil) {
+        // The Notchi window shows Settings in its own window, as the card does,
+        // and keeps its conversation.
+        if display == nil, holdsWorkspace, let presentSettingsWindow {
+            presentSettingsWindow()
+            return
+        }
         // The floating card shows Settings in its own standard window.
         if let target = display ?? activeDisplay ?? summonDisplay(),
            isCornerDisplay(target), let presentSettingsWindow {
@@ -9395,7 +9494,7 @@ final class NotchModel: ObservableObject {
     /// pointer never entered the island, so `.onHover(false)` never fired) and
     /// leaves whose watch was cancelled or still waiting for displacement.
     func collapseOnResignKey(from display: CGDirectDisplayID?) {
-        guard open else { return }
+        guard open, !holdsWorkspace else { return }
         if let display, let active = activeDisplay, display != active { return }
         guard !isLeaveHeldByGate else { return }
         if PermissionPromptGate.open {
@@ -9428,6 +9527,11 @@ final class NotchModel: ObservableObject {
         // never fire `fullClose` on an already-closed panel (that would wipe a
         // freshly parked session).
         guard open else { return }
+        // The Notchi window is not left by the pointer: it closes with its window.
+        if holdsWorkspace {
+            cancelLeaveWatch()
+            return
+        }
         // Unfolded for a reply: its bubbles leave on a timer and the card
         // folds after the last (`runReplyVanish`), not on a leave.
         if replyOnly {
@@ -9611,6 +9715,10 @@ final class NotchModel: ObservableObject {
     /// open (`openPanel`/`openSettings`/…) clears `closing` so an interrupted close
     /// that reopens starts clean.
     func beginClose(sequenced: Bool = true) {
+        // Closing beats (Esc, a finished save, a leave watch) do not take the
+        // conversation out of the Notchi window; closing the window does
+        // (`WorkspaceWindowController.windowWillClose` → `fullClose`).
+        if holdsWorkspace { return }
         // The card flies out whole, so it takes no pull-in beat first.
         let onCard = activeDisplay.map(isCornerDisplay) ?? false
         guard open, sequenced, !onCard else { fullClose(); return }
@@ -11758,6 +11866,16 @@ final class NotchModel: ObservableObject {
     /// the island: it keeps its size with the wait line, then shows the thread.
     func submitFromPrompt() {
         submitCurrent()
+    }
+
+    /// ⌘↵: send the line as ↵ does, then pin the panel so the answer stays
+    /// open when the pointer leaves. A pin the user set, not Jev's.
+    func submitAndPin(followUp: Bool) {
+        if followUp { submit() } else { submitFromPrompt() }
+        isAnswerPinned = true
+        pinIsAuto = false
+        autoPinLapseID = nil
+        cardPinPendingID = nil
     }
 
     /// A click on an answer card. Unlike `openThread` this also takes a thread
@@ -14743,9 +14861,6 @@ final class NotchModel: ObservableObject {
     /// reacting to several bubbles in a row triggers one decision, not many.
     private var pendingReactionEvents: [UUID: [PendingReactionEvent]] = [:]
     private var reactionResponseTasks: [UUID: Task<Void, Never>] = [:]
-    /// Bubbles the user reacted to (`reactionKey`) whose response from Notchi
-    /// is still being decided. They show "Making response" until it lands.
-    @Published private(set) var reactionResponding: Set<String> = []
     /// A turn the thread views should scroll to ("Made 1 response"). Each
     /// view on screen that holds the turn scrolls to it.
     let jumpToTurn = PassthroughSubject<UUID, Never>()
@@ -14785,9 +14900,6 @@ final class NotchModel: ObservableObject {
             pendingReactionEvents[threadID]?.removeAll {
                 $0.turnID == turnID && $0.segment == segment && $0.emoji == emoji
             }
-            if pendingReactionEvents[threadID]?.contains(where: { $0.turnID == turnID && $0.segment == segment }) != true {
-                reactionResponding.remove(Self.reactionKey(turnID, segment))
-            }
             if pendingReactionEvents[threadID]?.isEmpty == true {
                 pendingReactionEvents.removeValue(forKey: threadID)
                 reactionResponseTasks.removeValue(forKey: threadID)?.cancel()
@@ -14812,7 +14924,6 @@ final class NotchModel: ObservableObject {
         touchMainThreadPeek(threadID)
         if let addedEvent {
             pendingReactionEvents[threadID, default: []].append(addedEvent)
-            reactionResponding.insert(Self.reactionKey(turnID, segment))
             scheduleReactionResponse(for: threadID, baselineUserTurnID: thread.last(where: { $0.role == "user" })?.id)
         }
     }
@@ -14874,11 +14985,6 @@ final class NotchModel: ObservableObject {
         let events = pendingReactionEvents.removeValue(forKey: threadID) ?? []
         reactionResponseTasks.removeValue(forKey: threadID)
         guard !events.isEmpty else { return }
-        defer {
-            withAnimation(ReactionChips.spring) {
-                for event in events { reactionResponding.remove(Self.reactionKey(event.turnID, event.segment)) }
-            }
-        }
         guard !isStreaming, inFlightRounds.isEmpty else { return }
         guard let service = proactiveService else {
             applyReactionTapback(events.last!.emoji, for: events, in: threadID)
@@ -16224,6 +16330,25 @@ final class NotchModel: ObservableObject {
             let line = reply
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .components(separatedBy: .newlines).first ?? ""
+            // The model's way of saying there is no next message.
+            if line == "SKIP" { return }
+            // A decision the answer waits on: tap-to-send replies instead.
+            if line.uppercased().hasPrefix("CHOICES:") {
+                let options = line.dropFirst("CHOICES:".count)
+                    .components(separatedBy: CharacterSet(charactersIn: "|｜"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: "^[\"'“”「」]+|[\"'“”「」]+$", with: "",
+                                              options: .regularExpression) }
+                    .filter { !$0.isEmpty }
+                var seen = Set<String>()
+                let unique = options.filter { seen.insert($0).inserted }
+                guard !unique.isEmpty else { return }
+                await MainActor.run {
+                    guard let self, self.suggestFollowUpEnabled else { return }
+                    self.quickReplies[answerID] = Array(unique)
+                }
+                return
+            }
             let cleaned = line
                 .replacingOccurrences(of: "^[\"'“”「」]+|[\"'“”「」]+$", with: "",
                                       options: .regularExpression)
@@ -16464,7 +16589,8 @@ final class NotchModel: ObservableObject {
         openCapture(item)
         // Attention is moving to Notes/Reminders — hard-close the panel behind it
         // so the notch doesn't hang unfurled over the app the user just jumped to.
-        fullClose()
+        // The Notchi window stays where the user put it.
+        if !holdsWorkspace { fullClose() }
     }
 
     /// Jump from a Recent row straight to the note/reminder it created.
@@ -18022,10 +18148,10 @@ extension NotchModel {
             }
             if steerInboxes[id] == nil { openSteering(threadID: id) }
             _ = steer(threadID: id, text: message, tag: 0)
-            return "Sent. The task reads it after its current step."
+            return "Sent. The task reads it after its current step. The line you wrote before this call is already on the user's screen; after this call add only what is new, or end the round with no text."
         }
         try runTaskRound(threadID: id, seed: taskSeed(id), question: message)
-        return "The task is working on it. Its report reaches you and the user when it ends."
+        return "The task is working on it. Its report reaches you and the user when it ends. The line you wrote before this call is already on the user's screen; after this call add only what is new, or end the round with no text."
     }
 
     /// `stop_task`: stop a running task, keeping what it wrote.
@@ -18690,6 +18816,11 @@ extension NotchModel {
         /// line alone, took it as aimed at itself, and asked the user to
         /// pause it ("这个是什么东西" followed).
         var answered: [UUID: String] = [:]
+        /// This sub-thread's reports in the main thread over the last 7 days,
+        /// and whether the user quoted or reacted on each. On 2026-12-11
+        /// Quest stopped a daily message nobody read and asked why; the xanllu
+        /// loop's rounds had no way to know whether its reports were read.
+        var recentReports: [(at: Date, answered: Bool)] = []
         var isEmpty: Bool { unanswered.isEmpty && since.isEmpty }
     }
 
@@ -18719,6 +18850,15 @@ extension NotchModel {
               main.id != threadID else { return .init() }
         let convo = main.conversation
         var out = MainThreadContext()
+        let weekAgo = Date().addingTimeInterval(-7 * 86_400)
+        for (index, turn) in zip(convo.indices, convo)
+        where turn.threadReport && turn.threadLink == threadID && (turn.sentAt ?? .distantPast) > weekAgo {
+            let head = String(turn.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
+            let quoted = !head.isEmpty && convo[(index + 1)...].contains {
+                $0.role == "user" && $0.text.contains("<quoted_message>") && $0.text.contains(head)
+            }
+            out.recentReports.append((turn.sentAt ?? Date(), quoted || !turn.userReactions.isEmpty))
+        }
         var lastReport = convo.lastIndex { $0.threadReport && $0.threadLink == threadID }
         if let after, let lastSeen = convo.lastIndex(where: { ($0.sentAt ?? .distantPast) <= after }),
            lastSeen > (lastReport ?? -1) {

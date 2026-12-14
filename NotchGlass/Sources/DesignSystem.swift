@@ -17,9 +17,14 @@ enum Tokens {
     /// is pinned to dark Aqua, so there it is always the `dark` value; only the
     /// standalone windows (Settings, History) follow the system into light.
     static func adaptive(dark: NSColor, light: NSColor) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
+        Color(nsColor: adaptiveNS(dark: dark, light: light))
+    }
+
+    /// `adaptive` as an `NSColor`, for drawing outside SwiftUI.
+    static func adaptiveNS(dark: NSColor, light: NSColor) -> NSColor {
+        NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua ? light : dark
-        })
+        }
     }
 
     // Label scale — one ink, four levels (label / secondary / tertiary /
@@ -169,6 +174,8 @@ enum Tokens {
     // Price teal — every mark about what a Notchi model costs: FREE and % OFF
     // tags, the picker row's discount, the detail card's sale banner.
     static let sale    = Color(red: 0.42, green: 0.80, blue: 0.76)
+    // Retirement amber — marks models with a scheduled sunset date.
+    static let retire  = Color(red: 0.96, green: 0.72, blue: 0.36)
     // Success — the brief checkmark when a connection lands. Muted to match the
     // glass; shown only for the ~0.6s confirmation beat, never as a standing pill.
     static let success = Color(red: 0.40, green: 0.82, blue: 0.55)
@@ -870,8 +877,12 @@ struct NotchScrollView<Content: View>: View {
     }
 
     var body: some View {
+        swiftUIBody
+    }
+
+    private var swiftUIBody: some View {
         let resolved = resolvedFade
-        ScrollView(swiftUIAxis, showsIndicators: showsIndicators) { // raw-scrollview: NotchScrollView canonical implementation
+        return ScrollView(swiftUIAxis, showsIndicators: showsIndicators) { // raw-scrollview: NotchScrollView canonical implementation
             if isAutoMode {
                 content()
                     .background(
@@ -1161,6 +1172,103 @@ struct ConditionalTopBlur: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+    }
+}
+
+// MARK: - Pointer pause while scrolling
+
+/// Turns off hit testing inside a scroll view's content while the reader is
+/// scrolling it (a trackpad stroke with its momentum), and
+/// back on once the scroll ends. While content moves under a still pointer,
+/// SwiftUI hit-tests every hover region and AppKit rebuilds its tracking areas
+/// on every frame; on a long thread that took most of a 120 Hz frame. Hover
+/// states are not wanted mid-scroll anyway (Safari and Messages drop them too).
+///
+/// The scroll gesture itself is unaffected: AppKit routes it to the scroll
+/// view that is tracking it, and a clear backstop under the content keeps the
+/// next stroke landing on the list.
+struct PausesPointerWhileScrolling: ViewModifier {
+    @State private var scrolling = false
+
+    func body(content: Content) -> some View {
+        content
+            .allowsHitTesting(!scrolling)
+            .background {
+                Color.black.opacity(0.001)
+                    .background(LiveScrollObserver { active in
+                        if active != scrolling { scrolling = active }
+                    })
+            }
+    }
+}
+
+/// Reports when the enclosing `NSScrollView` starts and stops a live scroll
+/// (AppKit's live-scroll notifications: a trackpad stroke and its momentum).
+private struct LiveScrollObserver: NSViewRepresentable {
+    var changed: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(changed: changed) }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { context.coordinator.attach(from: view) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.changed = changed
+        if context.coordinator.scrollView == nil {
+            DispatchQueue.main.async { context.coordinator.attach(from: nsView) }
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var changed: (Bool) -> Void
+        weak var scrollView: NSScrollView?
+        private var live = false
+        private var reported = false
+
+        init(changed: @escaping (Bool) -> Void) { self.changed = changed }
+
+        func attach(from view: NSView) {
+            guard scrollView == nil, let sv = view.enclosingScrollView else { return }
+            scrollView = sv
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(began),
+                               name: NSScrollView.willStartLiveScrollNotification, object: sv)
+            center.addObserver(self, selector: #selector(ended),
+                               name: NSScrollView.didEndLiveScrollNotification, object: sv)
+        }
+
+        func detach() {
+            NotificationCenter.default.removeObserver(self)
+            scrollView = nil
+        }
+
+        @objc private func began() {
+            live = true
+            report(true)
+        }
+
+        @objc private func ended() {
+            live = false
+            report(false)
+        }
+
+        private func report(_ value: Bool) {
+            guard value != reported else { return }
+            reported = value
+            // Out of AppKit's scroll pass, as a state write.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.reported == value else { return }
+                self.changed(value)
+            }
+        }
     }
 }
 
@@ -1885,6 +1993,8 @@ extension View {
                 TooltipLayerView(request: request, inset: inset)
             }
         }
+        // Consume the request so an outer clip box never draws a second copy.
+        .transformPreference(TooltipRequestKey.self) { $0 = nil }
         .onAppear { TooltipOverlayGate.installIfNeeded() }
     }
 
@@ -2021,11 +2131,9 @@ private struct PanelArrowCursorSurface: NSViewRepresentable {
             guard let window else { return }
             let p = event.locationInWindow
             guard bounds.contains(convert(p, from: nil)) else { return }
-            if window.isOverEditableText(p) || window.selectableTextView(at: p) != nil {
-                return
-            }
             let current = NSCursor.current
-            if current == NSCursor.openHand || current == NSCursor.closedHand {
+            if current == NSCursor.openHand || current == NSCursor.closedHand
+                || current == NSCursor.pointingHand {
                 return
             }
             NSCursor.arrow.set()

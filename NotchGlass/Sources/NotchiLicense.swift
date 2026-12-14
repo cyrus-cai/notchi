@@ -20,7 +20,6 @@ import SwiftUI
 ///     and the pocket's face has Buy and the key field while this account
 ///     needs one. An account registered before the cutoff reads "Free for
 ///     good" there, switch on or off.
-///   - Balances: the purchase as a line.
 ///   - The resting notch: a card after a chat round was refused, and Notchi's
 ///     nod with "License activated" when one arrives (`RestingResult`).
 ///
@@ -309,7 +308,7 @@ final class NotchiLicense: ObservableObject {
         return price.rounded() == price ? "$\(Int(price))" : String(format: "$%.2f", price)
     }
 
-    /// When the license was bought, for the Balances line. Nil unless bought.
+    /// When the license was bought. Nil unless bought.
     var purchasedAt: Date? {
         guard case .active(_, "purchase") = status else { return nil }
         if previewKey != nil { return Date() }
@@ -966,16 +965,7 @@ struct BuyButtonFace: View {
             .padding(.horizontal, 20)
             .frame(minWidth: 112, maxWidth: fullWidth ? .infinity : nil)
             .frame(height: height)
-            .background {
-                if gradient {
-                    BuyButtonGradient(dimmed: hovered && !busy, shape: shape)
-                } else {
-                    BuyButtonFlow(dimmed: hovered && !busy, shape: shape, base: light ? .black : .white)
-                }
-            }
-            .shadow(color: gradient ? LicenseTeal.teal.opacity(0.35)
-                        : (light ? .black.opacity(0.12) : .white.opacity(0.14)),
-                    radius: gradient ? 10 : 5, y: gradient ? 4 : 1)
+            .modifier(BuyButtonSurface(gradient: gradient, dimmed: hovered && !busy, light: light, shape: shape))
             .contentShape(shape)
         }
         .buttonStyle(GlassPressStyle())
@@ -983,6 +973,35 @@ struct BuyButtonFace: View {
         .onHover { hovered = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovered)
         .animation(.easeOut(duration: Tokens.hoverFade), value: busy)
+    }
+}
+
+/// The buy button's surface. The teal button is tinted Liquid Glass on macOS
+/// 26 (the system's prominent glass button); earlier systems keep the painted
+/// gradient. The white button keeps its painted sweep.
+private struct BuyButtonSurface: ViewModifier {
+    let gradient: Bool
+    let dimmed: Bool
+    let light: Bool
+    let shape: RoundedRectangle
+
+    func body(content: Content) -> some View {
+        if gradient, #available(macOS 26.0, *) {
+            content.glassEffect(.regular.tint(LicenseTeal.teal.opacity(dimmed ? 0.75 : 0.9)).interactive(),
+                                in: shape)
+        } else {
+            content
+                .background {
+                    if gradient {
+                        BuyButtonGradient(dimmed: dimmed, shape: shape)
+                    } else {
+                        BuyButtonFlow(dimmed: dimmed, shape: shape, base: light ? .black : .white)
+                    }
+                }
+                .shadow(color: gradient ? LicenseTeal.teal.opacity(0.35)
+                            : (light ? .black.opacity(0.12) : .white.opacity(0.14)),
+                        radius: gradient ? 10 : 5, y: gradient ? 4 : 1)
+        }
     }
 }
 
@@ -1097,7 +1116,7 @@ struct LicenseOfferCard: View {
     /// Rounder than the standard modal (22).
     static let cornerRadius: CGFloat = 30
     /// A page is taller than wide, like a passport's (88 × 125 mm, near enough).
-    static let pageHeight: CGFloat = 470
+    static let pageHeight: CGFloat = 540
     /// The bound edge of each page.
     static let spineRadius: CGFloat = 6
     private static let surface = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1340,8 +1359,22 @@ struct LicenseOfferCard: View {
                 .padding(.horizontal, 8)
                 .padding(.bottom, 2)
 
+            // What Notchi does that other assistants don't.
+            VStack(alignment: .leading, spacing: 9) {
+                Text(L("license.why.title"))
+                    .font(.sf(Tokens.TypeSize.meta + 0.5))
+                    .foregroundStyle(Tokens.text3)
+                feature("checkmark", L("license.why.byok"))
+                feature("checkmark", L("license.why.surfaces"))
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 6)
+
             // What the price buys: the app.
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 9) {
+                Text(L("license.page.includes"))
+                    .font(.sf(Tokens.TypeSize.meta + 0.5))
+                    .foregroundStyle(Tokens.text3)
                 feature("checkmark", L("license.page.updates"))
                 feature("checkmark", L("license.line.devices"))
             }
@@ -1350,7 +1383,7 @@ struct LicenseOfferCard: View {
 
             // A plain list on the page itself: no panel behind it, no rules
             // between rows.
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 9) {
                 // The price buys the app; these come with it at no cost.
                 Text(L("license.page.gifts"))
                     .font(.sf(Tokens.TypeSize.meta + 0.5))
@@ -1744,18 +1777,26 @@ private struct PassportPageSurface: View {
 
     var body: some View {
         ZStack {
-            shape.fill(.clear).nativeGlass(in: shape)
-            // Smoked in dark mode, frosted white in light.
-            // Nearly opaque: a page, not a pane of glass.
-            shape.fill(Tokens.adaptive(dark: NSColor(white: 0.07, alpha: 0.92),
-                                       light: NSColor(white: 0.97, alpha: 0.95)))
-            shape.fill(LinearGradient(colors: [.white.opacity(0.04), .clear],
-                                      startPoint: .top, endPoint: .center))
-                .blendMode(.plusLighter)
-            // Saffiano leather: cross-hatch grain and a stitch line along the edge.
-            PaperGrain()
-                .opacity(colorScheme == .light ? 0.45 : 0.7)
-                .clipShape(shape)
+            if #available(macOS 26.0, *) {
+                // Liquid Glass: the system's regular (frosted) glass is the
+                // page. A light tint keeps text legible over a busy desktop;
+                // the glass draws its own rim and depth.
+                shape.fill(.clear)
+                    .glassEffect(.regular.tint(colorScheme == .light ? Color.white.opacity(0.35)
+                                                                     : Color.black.opacity(0.35)),
+                                 in: shape)
+            } else {
+                shape.fill(.clear).nativeGlass(in: shape)
+                // Smoked in dark mode, frosted white in light.
+                // Nearly opaque: a page, not a pane of glass.
+                shape.fill(Tokens.adaptive(dark: NSColor(white: 0.07, alpha: 0.92),
+                                           light: NSColor(white: 0.97, alpha: 0.95)))
+                // Saffiano leather: cross-hatch grain.
+                PaperGrain()
+                    .opacity(colorScheme == .light ? 0.45 : 0.7)
+                    .clipShape(shape)
+            }
+            // A stitch line along the edge.
             shape.inset(by: 5)
                 .stroke(colorScheme == .light ? Color.black.opacity(0.16) : Color.white.opacity(0.16),
                         style: StrokeStyle(lineWidth: 0.8, lineCap: .round, dash: [3, 2.2]))
@@ -1763,20 +1804,26 @@ private struct PassportPageSurface: View {
             PassportGuilloche(ink: .teal, rosette: rosette, moving: rosette && !compact)
                 .opacity(colorScheme == .light ? 0.16 : 0.2)
                 .clipShape(shape)
-            shape.fill(LinearGradient(colors: [.black.opacity(colorScheme == .light ? 0.07 : 0.22), .clear],
+            shape.fill(LinearGradient(colors: [.black.opacity(colorScheme == .light ? 0.05 : 0.15), .clear],
                                       startPoint: spine == .leading ? .leading : .trailing,
                                       endPoint: spine == .leading ? UnitPoint(x: 0.08, y: 0.5)
                                                                   : UnitPoint(x: 0.92, y: 0.5)))
-            shape.strokeBorder(
-                LinearGradient(colors: colorScheme == .light
-                                   ? [.black.opacity(0.10), .black.opacity(0.06)]
-                                   : [.white.opacity(0.34), .white.opacity(0.08)],
-                               startPoint: .top, endPoint: .bottom),
-                lineWidth: 0.75)
+            if !Self.liquidGlass {
+                shape.strokeBorder(
+                    LinearGradient(colors: colorScheme == .light
+                                       ? [.black.opacity(0.10), .black.opacity(0.06)]
+                                       : [.white.opacity(0.34), .white.opacity(0.08)],
+                                   startPoint: .top, endPoint: .bottom),
+                    lineWidth: 0.75)
+            }
         }
-        .compositingGroup()
-        .shadow(color: .black.opacity(colorScheme == .light ? (compact ? 0.14 : 0.22) : (compact ? 0.35 : 0.45)),
+        .shadow(color: .black.opacity(Self.liquidGlass ? 0 : (colorScheme == .light ? (compact ? 0.14 : 0.22) : (compact ? 0.35 : 0.45))),
                 radius: compact ? 10 : 22, y: compact ? 5 : 12)
+    }
+
+    private static var liquidGlass: Bool {
+        if #available(macOS 26.0, *) { return true }
+        return false
     }
 }
 

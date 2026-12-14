@@ -289,7 +289,7 @@ enum SelectableTextCopy {
             LinkCursor.note(event, in: window)
         }
         guard event.type == .leftMouseDown else { return }
-        lastPressed = window.selectableTextView(at: event.locationInWindow)
+        lastPressed = window.selectableTextView(at: event.locationInWindow, native: true)
     }
 
     /// Call from `performKeyEquivalent`. True when it copied.
@@ -317,17 +317,23 @@ enum SelectableTextCopy {
 @MainActor
 enum LinkCursor {
     private static var showingHand = false
+    /// One update per run-loop turn, however many events arrived in it: a
+    /// trackpad stroke sends several per frame.
+    private static var updateQueued = false
     private static weak var cachedView: NSView?
     private static var cachedKey: (length: Int, width: CGFloat) = (0, 0)
     private static var cachedLayout: (NSLayoutManager, NSTextContainer, NSTextStorage)?
 
     static func note(_ event: NSEvent, in window: NSWindow) {
         switch event.type {
-        case .mouseMoved, .cursorUpdate, .mouseEntered, .scrollWheel:
+        case .mouseMoved, .cursorUpdate, .mouseEntered, .scrollWheel, .leftMouseUp, .leftMouseDragged:
             if !window.acceptsMouseMovedEvents { window.acceptsMouseMovedEvents = true }
+            guard !updateQueued else { return }
+            updateQueued = true
             // After the window has dispatched the event, so a cursor update
             // from the text view does not land on top of this one.
             DispatchQueue.main.async { [weak window] in
+                updateQueued = false
                 guard let window else { return }
                 update(at: window.mouseLocationOutsideOfEventStream, in: window)
             }
@@ -344,9 +350,14 @@ enum LinkCursor {
         if onLink {
             NSCursor.pointingHand.set()
             showingHand = true
-        } else if showingHand {
-            showingHand = false
-            (view == nil ? NSCursor.arrow : NSCursor.iBeam).set()
+        } else {
+            let current = NSCursor.current
+            if showingHand
+                || current == NSCursor.iBeam
+                || current == NSCursor.iBeamCursorForVerticalLayout {
+                showingHand = false
+                NSCursor.arrow.set()
+            }
         }
     }
 
@@ -418,7 +429,7 @@ enum SelectionQuote {
             || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
         guard secondary else { return }
         installIfNeeded()
-        pressedView = window.selectableTextView(at: event.locationInWindow)
+        pressedView = window.selectableTextView(at: event.locationInWindow, native: true)
         pressedWindow = window
         pressedAt = Date()
         // The answer bubble's menu is a Liquid Glass panel, not an NSMenu, so
@@ -527,20 +538,26 @@ extension NSWindow {
     /// The view SwiftUI puts behind `.textSelection(.enabled)` text at this
     /// window point, if any. It is an `AppKitTextInteractionView`, which neither
     /// `hitTest` returns (the hosting view answers for it) nor subclasses
-    /// `NSText`, so it is found by class name and frame.
-    func selectableTextView(at windowPoint: NSPoint) -> NSView? {
+    /// `NSText`, so it is found by class name and frame. With `native`, also
+    /// a message's own text view (`MessageText`).
+    ///
+    /// Only views under the point are searched, as `hitTest` does: this runs
+    /// for every scroll and mouse-move event, and a walk of every view in a
+    /// long thread's window took 3 % of the main thread while scrolling.
+    func selectableTextView(at windowPoint: NSPoint, native: Bool = false) -> NSView? {
         guard let content = contentView else { return nil }
-        func search(_ view: NSView) -> NSView? {
-            for sub in view.subviews where !sub.isHidden {
-                if NSStringFromClass(type(of: sub)).contains("TextInteractionView"),
-                   sub.convert(sub.bounds, to: nil).contains(windowPoint) {
+        func search(_ view: NSView, _ point: NSPoint) -> NSView? {
+            for sub in view.subviews.reversed() where !sub.isHidden {
+                guard sub.frame.contains(point) else { continue }
+                if NSStringFromClass(type(of: sub)).contains("TextInteractionView")
+                    || (native && sub is MessageSelectableText) {
                     return sub
                 }
-                if let found = search(sub) { return found }
+                if let found = search(sub, sub.convert(point, from: view)) { return found }
             }
             return nil
         }
-        return search(content)
+        return search(content, content.convert(windowPoint, from: nil))
     }
 
     func isOverEditableText(_ point: NSPoint) -> Bool {
@@ -557,7 +574,7 @@ extension NSWindow {
     /// Whether this window point is on an AppKit control, a text view, or
     /// SwiftUI's selectable text. A double-click there belongs to that view.
     func isOverControlOrText(_ point: NSPoint) -> Bool {
-        if selectableTextView(at: point) != nil { return true }
+        if selectableTextView(at: point, native: true) != nil { return true }
         guard let contentView,
               var view = contentView.hitTest(contentView.convert(point, from: nil)) else { return false }
         while true {

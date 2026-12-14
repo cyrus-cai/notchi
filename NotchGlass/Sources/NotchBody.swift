@@ -297,6 +297,11 @@ struct NotchBody: View {
                 .padding(.bottom, 8)
                 .transition(moduleTransition)
             }
+            if !model.agentComposeActive, model.mode == .result, showsQuickReplies {
+                quickReplyRow
+                    .padding(.bottom, 10)
+                    .transition(moduleTransition)
+            }
             // A failed Ask: the island's capsule (Open Settings, Try again with
             // its model list, Retry on Notchi, Add credit) over the prompt.
             if !model.agentComposeActive, let askError = model.visibleAskError {
@@ -409,7 +414,7 @@ struct NotchBody: View {
                                 }
                             },
                             toggleSidebar: { toggleSidebar() },
-                            detach: NotchModel.detachedWindowsEnabled
+                            detach: NotchModel.popOutEnabled
                                 ? {
                                     model.isResultMoreMenuOpen = false
                                     model.openDetachedWindow()
@@ -517,7 +522,8 @@ struct NotchBody: View {
     // properties rather than one modifier chain: as one chain the Release build
     // could not type-check `body` in reasonable time.
     var body: some View {
-        panelWithPickerState
+        let _ = RenderCounter.tick("NotchBody.body")
+        return panelWithPickerState
         .environment(\.textScale, textScale)
         .background(HostWindowProbe(box: hostWindow))
         // The passport is in its own window; here only the dim behind it, as
@@ -1267,7 +1273,7 @@ struct NotchBody: View {
     /// only thing telling you the strip is grabbable at all.
     @ViewBuilder
     private var detachGrip: some View {
-        if NotchModel.detachedWindowsEnabled, !metrics.floating {
+        if NotchModel.popOutEnabled, !metrics.floating {
             Color.clear
                 .contentShape(Rectangle())
                 .grabCursor()
@@ -2953,7 +2959,7 @@ struct NotchBody: View {
             // Folder access already lives in the metadata menu beside the
             // follow-up field. The detach action is the only header control,
             // and it is off while separate windows are parked.
-            if NotchModel.detachedWindowsEnabled {
+            if NotchModel.popOutEnabled, !model.holdsWorkspace {
                 GlassSegmentCluster(segments: [
                     .init(tooltip: shortcutHelp("detached.open", action: .detach),
                           action: { model.openDetachedWindow() }) {
@@ -2967,7 +2973,7 @@ struct NotchBody: View {
         // and the task splits into its own window. The hand cursor rides the
         // WHOLE strip, buttons included, because the whole strip really is
         // draggable: the icons win the tap, the drag arms past its minimum.
-        .tearOffGrip(NotchModel.detachedWindowsEnabled, gesture: detachDragGesture)
+        .tearOffGrip(NotchModel.popOutEnabled, gesture: detachDragGesture)
     }
 
     /// A small quiet icon button for the agent card's corner actions — a bare
@@ -3921,17 +3927,7 @@ struct NotchBody: View {
         _ turn: NotchModel.Turn,
         item: NotchModel.HistoryItem
     ) -> some View {
-        let model = model
-        return savedTurnContent(turn, item: item)
-            .environment(\.reactionResponse, ReactionResponseContext(
-                model: model, turnID: turn.id,
-                thread: { item.conversation },
-                jump: { reply in
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                        model.openHistory(item)
-                    }
-                    DispatchQueue.main.async { model.jumpToTurn.send(reply) }
-                }))
+        savedTurnContent(turn, item: item)
     }
 
     @ViewBuilder
@@ -3961,19 +3957,25 @@ struct NotchBody: View {
                 UserQuestionBubble(text: turn.displayText, baseFont: Tokens.TypeSize.reading,
                                    isAgent: turn.isAgent,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly,
-                                   sentAt: item.conversation.timestamp(for: turn.id))
+                                   sentAt: item.conversation.timestamp(for: turn.id), showsChannelChip: false)
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: nil, onDelete: nil,
                                                             reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(savedReact, turn)) },
                         fallback: { EmptyView() }
                     )
-                if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
-                    ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
-                                  userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(savedReact, turn))
-                        .padding(.top, ReactionChips.gap - 8)
-                        .transition(ReactionChips.appear)
+                // The channel mark and the reactions share one line.
+                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                    || !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                    HStack(spacing: 6) {
+                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                        if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                            ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                                          userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(savedReact, turn))
+                                .transition(ReactionChips.appear)
+                        }
+                    }
+                    .padding(.top, ReactionChips.gap - 8)
                 }
-                ReactionResponseLine(segment: "message")
             }
             .animation(ReactionChips.spring, value: turn.userReactions)
             .animation(ReactionChips.spring, value: turn.reaction)
@@ -5774,7 +5776,10 @@ struct NotchBody: View {
             !lhs.live && !rhs.live && lhs.turn == rhs.turn && lhs.busy == rhs.busy
         }
 
-        var body: some View { content() }
+        var body: some View {
+            let _ = RenderCounter.tick("SettledTurn.body")
+            return content()
+        }
     }
 
     /// One round of a loop thread, or a follow-up typed between rounds.
@@ -6255,12 +6260,7 @@ struct NotchBody: View {
                           thread: [NotchModel.Turn]? = nil,
                           threadID: UUID? = nil,
                           peek: Bool = false) -> some View {
-        let model = model
-        return turnContent(turn, thread: thread, threadID: threadID, peek: peek)
-            .environment(\.reactionResponse, peek ? nil : ReactionResponseContext(
-                model: model, turnID: turn.id,
-                thread: { thread ?? model.turns },
-                jump: { model.jumpToTurn.send($0) }))
+        turnContent(turn, thread: thread, threadID: threadID, peek: peek)
     }
 
     @ViewBuilder
@@ -6349,19 +6349,25 @@ struct NotchBody: View {
                 UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
                                    savedOnly: turn.savedOnly,
-                                   sentAt: turnTime)
+                                   sentAt: turnTime, showsChannelChip: false)
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete,
                                                             reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn)) },
                         fallback: { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
                     )
-                if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
-                    ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
-                                  userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(onReact, turn))
-                        .padding(.top, ReactionChips.gap - 5)
-                        .transition(ReactionChips.appear)
+                // The channel mark and the reactions share one line.
+                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                    || !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                    HStack(spacing: 6) {
+                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                        if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
+                            ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                                          userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(onReact, turn))
+                                .transition(ReactionChips.appear)
+                        }
+                    }
+                    .padding(.top, ReactionChips.gap - 5)
                 }
-                ReactionResponseLine(segment: "message")
             }
             .animation(ReactionChips.spring, value: turn.userReactions)
             .animation(ReactionChips.spring, value: turn.reaction)
@@ -6560,7 +6566,7 @@ struct NotchBody: View {
                         }
                     },
                     toggleSidebar: { toggleSidebar() },
-                    detach: NotchModel.detachedWindowsEnabled
+                    detach: NotchModel.popOutEnabled
                         ? {
                             model.isResultMoreMenuOpen = false
                             model.openDetachedWindow()
@@ -6593,7 +6599,7 @@ struct NotchBody: View {
         // `NotchModel.detachDragChanged`). Buttons keep their taps — the drag
         // only arms past its minimum distance — so the hand cursor covers the
         // whole strip, which is exactly how far the drag reaches.
-        .tearOffGrip(NotchModel.detachedWindowsEnabled && !metrics.floating,
+        .tearOffGrip(NotchModel.popOutEnabled && !metrics.floating,
                      gesture: detachDragGesture)
 
     }
@@ -6665,12 +6671,10 @@ struct NotchBody: View {
     static let idleRowHeight: CGFloat = 48
     /// The one curve a prompt wrap moves on — box, the chrome below it, and the
     /// island's shell/glass/clip, all from the single `withAnimation` in
-    /// `onHeightChange`. Noticeably quicker than the panel's module spring (0.42):
-    /// a wrap fires mid-keystroke and more characters are already landing, so a
-    /// long, soft settle reads as the panel breathing a beat behind your typing.
-    /// High damping because this must never overshoot — an undershoot would clip a
-    /// line of text that is already on screen.
-    static let promptGrowth: Animation = .spring(response: 0.22, dampingFraction: 0.9)
+    /// `onHeightChange`. Quicker than the panel's module spring (0.42), since a
+    /// wrap fires mid-keystroke; 0.22 was abrupt on a pasted paragraph. Critically
+    /// damped: an overshoot and settle back would clip a line already on screen.
+    static let promptGrowth: Animation = .spring(response: 0.3, dampingFraction: 1)
     /// A follow-up box at rest: one 27pt line in 6pt of padding.
     static let followUpRowHeight: CGFloat = Tokens.Control.rail
     /// A composer box's silhouette at a given height — a true pill on its resting
@@ -7134,6 +7138,10 @@ struct NotchBody: View {
 
     private var followUpRow: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if showsQuickReplies {
+                quickReplyRow
+                    .transition(.opacity)
+            }
             if let original = model.activeEditOriginal {
                 SelectionContextChip(selection: original, icon: "pencil", label: L("message.editing")) {
                     withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.cancelEdit() }
@@ -7206,6 +7214,35 @@ struct NotchBody: View {
                    value: agentFollowUpMetadata)
         .animation(.spring(response: 0.3, dampingFraction: 0.86),
                    value: model.activeReplyQuote != nil)
+        .animation(.easeOut(duration: Tokens.hoverFade), value: showsQuickReplies)
+    }
+
+    /// Quick replies show over an empty field, outside an edit.
+    private var showsQuickReplies: Bool {
+        !model.followUpQuickReplies.isEmpty && !model.hasText
+            && model.activeEditOriginal == nil && !license.locked && !model.guideLocksInput
+    }
+
+    /// Tap-to-send answers to a decision the last answer waits on
+    /// (`NotchModel.quickReplies`), in the capsule the resume row uses.
+    private var quickReplyRow: some View {
+        HStack(spacing: 6) {
+            ForEach(model.followUpQuickReplies, id: \.self) { reply in
+                Button {
+                    model.sendQuickReply(reply)
+                } label: {
+                    Text(reply)
+                        .sfFont(Tokens.TypeSize.form, weight: .medium)
+                        .foregroundStyle(Tokens.text1)
+                        .lineLimit(1)
+                        .padding(.horizontal, 13)
+                        .frame(height: Tokens.Control.rail)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(SetupModelButtonStyle())
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// The agent report's old footer metadata, consolidated into the command chip
@@ -8093,109 +8130,6 @@ struct SubThreadLinkLine: View {
     }
 }
 
-/// Where a message's `ReactionResponseLine` reads its message and thread from.
-/// Set on each drawn turn by the view that draws the thread.
-struct ReactionResponseContext {
-    let model: NotchModel
-    let turnID: UUID
-    let thread: () -> [NotchModel.Turn]
-    let jump: (UUID) -> Void
-}
-
-private struct ReactionResponseKey: EnvironmentKey {
-    static let defaultValue: ReactionResponseContext? = nil
-}
-
-extension EnvironmentValues {
-    var reactionResponse: ReactionResponseContext? {
-        get { self[ReactionResponseKey.self] }
-        set { self[ReactionResponseKey.self] = newValue }
-    }
-}
-
-/// Under a bubble the user reacted to: "Making response" with Notchi's
-/// waiting mark while Notchi decides, then "Made 1 response" once it wrote a
-/// reply, which scrolls to that reply. Drawn like `SubThreadLinkLine`.
-struct ReactionResponseLine: View {
-    let segment: String
-    @Environment(\.reactionResponse) private var context
-
-    var body: some View {
-        if let context {
-            ReactionResponseLineBody(model: context.model, context: context, segment: segment)
-        }
-    }
-}
-
-private struct ReactionResponseLineBody: View {
-    @ObservedObject var model: NotchModel
-    let context: ReactionResponseContext
-    let segment: String
-    @Environment(\.chatBubbleGlass) private var onDesktop
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var hovering = false
-
-    private var ink: Color {
-        onDesktop && colorScheme == .dark ? Color(white: 0.16) : Tokens.ink
-    }
-
-    var body: some View {
-        let key = NotchModel.reactionKey(context.turnID, segment)
-        let pending = model.reactionResponding.contains(key)
-        let replies = pending ? [] : context.thread().filter { $0.reactionSources.contains(key) }
-        Group {
-            if pending {
-                row(open: nil) {
-                    HStack(spacing: 6) {
-                        Text(L("reaction.responding"))
-                        RecentPendingDots()
-                    }
-                }
-            } else if let last = replies.last {
-                row(open: { context.jump(last.id) }) {
-                    Text(replies.count == 1 ? L("reaction.responded.one")
-                         : L("reaction.responded.many", replies.count))
-                }
-            }
-        }
-        .animation(ReactionChips.spring, value: pending)
-        .animation(ReactionChips.spring, value: replies.count)
-    }
-
-    private func row<Label: View>(open: (() -> Void)?, @ViewBuilder label: () -> Label) -> some View {
-        let text3 = ink.opacity(0.55)
-        let text4 = ink.opacity(0.40)
-        let content = HStack(alignment: .center, spacing: 8) {
-            Path { path in
-                path.move(to: CGPoint(x: 1, y: 0))
-                path.addQuadCurve(to: CGPoint(x: 11, y: 10), control: CGPoint(x: 1, y: 10))
-            }
-            .stroke(hovering && open != nil ? text3.opacity(0.75) : text4.opacity(0.55),
-                    style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
-            .frame(width: 11, height: 10)
-            .offset(y: -3)
-            label()
-                .sfFont(Tokens.TypeSize.meta)
-                .foregroundStyle(open == nil ? text4 : (hovering ? text3 : text4))
-                .lineLimit(1)
-        }
-        .contentShape(Rectangle())
-        return Group {
-            if let open {
-                Button(action: open) { content }
-                    .buttonStyle(.plain).exemptsDoubleClickPin()
-                    .onHover { hovering = $0 }
-            } else {
-                content
-            }
-        }
-        .padding(.leading, 16)
-        .padding(.top, 6)
-        .transition(.opacity)
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-    }
-}
-
 /// The copy mark under the newest turn during a pull: its slot grows from
 /// nothing at progress 0 (the peek has no mark) to its full height at 1 (the
 /// result page draws it), fading in as it grows. Reads the progress itself,
@@ -8927,7 +8861,6 @@ struct ResultTrailingCluster: View {
     /// when false, it's the header's own instance (visible when `!sidePage.isOpen`).
     var forOpenSidePage: Bool = false
 
-    private var showsMoreMenu: Bool { detach != nil }
     private var isShown: Bool { forOpenSidePage ? sidePage.isOpen : !sidePage.isOpen }
 
     @ViewBuilder
@@ -8939,7 +8872,17 @@ struct ResultTrailingCluster: View {
         if !forOpenSidePage || isShown {
             GlassSegmentCluster(segments: {
                 var segs: [GlassSegmentCluster.Segment] = []
-                segs.append(.init(engaged: pinned,
+                if let detach {
+                    segs.append(.init(id: "maximize",
+                                      engaged: false,
+                                      tooltip: shortcutHelp("detached.open", action: .detach),
+                                      action: detach) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 11, weight: .medium))
+                    })
+                }
+                segs.append(.init(id: "pin",
+                                  engaged: pinned,
                                   tooltip: pinHelp(pinned: pinned),
                                   action: togglePin) {
                     PinStateGlyph(pinned: pinned, size: 12, weight: .light)
@@ -8952,57 +8895,13 @@ struct ResultTrailingCluster: View {
                         SidebarGlyph(open: false, size: 12.5)
                     })
                 }
-                if showsMoreMenu {
-                    segs.append(.init(id: "more",
-                                      engaged: moreOpen,
-                                      tooltip: L("recent.manage"),
-                                      action: { moreOpen.toggle() }) {
-                        Image(icon: "ellipsis")
-                            .sfFont(15, weight: .bold)
-                    })
-                }
                 return segs
             }())
             .arrowCursor()
             .opacity(isShown ? 1 : 0)
             .allowsHitTesting(isShown)
             .animation(nil, value: sidePage.isOpen)
-            .modifier(MenuCardWindow(
-                open: moreOpen,
-                lowerTrailing: true,
-                onDismiss: { _ in moreOpen = false },
-                card: { AnyView(moreMenu) }
-            ))
         }
-    }
-
-    private var moreMenu: some View {
-        let title = Self.actionTitle("detached.open")
-        let chord = AppShortcutStore.chord(for: .detach).displayString
-        return VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
-            if let detach {
-                MenuCardRow(title: title, accessory: chord, selected: false) {
-                    moreOpen = false
-                    detach()
-                }
-            }
-        }
-        .padding(MenuCard.cardPad)
-        .frame(width: max(MenuCard.pickerCardWidth, MenuCard.width(titles: [(title, chord)])),
-               alignment: .leading)
-        .manageMenuCardBackground()
-    }
-
-    /// The localized action name without its hard-coded chord. The live chord
-    /// rides the row's accessory, the same way `shortcutHelp` rebuilds a tooltip.
-    private static func actionTitle(_ key: String) -> String {
-        var base = L(key)
-        if base.hasSuffix(")"), let open = base.lastIndex(of: "(") {
-            base = String(base[..<open]).trimmingCharacters(in: .whitespaces)
-        } else if base.hasSuffix("）"), let open = base.lastIndex(of: "（") {
-            base = String(base[..<open]).trimmingCharacters(in: .whitespaces)
-        }
-        return base
     }
 }
 
@@ -9088,12 +8987,16 @@ struct UserQuestionBubble: View {
     var flat: Bool = false
     /// When this turn was sent (`Turn.sentAt`), shown quietly on hover.
     var sentAt: Date? = nil
-    /// Lays the text out but does not draw it. The flying copy of a sent
-    /// line (`FlyingUserBubbleOverlay`) draws its own text over the bubble
-    /// for the first part of the flight; two drawn copies 1pt apart read as
-    /// a double image.
-    var hidesText: Bool = false
-    @State private var hoveringForwarded = false
+    /// The glass's opacity, the text staying fully drawn: the flying copy of
+    /// a sent line (`FlyingUserBubbleOverlay`) forms its glass around the
+    /// text as it rises.
+    var glassOpacity: Double = 1
+    /// The bubble's own size, not the column it sits in
+    /// (`FlyingUserBubbleOverlay` grows its glass to it).
+    var onBubbleSize: ((CGSize) -> Void)? = nil
+    /// Draws the Telegram / Signal mark under the bubble. Off where the row
+    /// puts it in one line with the reactions (`MessageChannelChip`).
+    var showsChannelChip: Bool = true
 
     /// Set one step under `baseFont`, the same step the answer card takes.
     private var bubbleFont: CGFloat { Tokens.TypeSize.stepDown(baseFont) }
@@ -9269,50 +9172,39 @@ struct UserQuestionBubble: View {
         if NotchModel.isImageOnlyPrompt(shownText) {
             EmptyView()
         } else if flat {
-            bubble
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: ReactionChips.gap) {
+                bubble
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                channelChip
+            }
         } else {
-            framedBody
+            VStack(alignment: ownTrailing ? .trailing : .leading, spacing: ReactionChips.gap) {
+                framedBody
+                channelChip
+            }
         }
     }
+
+    @Environment(\.ownMessagesTrailing) private var ownTrailing
 
     private var framedBody: some View {
-        FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
+        FractionWidthLayout(fraction: cardWidthFraction, hugs: true, trailing: ownTrailing) {
             bubble
                 .modifier(BubbleHoverTimestamp(date: sentAt, enabled: !flat))
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { onBubbleSize?($0) }
         }
     }
 
+    /// Where the turn came in from (Telegram, Signal), as an emoji chip under
+    /// the bubble (`ProcessChip`). Hover names it; a click opens the chat.
     @ViewBuilder
-    private var channelIcon: some View {
-        if fromTelegram || fromSignal {
-            let label = L(fromTelegram ? "telegram.forwarded" : "signal.forwarded")
-            Button {
-                if fromTelegram {
-                    if let url = TelegramBridge.shared.botChatURL { NSWorkspace.shared.open(url) }
-                } else if fromSignal {
-                    if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "org.whispersystems.signal-desktop") {
-                        NSWorkspace.shared.openApplication(at: app, configuration: .init())
-                    } else if let url = URL(string: "sgnl://") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-            } label: {
-                PhosphorIcon(mark: fromTelegram ? PhosphorIcons.paperPlane : PhosphorIcons.messageCircle, size: 13)
-                    .foregroundStyle(hoveringForwarded ? Tokens.text2 : Tokens.text3)
-                    .centeredOnTextGlyphs(fontSize: bubbleFont)
-            }
-            .buttonStyle(.plain).exemptsDoubleClickPin()
-            .onHover { hoveringForwarded = $0 }
-            .animation(.easeOut(duration: Tokens.hoverFade), value: hoveringForwarded)
-            .notchTooltip(label, edge: .top, delay: 0.15)
-            .accessibilityLabel(label)
+    private var channelChip: some View {
+        if showsChannelChip {
+            MessageChannelChip(fromTelegram: fromTelegram, fromSignal: fromSignal)
         }
     }
-
     private var bubble: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            channelIcon
             VStack(alignment: .leading, spacing: 6) {
                 // Expanded: the full text can be tall, so it scrolls WITHIN a capped
                 // frame instead of pushing the bubble (and the whole result view) past
@@ -9334,14 +9226,16 @@ struct UserQuestionBubble: View {
                 } else if !text.isEmpty {
                     // A ⌘↵ message can be pictures alone: no empty line above its note.
                     questionText
-                        .opacity(hidesText ? 0 : 1)
                 }
 
                 // Only shown when the collapsed text is actually cut off. A quiet grey
                 // toggle in the same `text4` as the timestamps — never shouts.
                 if isTruncated {
                     Button {
-                        withAnimation(.easeOut(duration: Tokens.hoverFade)) { expanded.toggle() }
+                        // Opens and closes the way a select's menu grows out of its
+                        // chip (`LGGrow`); the rows under it move with its edge.
+                        LGGrow.layoutNext()
+                        withAnimation(.lgGrow(.lead)) { expanded.toggle() }
                     } label: {
                         Text(expanded ? L("bubble.showLess") : L("bubble.showMore"))
                             .sfFont(Tokens.TypeSize.meta, weight: .medium)
@@ -9362,7 +9256,8 @@ struct UserQuestionBubble: View {
         .padding(.horizontal, flat ? 0 : (glass ? ChatBubbleChrome.glassHorizontalPad : ChatBubbleChrome.horizontalPad))
         .padding(.vertical, flat ? 0 : (glass ? ChatBubbleChrome.glassVerticalPad : ChatBubbleChrome.verticalPad))
         .modifier(GlassBubbleSurface(on: glass && !flat, pill: !isMultiLine,
-                                     height: estimatedGlassHeight, tint: tint))
+                                     height: estimatedGlassHeight, tint: tint,
+                                     opacity: glassOpacity))
         .background {
             if !glass && !flat {
                 QuestionBubbleBackground(shape: RoundedRectangle(cornerRadius: radius, style: .continuous),
@@ -9375,6 +9270,33 @@ struct UserQuestionBubble: View {
 /// The question bubble's panel fill: dark (or light) glass washed with the
 /// Ask / Agent tint, a top sheen and a tinted rim. Reaction chips the user
 /// adds wear it too (`ReactionChip`).
+
+/// The Telegram / Signal mark under a message that came in from there. A
+/// thread row draws it in one line with the message's reactions; a bubble
+/// shown on its own draws it under itself (`UserQuestionBubble`).
+struct MessageChannelChip: View {
+    let fromTelegram: Bool
+    let fromSignal: Bool
+
+    static func shows(fromTelegram: Bool, fromSignal: Bool) -> Bool { fromTelegram || fromSignal }
+
+    var body: some View {
+        if fromTelegram || fromSignal {
+            ProcessChip(emoji: "",
+                        tip: L(fromTelegram ? "telegram.forwarded" : "signal.forwarded"),
+                        logo: fromTelegram ? "ConnectorLogo-telegram" : "ConnectorLogo-signal") {
+                if fromTelegram {
+                    if let url = TelegramBridge.shared.botChatURL { NSWorkspace.shared.open(url) }
+                } else if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "org.whispersystems.signal-desktop") {
+                    NSWorkspace.shared.openApplication(at: app, configuration: .init())
+                } else if let url = URL(string: "sgnl://") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
+}
+
 struct QuestionBubbleBackground<S: InsettableShape>: View {
     let shape: S
     let tint: Color
@@ -9429,6 +9351,7 @@ private struct GlassBubbleSurface: ViewModifier {
     /// Estimated height of a wrapped bubble; sizes its radius.
     let height: CGFloat
     let tint: Color
+    var opacity: Double = 1
 
     func body(content: Content) -> some View {
         if on {
@@ -9437,7 +9360,7 @@ private struct GlassBubbleSurface: ViewModifier {
                 : ChatBubbleChrome.wrappedRadius(ChatBubbleChrome.glassCardRadius,
                                                  pill: ChatBubbleChrome.glassPillRadius,
                                                  height: height)
-            content.smokedGlass(radius: r, tint: tint)
+            content.smokedGlass(radius: r, tint: tint, opacity: opacity)
         } else {
             content
         }
@@ -10177,48 +10100,14 @@ private final class MenuCardAnchorView: NSView {
                       width: max(b.width - 2 * m, 0), height: max(b.height - i.top - i.bottom, 0))
     }
 
-    /// The `open` spring stepped at 120 Hz from `from` to its goal: the opening runs
-    /// until it is still, the closing until it is back on the control
-    /// (`open.x <= 0.012 && |open.v| <= 0.15`), as `advance` does upstream.
+    /// `LGGrow.frames`, the select menu's spring.
     private static func growFrames(from start: LGSpring, open: Bool) -> [LGSpring] {
-        let quick = LGTempo.quick
-        let spec = open
-            ? LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuOpen : LGMenu.open, 0.05),
-                           zeta: 1 - lgClamp(LGMenu.openBounce, 0, 0.95))
-            : LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuClose : LGMenu.close, 0.05),
-                           zeta: 1 - lgClamp(LGMenu.closeBounce, 0, 0.95))
-        var s = start
-        var frames = [s]
-        for _ in 0..<360 {
-            let moving = lgStepSpring(&s, target: open ? 1 : 0, spec: spec, dt: 1.0 / 120.0)
-            if !open && s.x <= 0.012 && abs(s.v) <= 0.15 {
-                frames.append(LGSpring(x: 0, v: 0))
-                break
-            }
-            frames.append(s)
-            if open && !moving { break }
-        }
-        return frames
+        LGGrow.frames(from: start, open: open)
     }
 
-    /// `measure`'s grown shape at `p`, in the hosting view: the anchor's outline grows
-    /// into the card's, the side the card lies on (up or down) ahead of the other.
+    /// `LGGrow.shape`, in the hosting view.
     private static func growShape(p: Double, body: CGRect, card: CGRect) -> (rect: CGRect, radius: CGFloat) {
-        let ease: (Bool) -> Double = { leads in
-            p >= 1 ? p : (leads ? 1 - pow(1 - max(p, 0), LGMenu.lead) : pow(max(p, 0), LGMenu.follow))
-        }
-        let px = ease(false), py = ease(true)
-        let bhx = Double(body.width) / 2, bhy = Double(body.height) / 2
-        let hx = max(lgLerp(bhx, Double(card.width) / 2, px), 0.5)
-        let hy = max(lgLerp(bhy, Double(card.height) / 2, py), 0.5)
-        let cx = lgLerp(Double(body.midX), Double(card.midX), px)
-        let cy = lgLerp(Double(body.midY), Double(card.midY), py)
-        let half = min(hx, hy)
-        let far = lgClamp(p)
-        let own = lgLerp(min(bhx, bhy), min(24, half), far)
-        let roundR = min(half, max(own, 2 * LGMenu.round * half))
-        let r = min(half, lgLerp(own, roundR, 1 - lgSmooth(LGMenu.roundFrom, max(LGMenu.roundUntil, LGMenu.roundFrom + 0.01), far)))
-        return (CGRect(x: cx - hx, y: cy - hy, width: 2 * hx, height: 2 * hy), CGFloat(r))
+        LGGrow.shape(p: p, body: body, card: card)
     }
 
     /// Plays the grow on the card's layer as Core Animation keyframes (one per 120 Hz
@@ -12143,6 +12032,10 @@ struct RoutinesPanel: View {
     /// Drawn on the menu bar chat's card, which has its own glass and
     /// follows the system appearance (`SidePageChrome.onCard`).
     var onCard = false
+    /// A column of the Notchi window beside the conversation: no veil of its
+    /// own (the window's material is under it) and no room kept for the
+    /// header chips, which stand in the window's titlebar.
+    var docked = false
     /// On the card: the bubbles' share of the column (`cardWidthFraction`).
     @Environment(\.cardWidthFraction) private var cardFraction
 
@@ -12172,7 +12065,7 @@ struct RoutinesPanel: View {
                 }
             }
         }
-        .modifier(SidePageChrome(onCard: onCard))
+        .modifier(SidePageChrome(onCard: onCard, docked: docked))
     }
 
     /// The page's title, leaving trailing room for the existing pin + sidebar
@@ -12186,7 +12079,7 @@ struct RoutinesPanel: View {
             Spacer(minLength: 0)
         }
         .padding(.leading, 8)
-        .padding(.trailing, 76)
+        .padding(.trailing, docked ? 8 : 76)
         .frame(height: 30)
     }
 
@@ -12301,7 +12194,7 @@ struct RoutinesPanel: View {
                 ScheduledRoutine.Switch(routine: routine)
             }
         }
-        .padding(.trailing, 76)
+        .padding(.trailing, docked ? 8 : 76)
         .frame(minHeight: 30)
     }
 
@@ -12697,10 +12590,23 @@ struct SidePageChrome: ViewModifier {
     /// On the menu bar chat's card: the same faded veil as in the panel, in
     /// the card's appearance (white glass in light mode, dark in dark mode).
     var onCard = false
+    /// Docked in the Notchi window: its padding only, over the window's own
+    /// material.
+    var docked = false
 
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
+        if docked {
+            return AnyView(content
+                .padding(.top, 8)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top))
+        }
+        return AnyView(undocked(content))
+    }
+
+    private func undocked(_ content: Content) -> some View {
         let fade = Self.edgeFade
         let light = onCard && colorScheme == .light
         return content
@@ -13074,6 +12980,17 @@ struct SubThreadList: View {
         w.link = link
         live.insert(w)
     }
+    /// The same, on the display the pointer is on.
+    static func after(frames: Int, then: @escaping () -> Void) {
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+                ?? NSScreen.main ?? NSScreen.screens.first else { then(); return }
+        let w = LGFrameWait(frames: frames, then: then)
+        let link = screen.displayLink(target: w, selector: #selector(tick(_:)))
+        link.add(to: .main, forMode: .common)
+        w.link = link
+        live.insert(w)
+    }
     @objc private func tick(_ l: CADisplayLink) {
         MainActor.assumeIsolated {
             left -= 1
@@ -13085,5 +13002,30 @@ struct SubThreadList: View {
             Self.live.remove(self)
             f?()
         }
+    }
+}
+
+
+// MARK: - The question as an AppKit row
+
+extension UserQuestionBubble {
+    /// How `NativeMessageRow` draws a plain question; nil for any question
+    /// the bubble draws more than its text for (a quote, a fold, a note).
+    struct NativeLook {
+        let text: String
+        let font: CGFloat
+        let radius: CGFloat
+        let tint: Color
+    }
+
+    var nativeLook: NativeLook? {
+        guard !flat, !text.isEmpty, !NotchModel.isImageOnlyPrompt(shownText),
+              selectedTextQuote == nil, !isTruncated, !savedOnly else { return nil }
+        let radius = isMultiLine
+            ? ChatBubbleChrome.wrappedRadius(ChatBubbleChrome.glassCardRadius,
+                                             pill: ChatBubbleChrome.glassPillRadius,
+                                             height: estimatedGlassHeight)
+            : ChatBubbleChrome.glassPillRadius
+        return NativeLook(text: shownText, font: bubbleFont, radius: radius, tint: tint)
     }
 }

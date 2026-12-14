@@ -33,10 +33,11 @@ struct NotchShape: InsettableShape {
     func path(in rect: CGRect) -> Path {
         let rect = rect.insetBy(dx: inset, dy: inset)
         let r = min(bottomRadius, min(rect.width, rect.height) / 2)
-        // Plain convex top corners: the floating card, and the resting capsule.
-        // While the capsule opens into the notch both radii are live, and the
-        // path below carries the corner from convex to concave without a jump.
-        if topCornerRadius > 0, topRadius <= 0.01 {
+        // Plain convex top corners: only for the floating card (large shell corners,
+        // never morphing into a concave shoulder). The resting capsule uses the
+        // unified path below so capsule ↔ notch morphing never jumps between two
+        // curve families at topRadius == 0.01.
+        if topCornerRadius > 10, topRadius <= 0.01 {
             let tc = min(topCornerRadius, min(rect.width, rect.height) / 2)
             return UnevenRoundedRectangle(topLeadingRadius: tc, bottomLeadingRadius: r,
                                           bottomTrailingRadius: r, topTrailingRadius: tc,
@@ -48,22 +49,30 @@ struct NotchShape: InsettableShape {
                             min(rect.width / 2 - r, rect.height - r)))
         // A convex top corner, set in from the rect's own top corner. Both it
         // and the flare are non-zero only mid-morph between capsule and notch.
-        let tc = max(0, min(topCornerRadius, min(rect.width / 2, rect.height) / 2))
-        // How far down the side the top corner's curve ends.
-        let drop = abs(tr - tc)
+        let tc = max(0, min(topCornerRadius, min(rect.width / 2, rect.height / 2)))
+        // Vertical span of the top shoulder/corner curve. Using max(tr, tc)
+        // instead of |tr - tc| keeps the span positive across the crossover
+        // (tr == tc) so the corner glides smoothly from convex to straight to
+        // concave without collapsing into a sharp 90° vertex mid-morph.
+        let drop = min(max(tr, tc), max(0, rect.height - r))
         // The shoulders curve in from the rect's own top — which IS the screen's
         // visible edge: the island's black bleeds above it via a negative top
         // padding, so the drawn form starts higher than this box does.
         let flareY = rect.minY
+        // Quarter-circle cubic Bezier constant: exact circular arc for the
+        // resting capsule (tr == 0) and a smooth concave shoulder open (tc == 0).
+        let k: CGFloat = 0.55228475
         var p = Path()
         p.move(to: CGPoint(x: rect.minX + tc, y: rect.minY))
         p.addLine(to: CGPoint(x: rect.maxX - tc, y: rect.minY))
         // Top-right shoulder: the quarter-turn into the body's right edge,
         // concave for the flare, convex for a capsule's rounded top.
-        p.addLine(to: CGPoint(x: rect.maxX - tc, y: flareY))
-        if drop > 0 {
-            p.addQuadCurve(to: CGPoint(x: rect.maxX - tr, y: flareY + drop),
-                           control: CGPoint(x: rect.maxX - tr, y: flareY))
+        if drop > 0.001 {
+            let startX = rect.maxX - tc
+            let endX = rect.maxX - tr
+            p.addCurve(to: CGPoint(x: endX, y: flareY + drop),
+                       control1: CGPoint(x: startX + (endX - startX) * k, y: flareY),
+                       control2: CGPoint(x: endX, y: flareY + drop * (1 - k)))
         }
         // Bottom corners ease into the straight edges. Each may use the edge up
         // to the shoulder above it and up to the middle of the bottom edge.
@@ -76,9 +85,12 @@ struct NotchShape: InsettableShape {
                           radius: r, budget: budget)
         // Top-left shoulder, mirrored.
         p.addLine(to: CGPoint(x: rect.minX + tr, y: flareY + drop))
-        if drop > 0 {
-            p.addQuadCurve(to: CGPoint(x: rect.minX + tc, y: flareY),
-                           control: CGPoint(x: rect.minX + tr, y: flareY))
+        if drop > 0.001 {
+            let startX = rect.minX + tr
+            let endX = rect.minX + tc
+            p.addCurve(to: CGPoint(x: endX, y: flareY),
+                       control1: CGPoint(x: startX, y: flareY + drop * (1 - k)),
+                       control2: CGPoint(x: endX + (startX - endX) * k, y: flareY))
         }
         p.closeSubpath()
         return p
@@ -176,11 +188,11 @@ struct GlassMaterial: View {
     /// (`capsuleFade`), not on the shape's spring.
     var capsuleAmount: CGFloat = 0
 
-    /// Into the notch: done in the first 0.1s of the open, so the growing
-    /// panel is dark from the start. Back to the capsule: the island has
-    /// already closed into the resting notch (`NotchIsland.syncCapsule`).
+    /// Into the notch: cross-fades across the opening bloom so the growing
+    /// panel shifts cleanly into smoked glass. Back to the capsule: follows
+    /// the single continuous close spring into the resting pill.
     static func capsuleFade(toCapsule: Bool) -> Animation {
-        toCapsule ? .easeInOut(duration: 0.3).delay(0.12) : .easeOut(duration: 0.1)
+        toCapsule ? .easeInOut(duration: 0.28).delay(0.06) : .easeOut(duration: 0.18)
     }
     /// The resting capsule's darkness over the glass: solid black.
     static let capsuleRestTint: Double = 1
@@ -194,6 +206,8 @@ struct GlassMaterial: View {
     /// Drives the one-shot light sweep that plays as the panel expands. Flipped
     /// by `.onChange(of: expanded)` so the shimmer travels exactly once per open.
     @State private var sweep = false
+    /// Set inside a scrolling message list (`chatGlassStatic`).
+    @Environment(\.chatGlassStatic) private var staticGlass
 
     /// The floating card follows the system's appearance (`SystemAppearance`):
     /// in light mode its glass is white and its ink dark. The island stays dark.
@@ -234,8 +248,12 @@ struct GlassMaterial: View {
         // One shape mask does both the hard cut and the open bottom fade; a
         // separate `.clipShape` on top of it would be a second offscreen pass.
         ZStack {
-            shape.fill(.clear).nativeGlass(in: shape, tint: light ? .white : .black,
-                                           frosted: light)
+            if let staticGlass {
+                shape.fill(Self.staticFill(staticGlass, light: light))
+            } else {
+                shape.fill(.clear).nativeGlass(in: shape, tint: light ? .white : .black,
+                                               frosted: light)
+            }
             darkVeil
             // The raking diagonal gloss over the lower body — pure gradient
             // (no offscreen `.drawingGroup()` IOSurface), faded in when open.
@@ -243,8 +261,9 @@ struct GlassMaterial: View {
                 diagonalGloss(shape)
             }
             // No camera zone on the floating card; with a zero zone the cap
-            // would still paint its 46pt fade across the top.
-            if cameraZone > 0, capsuleAmount < 1 {
+            // would still paint its 46pt fade across the top. Kept mounted
+            // across `capsuleAmount` changes so the opacity fade always plays.
+            if cameraZone > 0 {
                 blackCap(shape).opacity(1 - capsuleAmount)
                     .animation(Self.capsuleFade(toCapsule: capsuleAmount > 0), value: capsuleAmount)
             }
@@ -444,11 +463,11 @@ struct GlassMaterial: View {
 
             ZStack {
                 // The capsule's veil: one even tint, no camera zone to fuse with.
-                if capsuleAmount > 0 {
-                    Color.black.opacity(veilAlpha(GlassMaterial.capsuleRestTint))
-                        .opacity(capsuleAmount)
-                        .animation(Self.capsuleFade(toCapsule: capsuleAmount > 0), value: capsuleAmount)
-                }
+                // Kept mounted so the fade-out on open plays smoothly instead of
+                // snapping away when `capsuleAmount` drops to 0.
+                Color.black.opacity(veilAlpha(GlassMaterial.capsuleRestTint))
+                    .opacity(capsuleAmount)
+                    .animation(Self.capsuleFade(toCapsule: capsuleAmount > 0), value: capsuleAmount)
                 Group {
                 if expanded, light {
                     // Light mode: white glass, denser at the top.
@@ -656,32 +675,337 @@ struct LegacyGlassBackdrop: NSViewRepresentable {
 /// dark at the top and lighter toward the bottom, with the island's lit rim.
 /// `tint` colours it (the user's own messages wear Ask blue, as they do on the
 /// panel).
+/// What a message bubble's glass sits on, inside a scrolling list. Set there,
+/// the glass is a fixed fill instead of the system glass: system glass samples
+/// and blurs what is behind it, and every bubble on screen re-rendered that on
+/// every scroll frame (33 ms a frame with a long thread in the Notchi window,
+/// 4.7 ms with a fill). The veil, gloss and rim above it are unchanged.
+enum ChatGlassStatic {
+    /// The Notchi window: its own background is behind the bubbles.
+    case window
+    /// The menu bar card: the desktop is behind the bubbles, so the fill is
+    /// denser, to keep the text readable on any wallpaper.
+    case card
+}
+
+private struct ChatGlassStaticKey: EnvironmentKey {
+    static let defaultValue: ChatGlassStatic? = nil
+}
+
+extension EnvironmentValues {
+    var chatGlassStatic: ChatGlassStatic? {
+        get { self[ChatGlassStaticKey.self] }
+        set { self[ChatGlassStaticKey.self] = newValue }
+    }
+}
+
+extension GlassMaterial {
+    /// The fill that stands in for the system glass (`ChatGlassStatic`): the
+    /// glass's own tint (`bakedTint`) over the light it lets through. On the
+    /// card the desktop's blur is under it (`StaticGlassSnapshot.LayerView`),
+    /// so the fill is the tint alone and the wallpaper shows through as it
+    /// did through the system glass.
+    static func staticFill(_ backdrop: ChatGlassStatic, light: Bool) -> Color {
+        switch (backdrop, light) {
+        case (.window, true): return Color.white.opacity(0.72)
+        case (.window, false): return Color(white: 0.20).opacity(0.55)
+        case (.card, true):
+            if #available(macOS 26.0, *) { return .clear }
+            return Color.white.opacity(0.46)
+        case (.card, false):
+            if #available(macOS 26.0, *) { return .clear }
+            return Color.black.opacity(0.46)
+        }
+    }
+}
+
 struct SmokedGlassSurface: ViewModifier {
     var radius: CGFloat
     var tint: Color? = nil
+    /// Below 1 the glass is fading in or out under its content.
+    var opacity: Double = 1
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.chatGlassCulled) private var culled
+    /// Set inside a scrolling message list: the glass is a picture there
+    /// (`StaticGlassSnapshot`).
+    @Environment(\.chatGlassStatic) private var staticGlass
 
     func body(content: Content) -> some View {
-        let shape = NotchShape(bottomRadius: radius, topCornerRadius: radius)
         content.background {
-            if !culled {
-            ZStack {
-                GlassMaterial(bottomRadius: radius,
-                              topCornerRadius: radius,
-                              expanded: true,
-                              cameraZone: 0,
-                              sweepsOnOpen: false,
-                              floating: true)
-                // Lighter on white glass, where 0.25 read as a deep blue.
-                if let tint { shape.fill(tint.opacity(colorScheme == .light ? 0.14 : 0.25)) }
+            Group {
+                if let staticGlass {
+                    StaticGlassSnapshot(radius: radius, tint: tint, backdrop: staticGlass, scheme: colorScheme)
+                } else {
+                    SmokedGlassDrawing(radius: radius, tint: tint)
+                }
             }
-            .clipShape(shape)
-            .overlay(IslandRim(shape: shape))
-            .background(LightGlassShadow(shape: shape))
+            .opacity(opacity)
             .allowsHitTesting(false)
+        }
+    }
+}
+
+/// The smoked glass itself: the floating card's material cut to the bubble,
+/// its tint, rim and (light mode) shadow.
+struct SmokedGlassDrawing: View {
+    var radius: CGFloat
+    var tint: Color? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.chatGlassStatic) private var staticGlass
+
+    /// On macOS 26 light-mode cards, `StaticGlassSnapshot.LayerView` places
+    /// the real `NSGlassEffectView` at z = 0 and draws the shadow at z = -1
+    /// behind it; painting `LightGlassShadow` into the z = 1 bitmap would put
+    /// its 10% black fill ON TOP of the glass.
+    private var drawsOwnShadow: Bool {
+        if #available(macOS 26.0, *), staticGlass == .card, colorScheme == .light {
+            return false
+        }
+        return true
+    }
+
+    var body: some View {
+        let shape = NotchShape(bottomRadius: radius, topCornerRadius: radius)
+        ZStack {
+            GlassMaterial(bottomRadius: radius,
+                          topCornerRadius: radius,
+                          expanded: true,
+                          cameraZone: 0,
+                          sweepsOnOpen: false,
+                          floating: true)
+            // Lighter on white glass, where 0.25 read as a deep blue.
+            if let tint { shape.fill(tint.opacity(colorScheme == .light ? 0.14 : 0.25)) }
+        }
+        .clipShape(shape)
+        .overlay(IslandRim(shape: shape))
+        .background { if drawsOwnShadow { LightGlassShadow(shape: shape) } }
+    }
+}
+
+// MARK: - The glass as a picture, in a scrolling list
+//
+// Drawn live, each bubble's glass is a masked, composited group (the
+// material's bottom fade) with a rim flattened by `.drawingGroup()`: SwiftUI
+// renders the rim with Metal on the main thread when the bubble is built, and
+// the window server composites the masked group off screen on every frame the
+// list moves. With a long thread on screen that was most of SwiftUI's drawing
+// time and seconds of window-server CPU per scroll.
+//
+// In a list (`chatGlassStatic` set) the glass depends on nothing behind it,
+// only on the bubble's size: it is drawn once by the same views
+// (`SmokedGlassDrawing`) into a bitmap, and a plain layer shows the bitmap. A
+// scroll moves a picture. While the size is still changing (a bubble growing)
+// the last picture is stretched, its corners kept whole, and drawn again once
+// the size holds.
+
+struct StaticGlassSnapshot: NSViewRepresentable {
+    var radius: CGFloat
+    var tint: Color?
+    var backdrop: ChatGlassStatic
+    var scheme: ColorScheme
+
+    struct Inputs: Equatable {
+        var radius: CGFloat
+        var tint: Color?
+        var backdrop: ChatGlassStatic
+        var scheme: ColorScheme
+    }
+
+    final class LayerView: NSView {
+        var inputs: Inputs? { didSet { if inputs != oldValue { needsLayout = true } } }
+        private let picture = CALayer()
+        /// On the card: the desktop behind the window, blurred by the window
+        /// server, under the picture. Moving it costs the app nothing.
+        private var blur: NSVisualEffectView?
+        private var lightGlassClip: NSView?
+        private var lightGlass: NSView?
+        private let lightShadow = CALayer()
+        private var blurShape: (radius: CGFloat, light: Bool)?
+        private var drawn: (inputs: Inputs, size: CGSize, scale: CGFloat)?
+        private var lastDraw: CFTimeInterval = 0
+        private var redrawQueued = false
+        /// Room around the bubble for the light-mode shadow (blur 2.5, 1 pt down).
+        private static let margin: CGFloat = 5
+        /// Sizes changing faster than this are stretched, then drawn once settled.
+        private static let settle: CFTimeInterval = 0.15
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            layer?.masksToBounds = false
+            lightShadow.zPosition = -1
+            lightShadow.isHidden = true
+            lightShadow.shadowColor = NSColor.black.cgColor
+            lightShadow.shadowOpacity = 0.10
+            lightShadow.shadowRadius = 2.5
+            lightShadow.shadowOffset = CGSize(width: 0, height: 1)
+            lightShadow.actions = ["bounds": NSNull(), "position": NSNull(),
+                                   "shadowPath": NSNull(), "hidden": NSNull()]
+            layer?.addSublayer(lightShadow)
+            picture.zPosition = 1
+            picture.contentsGravity = .resize
+            picture.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
+                               "contentsCenter": NSNull()]
+            layer?.addSublayer(picture)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            needsLayout = true
+        }
+
+        override func layout() {
+            super.layout()
+            let m = Self.margin
+            picture.frame = bounds.insetBy(dx: -m, dy: -m)
+            guard let inputs, bounds.width > 0, bounds.height > 0 else { return }
+            placeBlur(inputs)
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            if let drawn, drawn.inputs == inputs, drawn.size == bounds.size, drawn.scale == scale { return }
+            let now = CACurrentMediaTime()
+            // Growing: stretch what there is, keeping the corners, and draw
+            // again when the size holds.
+            if let drawn, drawn.inputs == inputs, drawn.scale == scale, now - lastDraw < Self.settle {
+                let total = CGSize(width: drawn.size.width + 2 * m, height: drawn.size.height + 2 * m)
+                let corner = min(inputs.radius + m + 2, min(total.width, total.height) / 2 - 1)
+                picture.contentsCenter = CGRect(x: corner / total.width, y: corner / total.height,
+                                                width: max(0, 1 - 2 * corner / total.width),
+                                                height: max(0, 1 - 2 * corner / total.height))
+                queueRedraw()
+                return
+            }
+            draw(inputs, scale: scale)
+        }
+
+        private func placeBlur(_ inputs: Inputs) {
+            guard inputs.backdrop == .card else {
+                blur?.removeFromSuperview()
+                blur = nil
+                lightGlassClip?.removeFromSuperview()
+                lightGlassClip = nil
+                lightGlass = nil
+                lightShadow.isHidden = true
+                blurShape = nil
+                return
+            }
+            let light = inputs.scheme == .light
+            let radius = min(inputs.radius, min(bounds.width, bounds.height) / 2)
+            if #available(macOS 26.0, *) {
+                blur?.removeFromSuperview()
+                blur = nil
+                let clip = lightGlassClip ?? {
+                    let container = NSView(frame: bounds)
+                    container.wantsLayer = true
+                    container.layer?.masksToBounds = true
+                    container.layer?.cornerCurve = .continuous
+                    container.layer?.zPosition = 0
+                    let v = NSGlassEffectView(frame: container.bounds)
+                    v.autoresizingMask = [.width, .height]
+                    container.addSubview(v)
+                    addSubview(container)
+                    lightGlassClip = container
+                    lightGlass = v
+                    return container
+                }()
+                clip.frame = bounds
+                lightGlass?.frame = clip.bounds
+                lightShadow.isHidden = !light
+                if light {
+                    lightShadow.frame = bounds
+                    lightShadow.shadowPath = CGPath(roundedRect: bounds, cornerWidth: radius,
+                                                    cornerHeight: radius, transform: nil)
+                }
+                if blurShape?.radius != radius || blurShape?.light != light {
+                    clip.layer?.cornerRadius = radius
+                    if let glass = lightGlass as? NSGlassEffectView {
+                        glass.style = light ? .regular : .clear
+                        glass.tintColor = (light ? NSColor.white : NSColor.black)
+                            .withAlphaComponent(GlassMaterial.bakedTint)
+                        glass.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
+                        glass.cornerRadius = radius
+                    }
+                    blurShape = (radius, light)
+                }
+                return
+            }
+            lightGlassClip?.removeFromSuperview()
+            lightGlassClip = nil
+            lightGlass = nil
+            lightShadow.isHidden = true
+            let view = blur ?? {
+                let v = NSVisualEffectView(frame: bounds)
+                v.blendingMode = .behindWindow
+                v.state = .active
+                v.material = .hudWindow
+                v.wantsLayer = true
+                v.layer?.zPosition = 0
+                addSubview(v)
+                blur = v
+                return v
+            }()
+            view.frame = bounds
+            if blurShape?.radius != radius || blurShape?.light != light {
+                view.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
+                view.material = light ? .popover : .hudWindow
+                view.maskImage = Self.roundedMask(radius: radius)
+                blurShape = (radius, light)
             }
         }
+
+        /// A stretchable rounded rect for `NSVisualEffectView.maskImage`.
+        private static func roundedMask(radius: CGFloat) -> NSImage {
+            let edge = radius * 2 + 1
+            let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+                NSColor.black.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+                return true
+            }
+            image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+            image.resizingMode = .stretch
+            return image
+        }
+
+        private func queueRedraw() {
+            guard !redrawQueued else { return }
+            redrawQueued = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.settle) { [weak self] in
+                guard let self else { return }
+                self.redrawQueued = false
+                self.lastDraw = 0
+                self.needsLayout = true
+            }
+        }
+
+        private func draw(_ inputs: Inputs, scale: CGFloat) {
+            let size = bounds.size
+            let m = Self.margin
+            let view = SmokedGlassDrawing(radius: inputs.radius, tint: inputs.tint)
+                .frame(width: size.width, height: size.height)
+                .padding(m)
+                .environment(\.colorScheme, inputs.scheme)
+                .environment(\.chatGlassStatic, inputs.backdrop)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = scale
+            renderer.isOpaque = false
+            #if DEBUG
+            BenchCount.hit("glassDrawn")
+            #endif
+            picture.contents = renderer.cgImage
+            picture.contentsScale = scale
+            picture.contentsCenter = CGRect(x: 0, y: 0, width: 1, height: 1)
+            drawn = (inputs, size, scale)
+            lastDraw = CACurrentMediaTime()
+        }
+    }
+
+    func makeNSView(context: Context) -> LayerView { LayerView(frame: .zero) }
+
+    func updateNSView(_ view: LayerView, context: Context) {
+        view.inputs = Inputs(radius: radius, tint: tint, backdrop: backdrop, scheme: scheme)
     }
 }
 
@@ -705,8 +1029,8 @@ struct LightGlassShadow<S: Shape>: View {
 }
 
 extension View {
-    func smokedGlass(radius: CGFloat, tint: Color? = nil) -> some View {
-        modifier(SmokedGlassSurface(radius: radius, tint: tint))
+    func smokedGlass(radius: CGFloat, tint: Color? = nil, opacity: Double = 1) -> some View {
+        modifier(SmokedGlassSurface(radius: radius, tint: tint, opacity: opacity))
     }
 }
 
@@ -734,4 +1058,5 @@ final class SystemAppearance: ObservableObject {
 
     var colorScheme: ColorScheme { isDark ? .dark : .light }
 }
+
 

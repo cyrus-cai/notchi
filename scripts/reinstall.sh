@@ -48,6 +48,7 @@ trap 'rm -rf "$LOCK"' EXIT
 # --- UI invariants ---------------------------------------------------------
 ./scripts/check-scrollview.sh
 ./scripts/check-settings-registry.sh
+./scripts/check-surfaces.sh
 
 # --- build -----------------------------------------------------------------
 # The Google connectors' client secret stays out of the repository.

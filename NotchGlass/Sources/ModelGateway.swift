@@ -47,8 +47,31 @@ final class ModelGateway: @unchecked Sendable {
     private let lock = NSLock()
     private var blockedUntil: Date?
     private var strikes = 0
+    /// After a 429 the gate reopens to one request at a time: the first one
+    /// admitted goes alone and the rest wait for its answer. On 2026-12-12 at
+    /// 22:14 the main thread's reply and a task it had just started both went
+    /// out each time the window ended, both got 429 again, and the reply took
+    /// 88 seconds over 4 attempts.
+    private var probeSince: Date?
+    /// How long a request admitted alone holds the others back with no answer
+    /// (a dropped connection reports neither success nor 429).
+    private static let probeLease: TimeInterval = 30
+    /// Foreground requests waiting at the gate. While one waits, a background
+    /// request does not take the single place.
+    private var foregroundWaiting = 0
 
     private init(provider: String) { self.provider = provider }
+
+    /// A round the user is waiting on: a question typed in the panel, a
+    /// shortcut, a detached window or a channel message, and not a side
+    /// request made inside it (`RequestAudit.purpose`, e.g. reply-check).
+    static var isForeground: Bool {
+        guard RequestAudit.purpose == nil,
+              let surface = NoNoRequestContext.current?.surface else { return false }
+        return [NoNoRequestContext.ask, NoNoRequestContext.shortcut, NoNoRequestContext.forceTouch,
+                NoNoRequestContext.window, NoNoRequestContext.telegram, NoNoRequestContext.signal]
+            .contains(surface)
+    }
 
     /// When the gate is closed, the time it opens.
     var closedUntil: Date? {
@@ -60,17 +83,47 @@ final class ModelGateway: @unchecked Sendable {
     /// Wait until the gate is open. Throws `CancellationError` if the round is
     /// cancelled while waiting.
     func admit() async throws {
-        if Self.quick, closedUntil != nil { throw CancellationError() }
-        while let until = closedUntil {
-            let secs = min(1, max(0.05, until.timeIntervalSinceNow))
-            try await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+        let foreground = Self.isForeground
+        if foreground { countForeground(1) }
+        defer { if foreground { countForeground(-1) } }
+        while true {
+            switch take(foreground: foreground) {
+            case .go: return
+            case .refuse: throw CancellationError()
+            case .wait(let secs): try await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+            }
         }
+    }
+
+    private enum Admission { case go, refuse, wait(TimeInterval) }
+
+    private func countForeground(_ delta: Int) {
+        lock.lock(); defer { lock.unlock() }
+        foregroundWaiting += delta
+    }
+
+    /// One look at the gate. A quick request is refused wherever another
+    /// request would wait.
+    private func take(foreground: Bool) -> Admission {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        if let until = blockedUntil, until > now {
+            return Self.quick ? .refuse : .wait(min(1, max(0.05, until.timeIntervalSince(now))))
+        }
+        guard strikes > 0 else { return .go }
+        if let since = probeSince, now.timeIntervalSince(since) < Self.probeLease {
+            return Self.quick ? .refuse : .wait(0.25)
+        }
+        if !foreground, foregroundWaiting > 0 { return Self.quick ? .refuse : .wait(0.25) }
+        probeSince = now
+        return .go
     }
 
     /// A response came back that was not a 429.
     func succeeded() {
         lock.lock(); defer { lock.unlock() }
         strikes = 0
+        probeSince = nil
     }
 
     /// The provider answered 429: close the gate. Returns how long it stays
@@ -79,6 +132,7 @@ final class ModelGateway: @unchecked Sendable {
     func block(retryAfter: TimeInterval?) -> TimeInterval {
         lock.lock(); defer { lock.unlock() }
         strikes += 1
+        probeSince = nil
         let secs = retryAfter ?? Self.windows[min(strikes, Self.windows.count) - 1]
         let until = Date().addingTimeInterval(secs)
         if blockedUntil.map({ $0 < until }) ?? true { blockedUntil = until }

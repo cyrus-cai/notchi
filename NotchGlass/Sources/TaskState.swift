@@ -374,7 +374,13 @@ struct TaskProposalList: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ink.opacity(0.05)))
+            .background {
+                if onDesktop {
+                    Color.clear.smokedGlass(radius: 12)
+                } else {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ink.opacity(0.05))
+                }
+            }
             .padding(.horizontal, 8)   // the sub-thread head's inset
             .animation(.easeOut(duration: Tokens.hoverFade), value: proposal)
         }

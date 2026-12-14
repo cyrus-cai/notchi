@@ -343,6 +343,27 @@ final class RequestAudit: @unchecked Sendable {
         writes.sync { loadFromDisk() }
     }
 
+    /// Share (0...1) of model tokens spent on proactive runs over the last
+    /// `days` days, or `nil` when there is no proactive (or total) token data
+    /// recorded in that window.
+    func proactiveUsageShare(days: Int = 7, now: Date = Date()) -> Double? {
+        let cutoff = now.addingTimeInterval(-Double(days) * 24 * 60 * 60)
+        var total = 0
+        var proactive = 0
+        for entry in recent {
+            guard entry.at >= cutoff else { continue }
+            guard entry.transport == .http || entry.transport == .cli else { continue }
+            let tokens = entry.tokens
+            guard tokens > 0 else { continue }
+            total += tokens
+            if entry.surface == "proactive" {
+                proactive += tokens
+            }
+        }
+        guard total > 0, proactive > 0 else { return nil }
+        return Double(proactive) / Double(total)
+    }
+
     /// What was sent for one record, pretty-printed JSON. Nil when no copy was
     /// kept (an older record) or it has been pruned.
     func payload(for id: UUID) -> String? {

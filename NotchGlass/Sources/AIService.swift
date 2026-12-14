@@ -344,6 +344,12 @@ give the likely reading as a guess together with the other one that fits, or ask
 when the user says your reading is wrong, do not put another reading in its place as \
 fact (on 2026-12-11 "uat更i性能了" was read as "faster" and, after "肯定打错了", as \
 "更差了", both stated as fact). \
+A follow-up that does not name its subject ("那能换一个…吗") is about what the last few \
+messages discussed. When an older thing in the conversation could also be meant, answer \
+for the recent subject and add one line for the other, instead of answering only the \
+older one (on 2026-12-13 three general questions about VPS and static IP were followed by \
+"那能换一个 另购的静态 ip 吗"; the reply answered only for GoLXC, registered two hours \
+earlier, and the user wrote "不是 golxc"). \
 Before you tell the user an offer or service is worth signing up for, look at the \
 operator, not only the post about it: its own site (a product, pricing or terms page) \
 and when its domain was registered (`whois` in run_shell). Put what you found in the \
@@ -622,9 +628,13 @@ reading only when read_page cannot read the page (it needs a script to \
 render). The first browser call returns how to work a site there.
 - An error from the cloud machine about its plan or state (cooldown, \
 host_unavailable, quota) → quote it and give the time it names in the user's \
-time zone. Do not add a cause it does not state. A browser step that times \
-out comes with the machine's load and busy processes: act on those (kill the \
-process, restart the browser) instead of waiting and trying again.
+time zone. Do not add a cause it does not state. A browser result that says \
+the step was done but the page did not answer afterwards means the step \
+happened: read the page with page_state before anything else, and never press \
+a submit button again on that result. A browser step that fails with a \
+timeout before it was done comes with the machine's load and busy processes: \
+act on those (kill the process, restart the browser) instead of waiting and \
+trying again.
 """),
     (["run_shell"], """
 - Something on this Mac itself — files and folders, running processes and \
@@ -1206,12 +1216,20 @@ something the answer already covered.
 - Is specific to this conversation. Never a generic line like "Tell me more" \
 or "详细说说".
 
-If the conversation reads as finished, output nothing: the user thanked the \
+If the conversation reads as finished, output exactly SKIP: the user thanked the \
 assistant, said goodbye, or confirmed; the answer is a single fact, a short \
 acknowledgement, a translation, a rewrite, or a saved note or reminder; or the \
 message was small talk.
 
-Output only the message text — no quotes, labels, or explanation.
+Rarely, the assistant's last message cannot go any further without the user's \
+decision: it asked them to approve, pick or confirm something before it acts. \
+Only then, output instead one line in this form:
+CHOICES: <reply> | <reply>
+holding the replies the user would tap to answer that decision, worded as they \
+would say them, in their language. When the user can simply read on, ask \
+anything, or ignore the question, this does not apply.
+
+Output only the message text, the CHOICES line, or SKIP — no quotes, labels, or explanation.
 """
 
 // MARK: - Providers
@@ -3960,6 +3978,9 @@ enum ModelCatalog {
                 /// When the model went on sale, ISO 8601. Absent on older
                 /// payloads and for models with no recorded date.
                 let addedAt: String?
+                /// Final date the model is served (`YYYY-MM-DD`). Absent when no
+                /// retirement is scheduled and on older payloads.
+                let retiresAt: String?
 
                 struct Reference: Decodable, Equatable, Sendable {
                     let vendor: String
@@ -4053,6 +4074,38 @@ extension ModelCatalog.ModelList.Entry.NotchiPricing {
         zone.locale = Locale(identifier: "en_US_POSIX")
         zone.dateFormat = "O"
         return zone.string(from: end)
+    }
+
+    /// `retiresAt` (`YYYY-MM-DD`) parsed as a calendar date in the local time zone
+    /// so every locale prints the exact advertised day without a UTC shift.
+    var retireDate: Date? {
+        guard let retiresAt else { return nil }
+        let parts = retiresAt.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2]) else { return nil }
+        return Calendar.current.date(from: DateComponents(year: year, month: month, day: day, hour: 12))
+    }
+
+    @MainActor private var retireDateFormatted: String? {
+        guard let date = retireDate else { return nil }
+        let fmt = DateFormatter()
+        fmt.locale = NotchModel.localeForInterfaceLanguage()
+        fmt.setLocalizedDateFormatFromTemplate("MMMd")
+        return fmt.string(from: date)
+    }
+
+    /// Short picker row tag: "Retires Dec 31".
+    @MainActor var retireTag: String? {
+        guard let date = retireDateFormatted else { return nil }
+        return L("nono.pricing.retiresTag", date)
+    }
+
+    /// Detail card banner and settings subtitle: "Retires Dec 31 · switches to Auto".
+    @MainActor var retireLine: String? {
+        guard let date = retireDateFormatted else { return nil }
+        return L("nono.pricing.retiresLine", date)
     }
 }
 

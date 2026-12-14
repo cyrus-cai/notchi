@@ -49,6 +49,23 @@ final class SignalBridge: ObservableObject {
 
     weak var model: NotchModel?
 
+    /// Appends one line to ~/Library/Logs/Notchi/signal.log: what the bridge
+    /// decided about the chat and why each incoming message was taken or
+    /// dropped. Message text is not written.
+    nonisolated static func log(_ line: String) {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Notchi", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("signal.log")
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let data = Data("\(stamp) \(line)\n".utf8)
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile(); h.write(data); try? h.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
+
     // MARK: - Persistence Keys
 
     private static let accountKey = "SignalAccountNumber"
@@ -117,6 +134,8 @@ final class SignalBridge: ObservableObject {
         }
     }
     private var daemonAwake: Awake?
+    /// Every Notchi chat on the account, from the last `listGroups` (`ensureNotchiGroup`).
+    private var knownChats: Set<String> = []
     private var daemonProcess: Process?
     private var daemonStdin: FileHandle?
     private var activeProxyURL: String?
@@ -333,7 +352,10 @@ final class SignalBridge: ObservableObject {
     func forget(relink: Bool = false) {
         let oldAccount = account
         cancelLink()
-        for key in [Self.accountKey, Self.uuidKey, Self.groupIDKey, Self.avatarVersionKey,
+        // The chat's group id stays: relinking the same number finds the
+        // same chat (checked in `ensureNotchiGroup`), and another number
+        // does not list it, so it is replaced there.
+        for key in [Self.accountKey, Self.uuidKey,
                     Self.pausedKey, Self.threadKey, Self.messagesKey, Self.sentTimestampsKey] {
             UserDefaults.standard.removeObject(forKey: key)
         }
@@ -678,7 +700,7 @@ final class SignalBridge: ObservableObject {
                 }
             }
             do {
-                try p.run()
+                try ShellEnvironment.runService(p)
                 if ensureGroup, let acc = self.account, !acc.isEmpty {
                     Task { @MainActor [weak self] in
                         guard let self, self.daemonProcess === p else { return }
@@ -779,11 +801,35 @@ final class SignalBridge: ObservableObject {
 
     // MARK: - Dedicated "Notchi" Chat (Solo Group + Two-Eyes Avatar)
 
-    /// Ensures a dedicated solo Signal group named "Notchi" with Notchi's
-    /// two-eyes avatar exists on the linked account, so the user chats with
-    /// "Notchi" instead of "Note to Self".
-    /// When `forceCreate` is true (e.g. after the user disbanded/left the old
-    /// group), skips reusing cached group entries and creates a fresh one.
+    /// Which Signal group is the Notchi chat.
+    ///
+    /// The answer used to live only on this Mac (`SignalNotchiGroupID`) and,
+    /// when that was missing, was guessed from the group's name. Relinking
+    /// cleared the saved id, a renamed chat no longer matched "Notchi", and a
+    /// list taken before Signal finished syncing the groups looked empty. Each
+    /// of those made a new group, and the chat the user kept writing in was
+    /// silently ignored: one account ended up with five "Notchi" groups while
+    /// its messages went to a sixth, renamed "Nono".
+    ///
+    /// Now the identity lives in Signal, on the group itself: every chat Notchi
+    /// makes or adopts carries `chatMarker` at the end of its description,
+    /// which the user does not see and which survives renaming, relinking,
+    /// reinstalling and moving to another Mac. The rules:
+    ///
+    ///  1. The saved chat, when it is listed and the user is its only member.
+    ///  2. Otherwise a marked chat (the newest), or on a first setup an
+    ///     unmarked solo group named "Notchi" from an older version. Either is
+    ///     marked when adopted.
+    ///  3. A new chat only when nothing is known to exist: a first setup with
+    ///     no candidate, or a saved chat the user left, blocked or shared.
+    ///  4. Anything else (no list, or a saved chat that is not listed after a
+    ///     sync) is an error shown in Settings. No chat is created on a guess.
+    ///
+    /// Incoming messages are taken from every Notchi chat (`knownChats`), and
+    /// the chat the user last wrote in becomes the one Notchi writes to, so a
+    /// leftover duplicate never swallows messages.
+    ///
+    /// `forceCreate`: the send path found the saved chat gone; make a new one.
     private func ensureNotchiGroup(forceCreate: Bool = false) async {
         guard let account, !account.isEmpty else { return }
         let shouldAnnounce = announceReadyOnConnect
@@ -792,64 +838,143 @@ final class SignalBridge: ObservableObject {
         defer { settingUpChat = false }
 
         if !forceCreate {
-            let listed = await rpc("listGroups", ["account": account], timeoutSeconds: 30)
-            let groups = listed["result"] as? [[String: Any]] ?? []
-
-            func isActiveSoloNotchi(_ g: [String: Any]) -> Bool {
-                let isMember = g["isMember"] as? Bool ?? false
-                let isBlocked = g["isBlocked"] as? Bool ?? false
-                guard isMember, !isBlocked else { return false }
-                let members = g["members"] as? [[String: Any]] ?? []
-                return members.count <= 1
+            let saved = notchiGroupID
+            // Groups reach a newly linked Mac through Signal's storage sync,
+            // some seconds after the link. When the chat is not listed yet,
+            // ask the phone for a sync and look again for up to half a minute.
+            var groups: [[String: Any]]?
+            for attempt in 0..<7 {
+                let listed = await rpc("listGroups", ["account": account], timeoutSeconds: 30)
+                if listed["error"] == nil, let result = listed["result"] as? [[String: Any]] {
+                    groups = result
+                    let found = saved.map { id in result.contains { Self.groupID($0) == id } }
+                        ?? result.contains(where: { Self.isMarked($0) || Self.isLegacyNotchi($0) })
+                    if found { break }
+                }
+                if attempt == 0 { _ = await rpc("sendSyncRequest", ["account": account], timeoutSeconds: 15) }
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                if Task.isCancelled { return }
             }
 
-            // 1. Keep the saved group if it still exists and we are an active member.
-            if let saved = notchiGroupID,
-               groups.contains(where: { ($0["id"] as? String) == saved && isActiveSoloNotchi($0) }) {
-                if UserDefaults.standard.integer(forKey: Self.avatarVersionKey) < Self.currentAvatarVersion {
-                    await refreshGroupAvatar(groupID: saved)
-                }
-                if shouldAnnounce {
-                    _ = await sendNoteToSelf(L("telegram.paired"))
-                }
+            guard let groups else {
+                Self.log("ensureGroup: listGroups failed")
+                state = .failed(L("signal.chatMissing"))
                 return
             }
+            let savedEntry = groups.first { Self.groupID($0) == saved }
+            knownChats = Set(groups.filter { g in
+                Self.isActiveSolo(g) && (Self.isMarked(g) || Self.isLegacyNotchi(g) || Self.groupID(g) == saved)
+            }.compactMap(Self.groupID))
+            Self.log("ensureGroup: listed=\(groups.count) saved=\(saved ?? "nil") savedListed=\(savedEntry != nil) savedActive=\(savedEntry.map(Self.isActiveSolo) ?? false) chats=\(knownChats.count)")
 
-            // 2. Reuse the most recent active solo group named "Notchi" (e.g. after reinstall).
-            if let existing = groups.last(where: { g in
-                (g["name"] as? String) == "Notchi" && isActiveSoloNotchi(g)
-            }), let id = existing["id"] as? String, !id.isEmpty {
-                notchiGroupID = id
-                if UserDefaults.standard.integer(forKey: Self.avatarVersionKey) < Self.currentAvatarVersion {
-                    await refreshGroupAvatar(groupID: id)
-                }
-                if shouldAnnounce {
-                    _ = await sendNoteToSelf(L("telegram.paired"))
-                }
+            // 1. The saved chat.
+            if let saved, let g = savedEntry, Self.isActiveSolo(g) {
+                await adoptChat(saved, g, announce: shouldAnnounce)
                 return
             }
+            // 2. A marked chat, or on a first setup an older "Notchi" chat.
+            if let g = groups.last(where: { Self.isActiveSolo($0) && Self.isMarked($0) })
+                ?? (saved == nil ? groups.last(where: Self.isLegacyNotchi) : nil),
+               let id = Self.groupID(g) {
+                await adoptChat(id, g, announce: shouldAnnounce)
+                return
+            }
+            // 4. The saved chat is not listed even after a sync: it may still
+            // exist on the phone, and a new one would make two.
+            if saved != nil, savedEntry == nil {
+                Self.log("ensureGroup: saved chat not listed, nothing created")
+                state = .failed(L("signal.chatMissing"))
+                return
+            }
+            // 3. Nothing exists: first setup, or the user left the saved chat.
         }
 
-        // 3. Create a fresh solo group named "Notchi" with Notchi's two-eyes avatar.
         var params: [String: Any] = [
             "account": account,
             "name": "Notchi",
-            "description": L("telegram.description"),
+            "description": L("telegram.description") + Self.chatMarker,
         ]
         let avatarURL = renderNotchiAvatarFile()
         if let avatarURL { params["avatar"] = avatarURL.path }
+        Self.log("ensureGroup: creating a new chat (forceCreate=\(forceCreate))")
         let created = await rpc("updateGroup", params, timeoutSeconds: 30)
         if let avatarURL { try? FileManager.default.removeItem(at: avatarURL) }
         if let result = created["result"] as? [String: Any],
            let groupID = result["groupId"] as? String, !groupID.isEmpty {
             notchiGroupID = groupID
-            UserDefaults.standard.set(Self.currentAvatarVersion, forKey: Self.avatarVersionKey)
+            knownChats.insert(groupID)
+            if case .failed = state { state = .connected(account: account) }
+            UserDefaults.standard.set(Self.currentAvatarVersion, forKey: Self.avatarVersionKey) // internal-state: avatar render version
             if !forceCreate {
                 // Send a short connected message so the new chat immediately appears
                 // in Signal's conversation list on the phone.
                 _ = await sendNoteToSelf(L("telegram.paired"))
             }
+        } else {
+            Self.log("ensureGroup: create failed")
+            state = .failed(L("signal.chatMissing"))
         }
+    }
+
+    /// Makes `id` the chat Notchi writes to, and marks it in Signal when it
+    /// does not carry the marker yet.
+    private func adoptChat(_ id: String, _ group: [String: Any], announce: Bool) async {
+        guard let account else { return }
+        notchiGroupID = id
+        knownChats.insert(id)
+        if !Self.isMarked(group) {
+            let description = (group["description"] as? String) ?? ""
+            let resp = await rpc("updateGroup", [
+                "account": account,
+                "groupId": id,
+                "description": description + Self.chatMarker,
+            ], timeoutSeconds: 30)
+            Self.log("ensureGroup: marked \(id) ok=\(resp["error"] == nil)")
+        }
+        if (group["name"] as? String) == "Notchi",
+           UserDefaults.standard.integer(forKey: Self.avatarVersionKey) < Self.currentAvatarVersion { // internal-state: avatar render version
+            await refreshGroupAvatar(groupID: id)
+        }
+        if case .failed = state { state = .connected(account: account) }
+        if announce {
+            _ = await sendNoteToSelf(L("telegram.paired"))
+        }
+    }
+
+    /// Whether a message in group `gid` is for Notchi. A Notchi chat other
+    /// than the saved one becomes the saved one: replies go where the user
+    /// wrote.
+    private func takesChat(_ gid: String) -> Bool {
+        if gid == notchiGroupID { return true }
+        guard knownChats.contains(gid) else { return false }
+        Self.log("receive: user wrote in Notchi chat \(gid); it is now the chat Notchi writes to")
+        notchiGroupID = gid
+        return true
+    }
+
+    /// Invisible characters (INVISIBLE SEPARATOR, INVISIBLE PLUS, INVISIBLE
+    /// SEPARATOR) at the end of a Notchi chat's description.
+    private static let chatMarker = "\u{2063}\u{2064}\u{2063}"
+
+    private static func groupID(_ g: [String: Any]) -> String? {
+        (g["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private static func isActiveSolo(_ g: [String: Any]) -> Bool {
+        let isMember = g["isMember"] as? Bool ?? false
+        let isBlocked = g["isBlocked"] as? Bool ?? false
+        guard isMember, !isBlocked else { return false }
+        return (g["members"] as? [[String: Any]] ?? []).count <= 1
+    }
+
+    private static func isMarked(_ g: [String: Any]) -> Bool {
+        ((g["description"] as? String) ?? "").contains(chatMarker)
+    }
+
+    /// A chat made by a version before the marker: solo and still named
+    /// "Notchi".
+    private static func isLegacyNotchi(_ g: [String: Any]) -> Bool {
+        isActiveSolo(g) && (g["name"] as? String) == "Notchi"
     }
 
     private func refreshGroupAvatar(groupID: String) async {
@@ -861,7 +986,7 @@ final class SignalBridge: ObservableObject {
             "avatar": avatarURL.path,
         ], timeoutSeconds: 30)
         if resp["error"] == nil {
-            UserDefaults.standard.set(Self.currentAvatarVersion, forKey: Self.avatarVersionKey)
+            UserDefaults.standard.set(Self.currentAvatarVersion, forKey: Self.avatarVersionKey) // internal-state: avatar render version
         }
     }
 
@@ -1029,7 +1154,9 @@ final class SignalBridge: ObservableObject {
 
     private static func isGroupInvalidError(_ error: [String: Any]) -> Bool {
         let msg = ((error["message"] as? String) ?? "").lowercased()
-        let hints = ["group not found", "unknown group", "not a member", "invalid group", "blocked", "permission"]
+        // Only errors that say the chat itself is gone. A permission or
+        // network error is not one, and must not make a new chat.
+        let hints = ["group not found", "unknown group", "not a member", "invalid group"]
         return hints.contains(where: { msg.contains($0) })
     }
 
@@ -1087,8 +1214,15 @@ final class SignalBridge: ObservableObject {
     }
 
     private func handleReceive(_ params: [String: Any]) {
-        guard let account, let envelope = params["envelope"] as? [String: Any] else { return }
-        if let receiveAccount = params["account"] as? String, receiveAccount != account { return }
+        guard let account, let envelope = params["envelope"] as? [String: Any] else {
+            Self.log("receive: no account or envelope")
+            return
+        }
+        if let receiveAccount = params["account"] as? String, receiveAccount != account {
+            Self.log("receive: other account")
+            return
+        }
+        Self.log("receive: keys=\(envelope.keys.sorted()) saved=\(notchiGroupID ?? "nil")")
 
         // 1. Linked device sync: messages sent from the user's phone arrive as
         //    syncMessage.sentMessage.
@@ -1096,12 +1230,17 @@ final class SignalBridge: ObservableObject {
            let sent = sync["sentMessage"] as? [String: Any] {
             if let group = sent["groupInfo"] as? [String: Any],
                let gid = group["groupId"] as? String {
-                guard let notchiGroupID, gid == notchiGroupID else { return }
+                guard takesChat(gid) else {
+                    Self.log("receive: sync sent to other group \(gid), dropped")
+                    return
+                }
                 if (group["type"] as? String)?.uppercased() == "QUIT" {
+                    knownChats.remove(gid)
                     self.notchiGroupID = nil
                     return
                 }
-                if let msg = parseMessageBody(sent) { enqueue(msg) }
+                if let msg = parseMessageBody(sent) { Self.log("receive: taken"); enqueue(msg) }
+                else { Self.log("receive: empty or own message, dropped") }
                 return
             }
             // Fallback to Note-to-Self only when no dedicated Notchi group is set up.
@@ -1122,7 +1261,10 @@ final class SignalBridge: ObservableObject {
             guard isSelf else { return }
             if let group = data["groupInfo"] as? [String: Any],
                let gid = group["groupId"] as? String {
-                guard let notchiGroupID, gid == notchiGroupID else { return }
+                guard takesChat(gid) else {
+                    Self.log("receive: data to other group \(gid), dropped")
+                    return
+                }
             } else {
                 guard notchiGroupID == nil else { return }
             }

@@ -1,0 +1,12 @@
+{
+  "images" : [
+    {
+      "filename" : "notchi-v0.9.70-promo.png",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}

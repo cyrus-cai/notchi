@@ -362,8 +362,13 @@ final class ForceClickMonitor {
     private var pressureSource: RawTrackpadPressureSource?
     private var globalMonitor: Any?
     private var localMonitor: Any?
-    private var mouseIsDown = false
-    private var latestPressure: Float = 0
+    private var mouseIsDown = false {
+        didSet { updateForwarding() }
+    }
+    /// The newest contact-frame pressure, read from the source on demand. The
+    /// source records every frame on its own thread and only hops to the main
+    /// thread while a press is being tracked on pressure — see `forwarding`.
+    private var latestPressure: Float { pressureSource?.snapshot.pressure ?? 0 }
     private var clickPressure: Float?
     private var peakPressure: Float = 0
     private var firedForCurrentPress = false
@@ -374,7 +379,7 @@ final class ForceClickMonitor {
     /// cycle (or the trackpad re-enumerating): the callback simply stops being
     /// called, with no error and no way to notice from the inside. Both re-arm
     /// paths below key off these.
-    private var lastFrameAt: Date?
+    private var lastFrameAt: Date? { pressureSource?.snapshot.lastFrameAt }
     private var lastRearmAt = Date.distantPast
     /// Where the current press went down, and whether it has since travelled far
     /// enough to be a drag rather than a click held in place.
@@ -503,8 +508,16 @@ final class ForceClickMonitor {
         pressureSource = RawTrackpadPressureSource { [weak self] pressure, hasTouches in
             self?.handlePressure(pressure, hasTouches: hasTouches)
         }
-        lastFrameAt = nil
         lastRearmAt = Date()
+        updateForwarding()
+    }
+
+    /// Frames reach `handlePressure` only while a button is down and the level
+    /// reads pressure. The rest of the time the stream runs at ~125Hz whenever a
+    /// finger is on the pad, in any app, and every frame would wake the main
+    /// thread for nothing.
+    private func updateForwarding() {
+        pressureSource?.setForwarding(mouseIsDown && ForceClickPressure.current.usesPressure)
     }
 
     /// Rebuild the client unless one was just built — see `rearmCooldown`.
@@ -572,13 +585,8 @@ final class ForceClickMonitor {
     }
 
     private func handlePressure(_ pressure: Float, hasTouches: Bool) {
-        // Liveness is recorded before any gate: a frame arriving at all is what
-        // says the client is alive, whether or not this press is one we act on.
-        lastFrameAt = Date()
-        // Every level is hold-only (`usesPressure` is false): the press is
-        // decided by the clock in `tickHold`, so pressure is ignored here.
+        // Liveness and the latest pressure are recorded by the source itself.
         guard ForceClickPressure.current.usesPressure else { return }
-        latestPressure = pressure
         peakPressure = max(peakPressure, pressure)
         guard hasTouches else {
             if !mouseIsDown { resetPress() }
@@ -975,6 +983,24 @@ private final class RawTrackpadPressureSource {
     private let release: ReleaseDevice
     private let onFrame: (Float, Bool) -> Void
 
+    struct Snapshot {
+        var pressure: Float = 0
+        var lastFrameAt: Date?
+    }
+    /// Written on the MultitouchSupport thread, read on main.
+    private let lock = NSLock()
+    private var state = Snapshot()
+    private var forwarding = false
+
+    var snapshot: Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        return state
+    }
+
+    func setForwarding(_ on: Bool) {
+        lock.lock(); forwarding = on; lock.unlock()
+    }
+
     init?(onFrame: @escaping (Float, Bool) -> Void) {
         let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
         guard let framework = dlopen(path, RTLD_LAZY | RTLD_LOCAL),
@@ -1032,6 +1058,14 @@ private final class RawTrackpadPressureSource {
                 maximum = max(maximum, address.pointee)
             }
         }
+        source.lock.lock()
+        source.state.pressure = maximum
+        source.state.lastFrameAt = Date()
+        let forward = source.forwarding
+        source.lock.unlock()
+        RenderCounter.tick("trackpad.frame")
+        guard forward else { return }
+        RenderCounter.tick("trackpad.forwarded")
         DispatchQueue.main.async { [weak source] in
             source?.onFrame(maximum, count > 0)
         }
@@ -2115,8 +2149,12 @@ enum SelectedTextCapture {
 /// these fixed preserves the fast keyboard grammar of the composer and prevents
 /// editable actions (including the global summon chord) from claiming them.
 enum ReservedAppShortcut {
+    /// ⌥↵: save the line into the thread without a reply.
     static let sendOther = ShortcutChord(keyCode: UInt32(kVK_Return),
-                                         modifiers: UInt32(cmdKey))
+                                         modifiers: UInt32(optionKey))
+    /// ⌘↵: send the line and pin the panel open for the answer.
+    static let sendPin = ShortcutChord(keyCode: UInt32(kVK_Return),
+                                       modifiers: UInt32(cmdKey))
     static let cycleIntent = ShortcutChord(keyCode: UInt32(kVK_Tab), modifiers: 0)
     static let bucket = ShortcutChord(keyCode: UInt32(kVK_Tab), modifiers: UInt32(shiftKey))
 }
@@ -2268,6 +2306,7 @@ enum AppShortcutStore {
         // Fixed app commands which must retain their conventional meaning.
         let fixed: [(ShortcutChord, String)] = [
             (ReservedAppShortcut.sendOther, L("shortcuts.sendOther")),
+            (ReservedAppShortcut.sendPin, L("shortcuts.sendPin")),
             (ReservedAppShortcut.cycleIntent, L("shortcuts.cycleIntent")),
             (ReservedAppShortcut.bucket, L("shortcuts.bucket")),
             (ShortcutChord(keyCode: UInt32(kVK_ANSI_Comma), modifiers: UInt32(cmdKey)),
@@ -2401,6 +2440,7 @@ struct AppShortcutReference {
             Group(title: L("shortcuts.group.summon"), entries: summonEntries),
             Group(title: L("shortcuts.group.prompt"), entries: [
                 Entry(L("shortcuts.send"), ["↵"]),
+                Entry(L("shortcuts.sendPin"), [ReservedAppShortcut.sendPin.displayString]),
                 Entry(L("shortcuts.sendOther"), [ReservedAppShortcut.sendOther.displayString]),
                 Entry(L("shortcuts.cycleIntent"), [ReservedAppShortcut.cycleIntent.displayString]),
                 Entry(L("shortcuts.bucket"), [ReservedAppShortcut.bucket.displayString]),
@@ -2418,7 +2458,7 @@ struct AppShortcutReference {
                   entries: (NotchModel.screenAreaAskEnabled ? [editable(.askScreen)] : []) + [
                 editable(.filter),
                 editable(.picker),
-            ] + (NotchModel.detachedWindowsEnabled ? [editable(.detach)] : [])),
+            ] + (NotchModel.popOutEnabled ? [editable(.detach)] : [])),
         ]
     }
 }

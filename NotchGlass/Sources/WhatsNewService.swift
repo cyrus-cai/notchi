@@ -125,6 +125,32 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.70",
+            date: "2026-12-14",
+            headline: "Smoother scrolling.",
+            heroAssetName: "WhatsNew0970Promo",
+            blurb: "Scrolling through long conversations now drops 72% fewer frames and cuts scroll stutters by 70% — with lower CPU usage while chatting or idle.",
+            features: [
+                "When Notchi asks you to confirm or choose, quick reply buttons appear above the prompt so you can answer in one click.",
+                "On displays without a notch, choose between a notch or a floating capsule in Settings → Appearance.",
+                "Press ⌘↵ to send a message and pin the panel open for the answer.",
+                "Toggle between wrapping long lines and scrolling sideways on code blocks.",
+            ],
+            improvements: [
+                "Long conversations scroll with 72% fewer dropped frames and up to 10× shorter stutters, while using less CPU in the background.",
+                "Replies grow smoothly out of the wait bubble, and actions like saving notes, updating memory, or using a cloud machine appear as clickable chips under the message.",
+                "Settings → Agent now shows how much of your last 7 days' usage proactive checks took.",
+                "Wide tables now scroll sideways instead of squishing columns.",
+                "Closing Settings mid-survey now keeps your draft.",
+            ],
+            fixes: [
+                "Fixed Signal losing track of its Notchi chat or creating duplicate chats after a brief error.",
+                "Fixed background tasks slowing down your active reply during rate limits; your current question now goes first.",
+                "Fixed follow-up questions answering an older topic and cloud browser steps submitting twice while a page is still loading.",
+                "Fixed the pointer staying as a text cursor after moving off links or selectable text.",
+            ]
+        ),
+        Entry(
             version: "0.9.60",
             date: "2026-12-12",
             improvements: [

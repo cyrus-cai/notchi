@@ -542,6 +542,8 @@ struct LinkCardView: View {
     }
 
     @Environment(\.cardWidthFraction) private var cardWidthFraction
+    /// Landed live: the card grows in (`LGGrowOnAppear`).
+    @Environment(\.lgGrowsIn) private var growsIn
 
     var body: some View {
         if let slug = PagesService.slug(from: url) {
@@ -586,6 +588,7 @@ struct LinkCardView: View {
                 }
                 .buttonStyle(PlatePressStyle())
                 .modifier(BubbleHoverTimestamp(date: timestamp))
+                .modifier(LGGrowOnAppear(active: growsIn))
                 .transition(.opacity)
             } else if let knownSize {
                 Color.clear
@@ -1966,11 +1969,12 @@ final class BubblePacer: ObservableObject {
         if let existing = records[id], !streaming, existing.items.isEmpty, existing.shown == 0,
            !items.isEmpty {
             // An answer held back while it streamed (`AssistantTurnView.holdsText`)
-            // arrives complete: its bubbles show together with the first, in
-            // the same reveal, with no typing bubble between them.
+            // arrives complete: the first bubble is shown, and the ones after it
+            // land one at a time behind the typing bubble, as a live answer's do.
             existing.timer?.cancel()
-            records[id] = Record(items: items, ready: items.count, shown: items.count,
+            records[id] = Record(items: items, ready: items.count, shown: 0,
                                  streaming: false, lastLanded: Date())
+            advance(id)
             if typing(id) != typingBefore { revision += 1 }
             return
         }
@@ -2177,29 +2181,32 @@ final class MessageArrivalPacer: ObservableObject {
     /// came up right behind it.
     static let replyBeatDelay: TimeInterval = 1.5
     /// The flying copy hands off to the real row once the flight is over.
-    static let flightHandoffDelay: TimeInterval = sendDuration + 0.02
+    static let flightHandoffDelay: TimeInterval = LGGrow.openDuration + 0.02
 
     // Message motion, timed as Telegram Desktop times it
     // (`message_sending_text_flight.cpp`, `itemRevealDuration`).
 
     /// A sent message: the flight from the composer and the list making room
     /// for it, together, on one curve.
-    static let sendDuration: TimeInterval = 0.28
-    static let sendCurve = UnitBezier(0.25, 0.1, 0.25, 1)
-    static let userFlyInSpring: Animation =
-        .timingCurve(0.25, 0.1, 0.25, 1, duration: sendDuration)
+    /// 0.28 s on Telegram's ease read as a jump; 0.46 s on an ease-out
+    /// that keeps decelerating to the end lands softly.
+    static let sendDuration: TimeInterval = 0.46
+    static let sendCurve = UnitBezier(0.22, 0.61, 0.36, 1)
+    /// The select menu's grow (`LGGrow`): the list makes room on the curve
+    /// the bubble's edge moves on.
+    static let userFlyInSpring: Animation = .lgGrow(.lead)
     /// The bubble's fill forming around the sent text, in the flight's first
-    /// 110 ms.
-    static let opacityCurve: Animation = .linear(duration: 0.11)
+    /// part.
+    static let opacityDuration: TimeInterval = 0.18
+    static let opacityCurve: Animation = .easeOut(duration: opacityDuration)
     /// A message coming in: it fades in where it lands while the list moves
     /// up for it, slowing into place (easeOutCubic). At
     /// Telegram's 150 ms easeOutCirc, with no fade, most of the move fell in
     /// the first 40 ms and the bubble showed as a flash and a jump.
-    static let receiveDuration: TimeInterval = 0.45
-    static let receiveCurve = UnitBezier(0.33, 1, 0.68, 1)
-    static let assistantFlyInSpring: Animation =
-        .timingCurve(0.33, 1, 0.68, 1, duration: receiveDuration)
-    static let assistantOpacityCurve: Animation = .easeOut(duration: 0.28)
+    static let receiveDuration: TimeInterval = 0.55
+    static let receiveCurve = UnitBezier(0.22, 0.61, 0.36, 1)
+    static let assistantFlyInSpring: Animation = .lgGrow(.lead)
+    static let assistantOpacityCurve: Animation = .easeOut(duration: 0.36)
     /// The list making room: the send curve for a sent message, the receive
     /// curve for one coming in.
     static var pushUpSpring: Animation {
@@ -2338,6 +2345,8 @@ struct MessageFlyIn: ViewModifier {
     @State private var opacityLanded: Bool
     @State private var role: MessageArrivalPacer.Role
     @State private var pendingEntrance: Bool
+    /// A message coming in: its bubbles grow in (`lgGrowsIn`) in place of the fade.
+    @State private var growsIn: Bool
 
     @MainActor
     init(turnID: UUID, enabled: Bool, openedAt: Date = .distantPast, translatesUpward: Bool = true) {
@@ -2347,16 +2356,29 @@ struct MessageFlyIn: ViewModifier {
         self.translatesUpward = translatesUpward
         if enabled,
            let arrival = MessageArrivalPacer.shared.freshArrival(for: turnID),
+           arrival.arrivedAt >= openedAt,
+           arrival.role == .assistant,
+           Date().timeIntervalSince(arrival.arrivedAt) < 0.5 {
+            // Its bubbles grow in where they land (`AnswerCard`, `LGGrowOnAppear`).
+            _motionLanded = State(initialValue: true)
+            _opacityLanded = State(initialValue: true)
+            _role = State(initialValue: .assistant)
+            _pendingEntrance = State(initialValue: false)
+            _growsIn = State(initialValue: true)
+        } else if enabled,
+           let arrival = MessageArrivalPacer.shared.freshArrival(for: turnID),
            arrival.arrivedAt >= openedAt {
             _motionLanded = State(initialValue: false)
             _opacityLanded = State(initialValue: false)
             _role = State(initialValue: arrival.role)
             _pendingEntrance = State(initialValue: true)
+            _growsIn = State(initialValue: false)
         } else {
             _motionLanded = State(initialValue: true)
             _opacityLanded = State(initialValue: true)
             _role = State(initialValue: .assistant)
             _pendingEntrance = State(initialValue: false)
+            _growsIn = State(initialValue: false)
         }
     }
 
@@ -2374,6 +2396,7 @@ struct MessageFlyIn: ViewModifier {
                          anchor: .bottomLeading)
             .offset(y: motionLanded ? 0 : startOffset)
             .opacity(opacityLanded ? 1.0 : 0.0)
+            .environment(\.lgGrowsIn, growsIn)
             .onAppear {
                 guard pendingEntrance else { return }
                 pendingEntrance = false

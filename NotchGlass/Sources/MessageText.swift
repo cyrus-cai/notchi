@@ -1,0 +1,564 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Message text laid out ahead of time, drawn by AppKit
+//
+// Telegram's arrangement for chat text: a message's text is laid out once,
+// off the main thread where it can be, and a row on screen only draws that
+// layout. A SwiftUI `Text` lays its text out again every time its row is
+// built, on the main thread, and a selectable one also builds a text view of
+// its own; building the rows a scroll brings into view cost tens of
+// milliseconds a frame.
+//
+// `MessageText` is one paragraph of inline markdown (the text part of a
+// `MarkdownBlockRow`). Its layout is a TextKit 1 stack (storage, layout
+// manager, container), built for a width and cached by content and width
+// (`MessageTextCache`). `MessageTextCache.prefetch` builds layouts on a
+// background queue; a row built later takes the finished one, so its main
+// thread work is handing the layout to an `NSTextView` and drawing it.
+//
+// The metrics are SwiftUI's: each line is `ceil(ascender - descender +
+// leading)` tall, `lineSpacing` goes between lines only, and the baseline sits
+// at the ascender rounded. Measured against `Text` at 12–20.5 pt with and
+// without line spacing: the same height and line breaks, the glyphs within
+// half a point.
+
+/// The inputs besides the text that decide how a paragraph looks.
+struct MessageTextStyle: Hashable {
+    var size: CGFloat
+    var weight: NSFont.Weight = .regular
+    var tracking: CGFloat = 0
+    var lineSpacing: CGFloat = 0
+    var color: NSColor
+    var linkColor: NSColor
+    /// The ⌘F query, highlighted wherever it occurs.
+    var highlight: String = ""
+    /// The text as typed, not parsed as markdown (a question).
+    var plain: Bool = false
+    /// Lines shown at most, the last cut with an ellipsis; 0 for all.
+    var maxLines: Int = 0
+    var monospacedDigits: Bool = false
+
+    func key(_ raw: String) -> String {
+        "\(size)|\(weight.rawValue)|\(tracking)|\(lineSpacing)|\(color)|\(linkColor)|\(highlight)|\(plain)|\(maxLines)|\(monospacedDigits)|\(raw)"
+    }
+}
+
+/// A text view of a message, found under the pointer by the window's
+/// selection helpers (`NSWindow.selectableTextView(at:native:)`).
+protocol MessageSelectableText: NSTextView {}
+
+/// One paragraph's laid-out text, for one width.
+final class MessageTextLayout {
+    let storage: NSTextStorage
+    let manager: NSLayoutManager
+    let container: NSTextContainer
+    /// The width it was laid out for.
+    let width: CGFloat
+    /// The width its lines use and its height, rounded up to whole points.
+    let size: CGSize
+
+    init(_ text: NSAttributedString, width: CGFloat, maxLines: Int = 0) {
+        storage = NSTextStorage(attributedString: text)
+        manager = NSLayoutManager()
+        manager.usesFontLeading = true
+        container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        if maxLines > 0 {
+            container.maximumNumberOfLines = maxLines
+            container.lineBreakMode = .byTruncatingTail
+        }
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        manager.ensureLayout(for: container)
+        let used = manager.usedRect(for: container)
+        self.width = width
+        size = CGSize(width: ceil(used.width), height: ceil(used.height))
+    }
+}
+
+/// Built layouts and measured sizes, by content and width. Thread-safe.
+final class MessageTextCache: @unchecked Sendable {
+    static let shared = MessageTextCache()
+
+    private let lock = NSLock()
+    /// Sizes stay after their layout was taken by a view.
+    private let sizes = NSCache<NSString, NSValue>()
+    /// Layouts not yet taken. A layout belongs to one text view once taken.
+    private let spare = NSCache<NSString, MessageTextLayout>()
+    private let queue = DispatchQueue(label: "notch.message-text", qos: .userInitiated)
+    /// Content keys `prefetch` has laid out, to tell a miss on a key it never
+    /// saw from a miss on its width (bench counts).
+    private var prefetchedKeys = Set<String>()
+
+    private func countMiss(_ key: String) {
+        #if DEBUG
+        lock.lock(); let known = prefetchedKeys.contains(key); let done = prefetchedKeys.count; lock.unlock()
+        BenchCount.hit(known ? "missWidth" : "missKey")
+        BenchCount.counts["prefetched"] = done
+        #endif
+    }
+    /// The widest a paragraph of each text size was laid out at lately: the
+    /// column's width, which `prefetch` lays out for. Not the last width
+    /// asked: a bubble that hugs a short paragraph asks for that paragraph's
+    /// own width.
+    private var columnWidth: [CGFloat: (width: CGFloat, at: CFTimeInterval)] = [:]
+
+    init() {
+        sizes.countLimit = 8000
+        spare.countLimit = 1500
+    }
+
+    /// Paragraphs `prefetch` lays out at most, newest first. Each may keep
+    /// two layouts (its own width and the column's).
+    static let prefetchLimit = 700
+
+    /// The width an unconstrained layout uses (`Text`'s ideal width).
+    static let unconstrained: CGFloat = 100_000
+
+    private static func entry(_ key: String, _ width: CGFloat) -> NSString {
+        "\(Int((width * 2).rounded()))|\(key)" as NSString
+    }
+
+    /// The layout at no width limit serves every width it fits in: its lines
+    /// break only where the text breaks them, as they would at that width.
+    private func fitsUnconstrained(_ key: String, _ width: CGFloat) -> Bool {
+        guard width < Self.unconstrained,
+              let ideal = sizes.object(forKey: Self.entry(key, Self.unconstrained))?.sizeValue else { return false }
+        return ideal.width <= width
+    }
+
+    /// The size of `raw` laid out at `width`, building the layout if no size
+    /// is known (and keeping it for a view to take).
+    func size(_ raw: String, _ style: MessageTextStyle, width: CGFloat) -> CGSize {
+        let key = style.key(raw)
+        if fitsUnconstrained(key, width) {
+            return sizes.object(forKey: Self.entry(key, Self.unconstrained))!.sizeValue
+        }
+        let entry = Self.entry(key, width)
+        if let hit = sizes.object(forKey: entry) { return hit.sizeValue }
+        #if DEBUG
+        BenchCount.hit(width >= Self.unconstrained ? "textIdealOnMain" : "textLayoutOnMain")
+        countMiss(key)
+        #endif
+        let layout = MessageTextLayout(MessageTextAttributes.make(raw, style), width: width, maxLines: style.maxLines)
+        sizes.setObject(NSValue(size: layout.size), forKey: entry)
+        spare.setObject(layout, forKey: entry)
+        return layout.size
+    }
+
+    /// A layout of `raw` at `width` that no view holds: a prefetched one, or
+    /// one built now.
+    func take(_ raw: String, _ style: MessageTextStyle, width: CGFloat) -> MessageTextLayout {
+        let key = style.key(raw)
+        let entry = Self.entry(key, fitsUnconstrained(key, width) ? Self.unconstrained : width)
+        if let hit = spare.object(forKey: entry) {
+            spare.removeObject(forKey: entry)
+            #if DEBUG
+            BenchCount.hit("textLayoutTaken")
+            #endif
+            return hit
+        }
+        #if DEBUG
+        BenchCount.hit("textLayoutOnMain")
+        countMiss(key)
+        #endif
+        let layout = MessageTextLayout(MessageTextAttributes.make(raw, style), width: width, maxLines: style.maxLines)
+        sizes.setObject(NSValue(size: layout.size), forKey: entry)
+        return layout
+    }
+
+    func noteWidth(_ width: CGFloat, size: CGFloat) {
+        guard width < Self.unconstrained else { return }
+        let now = CACurrentMediaTime()
+        lock.lock()
+        // The widest lately; after a few seconds a narrower one counts too
+        // (the window got narrower).
+        if let held = columnWidth[size], width < held.width, now - held.at < 3 {
+            lock.unlock(); return
+        }
+        columnWidth[size] = (width, now)
+        lock.unlock()
+    }
+
+    /// Lays out `paragraphs` on a background queue, at the width the list
+    /// last used for their text size, so their rows find them done.
+    /// `inset`: how much narrower than the column this paragraph is laid out
+    /// (a list item's marker and indent, a quote's bar).
+    func prefetch(_ paragraphs: [(String, MessageTextStyle)], insets: [CGFloat] = []) {
+        lock.lock(); let widths = columnWidth; lock.unlock()
+        // The newest paragraphs only, as many as the spare layouts hold: more
+        // would push the newest out of the cache before they are drawn.
+        let jobs = paragraphs.prefix(Self.prefetchLimit).enumerated()
+            .compactMap { i, job in
+                widths[job.1.size].map { (job.0, job.1, $0.width - (i < insets.count ? insets[i] : 0)) }
+            }
+        guard !jobs.isEmpty else { return }
+        queue.async { [self] in
+            for (raw, style, width) in jobs {
+                let key = style.key(raw)
+                lock.lock(); prefetchedKeys.insert(key); lock.unlock()
+                let text = MessageTextAttributes.make(raw, style)
+                // First at no width limit: a bubble that hugs its text asks
+                // for that size (`FractionWidthLayout`), and a paragraph that
+                // fits the column is drawn from this layout as it is.
+                let ideal = Self.entry(key, Self.unconstrained)
+                if sizes.object(forKey: ideal) == nil {
+                    let layout = MessageTextLayout(text, width: Self.unconstrained, maxLines: style.maxLines)
+                    sizes.setObject(NSValue(size: layout.size), forKey: ideal)
+                    spare.setObject(layout, forKey: ideal)
+                }
+                guard !fitsUnconstrained(key, width) else { continue }
+                let entry = Self.entry(key, width)
+                if sizes.object(forKey: entry) == nil {
+                    let layout = MessageTextLayout(text, width: width, maxLines: style.maxLines)
+                    sizes.setObject(NSValue(size: layout.size), forKey: entry)
+                    spare.setObject(layout, forKey: entry)
+                }
+            }
+        }
+    }
+}
+
+/// Inline markdown to an attributed string in `MessageText`'s metrics.
+enum MessageTextAttributes {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var shifts: [String: CGFloat] = [:]
+
+    static func lineHeight(_ font: NSFont) -> CGFloat {
+        ceil(font.ascender - font.descender + font.leading)
+    }
+
+    /// How far to raise the glyphs so the baseline lands where `Text` puts it
+    /// (the ascender, rounded), from where TextKit puts it in a line of
+    /// `lineHeight`.
+    static func baselineShift(_ font: NSFont) -> CGFloat {
+        let key = "\(font.fontName)|\(font.pointSize)"
+        lock.lock()
+        if let hit = shifts[key] { lock.unlock(); return hit }
+        lock.unlock()
+        let height = lineHeight(font)
+        let para = NSMutableParagraphStyle()
+        para.minimumLineHeight = height
+        para.maximumLineHeight = height
+        let probe = MessageTextLayout(NSAttributedString(string: "H", attributes: [.font: font, .paragraphStyle: para]),
+                                      width: 1000)
+        let baseline = probe.manager.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil).minY
+            + probe.manager.location(forGlyphAt: 0).y
+        let shift = baseline - font.ascender.rounded()
+        lock.lock(); shifts[key] = shift; lock.unlock()
+        return shift
+    }
+
+    static func make(_ raw: String, _ style: MessageTextStyle) -> NSAttributedString {
+        let parsed = style.plain ? AttributedString(raw) : InlineMarkdownText.inlineParse(raw)
+        var base = NSFont.systemFont(ofSize: style.size, weight: style.weight)
+        if style.monospacedDigits {
+            base = NSFont.monospacedDigitSystemFont(ofSize: style.size, weight: style.weight)
+        }
+        let para = NSMutableParagraphStyle()
+        let height = lineHeight(base)
+        para.minimumLineHeight = height
+        para.maximumLineHeight = height
+        para.lineSpacing = style.lineSpacing
+        para.lineBreakMode = .byWordWrapping
+        let shift = baselineShift(base)
+        let out = NSMutableAttributedString()
+        for run in parsed.runs {
+            // A break inside the paragraph is a line break, not a new
+            // paragraph, as in `Text`.
+            let piece = String(parsed[run.range].characters)
+                .replacingOccurrences(of: "\r\n", with: "\u{2028}")
+                .replacingOccurrences(of: "\n", with: "\u{2028}")
+            let intent = run.inlinePresentationIntent ?? []
+            var font = base
+            if intent.contains(.code) {
+                font = NSFont.monospacedSystemFont(ofSize: style.size, weight: style.weight)
+            } else if intent.contains(.stronglyEmphasized) {
+                font = NSFont.systemFont(ofSize: style.size, weight: style.weight.rawValue >= NSFont.Weight.semibold.rawValue ? .heavy : .bold)
+            }
+            if intent.contains(.emphasized) {
+                let italic = font.fontDescriptor.withSymbolicTraits(font.fontDescriptor.symbolicTraits.union(.italic))
+                font = NSFont(descriptor: italic, size: style.size) ?? font
+            }
+            var attributes: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .kern: style.tracking,
+                .paragraphStyle: para,
+                .baselineOffset: shift,
+            ]
+            if let link = run.link {
+                attributes[.link] = link
+                attributes[.foregroundColor] = style.linkColor
+                attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            } else if let color = run[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] {
+                attributes[.foregroundColor] = NSColor(color)
+            } else {
+                attributes[.foregroundColor] = style.color
+            }
+            if intent.contains(.strikethrough) {
+                attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+            }
+            out.append(NSAttributedString(string: piece, attributes: attributes))
+        }
+        let query = style.highlight.trimmingCharacters(in: .whitespaces)
+        if !query.isEmpty {
+            let plain = out.string as NSString
+            var from = 0
+            while from < plain.length {
+                let found = plain.range(of: query, options: .caseInsensitive,
+                                        range: NSRange(location: from, length: plain.length - from))
+                guard found.location != NSNotFound, found.length > 0 else { break }
+                out.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.35), range: found)
+                from = found.location + found.length
+            }
+        }
+        return out
+    }
+}
+
+/// One paragraph of inline markdown, laid out ahead of time and drawn by
+/// AppKit; selectable, its links open through the environment's `openURL`
+/// (`LinkGate`). Sizes like a `Text` with `.fixedSize(horizontal: false,
+/// vertical: true)`.
+struct MessageText: View {
+    let raw: String
+    var size: CGFloat
+    var weight: NSFont.Weight = .regular
+    var tracking: CGFloat = 0
+    var lineSpacing: CGFloat = 0
+    var color: Color
+    var linkColor: Color
+
+    @Environment(\.textScale) private var scale
+
+    var body: some View {
+        // SwiftUI does not read an AppKit view's baselines: a list item's
+        // marker (`HStack(alignment: .firstTextBaseline)`) sat on the text
+        // view's bottom edge. The first line's baseline is where `Text` puts
+        // it: the ascender, rounded, from the line's top.
+        let baseline = NSFont.systemFont(ofSize: size * scale, weight: weight).ascender.rounded()
+        MessageTextRepresentable(raw: raw, size: size, weight: weight, tracking: tracking,
+                                 lineSpacing: lineSpacing, color: color, linkColor: linkColor)
+            .alignmentGuide(.firstTextBaseline) { _ in baseline }
+    }
+}
+
+struct MessageTextRepresentable: NSViewRepresentable {
+    let raw: String
+    var size: CGFloat
+    var weight: NSFont.Weight = .regular
+    var tracking: CGFloat = 0
+    var lineSpacing: CGFloat = 0
+    var color: Color
+    var linkColor: Color
+
+    @Environment(\.textScale) private var scale
+    @Environment(\.threadSearchHighlight) private var highlight
+
+    private var style: MessageTextStyle {
+        // `.lineSpacing(baseFont * k)` is not scaled by `textScale`; the font is.
+        MessageTextStyle(size: size * scale, weight: weight, tracking: tracking,
+                         lineSpacing: lineSpacing,
+                         color: NSColor(color), linkColor: NSColor(linkColor),
+                         highlight: highlight ?? "")
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var raw = ""
+        var style: MessageTextStyle?
+        var openURL: OpenURLAction?
+        /// The width the last finite proposal asked for: the width to lay out at.
+        var width: CGFloat?
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:))
+            guard let url else { return false }
+            if let openURL { openURL(url) } else { LinkGate.shared.open(url) }
+            return true
+        }
+    }
+
+    /// The text view. Holds one `MessageTextLayout` at a time.
+    final class TextView: NSTextView, MessageSelectableText {
+        weak var owner: Coordinator?
+        private(set) var layoutWidth: CGFloat = -1
+        private var layoutKey = ""
+
+        override var isFlipped: Bool { true }
+        override var acceptsFirstResponder: Bool { true }
+        override var firstBaselineOffsetFromTop: CGFloat {
+            guard let manager = layoutManager, let storage = textStorage, storage.length > 0 else { return 0 }
+            return manager.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil).minY
+                + manager.location(forGlyphAt: 0).y
+                - ((storage.attribute(.baselineOffset, at: 0, effectiveRange: nil) as? CGFloat) ?? 0)
+        }
+        override var lastBaselineOffsetFromBottom: CGFloat {
+            guard let manager = layoutManager, let storage = textStorage, storage.length > 0 else { return 0 }
+            let last = manager.glyphIndexForCharacter(at: storage.length - 1)
+            let baseline = manager.lineFragmentRect(forGlyphAt: last, effectiveRange: nil).minY
+                + manager.location(forGlyphAt: last).y
+                - ((storage.attribute(.baselineOffset, at: storage.length - 1, effectiveRange: nil) as? CGFloat) ?? 0)
+            return bounds.height - baseline
+        }
+
+        /// Takes the layout for the owner's content at `width`, unless it
+        /// holds it already.
+        func adopt(width: CGFloat) {
+            guard let owner, let style = owner.style else { return }
+            let key = style.key(owner.raw)
+            guard key != layoutKey || abs(width - layoutWidth) > 0.25 else { return }
+            let layout = MessageTextCache.shared.take(owner.raw, style, width: width)
+            layoutKey = key
+            layoutWidth = width
+            // The whole stack is the layout's: detach the old container,
+            // attach the laid-out one (`replaceTextContainer` would keep the
+            // old storage and lay the text out again).
+            textContainer?.textView = nil
+            layout.container.textView = self
+            needsDisplay = true
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? { nil }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .arrow)
+        }
+
+        override func cursorUpdate(with event: NSEvent) {
+            updateArrowOrLinkCursor(for: event.locationInWindow)
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            updateArrowOrLinkCursor(for: event.locationInWindow)
+        }
+
+        private func updateArrowOrLinkCursor(for windowPoint: NSPoint) {
+            if isOverLink(at: windowPoint) {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+        }
+
+        private func isOverLink(at windowPoint: NSPoint) -> Bool {
+            guard let layout = layoutManager, let container = textContainer,
+                  let storage = textStorage, storage.length > 0 else { return false }
+            let local = convert(windowPoint, from: nil)
+            let origin = textContainerOrigin
+            let p = NSPoint(x: local.x - origin.x, y: local.y - origin.y)
+            let glyph = layout.glyphIndex(for: p, in: container)
+            guard glyph < layout.numberOfGlyphs else { return false }
+            let rect = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+            guard rect.contains(p) else { return false }
+            let char = layout.characterIndexForGlyph(at: glyph)
+            guard char < storage.length else { return false }
+            return storage.attribute(.link, at: char, effectiveRange: nil) != nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> TextView {
+        // A placeholder stack; `adopt` swaps in the laid-out one.
+        let container = NSTextContainer(size: .zero)
+        let manager = NSLayoutManager()
+        manager.addTextContainer(container)
+        NSTextStorage().addLayoutManager(manager)
+        let view = TextView(frame: .zero, textContainer: container)
+        view.owner = context.coordinator
+        view.delegate = context.coordinator
+        view.isEditable = false
+        view.isSelectable = true
+        view.isRichText = true
+        view.importsGraphics = false
+        view.drawsBackground = false
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero
+        view.isVerticallyResizable = false
+        view.isHorizontallyResizable = false
+        view.isAutomaticLinkDetectionEnabled = false
+        view.usesFindBar = false
+        view.allowsUndo = false
+        view.focusRingType = .none
+        // The links carry their own colour and underline.
+        view.linkTextAttributes = [.cursor: NSCursor.pointingHand]
+        view.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
+        return view
+    }
+
+    func updateNSView(_ view: TextView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.raw = raw
+        coordinator.style = style
+        coordinator.openURL = context.environment.openURL
+        if let width = coordinator.width { view.adopt(width: width) }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: TextView, context: Context) -> CGSize? {
+        let style = style
+        let proposed = proposal.width ?? .infinity
+        let width = proposed.isFinite ? max(1, proposed) : MessageTextCache.unconstrained
+        let size = MessageTextCache.shared.size(raw, style, width: width)
+        if proposed.isFinite, proposed > 1 {
+            context.coordinator.raw = raw
+            context.coordinator.style = style
+            context.coordinator.width = width
+            MessageTextCache.shared.noteWidth(width, size: style.size)
+            nsView.adopt(width: width)
+        }
+        return CGSize(width: proposed.isFinite ? min(proposed, size.width) : size.width, height: size.height)
+    }
+}
+
+extension MessageTextCache {
+    /// Lays out, on the background queue, the paragraphs `MarkdownBlockRow`
+    /// draws with `MessageText` for each of `sources`, with the row's own
+    /// styles, so the rows a scroll brings into view find their text done.
+    /// Only once a list has laid out text of that size (its width is known).
+    func prefetchMarkdown(_ sources: [String], baseFont: CGFloat, scale: CGFloat,
+                          color: Color = Tokens.text1, highlight: String = "") {
+        guard !sources.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async { [self] in
+            func style(_ size: CGFloat, weight: NSFont.Weight = .regular, tracking: CGFloat,
+                       lineSpacing: CGFloat, color: Color) -> MessageTextStyle {
+                MessageTextStyle(size: size * scale, weight: weight, tracking: tracking,
+                                 lineSpacing: lineSpacing,
+                                 color: NSColor(color), linkColor: NSColor(color), highlight: highlight)
+            }
+            var jobs: [(String, MessageTextStyle)] = []
+            // Narrower than the column by the row's own furniture
+            // (`MarkdownBlockRow`): a list item's 16 pt marker, 8 pt gap and
+            // 16 pt per level, a quote's 13 pt bar.
+            var insets: [CGFloat] = []
+            for source in sources {
+                for block in MarkdownParser.parseCached(source) {
+                    switch block {
+                    case .heading(let level, let text):
+                        let size = max(baseFont, baseFont + CGFloat(7 - min(level, 5)) * 1.5)
+                        jobs.append((text, style(size, weight: .semibold, tracking: -0.1, lineSpacing: 0, color: color)))
+                        insets.append(0)
+                    case .paragraph(let text):
+                        jobs.append((text, style(baseFont, tracking: -0.05, lineSpacing: baseFont * 0.6, color: color)))
+                        insets.append(0)
+                    case .quote(let text):
+                        jobs.append((text, style(baseFont, tracking: -0.05, lineSpacing: baseFont * 0.45,
+                                                 color: color.opacity(0.8))))
+                        insets.append(13)
+                    case .bullet(let text, let indent), .ordered(_, let text, let indent):
+                        jobs.append((text, style(baseFont, tracking: -0.05, lineSpacing: baseFont * 0.5,
+                                                 color: color.opacity(1))))
+                        insets.append(24 + CGFloat(indent) * 16)
+                    case .task(let done, let text, let indent):
+                        jobs.append((text, style(baseFont, tracking: -0.05, lineSpacing: baseFont * 0.5,
+                                                 color: color.opacity(done ? 0.55 : 1))))
+                        insets.append(24 + CGFloat(indent) * 16)
+                    default:
+                        break
+                    }
+                }
+            }
+            prefetch(jobs, insets: insets)
+        }
+    }
+}

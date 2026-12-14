@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Notchi's mark from the app icon: two rounded eyes, each with a wide curve on
@@ -57,6 +58,7 @@ struct NotchiMark: View {
     var finale: NotchiFinale? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var own = NotchiDirector()
     @State private var outro = NotchiOutro()
     private var director: NotchiDirector { shared ?? own }
@@ -66,25 +68,174 @@ struct NotchiMark: View {
         Color.clear
             .frame(width: h * NotchiBlob.markWidth, height: h)
             .overlay {
-                // At the display's own rate (120 Hz on ProMotion) rather than
-                // capped at 60, and drawn off the main thread, so a busy main
-                // thread (a streaming answer laying out) drops fewer frames.
-                TimelineView(.animation(paused: reduceMotion || outro.isSettled)) { timeline in
-                    let t = timeline.date.timeIntervalSinceReferenceDate
-                    // The director keeps state, so it is asked here on the
-                    // main thread; only the drawing runs off it.
-                    let blobs = reduceMotion
-                        ? (finale?.blobs(.infinity) ?? NotchiForm.restingEyes)
-                        : outro.blobs(at: t, finale: finale) { director.blobs(at: t, mood: mood) }
-                    Canvas(rendersAsynchronously: true) { ctx, size in
-                        NotchiBlob.draw(blobs, in: &ctx, size: size, unit: h)
-                    }
-                }
-                .frame(width: h * NotchiBlob.canvasSpan, height: h * NotchiBlob.canvasSpan)
-                .opacity(dim)
-                .allowsHitTesting(false)
+                NotchiMarkCanvas(mood: mood, unit: h, director: director, outro: outro,
+                                 finale: finale, still: reduceMotion, dark: colorScheme == .dark)
+                    .frame(width: h * NotchiBlob.canvasSpan, height: h * NotchiBlob.canvasSpan)
+                    .opacity(dim)
+                    .allowsHitTesting(false)
             }
             .accessibilityHidden(true)
+    }
+}
+
+/// Hosts `NotchiMarkView`. The eyes are drawn by an AppKit view with Core
+/// Graphics instead of a SwiftUI `TimelineView` and `Canvas`: those ran the
+/// SwiftUI view graph on the main thread every frame at the display's rate,
+/// and showed up as the heaviest stack of a cpu_resource report.
+private struct NotchiMarkCanvas: NSViewRepresentable {
+    let mood: NotchiMark.Mood
+    let unit: CGFloat
+    let director: NotchiDirector
+    let outro: NotchiOutro
+    let finale: NotchiFinale?
+    let still: Bool
+    let dark: Bool
+
+    func makeNSView(context: Context) -> NotchiMarkView {
+        let view = NotchiMarkView()
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ view: NotchiMarkView, context: Context) { apply(to: view) }
+
+    static func dismantleNSView(_ view: NotchiMarkView, coordinator: ()) { view.stop() }
+
+    private func apply(to view: NotchiMarkView) {
+        view.mood = mood
+        view.unit = unit
+        view.director = director
+        view.outro = outro
+        view.finale = finale
+        view.still = still
+        view.dark = dark
+        view.refresh()
+    }
+}
+
+/// Draws a `NotchiMark` frame with Core Graphics, redrawing only when the
+/// shapes change. A display link runs while the mark moves and the window is
+/// visible; it stops when the finale settles, under Reduce Motion, when the
+/// view leaves its window, and while the window is covered.
+final class NotchiMarkView: NSView {
+    /// Frame rate for marks up to 12pt tall (the resting notch, the wait
+    /// line). The forms are slow; 30 fps looks the same at that size.
+    private static let smallRate: Float = 30
+    private static let largeRate: Float = 60
+
+    var mood: NotchiMark.Mood = .composing
+    var unit: CGFloat = 10 {
+        didSet { if unit != oldValue { needsDisplay = true; restartLink() } }
+    }
+    var director: NotchiDirector = .work
+    var outro = NotchiOutro()
+    var finale: NotchiFinale?
+    var still = false
+    var dark = true {
+        didSet { if dark != oldValue { gradient = nil; needsDisplay = true } }
+    }
+
+    private var blobs: [NotchiBlob] = NotchiForm.restingEyes
+    private var link: CADisplayLink?
+    private var gradient: CGGradient?
+    private var occlusionObserver: NSObjectProtocol?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// Takes the latest inputs: draws the current frame and starts or stops
+    /// the display link to match.
+    func refresh() {
+        if still {
+            stop()
+            set(finale?.blobs(.infinity) ?? NotchiForm.restingEyes)
+        } else {
+            step()
+            syncLink()
+        }
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+        occlusionObserver = nil
+        if let window {
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.syncLink() }
+            }
+        }
+        syncLink()
+    }
+
+    private var shouldRun: Bool {
+        guard !still, !outro.isSettled, let window else { return false }
+        return window.occlusionState.contains(.visible)
+    }
+
+    private func syncLink() {
+        guard shouldRun else { stop(); return }
+        guard link == nil else { return }
+        let rate = unit <= 12 ? Self.smallRate : Self.largeRate
+        let link = displayLink(target: self, selector: #selector(tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: rate / 2, maximum: rate, preferred: rate)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    private func restartLink() {
+        guard link != nil else { return }
+        stop()
+        syncLink()
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        step()
+        if outro.isSettled { stop() }
+    }
+
+    private func step() {
+        let t = Date.timeIntervalSinceReferenceDate
+        let mood = mood, director = director
+        set(outro.blobs(at: t, finale: finale) { director.blobs(at: t, mood: mood) })
+    }
+
+    private func set(_ next: [NotchiBlob]) {
+        guard next != blobs else { return }
+        blobs = next
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        NotchiBlob.draw(blobs, in: ctx, size: bounds.size, unit: unit, gradient: resolvedGradient())
+    }
+
+    private func resolvedGradient() -> CGGradient {
+        if let gradient { return gradient }
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) ?? effectiveAppearance
+        var colors: [CGColor] = []
+        appearance.performAsCurrentDrawingAppearance {
+            colors = [NotchiMarkPose.inkColor.cgColor, NotchiMarkPose.inkLowColor.cgColor]
+        }
+        let made = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
+                              colors: colors as CFArray, locations: [0, 1])!
+        gradient = made
+        return made
     }
 }
 
@@ -257,26 +408,30 @@ struct NotchiBlob: Equatable {
         ).path(in: CGRect(x: -w / 2, y: -h / 2, width: w, height: h))
             .applying(CGAffineTransform(scaleX: 1, y: CGFloat(squash)))
     }
+}
 
-    /// Top of each shape: warm off-white, the same ink as `NotchiFace`. Bottom:
-    /// the icon's gradient mirrored for a dark surface, cooler and dimmer.
-    static func draw(_ blobs: [NotchiBlob], in ctx: inout GraphicsContext, size: CGSize, unit: CGFloat) {
+extension NotchiBlob {
+    /// `draw(_:in:size:unit:)` for a Core Graphics context with y down: the
+    /// same shapes, gradient and alpha, without a SwiftUI graphics context.
+    static func draw(_ blobs: [NotchiBlob], in ctx: CGContext, size: CGSize, unit: CGFloat,
+                     gradient: CGGradient) {
         let c = CGPoint(x: size.width / 2, y: size.height / 2)
-        let gradient = Gradient(colors: [NotchiMarkPose.ink, NotchiMarkPose.inkLow])
         for b in blobs.sorted(by: { $0.z < $1.z }) {
             let w = CGFloat(b.w) * unit, h = CGFloat(b.h) * unit
             guard w > 0.05, h * b.squash > 0.05, b.alpha > 0.01 else { continue }
-            let shape = b.path(unit: unit)
             let move = CGAffineTransform(translationX: c.x + CGFloat(b.x) * unit,
                                          y: c.y + CGFloat(b.y) * unit)
                 .rotated(by: CGFloat(b.rot))
             let half = h * CGFloat(b.squash) / 2
-            var layer = ctx
-            layer.opacity = b.alpha
-            layer.fill(shape.applying(move),
-                       with: .linearGradient(gradient,
-                                             startPoint: CGPoint(x: 0, y: -half).applying(move),
-                                             endPoint: CGPoint(x: 0, y: half).applying(move)))
+            ctx.saveGState()
+            ctx.setAlpha(CGFloat(b.alpha))
+            ctx.addPath(b.path(unit: unit).applying(move).cgPath)
+            ctx.clip()
+            ctx.drawLinearGradient(gradient,
+                                   start: CGPoint(x: 0, y: -half).applying(move),
+                                   end: CGPoint(x: 0, y: half).applying(move),
+                                   options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            ctx.restoreGState()
         }
     }
 }
@@ -784,13 +939,15 @@ struct NotchiMarkPose: Equatable {
     static let travel: CGFloat = 0.16
     /// Top of each eye: warm off-white, the same ink as `NotchiFace`. In a
     /// light window, the app icon's dark eye ink.
-    static let ink = Tokens.adaptive(
+    static let ink = Color(nsColor: inkColor)
+    static let inkColor = Tokens.adaptiveNS(
         dark: NSColor(srgbRed: 0xEC / 255, green: 0xEB / 255, blue: 0xE6 / 255, alpha: 1),
         light: NSColor(srgbRed: 0x4A / 255, green: 0x4A / 255, blue: 0x52 / 255, alpha: 1))
     /// Bottom of each eye: the icon's gradient mirrored for a dark surface,
     /// cooler and dimmer; darker in a light window. Opaque, so a shape passing
     /// in front hides the one behind it.
-    static let inkLow = Tokens.adaptive(
+    static let inkLow = Color(nsColor: inkLowColor)
+    static let inkLowColor = Tokens.adaptiveNS(
         dark: NSColor(srgbRed: 0x9A / 255, green: 0x9A / 255, blue: 0xA2 / 255, alpha: 1),
         light: NSColor(srgbRed: 0x26 / 255, green: 0x26 / 255, blue: 0x2A / 255, alpha: 1))
 }

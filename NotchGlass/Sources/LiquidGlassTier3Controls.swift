@@ -183,6 +183,13 @@ struct LiquidGlassAccordion<Header: View, Content: View>: View {
             ? .interpolatingSpring(mass: 1, stiffness: 545, damping: 35)
             : .interpolatingSpring(mass: 1, stiffness: 300, damping: 20)
     }
+    /// Critically damped on collapse so a tall list never overshoots past the
+    /// header height and clips the pill title out of view.
+    static var closeSpring: Animation {
+        LGTempo.quick
+            ? .spring(response: 0.22, dampingFraction: 1.0)
+            : .spring(response: 0.30, dampingFraction: 1.0)
+    }
     /// ANSWER.
     static var answer: Animation { .timingCurve(0.22, 1, 0.36, 1, duration: 0.3) }
 
@@ -200,7 +207,8 @@ struct LiquidGlassAccordion<Header: View, Content: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 NotchPanel.exemptNextDoubleClick()
-                withAnimation(Self.spring) {
+                let opening = !isOpen
+                withAnimation(opening ? Self.spring : Self.closeSpring) {
                     if let onToggle { onToggle() } else { isOpen.toggle() }
                 }
             } label: {
@@ -231,7 +239,7 @@ struct LiquidGlassAccordion<Header: View, Content: View>: View {
                     .shadow(color: .black.opacity(colorScheme == .dark ? 0.14 : 0.045), radius: isOpen ? 10 : 5, y: isOpen ? 4 : 2)
             }
         }
-        .animation(Self.spring, value: isOpen)
+        .animation(isOpen ? Self.spring : Self.closeSpring, value: isOpen)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

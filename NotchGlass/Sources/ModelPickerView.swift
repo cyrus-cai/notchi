@@ -429,7 +429,9 @@ struct ModelDetailCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if isFirstParty, let sale = model.info.notchiPricing?.saleLineShort {
+            if isFirstParty, let retire = model.info.notchiPricing?.retireLine {
+                retireBanner(retire)
+            } else if isFirstParty, let sale = model.info.notchiPricing?.saleLineShort {
                 saleBanner(sale, zone: model.info.notchiPricing?.saleZone)
             }
             content
@@ -489,6 +491,26 @@ struct ModelDetailCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 LinearGradient(colors: [teal.opacity(0.20), teal.opacity(0.06), .clear],
+                               startPoint: .top, endPoint: .bottom),
+                in: UnevenRoundedRectangle(topLeadingRadius: radius,
+                                           topTrailingRadius: radius,
+                                           style: .continuous))
+    }
+
+    private func retireBanner(_ text: String) -> some View {
+        let amber = Tokens.retire
+        let radius = Tokens.Radius.modal
+        return Text(text)
+            .font(.sf(Tokens.TypeSize.caption, weight: .light))
+            .foregroundStyle(amber)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
+            .padding(.bottom, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                LinearGradient(colors: [amber.opacity(0.20), amber.opacity(0.06), .clear],
                                startPoint: .top, endPoint: .bottom),
                 in: UnevenRoundedRectangle(topLeadingRadius: radius,
                                            topTrailingRadius: radius,
@@ -2702,7 +2724,7 @@ struct AskRecentModelPickerView: View {
             title: ModelRatings.prettyName(for: r.id, provider: r.provider),
             accessory: Self.accessory(for: r),
             tag: Self.tag(for: r),
-            tagTint: Self.showsNewTag(r) ? Tokens.accent : Tokens.sale,
+            tagTint: Self.tagTint(for: r),
             brandTitle: Self.isHouse(r),
             dimmed: unavailable,
             fontSize: Self.fontSize,
@@ -2823,15 +2845,26 @@ struct AskRecentModelPickerView: View {
     /// The newly listed models (`ModelNewMarks`), newest first, then GLM.
     static var featuredNotchiIDs: [String] { ModelNewMarks.newIDs + ["glm-5.3-flash"] }
 
-    /// The row's tag: "New" on the featured model, else the percent off on a
-    /// paid Notchi model sold below its list price. Free models live under the
-    /// "Free models" section and need no per-row "Free" pill.
+    /// The row's tag: "New" on the featured model, else a scheduled retirement
+    /// notice, else the percent off on a paid Notchi model sold below its list
+    /// price. Free models live under the "Free models" section and need no
+    /// per-row "Free" pill.
     static func tag(for r: Row) -> String? {
         if showsNewTag(r) { return L("tag.new") }
         guard r.provider.isFirstParty,
-              let pricing = detailModel(for: r).info.notchiPricing,
-              !pricing.isFullyDiscounted else { return nil }
+              let pricing = detailModel(for: r).info.notchiPricing else { return nil }
+        if let retire = pricing.retireTag { return retire }
+        guard !pricing.isFullyDiscounted else { return nil }
         return pricing.discountLabel
+    }
+
+    static func tagTint(for r: Row) -> Color {
+        if showsNewTag(r) { return Tokens.accent }
+        if r.provider.isFirstParty,
+           detailModel(for: r).info.notchiPricing?.retireTag != nil {
+            return Tokens.retire
+        }
+        return Tokens.sale
     }
 
     /// The featured Notchi model, inside its seven days and not yet clicked.
@@ -3049,7 +3082,7 @@ private struct AskModelSubmenuCard: View {
             title: ModelRatings.prettyName(for: r.id, provider: r.provider),
             accessory: hideProviderAccessory ? nil : V.accessory(for: r),
             tag: V.tag(for: r),
-            tagTint: V.showsNewTag(r) ? Tokens.accent : Tokens.sale,
+            tagTint: V.tagTint(for: r),
             brandTitle: V.isHouse(r),
             dimmed: unavailable,
             fontSize: V.fontSize,

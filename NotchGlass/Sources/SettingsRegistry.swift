@@ -759,6 +759,27 @@ enum SettingsRegistry {
             }
         ),
         ScalarAppSetting(
+            id: "notchless_style",
+            section: .appearance,
+            titleKey: "appearance.notchlessStyle",
+            kind: .enum(["notch", "capsule"]),
+            defaultsKeys: ["notchlessStyle"],
+            read: { _ in NotchlessStyle.current.rawValue },
+            prepare: { value, _ in
+                guard let newValue = NotchlessStyle(rawValue: token(value)) else {
+                    throw invalidValue("notchless_style", "notch or capsule")
+                }
+                return PreparedAppSetting(
+                    id: "notchless_style",
+                    summary: changeSentence(L("appearance.notchlessStyle"), newValue.label),
+                    isNoOp: newValue == NotchlessStyle.current
+                ) {
+                    NotchlessStyle.current = newValue
+                    NotificationCenter.default.post(name: .notchlessStyleChanged, object: nil)
+                }
+            }
+        ),
+        ScalarAppSetting(
             id: "hover_sensitivity",
             section: .appearance,
             titleKey: "general.hoverSensitivity",
