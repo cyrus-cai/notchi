@@ -3611,6 +3611,16 @@ enum CredentialVault {
 
     static func token(ref: String, field: String) -> String { "{{cred:\(ref).\(field)}}" }
 
+    /// 20 random characters with at least one lowercase letter, uppercase
+    /// letter, digit and symbol, from a set most sign-up forms accept.
+    static func strongPassword() -> String {
+        let sets = ["abcdefghijkmnpqrstuvwxyz", "ABCDEFGHJKLMNPQRSTUVWXYZ", "23456789", "!#%+-=?@_"].map(Array.init)
+        let pool = sets.joined().map { $0 }
+        var chars = sets.map { $0.randomElement()! }
+        while chars.count < 20 { chars.append(pool.randomElement()!) }
+        return String(chars.shuffled())
+    }
+
     /// The tool result that hands the model a saved entry.
     static func usage(ref: String, site: String, fields: [String]) -> String {
         "Saved for \(site). The values are not shown to you. In cloud_machine arguments write "
@@ -3664,17 +3674,20 @@ struct CredentialsTool: NotchTool {
     Handles passwords, API keys and other secrets without them entering the \
     chat. action=request: the user types the fields into a card on this Mac \
     (use it whenever you need a login or key from the user; never ask for one \
-    in a message). action=save: store a secret you made, such as the password \
-    of an account you created. action=copy: put one saved value on the \
-    clipboard for the user. request and save return references like \
+    in a message). action=generate: make a strong random password for an \
+    account you are creating; you never see it. action=save: store a secret \
+    a site gave you, such as an API key or a server's root password; never \
+    a password you would make up, which is what generate is for. \
+    action=copy: put one saved value on the clipboard for the user. request, \
+    generate and save return references like \
     {{cred:ab12cd34.password}}; write them in cloud_machine arguments and \
     they are replaced with the value on this Mac.
     """
     let schema: [String: Any] = [
         "type": "object",
         "properties": [
-            "action": ["type": "string", "enum": ["request", "save", "copy"]],
-            "site": ["type": "string", "description": "request, save: the site or service, e.g. \"github.com\"."],
+            "action": ["type": "string", "enum": ["request", "generate", "save", "copy"]],
+            "site": ["type": "string", "description": "request, generate, save: the site or service, e.g. \"github.com\"."],
             "fields": [
                 "type": "array", "items": ["type": "string"],
                 "description": "request: the field names to ask for, e.g. [\"email\", \"password\"].",
@@ -3702,6 +3715,13 @@ struct CredentialsTool: NotchTool {
                 throw TaskToolError(message: "request needs site and fields (names without dots).")
             }
             return try await request(site, Array(NSOrderedSet(array: fields)) as? [String] ?? fields)
+        case "generate":
+            // On 2026-12-14 a NeoHeberg sign-up made up a password and passed
+            // it to action=save, so the plain value sat in the call's arguments,
+            // the thread history and the request log. The value is made here.
+            guard !site.isEmpty else { throw TaskToolError(message: "generate needs site.") }
+            let ref = CredentialVault.save(site: site, values: ["password": CredentialVault.strongPassword()])
+            return CredentialVault.usage(ref: ref, site: site, fields: ["password"])
         case "save":
             var values: [String: String] = [:]
             for (k, v) in input["values"] as? [String: Any] ?? [:] {
@@ -3725,7 +3745,7 @@ struct CredentialsTool: NotchTool {
             }
             return "Copied \(field) to the clipboard. Tell the user it is there; do not write it out."
         default:
-            throw TaskToolError(message: "action must be request, save or copy.")
+            throw TaskToolError(message: "action must be request, generate, save or copy.")
         }
     }
 }

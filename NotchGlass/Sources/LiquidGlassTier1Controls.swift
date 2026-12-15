@@ -1995,7 +1995,17 @@ struct LiquidGlassActionButton: View {
 
 /// Shared frosted field glass with trailing clear-button droplet (`APART = 1.25`)
 /// and Lué Studio validation shake (`INPUT_SHAKE`: [0, -2, 2, -2, 2, 0] over 200ms).
-struct LiquidGlassFieldChrome: View {
+struct LiquidGlassFieldChrome: View, Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.hasText == rhs.hasText
+            && lhs.isFocused == rhs.isFocused
+            && lhs.invalid == rhs.invalid
+            && lhs.height == rhs.height
+            && abs(lhs.contentHeight - rhs.contentHeight) <= 0.5
+            && lhs.showClearButton == rhs.showClearButton
+            && lhs.showsDroplet == rhs.showsDroplet
+    }
+
     var hasText: Bool
     var isFocused: Bool
     var invalid: Bool = false
@@ -2089,7 +2099,7 @@ struct LiquidGlassFieldChrome: View {
                                 return u
                             }
                             if heightChanged {
-                                view.renderNowIfReady()
+                                view.invalidate()
                             }
                         }
                         .frame(width: w + pads.x * 2, height: h + pads.top + pads.bottom)

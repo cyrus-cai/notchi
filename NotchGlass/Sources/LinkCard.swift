@@ -512,10 +512,10 @@ extension Array where Element == NotchModel.Turn {
 /// the system's `LPLinkView` in its compact form — title, host, and the site's
 /// icon on the right, on a background tinted from that icon.
 ///
-/// The view is drawn once off screen and shown as an image. A live AppKit view
-/// cannot sit in the thread: the panel's edge blur renders a copy of the
-/// thread inside a drawing group, where an AppKit view draws as an error
-/// placeholder.
+/// A link preview card styled with the conversation's own Liquid Glass bubble
+/// surface (`OptionalSmokedGlass` on the desktop card, `AnswerBubbleBackground`
+/// inside the notch panel). Metadata, favicons and preview images come from
+/// `LinkCardStore` (in-memory + disk cached).
 struct LinkCardView: View {
     let url: URL
     /// A title for the page before (or instead of) the page's own.
@@ -526,22 +526,19 @@ struct LinkCardView: View {
     /// Quiet hover timestamp shown beside the card's bottom-right corner.
     var timestamp: Date? = nil
 
-    @State private var still: NSImage?
-    /// The size this card was last shown at, from an earlier mount or launch.
-    /// Until the still is ready the card holds this much room, so the thread
-    /// does not change height under the reader when it arrives.
-    private let knownSize: CGSize?
+    @State private var details: LinkCardStore.CardDetails?
+    @State private var cardHeight: CGFloat = 0
 
     init(url: URL, title: String?, large: Bool = false, timestamp: Date? = nil) {
         self.url = url
         self.title = title
         self.large = large
         self.timestamp = timestamp
-        _still = State(initialValue: LinkCardStore.cachedStill(url: url, title: title, large: large))
-        knownSize = LinkCardStore.knownSize(url: url, title: title, large: large)
+        _details = State(initialValue: LinkCardStore.cachedDetails(url: url, title: title, large: large))
     }
 
     @Environment(\.cardWidthFraction) private var cardWidthFraction
+    @Environment(\.chatBubbleGlass) private var onDesktop
     /// Landed live: the card grows in (`LGGrowOnAppear`).
     @Environment(\.lgGrowsIn) private var growsIn
 
@@ -562,65 +559,110 @@ struct LinkCardView: View {
         return path.isEmpty || path == "/"
     }
 
-    private static func cardCornerRadius(forHeight height: CGFloat) -> CGFloat {
-        // The glass bubbles' wrapped-corner rule, so a link card under an
-        // answer has the same corner as the bubble above it: the glass pill's
-        // radius on a compact 44 pt card, growing to `glassCardRadius`.
-        ChatBubbleChrome.wrappedRadius(ChatBubbleChrome.glassCardRadius,
-                                       pill: ChatBubbleChrome.glassPillRadius,
-                                       height: height)
+    private var displayTitle: String {
+        details?.title ?? title ?? LinkCardStore.pathTitle(url) ?? LinkCardStore.displayHost(for: url)
+    }
+
+    private var displayHost: String {
+        details?.host ?? LinkCardStore.displayHost(for: url)
+    }
+
+    private var cardRadius: CGFloat {
+        if onDesktop {
+            return ChatBubbleChrome.glassRadius(forHeight: cardHeight)
+        }
+        return ChatBubbleChrome.radius(forHeight: cardHeight)
     }
 
     private var standardCard: some View {
-        FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
-            if let still {
-                let radius = Self.cardCornerRadius(forHeight: still.size.height)
-                Button {
-                    LinkGate.shared.open(url)
-                } label: {
-                    Image(nsImage: still)
-                        .resizable()
-                        .aspectRatio(still.size, contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: radius,
-                                                    style: .continuous))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: still.size.width, alignment: .leading)
+        let radius = cardRadius
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
+            Button {
+                LinkGate.shared.open(url)
+            } label: {
+                VStack(alignment: .leading, spacing: 0) {
+                    if large, let preview = details?.preview {
+                        Image(nsImage: preview)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 150)
+                            .clipped()
+                            .clipShape(
+                                UnevenRoundedRectangle(
+                                    topLeadingRadius: radius,
+                                    bottomLeadingRadius: 0,
+                                    bottomTrailingRadius: 0,
+                                    topTrailingRadius: radius,
+                                    style: .continuous
+                                )
+                            )
+                    }
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(displayTitle)
+                                .sfFont(12, weight: .medium)
+                                .foregroundStyle(Tokens.text1)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Text(displayHost)
+                                .sfFont(Tokens.TypeSize.meta)
+                                .foregroundStyle(Tokens.text3)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if let icon = details?.icon {
+                            Image(nsImage: icon)
+                                .resizable()
+                                .interpolation(.high)
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 34, height: 34)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(Tokens.hairline, lineWidth: 0.5)
+                                )
+                        } else {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(Tokens.ink.opacity(0.06))
+                                Image(systemName: "globe")
+                                    .sfFont(Tokens.TypeSize.form, weight: .regular)
+                                    .foregroundStyle(Tokens.text4)
+                            }
+                            .frame(width: 34, height: 34)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                 }
-                .buttonStyle(PlatePressStyle())
-                .modifier(BubbleHoverTimestamp(date: timestamp))
-                .modifier(LGGrowOnAppear(active: growsIn))
-                .transition(.opacity)
-            } else if let knownSize {
-                Color.clear
-                    .aspectRatio(knownSize, contentMode: .fit)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: knownSize.width, alignment: .leading)
+                .frame(minWidth: 220, maxWidth: 340, alignment: .leading)
+                .modifier(OptionalSmokedGlass(radius: radius, on: onDesktop))
+                .background {
+                    if !onDesktop {
+                        AnswerBubbleBackground(shape: shape)
+                    }
+                }
+                .contentShape(shape)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                    if abs(cardHeight - h) > 0.5 { cardHeight = h }
+                }
             }
+            .buttonStyle(PlatePressStyle())
+            .modifier(LGGrowOnAppear(active: growsIn))
+            .transition(.opacity)
         }
         .task(id: "\(large)\u{1e}\(url.absoluteString)\u{1e}\(title ?? "")") {
-            if let hit = LinkCardStore.cachedStill(url: url, title: title, large: large) {
-                if still !== hit { still = hit }
+            if let hit = LinkCardStore.cachedDetails(url: url, title: title, large: large) {
+                if details == nil { details = hit }
                 return
             }
-            if still == nil,
-               let saved = await LinkCardStore.shared.savedStill(url: url, title: title, large: large) {
-                withAnimation(.easeOut(duration: 0.18)) { still = saved }
-                return
-            }
-            // The loading card is shorter than a large finished one. Shown in
-            // room kept for the finished card, it would change the height twice.
-            if still == nil,
-               let loading = await LinkCardStore.shared.loadingStill(url: url, title: title),
-               knownSize == nil || knownSize == loading.size {
-                withAnimation(.easeOut(duration: 0.18)) { still = loading }
-            }
-            if let final = await LinkCardStore.shared.still(url: url, title: title, large: large) {
-                withAnimation(.easeOut(duration: 0.18)) { still = final }
-            } else if still == nil,
-                      let loading = await LinkCardStore.shared.loadingStill(url: url, title: title) {
-                LinkCardStore.shared.remember(size: loading.size, url: url, title: title, large: large)
-                withAnimation(.easeOut(duration: 0.18)) { still = loading }
-            }
+            let loaded = await LinkCardStore.shared.details(url: url, title: title, large: large)
+            withAnimation(.easeOut(duration: 0.18)) { details = loaded }
         }
     }
 }
@@ -706,7 +748,6 @@ private struct NotchiPageCard: View {
             .onHover { over in
                 withAnimation(.easeOut(duration: 0.16)) { hovering = over }
             }
-            .modifier(BubbleHoverTimestamp(date: timestamp))
         }
         .task(id: slug) {
             if summary == nil && PagesService.cachedTitle(forSlug: slug) == nil {
@@ -830,12 +871,17 @@ struct NotchiShareCard: View {
             withAnimation(.easeOut(duration: 0.16)) { hovering = over }
         }
         .modifier(OptionalContextMenu(entries: includesContextMenu ? {
-            [
+            var sections: [[LGDropdownEntry]] = [[
                 .item(title: "Copy Link", systemImage: "doc.on.doc", action: { copyLink() }),
                 .item(title: "Open in Browser", systemImage: "safari", action: { LinkGate.shared.open(url) }),
-            ]
+            ]]
+            if let timestamp {
+                sections.append([
+                    .item(title: messageTimeStamp(timestamp), systemImage: "clock", disabled: true, action: {})
+                ])
+            }
+            return ContextMenuSections.build(sections)
         } : nil))
-            .modifier(BubbleHoverTimestamp(date: timestamp))
     }
 }
 
@@ -868,6 +914,82 @@ final class LinkCardStore {
 
     private nonisolated static func key(_ url: URL, _ title: String?, _ large: Bool) -> NSString {
         (url.absoluteString + "\u{1e}" + (title ?? "") + (large ? "\u{1e}L" : "")) as NSString
+    }
+
+    struct CardDetails {
+        let title: String
+        let host: String
+        let icon: NSImage?
+        let preview: NSImage?
+    }
+
+    private final class DetailsBox {
+        let value: CardDetails
+        init(_ value: CardDetails) { self.value = value }
+    }
+
+    private nonisolated(unsafe) static let detailsCache: NSCache<NSString, DetailsBox> = {
+        let cache = NSCache<NSString, DetailsBox>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    private var detailsInflight: [String: Task<CardDetails, Never>] = [:]
+
+    nonisolated static func displayHost(for url: URL) -> String {
+        guard let host = url.host, !host.isEmpty else { return url.absoluteString }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    nonisolated static func cachedDetails(url: URL, title: String?, large: Bool) -> CardDetails? {
+        detailsCache.object(forKey: key(url, title, large))?.value
+    }
+
+    /// Resolves title, host, favicon and optional preview image for the native
+    /// Liquid Glass `LinkCardView`, reusing the store's metadata and disk caches.
+    func details(url: URL, title: String?, large: Bool) async -> CardDetails {
+        let cacheKey = Self.key(url, title, large)
+        if let hit = Self.detailsCache.object(forKey: cacheKey) { return hit.value }
+        let keyString = cacheKey as String
+        if let running = detailsInflight[keyString] { return await running.value }
+        let task = Task { () -> CardDetails in
+            let local = Self.mapsDetails(url)
+            async let map: Data? = large && local != nil ? Self.mapImage(url, query: local?.title) : nil
+            let fetched = await self.pageMetadata(url)
+            let mapImage = await map
+
+            let resolvedURL = fetched?.url ?? url
+            let host = Self.displayHost(for: resolvedURL)
+            let resolvedTitle = Self.pageTitle(fetched?.title, url: url)
+                ?? title ?? local?.title ?? Self.pathTitle(url) ?? host
+
+            var preview: NSImage? = nil
+            var iconProvider: NSItemProvider? = nil
+            if let mapImage {
+                preview = NSImage(data: mapImage)
+                iconProvider = local?.icon
+            } else if large, let image = fetched?.imageProvider,
+                      let cropped = await Self.previewImage(image),
+                      let data = await Self.load(cropped)?.data {
+                preview = NSImage(data: data)
+                iconProvider = fetched?.iconProvider
+            } else {
+                iconProvider = fetched?.iconProvider ?? fetched?.imageProvider ?? local?.icon
+            }
+
+            let icon: NSImage?
+            if let data = await Self.load(iconProvider)?.data {
+                icon = NSImage(data: data)
+            } else {
+                icon = nil
+            }
+            return CardDetails(title: resolvedTitle, host: host, icon: icon, preview: preview)
+        }
+        detailsInflight[keyString] = task
+        let value = await task.value
+        detailsInflight[keyString] = nil
+        Self.detailsCache.setObject(DetailsBox(value), forKey: cacheKey)
+        return value
     }
 
     /// The finished card, when it has been drawn this session.
@@ -2216,11 +2338,22 @@ final class MessageArrivalPacer: ObservableObject {
     /// Launch a flying user bubble overlay from the composer box into the
     /// thread, then hand off seamlessly to the real row once landed.
     func launchFlyingUserMessage(_ message: FlyingUserMessage) {
-        flyingClearTask?.cancel()
         flyingUserMessage = message
-        let id = message.id
+        let pace = LGGrow.pace(forTextLength: message.text.count)
+        scheduleFlyingHandoff(id: message.id, delay: LGGrow.openDuration * pace + 0.05)
+    }
+
+    /// Reschedules the flying handoff once the bubble's real height (and grow
+    /// pace) is measured, so it never hands off before the list glide finishes.
+    func extendFlyingHandoff(id: UUID, delay: TimeInterval) {
+        guard flyingUserMessage?.id == id else { return }
+        scheduleFlyingHandoff(id: id, delay: delay)
+    }
+
+    private func scheduleFlyingHandoff(id: UUID, delay: TimeInterval) {
+        flyingClearTask?.cancel()
         flyingClearTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(Self.flightHandoffDelay * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(max(delay, 0.05) * 1_000_000_000))
             guard !Task.isCancelled else { return }
             self?.clearFlyingUserMessage(id: id)
         }

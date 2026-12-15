@@ -522,6 +522,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Signal channel via local `signal-cli`, when linked (`SignalBridge`).
         SignalBridge.shared.model = model
         SignalBridge.shared.start()
+        // The account's own email address, for the `mailbox` tool.
+        Task {
+            await NotchiMailbox.shared.refresh()
+            await NotchiMailbox.shared.refreshInbox()
+        }
 
         // The one and only first run: the screen goes black, the mark becomes a
         // real 3D object, spins once and flies into the notch — and the panel

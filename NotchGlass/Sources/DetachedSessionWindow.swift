@@ -5152,6 +5152,7 @@ struct DetachedThreadView: View {
     @ViewBuilder
     private func turnView(_ turn: NotchModel.Turn) -> some View {
         if turn.role == "user" {
+            let turnSentAt = store.turns.timestamp(for: turn.id)
             VStack(alignment: .leading, spacing: 5) {
                 if !turn.imageFiles.isEmpty {
                     SavedTurnImages(files: turn.imageFiles, menu: { url in
@@ -5159,7 +5160,8 @@ struct DetachedThreadView: View {
                                                  onDelete: deleteAction(for: turn),
                                                  reactions: turn.messageReactions,
                                                  onToggleReaction: ReactionChips.whole(reactAction(for: turn), turn),
-                                                 image: url, messageText: turn.displayText)
+                                                 image: url, messageText: turn.displayText,
+                                                 sentAt: turnSentAt)
                     })
                         .padding(.leading, 12)
                 } else if turn.usedClipboard {
@@ -5172,12 +5174,13 @@ struct DetachedThreadView: View {
                 UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
                                    savedOnly: turn.savedOnly, flat: compactShortcut,
-                                   sentAt: store.turns.timestamp(for: turn.id), showsChannelChip: false)
+                                   sentAt: turnSentAt, showsChannelChip: false)
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: replyAction(for: turn),
                                                             onDelete: deleteAction(for: turn),
                                                             reactions: turn.messageReactions,
-                                                            onToggleReaction: ReactionChips.whole(reactAction(for: turn), turn)) },
+                                                            onToggleReaction: ReactionChips.whole(reactAction(for: turn), turn),
+                                                            sentAt: turnSentAt) },
                         fallback: { EmptyView() })
                 // The channel mark and the reactions share one line.
                 if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
@@ -5291,6 +5294,7 @@ struct DetachedThreadView: View {
             folders: turn.folders,
             onOpenCapture: model.map { model in { model.openTurnCapture($0) } },
             onUndoCapture: model.map { model in { model.undoTurnCapture($0) } },
+            mailSetupAction: NotchModel.isMailIntroTurn(turn) ? model.map { model in { model.openMailSettings() } } : nil,
             turnID: turn.id,
             sentAt: store.turns.timestamp(for: turn.id),
             flat: compactShortcut
@@ -5425,7 +5429,7 @@ struct DetachedAgentTaskView: View {
                     }
                     .overlay(alignment: .bottom) {
                         if !followsTail {
-                            GlassIconButton(systemName: "arrow.down",
+                            GlassIconButton(systemName: "chevron.down",
                                             help: L("agent.trail.toBottom"),
                                             size: Tokens.Control.header, glyphSize: 11,
                                             showsTooltip: false) {

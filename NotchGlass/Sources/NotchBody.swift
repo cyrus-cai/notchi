@@ -126,7 +126,7 @@ struct NotchBody: View {
     /// The height the prompt box is asking for: one line at rest, growing with the
     /// wrapped text up to `NotchBody.promptMaxLines`, after which it scrolls inside
     /// itself. The input rows size themselves off these.
-    @State private var inputHeight: CGFloat = PromptField.lineHeight(for: NotchBody.idleFontSize)
+    @State private var inputHeight: CGFloat
     /// Cursor over the bucket row's grant chip (see `giftCue`).
     @State private var giftCueHovered = false
     @State private var licenseCueHovered = false
@@ -171,6 +171,9 @@ struct NotchBody: View {
     /// releases, instead of yanking the page back down on every 250ms tick.
     /// Re-arms when the reader returns to the bottom (or sends a follow-up).
     @State private var agentDetailFollowsTail = true
+    /// The clipped result thread is at its newest message; off it, the ↓
+    /// button shows over the follow-up box.
+    @State private var resultFollowsTail = true
     /// Small directional slide-in for the idle prompt as ↑/↓ recall swaps a past
     /// question in: set to a nonzero offset (with the step's direction) the instant
     /// a recall fires, then animated back to rest. See `model.recallPulse`.
@@ -248,6 +251,8 @@ struct NotchBody: View {
         self.composerOnly = composerOnly
         self.showsBottomRow = showsBottomRow
         _conversation = ObservedObject(wrappedValue: model.conversation)
+        _inputHeight = State(initialValue: PromptField.lineHeight(
+            for: composerOnly ? MenuBarChat.answerFont : NotchBody.idleFontSize))
         _measuredAnswerHeight = State(initialValue: model.lastMeasuredAnswerHeight)
         _idleBottomHeight = State(initialValue: model.idleBottomRestHeight)
     }
@@ -2482,6 +2487,7 @@ struct NotchBody: View {
     /// may sit below the viewport before the page stops chasing the tail.
     private static let agentDetailSpace = "agent-detail-scroll"
     private static let agentDetailTailSlack: CGFloat = 28
+    private static let resultThreadSpace = "result-thread-scroll"
 
     /// Whether the trail's last entry is a paragraph the agent is writing right
     /// now. When it is, the trail already shows the words arriving and the
@@ -2601,7 +2607,7 @@ struct NotchBody: View {
                     // otherwise the page is already there and the chip is noise.
                     .overlay(alignment: .bottom) {
                         if !agentDetailFollowsTail {
-                            GlassIconButton(systemName: "arrow.down",
+                            GlassIconButton(systemName: "chevron.down",
                                             help: L("agent.trail.toBottom"),
                                             size: Tokens.Control.header, glyphSize: 11,
                                             showsTooltip: false) {
@@ -3745,9 +3751,9 @@ struct NotchBody: View {
                 proxy.scrollTo(bottomID, anchor: .bottom)
             }
             .overlay(alignment: .bottom) {
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     if !splitAgentFollowsTail {
-                        GlassIconButton(systemName: "arrow.down",
+                        GlassIconButton(systemName: "chevron.down",
                                         help: L("agent.trail.toBottom"),
                                         size: Tokens.Control.header, glyphSize: 11,
                                         showsTooltip: false) {
@@ -3940,11 +3946,13 @@ struct NotchBody: View {
         }
         if turn.role == "user" {
             VStack(alignment: .leading, spacing: 8) {
+                let turnSentAt = item.conversation.timestamp(for: turn.id)
                 if !turn.imageFiles.isEmpty {
                     SavedTurnImages(files: turn.imageFiles, menu: { url in
                         QuestionTurnMenu.entries(onReply: nil, onDelete: nil,
                                                  reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(savedReact, turn),
-                                                 image: url, messageText: turn.displayText)
+                                                 image: url, messageText: turn.displayText,
+                                                 sentAt: turnSentAt)
                     })
                         .padding(.leading, 12)
                 } else if turn.usedClipboard {
@@ -3957,10 +3965,11 @@ struct NotchBody: View {
                 UserQuestionBubble(text: turn.displayText, baseFont: Tokens.TypeSize.reading,
                                    isAgent: turn.isAgent,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly,
-                                   sentAt: item.conversation.timestamp(for: turn.id), showsChannelChip: false)
+                                   sentAt: turnSentAt, showsChannelChip: false)
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: nil, onDelete: nil,
-                                                            reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(savedReact, turn)) },
+                                                            reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(savedReact, turn),
+                                                            sentAt: turnSentAt) },
                         fallback: { EmptyView() }
                     )
                 // The channel mark and the reactions share one line.
@@ -4022,6 +4031,7 @@ struct NotchBody: View {
                     } },
                     onOpenCapture: { model.openTurnCapture($0) },
                     onUndoCapture: { model.undoTurnCapture($0) },
+                    mailSetupAction: NotchModel.isMailIntroTurn(turn) ? { model.openMailSettings() } : nil,
                     sentAt: item.conversation.timestamp(for: turn.id)
                 )
             }
@@ -6062,6 +6072,11 @@ struct NotchBody: View {
                 .background(EnclosingScrollViewReporter {
                     model.threadScrollView = $0
                 })
+                .background(GeometryReader { geo in
+                    Color.clear.preference(
+                        key: ResultContentBottomKey.self,
+                        value: geo.frame(in: .named(Self.resultThreadSpace)).maxY)
+                })
             }
             // Taller than `answerMaxHeight` (300): absorbs the 24pt gap + 39pt
             // follow-up row that don't sit as VStack siblings, PLUS the floating
@@ -6076,6 +6091,36 @@ struct NotchBody: View {
             .modifier(ThreadScrollAnchor(pinsBottom: !hasNewerTurns
                                          && model.turns.last?.isReactionReply != true))
             .frame(height: clippedAnswerMaxHeight + resultHeaderReach)
+            .coordinateSpace(name: Self.resultThreadSpace)
+            .onPreferenceChange(ResultContentBottomKey.self) { bottom in
+                let atTail = bottom - (clippedAnswerMaxHeight + resultHeaderReach)
+                    <= Self.agentDetailTailSlack
+                if atTail != resultFollowsTail { resultFollowsTail = atTail }
+            }
+            // Scrolled up into the thread: a button back to the newest message,
+            // centered horizontally in the panel.
+            .overlay(alignment: .bottom) {
+                ZStack {
+                    if (!resultFollowsTail || hasNewerTurns) && !followUpIsFolded
+                        && model.visibleAskError == nil && model.isConfigured {
+                        GlassIconButton(systemName: "chevron.down",
+                                        help: L("agent.trail.toBottom"),
+                                        size: Tokens.Control.header, glyphSize: 11,
+                                        showsTooltip: false) {
+                            if hasNewerTurns { pinThreadWindow() }
+                            resultFollowsTail = true
+                            DispatchQueue.main.async {
+                                withAnimation(.easeOut(duration: 0.25)) {
+                                    proxy.scrollTo(scrollBottomID, anchor: .bottom)
+                                }
+                            }
+                        }
+                        .padding(.bottom, max(floatingFollowUpHeight, Self.followUpRowHeight) + 6)
+                        .transition(.scale(scale: 0.8).combined(with: .opacity))
+                    }
+                }
+                .animation(.spring(response: 0.3, dampingFraction: 0.85), value: resultFollowsTail)
+            }
             // Sticky affordances inside the thread (a code block's copy button)
             // park below the floating header block instead of at the bare viewport
             // top, where the header and its dissolve would swallow them.
@@ -6330,7 +6375,8 @@ struct NotchBody: View {
                     SavedTurnImages(files: turn.imageFiles, menu: { url in
                         QuestionTurnMenu.entries(onReply: onReply, onDelete: onDelete,
                                                  reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn),
-                                                 image: url, messageText: turn.displayText)
+                                                 image: url, messageText: turn.displayText,
+                                                 sentAt: turnTime)
                     })
                         .padding(.leading, 12)   // matches the bubble's horizontal inset
                 } else if turn.usedClipboard {
@@ -6352,8 +6398,9 @@ struct NotchBody: View {
                                    sentAt: turnTime, showsChannelChip: false)
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete,
-                                                            reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn)) },
-                        fallback: { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete) }
+                                                            reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn),
+                                                            sentAt: turnTime) },
+                        fallback: { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete, sentAt: turnTime) }
                     )
                 // The channel mark and the reactions share one line.
                 if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
@@ -6465,6 +6512,7 @@ struct NotchBody: View {
                     } },
                     onOpenCapture: { model.openTurnCapture($0) },
                     onUndoCapture: { model.undoTurnCapture($0) },
+                    mailSetupAction: NotchModel.isMailIntroTurn(turn) ? { model.openMailSettings() } : nil,
                     turnID: turn.id,
                     sentAt: turnTime,
                     lastProgressAt: turn.streaming
@@ -6718,6 +6766,12 @@ struct NotchBody: View {
             ? MenuBarChat.answerFont
             : (followUp ? NotchBody.followUpFontSize : NotchBody.idleFontSize) * textScale
         let trailingHint = followUp ? nil : trailingModeHint
+        let rowHeight: CGFloat = followUp ? 30
+            : metrics.floating && !composerOnly ? inputHeight + 14
+            : max(NotchBody.idleRowHeight, inputHeight + idleRowVerticalPadding)
+        let topPad: CGFloat = followUp ? 0
+            : metrics.floating && !composerOnly ? 7
+            : idleRowVerticalPadding / 2
         return HStack(spacing: 12) {
             // The field and its fading placeholder. Where Enter sends the line is
             // spelled out by the destination pill on the row below, not by anything
@@ -6967,11 +7021,14 @@ struct NotchBody: View {
         // Grows with the box: the prompt keeps its resting breathing room and the row
         // gains a line's height for every line the text wraps to, so the panel unfolds
         // downward instead of the text scrolling away sideways.
-        // The floating card has no row below the prompt, so the text line sits
-        // on the panel's 15pt inset plus a little room of its own.
-        .frame(height: followUp ? 30
-               : metrics.floating && !composerOnly ? inputHeight + 14
-               : max(NotchBody.idleRowHeight, inputHeight + idleRowVerticalPadding))
+        // Top-anchored with a fixed `topPad` instead of `.center`: `PromptField` is an
+        // `NSViewRepresentable` whose AppKit frame snaps to the new height on frame 1
+        // while this row springs toward it. Center-aligning shifted line 1 by half the
+        // delta on frame 1 (jumping up on wrap, dropping down on delete) before drifting
+        // back; pinning the top keeps line 1 stationary while the bottom edge unfolds.
+        .padding(.top, topPad)
+        .frame(height: rowHeight, alignment: followUp ? .center : .top)
+        .clipped()
         .animation(.spring(response: 0.3, dampingFraction: 0.7), value: model.hasText)
         // No `.animation(…, value: inputHeight)` here on purpose. It only ever
         // sprang THIS row while its siblings and the glass shell around it snapped,
@@ -7334,13 +7391,11 @@ struct NotchBody: View {
                     followUpPlaceholderLabel
                 }
             },
-            // Send appears the moment the user starts typing a follow-up, and
-            // not while a reply streams (a line typed then is queued). Esc
-            // stops the reply (`ContentView`'s key handler).
+            // Send appears the moment the user starts typing a follow-up (even
+            // while a reply is thinking/streaming — sending then queues or steers
+            // the line). Esc stops the reply (`ContentView`'s key handler).
             trailing: {
                 if license.locked {
-                    EmptyView()
-                } else if model.isStreaming {
                     EmptyView()
                 } else if followUpHasDraft {
                     SendButton(compact: true) { model.submitFromPrompt() }
@@ -8288,6 +8343,15 @@ private struct AnswerHeightKey: PreferenceKey {
 /// coordinate space: equal to the viewport height when the page sits at the tail,
 /// larger once the reader has scrolled up. That difference is the whole basis of
 /// the tail-follow release (`agentDetailFollowsTail`).
+/// The clipped result thread's content bottom inside its scroll viewport.
+private struct ResultContentBottomKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next != 0 { value = next }
+    }
+}
+
 private struct AgentDetailContentBottomKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -9190,7 +9254,6 @@ struct UserQuestionBubble: View {
     private var framedBody: some View {
         FractionWidthLayout(fraction: cardWidthFraction, hugs: true, trailing: ownTrailing) {
             bubble
-                .modifier(BubbleHoverTimestamp(date: sentAt, enabled: !flat))
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { onBubbleSize?($0) }
         }
     }
@@ -12018,6 +12081,17 @@ struct RoutinesPanel: View {
     @ObservedObject private var pages = PagesService.shared
     @State private var copiedPageSlug: String?
     @State private var artifactsExpanded = true
+    private enum MailRoute: Equatable {
+        case inbox
+        case message(NotchiMailbox.InboxItem, fromInbox: Bool)
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var mailbox = NotchiMailbox.shared
+    @State private var mailExpanded = true
+    @State private var mailRoute: MailRoute?
+    @State private var loadedMail: NotchiMailbox.Message?
+    @State private var mailLoading = false
 
     /// Threads, or Code-thread.
     var tab: NotchModel.SidePageTab
@@ -12055,6 +12129,20 @@ struct RoutinesPanel: View {
                 subThread(subID)
                     .environment(\.cardWidthFraction, 1)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else if let route = mailRoute {
+                switch route {
+                case .inbox:
+                    mailInboxHead
+                    mailInboxBody
+                case .message(let item, let fromInbox):
+                    mailMessageHead(item, fromInbox: fromInbox)
+                    MailboxReaderView(
+                        item: item,
+                        message: loadedMail?.id == item.id ? loadedMail : mailbox.cachedMessage(item.id),
+                        loading: mailLoading && loadedMail?.id != item.id,
+                        dateLabel: websiteRelativeTime(item.receivedAt)
+                    )
+                }
             } else {
                 threadsHead
                 if tab == .codeThreads {
@@ -12066,6 +12154,9 @@ struct RoutinesPanel: View {
             }
         }
         .modifier(SidePageChrome(onCard: onCard, docked: docked))
+        .onChange(of: tab) { _ in
+            mailRoute = nil
+        }
     }
 
     /// The page's title, leaving trailing room for the existing pin + sidebar
@@ -12091,13 +12182,221 @@ struct RoutinesPanel: View {
             model: model,
             code: false,
             onCard: false,
-            header: pages.pages.isEmpty ? nil : AnyView(artifactsStrip),
+            header: threadsHeader,
             onOpen: onClose
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .task {
             await pages.refreshList()
         }
+        .task {
+            while !Task.isCancelled {
+                await mailbox.refreshInbox()
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+            }
+        }
+    }
+
+    /// Pages, then Email, above the threads.
+    private var threadsHeader: AnyView? {
+        let showPages = !pages.pages.isEmpty
+        let showMail = !mailbox.inbox.isEmpty
+        guard showPages || showMail else { return nil }
+        return AnyView(VStack(alignment: .leading, spacing: 12) {
+            if showPages { artifactsStrip }
+            if showMail { mailStrip }
+        })
+    }
+
+    /// Compact horizontal inbox strip under Web pages: fixed-width email cards
+    /// that match the horizontal rhythm of `artifactsStrip` above instead of
+    /// stretching across the full drawer width. Clicking any card pushes into
+    /// the full-drawer reader; "View all" opens the full inbox list.
+    private var mailStrip: some View {
+        let previewLimit = 6
+        let preview = Array(mailbox.inbox.prefix(previewLimit))
+        let hasMore = mailbox.inbox.count > previewLimit
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        mailExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(mailbox.status?.address ?? L("mail.title"))
+                            .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text("(\(mailbox.inbox.count))")
+                            .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                            .foregroundStyle(Tokens.text4)
+                        Image(icon: mailExpanded ? "chevron.down" : "chevron.right")
+                            .sfFont(Tokens.TypeSize.badge, weight: .semibold)
+                    }
+                    .foregroundStyle(Tokens.text3)
+                    .padding(.horizontal, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).exemptsDoubleClickPin()
+
+                Spacer(minLength: 4)
+
+                if hasMore {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            mailRoute = .inbox
+                        }
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text(L("mail.viewAll"))
+                                .sfFont(Tokens.TypeSize.caption, weight: .medium)
+                            Image(icon: "chevron.right")
+                                .sfFont(Tokens.TypeSize.badge, weight: .semibold)
+                        }
+                        .foregroundStyle(Tokens.text3)
+                        .padding(.horizontal, 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).exemptsDoubleClickPin()
+                }
+            }
+
+            if mailExpanded {
+                NotchScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(preview) { item in
+                            MailboxCompactCard(
+                                item: item,
+                                dateLabel: websiteRelativeTime(item.receivedAt)
+                            ) {
+                                openMailItem(item, fromInbox: false)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                }
+                .frame(height: 62)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private var mailInboxHead: some View {
+        HStack(spacing: 8) {
+            SidePageBackButton {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    mailRoute = nil
+                }
+            }
+            HStack(spacing: 5) {
+                Text(mailbox.status?.address ?? L("mail.title"))
+                    .sfFont(Tokens.TypeSize.label, weight: .medium)
+                    .foregroundStyle(Tokens.text1)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("(\(mailbox.inbox.count))")
+                    .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                    .foregroundStyle(Tokens.text4)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.trailing, docked ? 8 : 76)
+        .frame(minHeight: 30)
+    }
+
+    private var mailInboxBody: some View {
+        NotchScrollView(fade: .auto(start: 14, end: 18)) {
+            LazyVStack(spacing: 2) {
+                ForEach(mailbox.inbox) { item in
+                    MailboxRow(item: item,
+                               dateLabel: websiteRelativeTime(item.receivedAt),
+                               grouped: false) {
+                        openMailItem(item, fromInbox: true)
+                    }
+                }
+            }
+            .padding(.top, 2)
+            .padding(.bottom, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private func mailMessageHead(_ item: NotchiMailbox.InboxItem, fromInbox: Bool) -> some View {
+        let index = mailbox.inbox.firstIndex(where: { $0.id == item.id })
+        let canPrev = (index ?? 0) > 0
+        let canNext = index.map { $0 + 1 < mailbox.inbox.count } ?? false
+        let senderTitle = item.from.name.isEmpty ? item.from.address : item.from.name
+
+        return HStack(spacing: 6) {
+            SidePageBackButton {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    mailRoute = fromInbox ? .inbox : nil
+                }
+            }
+            Text(senderTitle)
+                .sfFont(Tokens.TypeSize.label, weight: .medium)
+                .foregroundStyle(Tokens.text1)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            if mailbox.inbox.count > 1 {
+                HStack(spacing: 2) {
+                    mailStepButton("chevron.up", enabled: canPrev) {
+                        stepMail(-1, fromInbox: fromInbox)
+                    }
+                    mailStepButton("chevron.down", enabled: canNext) {
+                        stepMail(1, fromInbox: fromInbox)
+                    }
+                }
+            }
+        }
+        .padding(.trailing, docked ? 8 : 76)
+        .frame(minHeight: 30)
+    }
+
+    private func mailStepButton(_ icon: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(icon: icon)
+                .sfFont(Tokens.TypeSize.caption, weight: .semibold)
+                .foregroundStyle(enabled ? Tokens.text2 : Tokens.text4.opacity(0.45))
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(enabled ? Tokens.recessFill : Color.clear))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .disabled(!enabled)
+    }
+
+    private func openMailItem(_ item: NotchiMailbox.InboxItem, fromInbox: Bool) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+            mailRoute = .message(item, fromInbox: fromInbox)
+        }
+        if let cached = mailbox.cachedMessage(item.id) {
+            loadedMail = cached
+            mailLoading = false
+            return
+        }
+        loadedMail = nil
+        mailLoading = true
+        let targetID = item.id
+        Task {
+            let fetched = await mailbox.message(targetID)
+            if case .message(let current, _) = mailRoute, current.id == targetID {
+                loadedMail = fetched
+                mailLoading = false
+            }
+        }
+    }
+
+    private func stepMail(_ delta: Int, fromInbox: Bool) {
+        guard case .message(let current, _) = mailRoute,
+              let idx = mailbox.inbox.firstIndex(where: { $0.id == current.id }) else { return }
+        let next = idx + delta
+        guard mailbox.inbox.indices.contains(next) else { return }
+        openMailItem(mailbox.inbox[next], fromInbox: fromInbox)
     }
 
     /// Compact horizontal Artifacts strip of published Pages above Threads,
@@ -12119,7 +12418,7 @@ struct RoutinesPanel: View {
                         .sfFont(Tokens.TypeSize.badge, weight: .semibold)
                 }
                 .foregroundStyle(Tokens.text3)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 8)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -12131,7 +12430,7 @@ struct RoutinesPanel: View {
                             artifactCard(page)
                         }
                     }
-                    .padding(.horizontal, 2)
+                    .padding(.horizontal, 8)
                 }
                 .frame(height: 102)
                 .transition(.opacity)
@@ -12753,6 +13052,7 @@ struct SubThreadList: View {
                                 }
                             }
                         }
+                        .padding(.horizontal, 8)
                         .padding(.top, activeRows.isEmpty && runningLoops.isEmpty ? 0 : 10)
                     }
                     if !archivedRows.isEmpty {
@@ -12785,6 +13085,7 @@ struct SubThreadList: View {
                                     }
                                 }
                             }
+                            .padding(.horizontal, 8)
                             .padding(.top, 10)
                         } else {
                             ForEach(archivedRows) { item in

@@ -253,6 +253,9 @@ struct ToolInvocation: Sendable {
     /// badge. Empty for non-search tools; the model never sees these (it gets
     /// `result`), they ride straight to the on-screen turn.
     var sources: [WebSource] = []
+    /// Images a visual tool captured (e.g. `current_context` screen capture),
+    /// sent to vision-capable models alongside `result`.
+    var images: [ChatImage] = []
     /// Set when a search call failed because the search service did (bad key,
     /// quota, outage), so the harness can name the search service as the cause
     /// instead of the model.
@@ -711,6 +714,12 @@ protocol SourcedTool: NotchTool {
     func runSourced(_ input: [String: Any]) async throws -> (text: String, sources: [WebSource])
 }
 
+/// A tool that returns images (such as a live screen capture) alongside its
+/// text result so vision-capable models can inspect them directly.
+protocol VisualTool: NotchTool {
+    func runVisual(_ input: [String: Any]) async throws -> (text: String, images: [ChatImage])
+}
+
 /// The set of tools available to the agent this turn. Construction decides the
 /// surface: an unconfigured or restricted session can be handed an empty registry,
 /// which makes `submit` fall straight back to plain streaming (no tools → no
@@ -813,6 +822,10 @@ struct ToolRegistry: Sendable {
                 let (text, sources) = try await sourced.runSourced(input)
                 out.result = text
                 out.sources = sources
+            } else if let visual = tool as? VisualTool {
+                let (text, images) = try await visual.runVisual(input)
+                out.result = text
+                out.images = images
             } else {
                 out.result = try await tool.execute(input)
             }
@@ -1128,6 +1141,10 @@ struct AgentHarness {
         var convo = messages
         // Set once the first tool turn's opening sentence was kept as the lead.
         var leadKept = false
+        // The lead on the user's screen that the model has not yet been told
+        // about. On 2026-12-14 a reply wrote "知道了，我记一下你无 eSIM" before
+        // memory_write and "记下了，以后不推 eSIM 这类" after it; both showed.
+        var leadUntold: String?
         // The channel first line (`ackService`), raced against the model's
         // own first text.
         let ack = AckSlot()
@@ -1141,6 +1158,7 @@ struct AgentHarness {
                 guard let line = await Self.quickAck(service: ackService, question: question),
                       !ack.spoke, !Task.isCancelled else { return }
                 ack.used = true
+                ack.line = line
                 onLead(line)
             }
         }
@@ -1441,6 +1459,7 @@ struct AgentHarness {
                            let lead = Self.lead(spoken: spokenText, shown: shownThisTurn,
                                                 kept: leadKept || ack.used, didTool: didTool, sink: onLead) {
                             leadKept = true
+                            leadUntold = lead
                             shownThisTurn = 0
                             onLead?(lead)
                         }
@@ -1593,6 +1612,7 @@ struct AgentHarness {
                let lead = Self.lead(spoken: spokenText, shown: shownThisTurn,
                                     kept: leadKept || ack.used, didTool: didTool, sink: onLead) {
                 leadKept = true
+                leadUntold = lead
                 shownThisTurn = 0
                 onLead?(lead)
             }
@@ -1952,6 +1972,18 @@ struct AgentHarness {
                 }
             }
 
+            // The line already shown above the answer, so the text after the
+            // tools continues it instead of saying it again.
+            if !resultsToSend.isEmpty,
+               let shown = (leadUntold ?? ack.line)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !shown.isEmpty {
+                resultsToSend[resultsToSend.count - 1].result += "\n\n[The user already sees this line from you, "
+                    + "and your next text appears right under it: \"\(shown)\". Do not say it again; add only "
+                    + "what is new, or nothing when there is nothing new.]"
+                leadUntold = nil
+                ack.line = nil
+            }
+
             if let roundNote, !resultsToSend.isEmpty, let note = roundNote(completed) {
                 resultsToSend[resultsToSend.count - 1].result += note
             }
@@ -2037,6 +2069,10 @@ struct AgentHarness {
             let tail = isDeep ? 250 : 1_000
             var changed = false
             for i in calls.indices {
+                if !calls[i].images.isEmpty {
+                    calls[i].images = []
+                    changed = true
+                }
                 let text = calls[i].result
                 guard text.count > limit, !text.contains(marker) else { continue }
                 let cut = text.count - head - tail
@@ -2400,6 +2436,8 @@ struct AgentHarness {
         var spoke = false
         /// The first line was sent as the round's lead.
         var used = false
+        /// That line, until the model is told it was shown.
+        var line: String?
     }
 
     /// The newest user message in the conversation.

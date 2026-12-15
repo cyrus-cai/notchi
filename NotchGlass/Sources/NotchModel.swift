@@ -1454,6 +1454,8 @@ final class NotchModel: ObservableObject {
     /// Set with `pendingSettingsProvider` by the pickers' add-credit doors:
     /// the Notchi card opens with the amount stepper already out.
     @Published var pendingAddCredit = false
+    /// Settings should scroll to and highlight this `searchTarget` key on open.
+    @Published var pendingSettingsSearchKey: String?
 
     /// Agent compose state (XII: agent-to-Codex): ON while the idle input
     /// is composing an agent task — Enter starts a `AgentTaskManager` run
@@ -5043,6 +5045,88 @@ final class NotchModel: ObservableObject {
         return choice == "The user chose: \"\(copy.run)\""
     }
 
+    /// Builds the `mailbox` tool when signed in, refreshing status once if needed.
+    /// Interactive rounds get inline confirmation cards for `claim` / `enable`;
+    /// background rounds pass `nil` so they can never claim or enable silently.
+    private func makeMailboxTool(answerID: UUID, userPresent: Bool) async -> MailboxTool? {
+        guard await MainActor.run(body: { NoNoAccount.shared.hasToken }) else { return nil }
+        if await MainActor.run(body: { NotchiMailbox.shared.status == nil }) {
+            await NotchiMailbox.shared.refresh()
+        }
+        let mailStatus = await MainActor.run { NotchiMailbox.shared.status }
+        var confirmClaim: (@Sendable (String) async throws -> Bool)?
+        var confirmEnable: (@Sendable (String) async throws -> Bool)?
+        if userPresent {
+            confirmClaim = { [weak self] candidate in
+                guard let self else { throw CancellationError() }
+                return try await self.confirmMailboxClaim(answerID: answerID, address: candidate)
+            }
+            confirmEnable = { [weak self] existing in
+                guard let self else { throw CancellationError() }
+                return try await self.confirmMailboxEnable(answerID: answerID, address: existing)
+            }
+        }
+        return MailboxTool(
+            initialStatus: mailStatus,
+            confirmClaim: confirmClaim,
+            confirmEnable: confirmEnable
+        )
+    }
+
+    /// Confirmation card for claiming a permanent Notchi email address in chat.
+    func confirmMailboxClaim(answerID: UUID, address: String) async throws -> Bool {
+        let (question, cancel, claim): (String, String, String)
+        switch Localization.shared.language.resolved {
+        case .zhHans:
+            (question, cancel, claim) = ("为 Notchi 申请专属邮箱 \(address)？\n申请后地址不可更改。", "取消", "申请")
+        case .zhHant:
+            (question, cancel, claim) = ("為 Notchi 申請專屬信箱 \(address)？\n申請後地址不可更改。", "取消", "申請")
+        case .ja:
+            (question, cancel, claim) = ("Notchi の専用メールアドレス \(address) を取得しますか？\n一度設定すると変更できません。", "キャンセル", "取得")
+        case .ko:
+            (question, cancel, claim) = ("Notchi 전용 이메일 \(address)을(를) 신청할까요?\n한 번 설정하면 변경할 수 없습니다.", "취소", "신청")
+        case .fr:
+            (question, cancel, claim) = ("Réserver l’adresse \(address) pour Notchi ?\nElle ne pourra plus être modifiée.", "Annuler", "Réserver")
+        case .es:
+            (question, cancel, claim) = ("¿Reclamar \(address) para Notchi?\nEsta dirección no se podrá cambiar después.", "Cancelar", "Reclamar")
+        case .en:
+            (question, cancel, claim) = ("Claim \(address) for Notchi?\nThis address can’t be changed later.", "Cancel", "Claim")
+        }
+        let choice = try await awaitUserChoice(
+            answerID: answerID,
+            question: question,
+            options: [cancel, claim],
+            inlineOptions: true)
+        return choice == "The user chose: \"\(claim)\""
+    }
+
+    /// Confirmation card for turning on an already-claimed Notchi email address.
+    func confirmMailboxEnable(answerID: UUID, address: String) async throws -> Bool {
+        let (question, cancel, enable): (String, String, String)
+        switch Localization.shared.language.resolved {
+        case .zhHans:
+            (question, cancel, enable) = ("开启 Notchi 的专属邮箱 \(address)？", "取消", "开启")
+        case .zhHant:
+            (question, cancel, enable) = ("開啟 Notchi 的專屬信箱 \(address)？", "取消", "開啟")
+        case .ja:
+            (question, cancel, enable) = ("Notchi の専用メールアドレス \(address) をオンにしますか？", "キャンセル", "オンにする")
+        case .ko:
+            (question, cancel, enable) = ("Notchi 전용 이메일 \(address)을(를) 켤까요?", "취소", "켜기")
+        case .fr:
+            (question, cancel, enable) = ("Activer l’adresse e-mail de Notchi (\(address)) ?", "Annuler", "Activer")
+        case .es:
+            (question, cancel, enable) = ("¿Activar el correo de Notchi (\(address))?", "Cancelar", "Activar")
+        case .en:
+            (question, cancel, enable) = ("Turn on Notchi’s email address (\(address))?", "Cancel", "Turn on")
+        }
+        let choice = try await awaitUserChoice(
+            answerID: answerID,
+            question: question,
+            options: [cancel, enable],
+            inlineOptions: true)
+        return choice == "The user chose: \"\(enable)\""
+    }
+
     /// The card for an `osascript` that sends or deletes: what it will do, in
     /// words, above the script — for a message, who gets it and what it says.
     private func scriptActionCopy(_ action: ShellRisk.ScriptAction) -> (question: String, run: String, cancel: String) {
@@ -7169,6 +7253,63 @@ final class NotchModel: ObservableObject {
         }
     }
 
+    // MARK: - Mail intro
+
+    private static let mailIntroShownKey = "mailIntroShown"
+
+    /// True when `turn` is the one-time Notchi email intro message.
+    static func isMailIntroTurn(_ turn: Turn) -> Bool {
+        turn.role == "assistant"
+            && turn.localizedParts?.first == .key("mailIntro.invite")
+    }
+
+    /// Write a one-time normal assistant message into the main thread letting
+    /// the user know Notchi now has its own email address. `NOTCH_DEMO_MAIL_INTRO=1`
+    /// writes it on every launch without marking it shown.
+    func maybePostMailIntro() {
+        let forced = ProcessInfo.processInfo.environment["NOTCH_DEMO_MAIL_INTRO"] == "1"
+        if !forced {
+            guard !UserDefaults.standard.bool(forKey: Self.mailIntroShownKey),  // internal-state: one-time mail intro message shown flag
+                  NotchiMailbox.shared.status?.address == nil,
+                  OnboardingService.hasRunBefore,
+                  !OnboardingService.shared.showIntro,
+                  welcomeGuide == nil,
+                  Provider.offered.contains(.nono)
+            else { return }
+        }
+        let main = history.firstIndex(where: { row in
+            row.mainThread && row.source == .ask && !row.pending
+                && !inFlightRounds.contains(where: { $0.threadID == row.id })
+        })
+        if main == nil, history.contains(where: { $0.mainThread && $0.source == .ask }) { return }
+        if !forced {
+            UserDefaults.standard.set(true, forKey: Self.mailIntroShownKey)  // internal-state: one-time mail intro message shown flag
+        }
+
+        var note = Turn.local(role: "assistant", parts: [.key("mailIntro.invite")])
+        note.sentAt = Date()
+
+        var item: HistoryItem
+        if let main {
+            item = history.remove(at: main)
+            item.turns = item.conversation + [note]
+            item.a = note.text
+            item.t = Date()
+        } else {
+            item = HistoryItem(q: "", a: note.text, t: Date(), turns: [note])
+            item.title = "Notchi"
+            item.mainThread = unifiedThreadsEnabled
+        }
+        history.insert(item, at: 0)
+        saveHistory()
+        mainThreadPeekRevision += 1
+
+        if mode == .result, threadHistoryID == item.id {
+            MessageArrivalPacer.shared.markArrived(note.id, role: .assistant)
+            turns.append(note)
+        }
+    }
+
     // MARK: - Announcement
 
     /// Write the announcement that is due (`Announcements`) at the end of the
@@ -9178,6 +9319,7 @@ final class NotchModel: ObservableObject {
         // fresh in `clipboardContextIfEligible`.
         if !open {
             replyOnly = false
+            openedFromNotification = false
             replyComposerShown = false
             replyBubblesGone = 0
             replyVanishTask?.cancel()
@@ -9214,6 +9356,7 @@ final class NotchModel: ObservableObject {
             maybeStartUnifiedIntro()
             maybeStartAuditIntro()
             maybePostPaidCutoffNotice()
+            maybePostMailIntro()
             autoUpdateNotesThisOpen = maybeShowAutoUpdateNotes()
             // Defer background account/nudge/announcement refreshes past the open
             // spring so they never contend with the first frames of panel unfurl.
@@ -9221,10 +9364,12 @@ final class NotchModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 guard let self, self.open else { return }
                 await NoNoAccount.shared.refreshIfStale()
+                await NotchiMailbox.shared.refresh()
                 await FeatureNudges.shared.refreshIfDue()
                 self.maybeStartUnifiedIntro()
                 self.maybeStartAuditIntro()
                 self.maybePostPaidCutoffNotice()
+                self.maybePostMailIntro()
                 self.maybeStartFeatureNudge()
                 await Announcements.shared.refreshIfDue()
                 self.maybeShowAnnouncement()
@@ -9394,6 +9539,13 @@ final class NotchModel: ObservableObject {
     /// the action a failed web search offers.
     func openSearchSettings() {
         settingsSection = InlineSettingsView.Section.model.rawValue
+        openSettings()
+    }
+
+    /// Open Settings on the Chat pane, scrolled to Notchi's email address setup.
+    func openMailSettings() {
+        settingsSection = InlineSettingsView.Section.chat.rawValue
+        pendingSettingsSearchKey = "mail.title"
         openSettings()
     }
 
@@ -10128,7 +10280,7 @@ final class NotchModel: ObservableObject {
 
             let ocrTask = Task { @MainActor [weak self] in
                 let recognized = await Task.detached(priority: .userInitiated) {
-                    Self.recognizedText(in: cgImage)
+                    await Self.recognizedText(in: cgImage)
                 }.value
                 guard let self, !Task.isCancelled else { return }
                 self.compactRoundTasks.removeValue(forKey: threadID)
@@ -10751,16 +10903,23 @@ final class NotchModel: ObservableObject {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
             process.arguments = arguments + [url.path]
-            do {
-                try process.run()
-                process.waitUntilExit()
-            } catch {}
+            // screencapture -i waits for the user's selection, which can take
+            // minutes; wait for its exit without holding a thread.
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                process.terminationHandler = { _ in done.resume() }
+                do {
+                    try process.run()
+                } catch {
+                    process.terminationHandler = nil
+                    done.resume()
+                }
+            }
             defer { try? FileManager.default.removeItem(at: url) }
 
             let capturePoint = await MainActor.run { NSEvent.mouseLocation }
             let image = NSImage(contentsOf: url)
             let validImage = (image?.isValid == true) ? image : nil
-            let text = (validImage != nil && !takesImages) ? Self.recognizedText(at: url) : nil
+            let text = (validImage != nil && !takesImages) ? await Self.recognizedText(at: url) : nil
 
             await MainActor.run { [validImage, text] in
                 self.screenAreaCaptureRunning = false
@@ -10882,7 +11041,7 @@ final class NotchModel: ObservableObject {
                     size: NSSize(width: scDisplay.width, height: scDisplay.height)
                 )
                 let fallbackText: String? = takesImages ? nil : await Task.detached(priority: .userInitiated) {
-                    Self.recognizedText(in: cgImage)
+                    await Self.recognizedText(in: cgImage)
                 }.value
 
                 self.screenAreaCaptureRunning = false
@@ -11051,15 +11210,15 @@ final class NotchModel: ObservableObject {
     /// The text in an image, read with the configured cloud OCR service
     /// (Notchi Moondream 3.1 or BYOK Google Cloud Vision) with macOS on-device
     /// Vision as fallback.
-    nonisolated static func recognizedText(at url: URL) -> String? {
+    nonisolated static func recognizedText(at url: URL) async -> String? {
         switch APIKeyStore.resolvedOCRBackend() {
         case .notchi:
-            if case .ok(let text) = OCRService.recognizeWithNotchi(at: url),
+            if case .ok(let text) = await OCRService.recognizeWithNotchi(at: url),
                let text, !text.isEmpty {
                 return text
             }
         case .google:
-            if case .ok(let text) = OCRService.recognizeWithGoogle(at: url),
+            if case .ok(let text) = await OCRService.recognizeWithGoogle(at: url),
                let text, !text.isEmpty {
                 return text
             }
@@ -11069,15 +11228,15 @@ final class NotchModel: ObservableObject {
         return recognizedText(with: VNImageRequestHandler(url: url))
     }
 
-    nonisolated static func recognizedText(in image: CGImage) -> String? {
+    nonisolated static func recognizedText(in image: CGImage) async -> String? {
         switch APIKeyStore.resolvedOCRBackend() {
         case .notchi:
-            if case .ok(let text) = OCRService.recognizeWithNotchi(in: image),
+            if case .ok(let text) = await OCRService.recognizeWithNotchi(in: image),
                let text, !text.isEmpty {
                 return text
             }
         case .google:
-            if case .ok(let text) = OCRService.recognizeWithGoogle(in: image),
+            if case .ok(let text) = await OCRService.recognizeWithGoogle(in: image),
                let text, !text.isEmpty {
                 return text
             }
@@ -11115,10 +11274,10 @@ final class NotchModel: ObservableObject {
         UTType("org.oasis-open.opendocument.text"),
     ].compactMap { $0 }
 
-    nonisolated static func droppedFileText(_ url: URL, type: UTType?) -> String? {
+    nonisolated static func droppedFileText(_ url: URL, type: UTType?) async -> String? {
         let body: String?
         if type?.conforms(to: .pdf) == true {
-            body = pdfText(url)
+            body = await pdfText(url)
         } else if let type, richDocumentTypes.contains(where: { type.conforms(to: $0) }) {
             // Word, RTF and OpenDocument text: read through the system's text
             // importers, which give the document's plain text.
@@ -11145,7 +11304,7 @@ final class NotchModel: ObservableObject {
 
     /// A PDF's text layer. A scanned PDF has none; its first pages are read
     /// with the Vision framework on this Mac instead.
-    nonisolated static func pdfText(_ url: URL) -> String? {
+    nonisolated static func pdfText(_ url: URL) async -> String? {
         guard let document = PDFDocument(url: url) else { return nil }
         if let text = document.string?.trimmingCharacters(in: .whitespacesAndNewlines),
            !text.isEmpty {
@@ -11158,7 +11317,7 @@ final class NotchModel: ObservableObject {
             let image = page.thumbnail(of: CGSize(width: bounds.width * 2, height: bounds.height * 2),
                                        for: .mediaBox)
             guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                  let text = recognizedText(in: cgImage) else { continue }
+                  let text = await recognizedText(in: cgImage) else { continue }
             pages.append(text)
         }
         guard !pages.isEmpty else { return nil }
@@ -11757,6 +11916,13 @@ final class NotchModel: ObservableObject {
     /// without the earlier thread, the header or the composer. Read only by
     /// `MenuBarChat`; cleared on the next open.
     @Published private(set) var replyOnly = false
+    /// The card opened from a notification (`openThreadFromNotification`), so
+    /// `MenuBarChat` starts at its expanded height. Cleared on the next
+    /// non-notification open or manual thread switch.
+    @Published private(set) var openedFromNotification = false
+    /// Bumped on every `openThreadFromNotification` call so an already-open
+    /// card also expands its height.
+    @Published private(set) var notificationExpandToken = 0
     /// The pointer has been over a card unfolded for a reply: its composer shows.
     @Published var replyComposerShown = false
 
@@ -13027,7 +13193,7 @@ final class NotchModel: ObservableObject {
                     return await self.handleCaptureRequest(answerID: answerID,
                                                            request: request)
                 })
-                agentTools.append(CurrentContextTool())
+                agentTools.append(CurrentContextTool(supportsVision: activeModelSupportsVision))
                 if ClipboardHistory.available { agentTools.append(ClipboardHistoryTool()) }
                 agentTools.append(ListFilesTool())
                 agentTools.append(ReadFileTool())
@@ -13186,6 +13352,12 @@ final class NotchModel: ObservableObject {
                     guard let self else { return .empty }
                     return await MainActor.run { self.searchArchive(query, offWire: roundOffWire) }
                 })
+                // Notchi's own email address (`NotchiMailbox`): always registered when
+                // signed in so the agent can claim or enable it inline via a
+                // confirmation card and use it immediately in the same turn.
+                if let mailboxTool = await self.makeMailboxTool(answerID: answerID, userPresent: userPresent) {
+                    agentTools.append(mailboxTool)
+                }
                 // Last, so the list before it is the same with or without an
                 // account.
                 if CloudMachineAccount.isAvailable {
@@ -13234,11 +13406,12 @@ final class NotchModel: ObservableObject {
                 // cache that matches on a prefix keeps matching from one
                 // question to the next.
                 // Simple mode (custom endpoint): short prompt, recent messages
-                // only, and web search as the one tool.
+                // only, and web search plus the file tools. write_file and
+                // edit_file are in `agentTools` only while runCommands is on.
                 let simple = runProvider == .custom && CustomProvider.simpleMode
                     && overrideModel == nil
                 let registry = simple
-                    ? ToolRegistry(agentTools.filter { $0.name == WebSearchTool.toolName })
+                    ? ToolRegistry(agentTools.filter { CustomProvider.simpleTools.contains($0.name) })
                     : ToolRegistry(ToolCatalog.assemble(agentTools),
                                    deferring: ToolCatalog.deferredNames.union(mcpHeld),
                                    apps: connectedApps,
@@ -13254,7 +13427,7 @@ final class NotchModel: ObservableObject {
                     ? nil : await UserMemory.shared.loadPromptList()
                 let system = simple
                     ? CustomProvider.simpleSystemPrompt(customInstructions: customInstructions,
-                                                        search: !advertised.isEmpty)
+                                                        tools: advertised)
                     : notchSystemPromptDated(customInstructions: customInstructions,
                                                     memories: memories,
                                                     provider: runProvider,
@@ -16498,6 +16671,7 @@ final class NotchModel: ObservableObject {
     }
 
     func openHistory(_ item: HistoryItem) {
+        openedFromNotification = false
         // Opening a saved thread replaces the idle draft; its unsent attachments
         // must not hide off-screen and ride the next follow-up by surprise.
         askComposeImages = []
@@ -17789,6 +17963,22 @@ extension NotchModel {
         return f
     }()
 
+    /// The tasks running now, one line each, for a proactive check: what each
+    /// is doing and what it last told the user. On 2026-12-14 a check wrote
+    /// about NeoHeberg's welcome mail at 13:20 while the task signing up
+    /// there reported the same mail at 13:23.
+    func runningTaskLines() -> [String] {
+        taskRuns.values.sorted(by: { $0.startedAt < $1.startedAt }).map { run in
+            let minutes = max(0, Int(Date().timeIntervalSince(run.startedAt) / 60))
+            var line = "- \(taskTitle(run.threadID).prefix(60)) | running for \(minutes) min"
+            if let activity = taskActivity(run.threadID) { line += ", now: \(activity)" }
+            if let told = taskLastTold[run.threadID] {
+                line += ", last told the user \(Self.elapsed(since: told.at)) ago: \"\(told.text.prefix(120))\""
+            }
+            return line
+        }
+    }
+
     /// The task list sent with a main-thread question: running tasks first,
     /// then recent sub-threads. Empty when there are none.
     func taskIndexSuffix() -> String {
@@ -18148,10 +18338,10 @@ extension NotchModel {
             }
             if steerInboxes[id] == nil { openSteering(threadID: id) }
             _ = steer(threadID: id, text: message, tag: 0)
-            return "Sent. The task reads it after its current step. The line you wrote before this call is already on the user's screen; after this call add only what is new, or end the round with no text."
+            return "Sent. The task reads it after its current step."
         }
         try runTaskRound(threadID: id, seed: taskSeed(id), question: message)
-        return "The task is working on it. Its report reaches you and the user when it ends. The line you wrote before this call is already on the user's screen; after this call add only what is new, or end the round with no text."
+        return "The task is working on it. Its report reaches you and the user when it ends."
     }
 
     /// `stop_task`: stop a running task, keeping what it wrote.
@@ -19085,9 +19275,13 @@ extension NotchModel {
         if isSubThreadID(id) {
             showRoutines = false
             if !openMainThread() { mode = .idle }
+            openedFromNotification = true
+            notificationExpandToken += 1
             return
         }
         if live { openLoopThread(id: id) } else { openCardThread(id: id) }
+        openedFromNotification = true
+        notificationExpandToken += 1
     }
 
     /// A sub-thread's conversation (live mirror if a round is streaming in it,

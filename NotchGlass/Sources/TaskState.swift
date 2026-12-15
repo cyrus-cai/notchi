@@ -378,7 +378,7 @@ struct TaskProposalList: View {
                 if onDesktop {
                     Color.clear.smokedGlass(radius: 12)
                 } else {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ink.opacity(0.05))
+                    AnswerBubbleBackground(shape: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
             .padding(.horizontal, 8)   // the sub-thread head's inset

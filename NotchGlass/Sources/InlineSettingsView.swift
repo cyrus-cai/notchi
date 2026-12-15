@@ -781,11 +781,14 @@ struct InlineSettingsView: View {
     /// instructions above it.
     @ObservedObject private var memory = UserMemory.shared
     @ObservedObject private var proactive = ProactiveEngine.shared
-    @State private var proactiveUsageShare: Double?
+    @State private var proactiveUsage = RequestAudit.ProactiveUsageSummary(
+        proactiveTokens: 0, totalTokens: 0, proactiveRequests: 0
+    )
     @ObservedObject private var mcp = MCPHub.shared
     @ObservedObject private var connectorAuth = MCPConnectorAuth.shared
     @ObservedObject private var telegram = TelegramBridge.shared
     @ObservedObject private var signal = SignalBridge.shared
+    @ObservedObject private var mail = NotchiMailbox.shared
     @ObservedObject private var cloudAccount = CloudMachineAccount.shared
     @ObservedObject private var instaBox = InstaBoxAccount.shared
     @ObservedObject private var daytona = DaytonaAccount.shared
@@ -802,6 +805,10 @@ struct InlineSettingsView: View {
     @State private var telegramBoardCount = NSPasteboard.general.changeCount
     @State private var signalSetupOpen = false
     @State private var signalCopiedBrew = false
+    @State private var mailSetupOpen = false
+    @State private var mailPrefix = ""
+    @State private var mailCopied = false
+    @State private var proactiveSourcesOpen = false
     /// The open group in the connectors table. One tab shows one category's
     /// rows, so the table keeps a single heading over a short list.
     @State private var connectorCategory: MCPConnector.Category = .recommended
@@ -1081,6 +1088,7 @@ struct InlineSettingsView: View {
     enum Section: String, CaseIterable, Identifiable {
         case model = "Model"     // who answers: provider, API key, model override — and the search backend behind it
         case chat = "Chat"       // how a conversation behaves: custom instructions, lid-closed answers, cloud machine, memory, copy sensing, message sounds
+        case proactive = "Proactive" // proactive role, allowed connectors, and usage share
         case memories = "Memories" // memory switches and Finder link to the memory folder
         case connect = "Connect" // third-party connectors
         case channels = "Channels" // other places that reach Notchi: the user's own Telegram bot
@@ -1112,7 +1120,7 @@ struct InlineSettingsView: View {
         /// across the whole panel, and left through the header's back pill or Esc.
         var isDetail: Bool {
             self == .licenses || self == .survey || self == .usage || self == .pricing || self == .freeModels || self == .balances
-                || self == .pages || self == .whatsNew
+                || self == .pages || self == .proactive || self == .whatsNew
         }
 
         /// The section a sub-page sits under — where back (and ⎋) returns to.
@@ -1121,7 +1129,7 @@ struct InlineSettingsView: View {
             switch self {
             case .licenses, .survey, .whatsNew: return .about
             case .usage, .pricing, .freeModels, .balances: return .model
-            case .pages:  return .chat
+            case .pages, .proactive: return .chat
             default:               return nil
             }
         }
@@ -1149,6 +1157,7 @@ struct InlineSettingsView: View {
             switch self {
             case .model:      return PhosphorIcons.codeXml
             case .chat:       return PhosphorIcons.messageCircle
+            case .proactive:  return PhosphorIcons.activity
             case .memories:   return PhosphorIcons.brain
             case .general:    return PhosphorIcons.settings
             case .appearance: return PhosphorIcons.palette
@@ -1171,7 +1180,7 @@ struct InlineSettingsView: View {
                         "decision.title", "search.backend", "ocr.service"]
             case .chat:
                 return ["general.customInstructions", "chat.suggestFollowUp", "proactive.title",
-                        "pages.title", "capture.sources", "general.copySense"]
+                        "pages.title", "mail.title", "capture.sources", "general.copySense"]
             case .memories:
                 return ["memory.toggle", "clipboardHistory.toggle",
                         "clipboardHistory.retention"]
@@ -1219,13 +1228,14 @@ struct InlineSettingsView: View {
                         "modelo", "crédito", "saldo", "facturación"]
             case .chat:
                 return ["conversation", "prompt", "system prompt", "instructions", "persona", "tone", "style",
-                        "follow up", "suggest", "proactive", "website", "publish", "capture", "context", "copy",
-                        "对话", "聊天", "提示词", "指令", "风格", "追问", "主动", "网页", "上下文", "复制",
-                        "對話", "提示詞", "風格", "網頁", "複製",
-                        "チャット", "プロンプト", "指示", "フォローアップ",
-                        "채팅", "대화", "프롬프트", "지시",
-                        "discussion", "instructions", "invites",
-                        "conversación", "instrucciones"]
+                        "follow up", "suggest", "proactive", "secretary", "collaborator", "briefing", "digest",
+                        "website", "publish", "capture", "context", "copy",
+                        "对话", "聊天", "提示词", "指令", "风格", "追问", "主动", "秘书", "合作者", "日报", "晚报", "网页", "上下文", "复制",
+                        "對話", "提示詞", "風格", "主動", "秘書", "網頁", "複製",
+                        "チャット", "プロンプト", "指示", "フォローアップ", "プロアクティブ",
+                        "채팅", "대화", "프롬프트", "지시", "프로액티브",
+                        "discussion", "instructions", "invites", "proactif",
+                        "conversación", "instrucciones", "proactivo"]
             case .memories:
                 return ["memory", "remember", "forget", "profile", "about me", "clipboard", "copy history",
                         "paste", "pasteboard", "retention", "expire", "auto delete",
@@ -1358,7 +1368,12 @@ struct InlineSettingsView: View {
             case "chat.suggestFollowUp":
                 return ["follow up", "next", "suggestions", "追问", "建议"]
             case "proactive.title":
-                return ["proactive", "nudge", "auto message", "greeting", "notify", "主动消息", "主动提醒"]
+                return ["proactive", "secretary", "collaborator", "nudge", "auto message", "briefing", "digest",
+                        "主动消息", "主动提醒", "秘书", "合作者", "日报", "晚报"]
+            case "proactive.sources.title":
+                return ["proactive sources", "connectors", "mail", "apps", "主动连接器", "数据源", "邮件"]
+            case "proactive.usage.title":
+                return ["proactive usage", "tokens", "quota", "主动用量", "占比"]
             case "pages.title":
                 return ["website", "publish", "web page", "share", "html", "网页", "发布", "页面"]
             case "capture.sources":
@@ -1448,6 +1463,8 @@ struct InlineSettingsView: View {
                 return ["tg", "bot", "telegram", "电报", "机器人"]
             case "signal.title":
                 return ["signal", "chat", "messenger"]
+            case "mail.title":
+                return ["email", "mail", "address", "inbox", "邮件", "邮箱", "地址"]
             case "telegram.lid":
                 return ["awake", "caffeinate", "sleep", "clamshell", "closed", "防休眠", "合盖", "保持唤醒"]
             case "sidebar.audit":
@@ -1470,6 +1487,7 @@ struct InlineSettingsView: View {
             switch self {
             case .model:      return "sidebar.model"
             case .chat:       return "sidebar.chat"
+            case .proactive:  return "sidebar.proactive"
             case .connect:    return "connect.connectors"
             case .channels:   return "connect.channels"
             case .memories:   return "memory.title"
@@ -1828,6 +1846,7 @@ struct InlineSettingsView: View {
                 keySectionOpen = true
             }
             adoptPendingSettingsProvider()
+            adoptPendingSettingsSearchKey()
             // The backend can have changed on the panel since this view was last
             // built — the balance card's rim reads the live answer, not the one
             // that was true when the state was initialised.
@@ -1878,6 +1897,9 @@ struct InlineSettingsView: View {
         }
         .onChange(of: model.pendingSettingsProvider) { _, _ in
             adoptPendingSettingsProvider()
+        }
+        .onChange(of: model.pendingSettingsSearchKey) { _, _ in
+            adoptPendingSettingsSearchKey()
         }
         .onChange(of: orAuth.phase) {
             // The OAuth flow just wrote a key from outside this view — sync the
@@ -2261,22 +2283,23 @@ struct InlineSettingsView: View {
             case .license:
                 licensePane
             case .chat:
-                // Three cards: how Notchi answers and follows up, tools it can
-                // publish or run with, and what triggers a chat from copied
-                // text.
+                // Four cards: how Notchi answers and follows up, proactive
+                // initiative, tools it can publish or run with, and what
+                // triggers a chat from copied text.
                 settingsSection(L("chat.group.answers")) {
                     customInstructionsRow
                         .searchTarget("general.customInstructions", active: highlightedSearchKey)
                     cardDivider
                     suggestFollowUpRow
                         .searchTarget("chat.suggestFollowUp", active: highlightedSearchKey)
-                    cardDivider
-                    proactiveSection
-                        .searchTarget("proactive.title", active: highlightedSearchKey)
                 }
+                proactiveSection
                 settingsSection(L("chat.group.tools")) {
                     pagesRow
                         .searchTarget("pages.title", active: highlightedSearchKey)
+                    cardDivider
+                    mailSection
+                        .searchTarget("mail.title", active: highlightedSearchKey)
                     if DebugFeatureFlags.cloudMachine {
                         cardDivider
                         cloudMachineSection
@@ -2291,6 +2314,8 @@ struct InlineSettingsView: View {
                     copySenseRow
                         .searchTarget("general.copySense", active: highlightedSearchKey)
                 }
+            case .proactive:
+                proactivePane
             case .memories:
                 // One card: what Notchi writes about you, then the text you
                 // copied, as it was.
@@ -3928,6 +3953,29 @@ struct InlineSettingsView: View {
     /// Notchi is the exception, and the reason the pill exists: it comes here for
     /// the balance card, which leads the pane whatever is selected, so there is
     /// nothing to switch.
+    private func adoptPendingSettingsSearchKey() {
+        guard let key = model.pendingSettingsSearchKey else { return }
+        model.pendingSettingsSearchKey = nil
+        if key == "mail.title", !mailClaimed {
+            mailSetupOpen = true
+        }
+        let token = UUID()
+        searchHighlightToken = token
+        if pendingScrollKey == key { pendingScrollKey = nil }
+        DispatchQueue.main.async {
+            withAnimation(.easeOut(duration: 0.22)) {
+                highlightedSearchKey = key
+            }
+            pendingScrollKey = key
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            guard searchHighlightToken == token else { return }
+            withAnimation(.easeOut(duration: 0.45)) {
+                highlightedSearchKey = nil
+            }
+        }
+    }
+
     private func adoptPendingSettingsProvider() {
         guard let focus = model.pendingSettingsProvider else { return }
         model.pendingSettingsProvider = nil
@@ -7617,16 +7665,82 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// How deeply Notchi gathers context and writes first (`ProactiveLevel`).
+    /// Standalone Proactive section in Agent, parallel with Answers and Tools:
+    /// role/level, decoupled connectors with low-connector notice, and usage.
     private var proactiveSection: some View {
-        proactiveRow
+        let sources = proactive.availableSources()
+        let richCount = proactive.enabledRichSourceCount
+        return settingsSection(L("sidebar.proactive")) {
+            proactiveRow
+                .searchTarget("proactive.title", active: highlightedSearchKey)
+
+            if proactive.level != .off {
+                cardDivider
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(L("proactive.sources.title"))
+                                    .font(.sf(Tokens.TypeSize.form, weight: .medium))
+                                    .foregroundStyle(Tokens.text1)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(proactiveSourcesOpen ? Tokens.text1 : Tokens.text3)
+                                    .rotationEffect(.degrees(proactiveSourcesOpen ? 90 : 0))
+                            }
+                            Text(L("proactive.sources.hint"))
+                                .font(.sf(Tokens.TypeSize.meta))
+                                .foregroundStyle(Tokens.text3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.2)) { proactiveSourcesOpen.toggle() }
+                        }
+                        SettingsButton(title: L("proactive.sources.manage"), variant: .secondary, size: .sm) {
+                            open(.connect)
+                        }
+                    }
+
+                    if richCount < 2 {
+                        proactiveLowSourcesBanner(richCount: richCount)
+                            .padding(.top, 4)
+                    }
+
+                    if proactiveSourcesOpen {
+                        ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
+                            if index > 0 {
+                                cardDivider
+                            }
+                            proactiveSourceRow(source)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+                .searchTarget("proactive.sources.title", active: highlightedSearchKey)
+
+                cardDivider
+                proactiveUsageCard
+                    .searchTarget("proactive.usage.title", active: highlightedSearchKey)
+            }
+        }
+        .onAppear { refreshProactiveUsage() }
+        .onReceive(NotificationCenter.default.publisher(for: RequestAudit.didChange)) { _ in
+            refreshProactiveUsage()
+        }
     }
 
-    /// How deeply Notchi gathers context and writes first (`ProactiveLevel`).
+    /// Dedicated Proactive sub-page (kept for deep-link compatibility).
+    private var proactivePane: some View {
+        proactiveSection
+    }
+
+    /// How far Notchi extends its proactive initiative (`ProactiveLevel`).
     /// Picking a level other than Off asks for Calendar and Reminders access.
     private var proactiveRow: some View {
-        settingRow(label: L("proactive.title"),
-                   info: proactive.level.hint(usageShare: proactiveUsageShare),
+        settingRow(label: L("proactive.level.title"),
+                   info: L("proactive.hint.\(proactive.level.rawValue)"),
                    aligned: true) {
             GlassMenu(title: proactive.level.label, items: ProactiveLevel.allCases.map { level in
                 GlassMenuItem(title: level.label, selected: proactive.level == level) {
@@ -7637,17 +7751,126 @@ struct InlineSettingsView: View {
                 }
             })
         }
-        .onAppear { refreshProactiveUsageShare() }
-        .onReceive(NotificationCenter.default.publisher(for: RequestAudit.didChange)) { _ in
-            refreshProactiveUsageShare()
+    }
+
+    /// Inline warning when fewer than 2 mail/cloud connectors are active for Proactive.
+    private func proactiveLowSourcesBanner(richCount: Int) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.sf(Tokens.TypeSize.form, weight: .medium))
+                .foregroundStyle(Tokens.accent)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L(richCount == 0 ? "proactive.sources.lowWarning.none" : "proactive.sources.lowWarning.few"))
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(Tokens.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Tokens.ink.opacity(0.05))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Tokens.ink.opacity(0.08), lineWidth: 1)
+                )
+        )
+    }
+
+    private func proactiveSourceRow(_ source: ProactiveSource) -> some View {
+        let subtitle: String = {
+            if let note = source.statusNote { return note }
+            return source.scansInBackground
+                ? L("proactive.sources.cap.scan")
+                : L("proactive.sources.cap.tools")
+        }()
+        return HStack(alignment: .center, spacing: 10) {
+            proactiveSourceIcon(source)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(source.title)
+                    .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                    .foregroundStyle(source.ready ? Tokens.text1 : Tokens.text2)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(Tokens.text3)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Toggle("", isOn: Binding(
+                get: { proactive.isSourceEnabled(source.id) },
+                set: { enabled in
+                    Haptics.levelChange()
+                    proactive.setSourceEnabled(source.id, enabled)
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(NotchSwitchToggleStyle())
+            .controlSize(.mini)
+            .tint(Tokens.switchTint)
+        }
+        .frame(minHeight: 38)
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func proactiveSourceIcon(_ source: ProactiveSource) -> some View {
+        switch source.kind {
+        case .connector(let id):
+            Image("ConnectorLogo-\(id)")
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 24, height: 24)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
+        case .macApp(let bundleID):
+            let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+                .map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSImage()
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 24, height: 24)
+        case .clipboard:
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Tokens.ink.opacity(0.08))
+                Image(systemName: "doc.on.clipboard")
+                    .font(.sf(12, weight: .medium))
+                    .foregroundStyle(Tokens.text2)
+            }
+            .frame(width: 24, height: 24)
         }
     }
 
-    private func refreshProactiveUsageShare() {
+    private var proactiveUsageCard: some View {
+        let share = proactiveUsage.share
+        let sharePctText: String = {
+            guard let share else { return "—" }
+            if share < 0.01 { return "<1%" }
+            return "\(min(100, max(1, Int((share * 100).rounded()))))%"
+        }()
+        let hasData = proactiveUsage.proactiveTokens > 0 && proactiveUsage.totalTokens > 0
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if hasData {
+                SettingInfo(L("proactive.usage.sentence", "\(proactiveUsage.proactiveRequests)", sharePctText))
+            } else {
+                SettingInfo(proactive.level.dailyRuns > 0
+                            ? L("proactive.usage.typical.\(proactive.level.rawValue)")
+                            : L("proactive.usage.inactive"))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func refreshProactiveUsage() {
         Task.detached(priority: .utility) {
-            let share = RequestAudit.shared.proactiveUsageShare(days: 7)
+            let summary = RequestAudit.shared.proactiveUsageSummary(days: 7)
             await MainActor.run {
-                proactiveUsageShare = share
+                proactiveUsage = summary
             }
         }
     }
@@ -8065,6 +8288,113 @@ struct InlineSettingsView: View {
                     telegramToken = copied.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
+        }
+    }
+
+    // MARK: - Email
+
+    /// The account's own address at nonobot.app (`NotchiMailbox`), for the
+    /// agent's `mailbox` tool. Off and unclaimed, the toggle opens the prefix
+    /// field; claimed, it turns the address on and off.
+    private var mailSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            settingRow(label: L("mail.title"), info: mailNote, aligned: true) {
+                Toggle("", isOn: Binding(
+                    get: { mailOn },
+                    set: { on in
+                        Haptics.levelChange()
+                        setMail(on)
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(NotchSwitchToggleStyle())
+                .controlSize(.mini)
+                .tint(Tokens.switchTint)
+            }
+            if let address = mail.status?.address {
+                HStack(spacing: 8) {
+                    Text(address)
+                        .font(.sf(Tokens.TypeSize.meta))
+                        .foregroundStyle(Tokens.text2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    TelegramStepPill(title: mailCopied ? L("signal.copied") : L("mail.copy")) {
+                        copyMailAddress(address)
+                    }
+                }
+                .padding(.top, -4)
+            }
+            if mailClaiming {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        SettingsTextField(placeholder: L("mail.prefix"), text: $mailPrefix,
+                                          onSubmit: { claimMail() }, clearable: false)
+                        Text("\(NotchiMailbox.suffix)@\(mail.status?.domain ?? NotchiMailbox.defaultDomain)")
+                            .font(.sf(Tokens.TypeSize.form))
+                            .foregroundStyle(Tokens.text2)
+                            .lineLimit(1)
+                            .fixedSize()
+                        if mail.busy {
+                            TelegramStepPill(title: L("telegram.checking"), action: nil)
+                        } else if !mailPrefix.isEmpty {
+                            TelegramStepPill(title: L("mail.claim")) { claimMail() }
+                        }
+                    }
+                    Text(L("mail.step1.detail"))
+                        .font(.sf(Tokens.TypeSize.meta))
+                        .foregroundStyle(Tokens.text3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .transition(.opacity)
+            }
+            if let error = mail.error {
+                Text(error)
+                    .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                    .foregroundStyle(Tokens.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .task { await mail.refresh() }
+    }
+
+    private var mailClaimed: Bool { mail.status?.address != nil }
+
+    private var mailClaiming: Bool { !mailClaimed && mailSetupOpen }
+
+    private var mailNote: String {
+        mailClaimed ? L("mail.ready") : L("mail.hint")
+    }
+
+    private func copyMailAddress(_ address: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(address, forType: .string)
+        mailCopied = true
+        Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            mailCopied = false
+        }
+    }
+
+    private var mailOn: Bool { mailClaimed ? mail.status?.enabled == true : mailSetupOpen }
+
+    private func setMail(_ on: Bool) {
+        withAnimation(.easeOut(duration: 0.16)) {
+            if mailClaimed {
+                Task { await mail.setEnabled(on) }
+            } else {
+                mailSetupOpen = on
+            }
+        }
+    }
+
+    private func claimMail() {
+        let prefix = mailPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !prefix.isEmpty, !mail.busy else { return }
+        Task {
+            await mail.claim(prefix: prefix)
+            if mailClaimed { mailSetupOpen = false }
         }
     }
 

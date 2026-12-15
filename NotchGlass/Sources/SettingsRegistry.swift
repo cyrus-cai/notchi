@@ -30,7 +30,7 @@ enum AppSettingsSection: String, CaseIterable, Sendable {
     static func parse(_ raw: String) -> AppSettingsSection? {
         switch SettingsRegistry.token(raw) {
         case "model", "search":                  return .model
-        case "chat":                             return .chat
+        case "chat", "proactive", "proactive_messages", "mail", "email": return .chat
         case "memory", "memories":               return .memory
         case "connect", "connectors":            return .connectors
         case "channels", "telegram", "signal":   return .channels
@@ -993,9 +993,9 @@ enum SettingsRegistry {
             id: "proactive_level",
             section: .chat,
             titleKey: "proactive.title",
-            hint: "off, minimal, balanced, or active",
+            hint: "off, minimal (explicit only), balanced (secretary), or active (collaborator)",
             kind: .enum(ProactiveLevel.allCases.map(\.rawValue)),
-            defaultsKeys: ["proactive.level"],
+            defaultsKeys: ["proactive.level", "proactive.disabledSources"],
             read: { _ in ProactiveEngine.shared.level.rawValue },
             prepare: { value, _ in
                 guard let level = parseProactiveLevel(value) else {
@@ -1593,10 +1593,10 @@ enum SettingsRegistry {
 
     static func parseProactiveLevel(_ raw: String) -> ProactiveLevel? {
         switch token(raw) {
-        case "off", "false", "disabled", "none": return .off
-        case "minimal", "low":                   return .minimal
-        case "balanced", "medium", "default":    return .balanced
-        case "active", "high":                   return .active
+        case "off", "false", "disabled", "none":                     return .off
+        case "minimal", "low", "explicit", "reminders":              return .minimal
+        case "balanced", "medium", "default", "secretary":           return .balanced
+        case "active", "high", "genius", "collaborator", "partner":  return .active
         default: return nil
         }
     }

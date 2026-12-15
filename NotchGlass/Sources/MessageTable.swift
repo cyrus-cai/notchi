@@ -262,6 +262,14 @@ struct MessageTable: NSViewRepresentable {
                     cells[id]?.removeFromSuperview()
                     cells[id] = nil
                 }
+                // Measure newly appended rows before sizing the document so the
+                // arrival glide targets their real height instead of the rough
+                // estimate (which otherwise shrinks or grows mid-flight).
+                if appended, contentWidth > 0, new.count - old.count <= 4 {
+                    for id in new[old.count...] {
+                        _ = cell(for: id)
+                    }
+                }
                 invalidate()
                 applyLayout()
                 if let (id, offset) = anchor, let i = index[id], controller?.holdsAbove != true {
@@ -750,7 +758,7 @@ struct MessageTable: NSViewRepresentable {
                     controller.openedAtEnd = true
                     controller.scrollToEnd()
                     moved = true
-                } else if controller.keepsEndOnResize, wasAtEnd {
+                } else if controller.keepsEndOnResize, wasAtEnd, controller.suppressesEndSnap?() != true {
                     controller.scrollToEnd()
                     moved = true
                 }

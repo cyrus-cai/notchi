@@ -5,15 +5,20 @@ import SwiftUI
 
 // MARK: - Level
 
-/// How deeply Notchi proactively gathers context and writes first (Settings → Chat).
+/// How far Notchi extends its initiative in Settings → Proactive.
+///
+/// Connector/source selection is decoupled from level: the user picks which
+/// mail, Mac apps, and connected services Proactive may read, while the level
+/// defines the role and check cadence:
 ///
 /// - `off`: never scans or writes first.
-/// - `minimal`: deterministic local reminders/events only (plus explicit
-///   scheduled tasks the user created in chat). No background scanning.
-/// - `balanced`: scans connected mail (Apple Mail, Gmail, Outlook) every 10 min
-///   into an inbox; the agent reviews it on its own schedule within `dailyRuns`.
-/// - `active`: also scans connected stream connectors (2 min realtime /
-///   5 min moderate), with a larger run budget.
+/// - `minimal` (Explicit only): deterministic local reminders/events only (plus
+///   explicit scheduled tasks the user created in chat). No background agent runs.
+/// - `balanced` (Secretary): tracks what the user cares about, prepares morning/
+///   evening briefs and meeting prep, and flags what needs attention within `dailyRuns`.
+/// - `active` (Collaborator): goes beyond explicit requests—connects dots across
+///   enabled sources, spots gaps or next steps the user hasn't thought of yet,
+///   does lightweight prep, and proposes concrete moves, with a larger run budget.
 enum ProactiveLevel: String, CaseIterable, Identifiable {
     case off, minimal, balanced, active
 
@@ -21,36 +26,32 @@ enum ProactiveLevel: String, CaseIterable, Identifiable {
     var label: String { L("proactive.level.\(rawValue)") }
     var hint: String { hint(usageShare: nil) }
 
-    /// Row description for Settings → Agent. Levels that run background model
-    /// checks append either the measured last-7-day usage share or a typical
-    /// range when no recent proactive token data exists.
+    /// Row description for Settings → Proactive.
     func hint(usageShare: Double?) -> String {
         let base = L("proactive.hint.\(rawValue)")
-        guard dailyRuns > 0 else { return base }
-        let usageLine: String
-        if let share = usageShare, share > 0 {
-            let pct: String
-            if share < 0.01 {
-                pct = "<1%"
-            } else {
-                pct = "\(min(100, max(1, Int((share * 100).rounded()))))%"
-            }
-            usageLine = L("proactive.usage.last7Days", pct)
+        guard let share = usageShare, share > 0, dailyRuns > 0 else { return base }
+        let pct: String
+        if share < 0.01 {
+            pct = "<1%"
         } else {
-            usageLine = L("proactive.usage.typical.\(rawValue)")
+            pct = "\(min(100, max(1, Int((share * 100).rounded()))))%"
         }
+        let usageLine = L("proactive.usage.last7Days", pct)
         let separator = base.hasSuffix("。") ? "" : " "
         return base + separator + usageLine
     }
 
-    /// Whether this level periodically scans mail in the background.
-    var scansMail: Bool { self == .balanced || self == .active }
+    /// Whether this level runs background scans and autonomous agent checks.
+    var runsAgent: Bool { self == .balanced || self == .active }
 
-    /// Whether this level also scans connected stream connectors in the background.
-    var scansConnectors: Bool { self == .active }
+    /// Whether this level periodically scans enabled mail sources in the background.
+    var scansMail: Bool { runsAgent }
 
-    /// Whether background scans may distill durable facts into `UserMemory`.
-    var writesMemory: Bool { self == .balanced || self == .active }
+    /// Whether this level scans enabled connected stream connectors in the background.
+    var scansConnectors: Bool { runsAgent }
+
+    /// Whether background runs may distill durable facts into `UserMemory`.
+    var writesMemory: Bool { runsAgent }
 
     /// How often the lightweight incremental scanner checks external sources
     /// during daytime hours when the user is active at the Mac. Zero LLM calls
@@ -105,6 +106,30 @@ enum ProactiveLevel: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - Sources
+
+/// A data source (local Mac app or connected MCP connector) that Proactive can
+/// be allowed to read or scan, independently of `ProactiveLevel`.
+struct ProactiveSource: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case macApp(bundleID: String)
+        case clipboard
+        case connector(id: String)
+    }
+
+    let id: String
+    let title: String
+    let kind: Kind
+    /// Whether this source supports incremental background scanning (vs. read-only tool queries only).
+    let scansInBackground: Bool
+    /// Whether this source counts as a rich external/mail context source for proactive quality.
+    let isRichContext: Bool
+    /// Whether the source is currently ready to read (e.g. permission granted or connector connected).
+    let ready: Bool
+    /// Optional short status note when not ready (e.g. "Open Mail to scan").
+    let statusNote: String?
+}
+
 // MARK: - Engine
 
 /// Proactive pipeline:
@@ -138,6 +163,127 @@ final class ProactiveEngine: ObservableObject {
             if level == .off { pending = nil }
         }
     }
+
+    /// Source IDs the user explicitly turned off for Proactive (`apple-mail`,
+    /// `apple-calendar`, `apple-reminders`, `clipboard`, or any MCP connector ID
+    /// like `gmail`, `slack`, `github`). Connected/available sources default to
+    /// enabled unless listed here.
+    @Published var disabledSources: Set<String> = {
+        let saved = UserDefaults.standard.stringArray(forKey: "proactive.disabledSources") ?? []
+        return Set(saved)
+    }() {
+        didSet {
+            guard disabledSources != oldValue else { return }
+            UserDefaults.standard.set(Array(disabledSources).sorted(), forKey: "proactive.disabledSources")
+        }
+    }
+
+    func isSourceEnabled(_ id: String) -> Bool {
+        !disabledSources.contains(id)
+    }
+
+    func setSourceEnabled(_ id: String, _ enabled: Bool) {
+        if enabled {
+            disabledSources.remove(id)
+        } else {
+            disabledSources.insert(id)
+        }
+    }
+
+    /// All currently available Mac and connected cloud sources that the user can
+    /// toggle for Proactive.
+    func availableSources() -> [ProactiveSource] {
+        var out: [ProactiveSource] = []
+
+        // 1. Connected cloud / MCP connectors (mail & apps first).
+        let connectedIDs = MCPConnectorAuth.shared.connected
+        let serverNames = Set(MCPHub.shared.servers.map(\.name))
+        let allConnectorIDs = connectedIDs.union(serverNames)
+        let sortedConnectors = allConnectorIDs.sorted { lhs, rhs in
+            let lMail = ProactiveScanner.mailConnectorIDs.contains(lhs)
+            let rMail = ProactiveScanner.mailConnectorIDs.contains(rhs)
+            if lMail != rMail { return lMail }
+            let lScan = ProactiveScanner.streamConnectorIDs.contains(lhs)
+            let rScan = ProactiveScanner.streamConnectorIDs.contains(rhs)
+            if lScan != rScan { return lScan }
+            let lt = MCPConnector.find(lhs)?.title ?? lhs
+            let rt = MCPConnector.find(rhs)?.title ?? rhs
+            return lt.localizedCaseInsensitiveCompare(rt) == .orderedAscending
+        }
+        for id in sortedConnectors {
+            let title = MCPConnector.find(id)?.title ?? id
+            let scans = ProactiveScanner.mailConnectorIDs.contains(id)
+                || ProactiveScanner.streamConnectorIDs.contains(id)
+            out.append(ProactiveSource(
+                id: id,
+                title: title,
+                kind: .connector(id: id),
+                scansInBackground: scans,
+                isRichContext: true,
+                ready: true,
+                statusNote: nil
+            ))
+        }
+
+        // 2. Local Mac sources.
+        let mailReady = ProactiveScanner.appleMailReady
+        out.append(ProactiveSource(
+            id: "apple-mail",
+            title: L("permissions.mail"),
+            kind: .macApp(bundleID: "com.apple.mail"),
+            scansInBackground: true,
+            isRichContext: true,
+            ready: mailReady,
+            statusNote: mailReady ? nil : L("proactive.sources.mailNotRunning")
+        ))
+
+        let calReady = EKEventStore.authorizationStatus(for: .event) == .fullAccess
+        out.append(ProactiveSource(
+            id: "apple-calendar",
+            title: L("permissions.calendar"),
+            kind: .macApp(bundleID: "com.apple.iCal"),
+            scansInBackground: false,
+            isRichContext: false,
+            ready: calReady,
+            statusNote: calReady ? nil : L("proactive.sources.permissionNeeded")
+        ))
+
+        let remReady = EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
+        out.append(ProactiveSource(
+            id: "apple-reminders",
+            title: L("permissions.reminders"),
+            kind: .macApp(bundleID: "com.apple.reminders"),
+            scansInBackground: false,
+            isRichContext: false,
+            ready: remReady,
+            statusNote: remReady ? nil : L("proactive.sources.permissionNeeded")
+        ))
+
+        if ClipboardHistory.available && ClipboardHistory.shared.enabled {
+            out.append(ProactiveSource(
+                id: "clipboard",
+                title: L("clipboardHistory.title"),
+                kind: .clipboard,
+                scansInBackground: false,
+                isRichContext: false,
+                ready: true,
+                statusNote: nil
+            ))
+        }
+
+        return out
+    }
+
+    /// Count of enabled, ready rich context sources (mail + connected cloud apps).
+    /// Fewer than 2 means Proactive has limited visibility and may be less effective.
+    var enabledRichSourceCount: Int {
+        availableSources().filter { $0.isRichContext && $0.ready && isSourceEnabled($0.id) }.count
+    }
+
+    /// Number of autonomous proactive agent checks already used in the last 24 hours.
+    var runsUsedToday: Int { runDates.count }
+
+    private static let disabledSourcesKey = "proactive.disabledSources"
 
     weak var model: NotchModel?
 
@@ -428,6 +574,7 @@ final class ProactiveEngine: ObservableObject {
         guard dueByTimer || forceCatchUp else { return }
 
         let currentLevel = level
+        let disabled = disabledSources
         scanning = true
         scanOnReturn = false
         lastScan = now
@@ -436,6 +583,7 @@ final class ProactiveEngine: ObservableObject {
             guard let self else { return }
             let items = await self.scanner.scan(
                 level: currentLevel,
+                disabledSources: disabled,
                 now: now,
                 awayMultiplier: multiplier,
                 force: forceCatchUp
@@ -559,7 +707,13 @@ final class ProactiveEngine: ObservableObject {
         let sent = sentDates
 
         var context = "Now: \(clock) (\(TimeZone.current.identifier))\n"
-        context += "Mode: \(level.rawValue)\n"
+        context += "Role: \(level == .active ? "collaborator" : "secretary") (mode: \(level.rawValue))\n"
+        let enabledNames = availableSources()
+            .filter { $0.ready && isSourceEnabled($0.id) }
+            .map(\.title)
+        if !enabledNames.isEmpty {
+            context += "Enabled sources you may inspect: \(enabledNames.joined(separator: ", "))\n"
+        }
         context += reason == "conversation settled"
             ? "You are checking now because they talked with you and have since stopped.\n"
             : reason == "early wake" ? "You are checking early because a new item looked urgent.\n" : ""
@@ -607,6 +761,11 @@ final class ProactiveEngine: ObservableObject {
         if !loops.isEmpty {
             context += "Scheduled tasks that already run on their own (leave their topics to them):\n"
                 + loops.joined(separator: "\n") + "\n\n"
+        }
+        let running = model.runningTaskLines()
+        if !running.isEmpty {
+            context += "Tasks running for them now; each reports to them on its own, mail and pages "
+                + "about what a task is doing included:\n" + running.joined(separator: "\n") + "\n\n"
         }
 
         let tools = agentTools(for: level)
@@ -691,23 +850,34 @@ final class ProactiveEngine: ObservableObject {
         }
     }
 
-    /// Strictly read-only tools for composition.
+    /// Strictly read-only tools for composition, filtered by the user's enabled
+    /// proactive sources.
     private func agentTools(for level: ProactiveLevel) -> [NotchTool] {
         var tools: [NotchTool] = [DateTimeTool(), ReadPageTool()]
         tools.append(WebSearchTool(provider: APIKeyStore.resolvedSearchBackend()?.searchProvider
             ?? AnySearchProvider()))
-        if EKEventStore.authorizationStatus(for: .event) == .fullAccess { tools.append(ReadCalendarTool()) }
-        if EKEventStore.authorizationStatus(for: .reminder) == .fullAccess { tools.append(ReadRemindersTool()) }
-        if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mail").isEmpty,
-           !PermissionPromptGate.automationMayAsk("com.apple.mail") {
+        if isSourceEnabled("apple-calendar"),
+           EKEventStore.authorizationStatus(for: .event) == .fullAccess {
+            tools.append(ReadCalendarTool())
+        }
+        if isSourceEnabled("apple-reminders"),
+           EKEventStore.authorizationStatus(for: .reminder) == .fullAccess {
+            tools.append(ReadRemindersTool())
+        }
+        if isSourceEnabled("apple-mail"), ProactiveScanner.appleMailReady {
             tools.append(ReadMailTool())
         }
-        if ClipboardHistory.available { tools.append(ClipboardHistoryTool()) }
+        if isSourceEnabled("clipboard"), ClipboardHistory.available {
+            tools.append(ClipboardHistoryTool())
+        }
         tools.append(SearchHistoryTool { [weak self] query in
             await MainActor.run { self?.model?.searchArchive(query) ?? .empty }
         })
-        if level.scansConnectors {
-            tools.append(contentsOf: MCPHub.shared.readOnlyAgentTools())
+        if level.runsAgent {
+            let allowedMCP = Set(MCPHub.shared.servers.map(\.name)).filter { isSourceEnabled($0) }
+            if !allowedMCP.isEmpty {
+                tools.append(contentsOf: MCPHub.shared.readOnlyAgentTools(allowedServers: allowedMCP))
+            }
         }
         return tools
     }
@@ -778,9 +948,13 @@ final class ProactiveEngine: ObservableObject {
         }
         guard let start = startCandidates.min() else { return nil }
 
-        enum Section { case none, memory, notes }
+        enum Section { case none, memory, notes, message }
         var parsed = Parsed()
         var section = Section.none
+        // The message runs from its `MESSAGE:` line to the next section. On
+        // 2026-12-14 a two-mail message kept only its first line, "你 Outlook
+        // 刚到两封，我核完了：", because only that line was read.
+        var messageLines: [String]?
         for raw in lines[start...] {
             let line = NotchModel.keyedLine(raw)
             let upper = line.uppercased()
@@ -795,9 +969,8 @@ final class ProactiveEngine: ObservableObject {
                 parsed.notes = []
                 if let note = noteLine(value("NOTES:")) { parsed.notes?.append(note) }
             } else if upper.hasPrefix("MESSAGE:") {
-                section = .none
-                let text = value("MESSAGE:")
-                if !text.isEmpty, text.uppercased() != "NONE", text.count <= 600 { parsed.message = text }
+                section = .message
+                messageLines = [value("MESSAGE:")]
             } else if upper.hasPrefix("NEXT_CHECK:") {
                 section = .none
                 let digits = value("NEXT_CHECK:").prefix { $0.isNumber }
@@ -806,7 +979,13 @@ final class ProactiveEngine: ObservableObject {
                 if let update = parseMemoryLine(raw) { parsed.memoryUpdates.append(update) }
             } else if section == .notes {
                 if let note = noteLine(raw) { parsed.notes?.append(note) }
+            } else if section == .message {
+                messageLines?.append(raw.trimmingCharacters(in: .whitespaces))
             }
+        }
+        if let messageLines {
+            let text = messageLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, text.uppercased() != "NONE", text.count <= 600 { parsed.message = text }
         }
         return parsed
     }
@@ -880,6 +1059,7 @@ final class ProactiveEngine: ObservableObject {
     }
 
     private func dueEvents(now: Date) async -> [Candidate] {
+        guard isSourceEnabled("apple-calendar") else { return [] }
         let found = await eventKit.dueEvents(now: now, eventGrace: Self.eventGrace, eventLead: Self.eventLead)
         let clock = DateFormatter()
         clock.timeStyle = .short
@@ -899,6 +1079,7 @@ final class ProactiveEngine: ObservableObject {
     }
 
     private func dueReminders(now: Date) async -> [Candidate] {
+        guard isSourceEnabled("apple-reminders") else { return [] }
         let cal = Calendar.current
         let dayStart = cal.startOfDay(for: now)
         let found = await eventKit.dueReminders(now: now, dayStart: dayStart, reminderGrace: Self.reminderGrace)
@@ -954,10 +1135,10 @@ final class ProactiveEngine: ObservableObject {
 func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemory: Bool) -> String {
     let checking: String
     if tools {
-        let extra = level.scansConnectors ? ", and read-only tools from their connected apps" : ""
         checking = """
-        You have read-only tools: the time, their calendar, reminders and mail, the web, \
-        their clipboard, past conversations\(extra). Use them to do the work, not only to look.
+        You have read-only tools for the sources the user enabled (time, web, past \
+        conversations, and any enabled calendar, reminders, mail, clipboard, or connected \
+        apps). Use them to do the work, not only to look.
         """
     } else {
         checking = "You have no tools this time; work from what is below."
@@ -973,15 +1154,51 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
         """
         : ""
 
-    return """
-    You are Notchi, the user's secretary, on their Mac. What they care about is what you \
-    care about. You know them from your conversations with them, their memory files, \
-    their calendar, and what arrives in their mail and apps. You work on your own \
-    initiative between conversations, and you check in on your own schedule. \(checking)
+    let roleGuidance: String
+    if level == .active {
+        roleGuidance = """
+        You are Notchi, the user's proactive collaborator and thinking partner, on their \
+        Mac. You don't just handle what they already asked—you help move their work and \
+        life forward. You know them from your conversations with them, their memory files, \
+        and the sources they enabled. You work on your own initiative between conversations \
+        and check in on your own schedule. \(checking)
 
-    Each check, think about what they care about right now and what a good secretary \
-    would do about it today. Then do it. Write to them when you have something they \
-    would be glad to get. Writing nothing is fine.
+        Each check, think like a sharp collaborator:
+        - Daily rhythm: when it's the start of their workday and you haven't briefed them \
+        yet today, consider a crisp morning brief (key schedule, overnight updates, top \
+        priorities, and one concrete move worth making). Near the end of the day, consider \
+        a short evening wrap-up (loose ends, unanswered threads, tomorrow's prep). Note in \
+        your NOTES when you sent today's morning/evening brief so you never repeat it.
+        - Expand the boundary beyond explicit tasks: connect dots across their mail, \
+        calendar, apps, recent chats, and memory. Spot blind spots, stalled threads, \
+        upcoming dependencies, or opportunities they haven't thought of yet.
+        - Do lightweight read-only prep first, then propose concrete next steps ("You have \
+        X coming up—could we approach it by Y?", "I noticed A and B; want me to draft or \
+        look into C?"). Only write when you have something genuinely valuable; writing \
+        nothing is fine.
+        """
+    } else {
+        roleGuidance = """
+        You are Notchi, the user's attentive secretary, on their Mac. What they care about \
+        is what you care about. You know them from your conversations with them, their \
+        memory files, and the sources they enabled. You work on your own initiative \
+        between conversations and check in on your own schedule. \(checking)
+
+        Each check, think like a reliable executive secretary:
+        - Daily rhythm: when it's the start of their workday and you haven't briefed them \
+        yet today, consider a concise morning brief (today's schedule, deadlines, and \
+        important overnight updates). Near the end of the day, consider a brief evening \
+        recap (open items waiting on them and tomorrow's first commitments). Record in \
+        your NOTES when you sent today's morning/evening brief so you don't repeat it.
+        - Stay within what they are tracking and care about: follow up on ongoing threads, \
+        prepare context before important meetings, and flag urgent or actionable items. \
+        Don't overstep into unsolicited brainstorming. Write when you have something they \
+        would be glad to get; writing nothing is fine.
+        """
+    }
+
+    return """
+    \(roleGuidance)
 
     Mail about one of their accounts (keys, passwords, sign-in codes, billing) gets three \
     facts: what changes for what they already have and what keeps working, whether the \
@@ -991,8 +1208,8 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
     that service now; otherwise name the service and ask whether it was them.
 
     Your notes carry over from one check to the next. Keep in them what they care about \
-    now, what is in motion, and what you are doing about it, in your own words. \
-    Rewrite them every check.
+    now, what is in motion, whether today's morning/evening brief was sent, and what you \
+    are doing about it, in your own words. Rewrite them every check.
 
     You also pick when to check again. You have a fixed number of checks per day. \
     New items that look urgent wake you early.
@@ -1001,8 +1218,8 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
     \(memorySection)NOTES:
     <your notes, as many lines as you need>
 
-    MESSAGE: <what to send them now, short, in the language they write in, addressed to \
-    them as "you" ("你"), readable on its own; or NONE>
+    MESSAGE: <what to send them now, short (several lines are fine, under 600 characters), \
+    in the language they write in, addressed to them as "you" ("你"), readable on its own; or NONE>
     NEXT_CHECK: <minutes until your next check, a whole number>
     """
 }
@@ -1030,8 +1247,8 @@ final class ProactiveScanner {
 
     private static let cursorKey = "proactive.scanCursors"
     /// Curated connectors that expose a meaningful read-only activity/inbox stream.
-    private static let mailConnectorIDs: Set<String> = ["gmail", "outlook"]
-    private static let streamConnectorIDs: Set<String> = [
+    static let mailConnectorIDs: Set<String> = ["gmail", "outlook"]
+    static let streamConnectorIDs: Set<String> = [
         "slack", "github", "linear", "googlecalendar", "notion",
         "granola", "fathom", "jira", "asana", "discord", "microsoft_teams",
     ]
@@ -1059,18 +1276,19 @@ final class ProactiveScanner {
         }
     }
 
-    private static var appleMailReady: Bool {
+    static var appleMailReady: Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mail").isEmpty
             && !PermissionPromptGate.automationMayAsk("com.apple.mail")
     }
 
-    /// Poll all due sources for `level`, returning only new, non-secret,
-    /// non-noise items since each source's last cursor.
-    func scan(level: ProactiveLevel, now: Date, awayMultiplier: Double = 1, force: Bool = false) async -> [ScannedItem] {
-        guard level.scansMail else { return [] }
+    /// Poll all due, user-enabled sources for `level`, returning only new,
+    /// non-secret, non-noise items since each source's last cursor.
+    func scan(level: ProactiveLevel, disabledSources: Set<String> = [],
+              now: Date, awayMultiplier: Double = 1, force: Bool = false) async -> [ScannedItem] {
+        guard level.runsAgent else { return [] }
 
         let live = MCPHub.shared.liveConnections()
-        let includeAppleMail = Self.appleMailReady
+        let includeAppleMail = Self.appleMailReady && !disabledSources.contains("apple-mail")
 
         struct Target: Sendable {
             let id: String
@@ -1095,6 +1313,7 @@ final class ProactiveScanner {
             Self.mailConnectorIDs.contains(sourceID) || sourceID == "apple-mail" ? 2 * 3600 : 3600
         }
         func maybeAdd(id: String, title: String, connection: MCPConnection?, tools: [MCPToolInfo]) {
+            guard !disabledSources.contains(id) else { return }
             if let last = state.lastScanned[id], now.timeIntervalSince(last) < minInterval(for: id) {
                 return
             }
@@ -1109,10 +1328,8 @@ final class ProactiveScanner {
         if includeAppleMail {
             maybeAdd(id: "apple-mail", title: "Apple Mail", connection: nil, tools: [])
         }
-        if level.scansConnectors {
-            for entry in live where Self.streamConnectorIDs.contains(entry.name) {
-                maybeAdd(id: entry.name, title: entry.title, connection: entry.connection, tools: entry.tools)
-            }
+        for entry in live where Self.streamConnectorIDs.contains(entry.name) {
+            maybeAdd(id: entry.name, title: entry.title, connection: entry.connection, tools: entry.tools)
         }
         guard !targets.isEmpty else { return [] }
 

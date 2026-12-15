@@ -373,7 +373,9 @@ addressed to the user.
 
 Never ask for a password, API key or code in a message, and never write one \
 out. When you need one from the user, call credentials action=request; when \
-you made one, save it with credentials action=save.
+an account you create needs a new password, call credentials action=generate \
+and use the reference it returns; when a site gives you a secret, store it \
+with credentials action=save.
 
 Answer in the user's language. Keep the answer short — a few sentences is \
 usually right — and never pad; go longer only when the question genuinely \
@@ -5931,6 +5933,7 @@ extension OpenAICompatAIService: AgentCapableService {
                 if echoReasoning, !m.reasoning.isEmpty { msg["reasoning_content"] = m.reasoning }
                 out.append(msg)
             case .toolResults(let results):
+                var toolImages: [ChatImage] = []
                 for r in results {
                     // `name` is required for Kimi's builtin-search echo to match
                     // (XII-118); OpenAI and the other vendors ignore the extra
@@ -5940,6 +5943,17 @@ extension OpenAICompatAIService: AgentCapableService {
                                               "content": r.result]
                     if !r.name.isEmpty { msg["name"] = toolName(r.name) }
                     out.append(msg)
+                    if !r.images.isEmpty { toolImages.append(contentsOf: r.images) }
+                }
+                if !toolImages.isEmpty {
+                    var parts: [[String: Any]] = [
+                        ["type": "text", "text": "Captured screen image from tool result:"]
+                    ]
+                    for image in toolImages {
+                        parts.append(["type": "image_url",
+                                      "image_url": ["url": "data:\(image.mediaType);base64,\(image.base64)"]])
+                    }
+                    out.append(["role": "user", "content": parts])
                 }
             }
         }
@@ -6222,8 +6236,21 @@ extension AnthropicAIService: AgentCapableService {
             case .toolResults(let results):
                 let content: [[String: Any]] = results.map { r in
                     var block: [String: Any] = ["type": "tool_result",
-                                                "tool_use_id": r.id,
-                                                "content": r.result]
+                                                "tool_use_id": r.id]
+                    if r.images.isEmpty {
+                        block["content"] = r.result
+                    } else {
+                        var parts: [[String: Any]] = [["type": "text", "text": r.result]]
+                        for image in r.images {
+                            parts.append([
+                                "type": "image",
+                                "source": ["type": "base64",
+                                           "media_type": image.mediaType,
+                                           "data": image.base64],
+                            ])
+                        }
+                        block["content"] = parts
+                    }
                     if r.isError { block["is_error"] = true }
                     return block
                 }

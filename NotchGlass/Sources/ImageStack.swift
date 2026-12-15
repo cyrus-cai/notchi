@@ -204,7 +204,6 @@ struct ImageExpandStack: View {
         .frame(width: contentWidth, height: contentHeight)
         .scaleEffect(scale, anchor: .leading)
         .frame(width: contentWidth * scale, height: contentHeight * scale, alignment: .leading)
-        .modifier(BubbleHoverTimestamp(date: timestamp, enabled: timestamp != nil))
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             // The gather target: the empty space the fan opened into. Only live

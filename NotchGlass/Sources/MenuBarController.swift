@@ -187,7 +187,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             }
         }
         mask.contentsScale = scale
-        mask.contents = Self.faceMask(blobs, scale: scale, flipped: mask.contentsAreFlipped())
+        mask.contents = Self.faceMask(blobs, scale: scale)
         CATransaction.commit()
     }
 
@@ -296,16 +296,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }()
 
     /// One frame of the face as an alpha mask for the eyes layer.
-    private static func faceMask(_ blobs: [NotchiBlob], scale: CGFloat, flipped: Bool) -> CGImage? {
+    private static func faceMask(_ blobs: [NotchiBlob], scale: CGFloat) -> CGImage? {
         let w = Int(faceSize.width * scale), h = Int(faceSize.height * scale)
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
                                   bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return nil }
-        if !flipped {
-            // The bitmap's y grows upward; the shapes are laid out y-down.
-            ctx.translateBy(x: 0, y: CGFloat(h))
-            ctx.scaleBy(x: 1, y: -1)
-        }
+        // A bitmap CGContext always has y growing upward, while CALayer always
+        // displays a CGImage top-to-bottom (row 0 at top) regardless of
+        // `contentsAreFlipped()`. Always flip the context into y-down space so
+        // the menu-bar face matches `NotchiMark` instead of mirroring vertically.
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
         ctx.scaleBy(x: scale, y: scale)
         drawFace(blobs, in: ctx, rect: CGRect(origin: .zero, size: faceSize))
         return ctx.makeImage()

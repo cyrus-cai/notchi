@@ -262,10 +262,10 @@ struct ReadFileTool: NotchTool {
         let type = UTType(filenameExtension: url.pathExtension)
         let text: String?
         if type?.conforms(to: .image) == true {
-            text = NotchModel.recognizedText(at: url)
+            text = await NotchModel.recognizedText(at: url)
             guard text != nil else { return "No text found in that image." }
         } else {
-            text = NotchModel.droppedFileText(url, type: type)
+            text = await NotchModel.droppedFileText(url, type: type)
         }
         guard let body = text else {
             return "Error: \(url.lastPathComponent) is not a PDF, text file or image, or it has no text."

@@ -838,13 +838,21 @@ enum CustomProvider {
     }
 
     /// Simple mode: questions go to this endpoint with a short system prompt,
-    /// the last few messages and web search as the only tool, and no title or memory requests
-    /// follow the answer. On by default, for small self-hosted models.
+    /// the last few messages, and web search plus the file tools; no title or
+    /// memory requests follow the answer. On by default, for small self-hosted models.
     static var simpleMode: Bool {
         get { UserDefaults.standard.object(forKey: simpleKey) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: simpleKey) }
     }
     private static let simpleKey = "custom_provider.simple"
+
+    /// The tools simple mode sends. write_file and edit_file only reach the
+    /// run while "Run commands" is on.
+    static let simpleTools: Set<String> = [
+        WebSearchTool.toolName,
+        ListFilesTool.toolName, ReadFileTool.toolName, FindFilesTool.toolName,
+        GrepFilesTool.toolName, WriteFileTool.toolName, EditFileTool.toolName,
+    ]
 
     /// Whether `service` is the custom endpoint running in simple mode.
     static func isSimple(_ service: AIService) -> Bool {
@@ -855,17 +863,30 @@ enum CustomProvider {
     /// before it.
     static let simpleContextMessages = 5
 
-    /// The whole system prompt in simple mode.
-    static func simpleSystemPrompt(customInstructions: String?, search: Bool) -> String {
+    /// The whole system prompt in simple mode. `tools` is what the run advertises.
+    static func simpleSystemPrompt(customInstructions: String?, tools: Set<String>) -> String {
         let fmt = DateFormatter()
         fmt.dateStyle = .full
         fmt.timeStyle = .none
         var prompt = "You are Notchi, an assistant on the user's Mac. Answer briefly "
             + "and directly, in the language the user writes in. Today is "
             + fmt.string(from: Date()) + "."
-        if search {
+        if tools.contains(WebSearchTool.toolName) {
             prompt += " Use web_search for news, prices, schedules and other facts that "
                 + "change; otherwise answer from what you know."
+        }
+        if tools.contains(ReadFileTool.toolName) {
+            prompt += "\n\nYou can work with files on this Mac. Find a file with "
+                + "find_files, list_files or grep_files, and read it with read_file."
+            if tools.contains(EditFileTool.toolName) {
+                prompt += " To change a file, read it first, then call edit_file with "
+                    + "old_text copied exactly from it; use write_file to create a file "
+                    + "or replace all of it. Never say a file changed until the tool "
+                    + "result says so."
+            } else {
+                prompt += " Changing files is turned off in Settings; say so when "
+                    + "the user asks for an edit."
+            }
         }
         if let custom = customInstructions?.trimmingCharacters(in: .whitespacesAndNewlines),
            !custom.isEmpty {

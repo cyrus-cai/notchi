@@ -343,13 +343,25 @@ final class RequestAudit: @unchecked Sendable {
         writes.sync { loadFromDisk() }
     }
 
-    /// Share (0...1) of model tokens spent on proactive runs over the last
-    /// `days` days, or `nil` when there is no proactive (or total) token data
-    /// recorded in that window.
-    func proactiveUsageShare(days: Int = 7, now: Date = Date()) -> Double? {
+    /// Summary of proactive token usage over a rolling window.
+    struct ProactiveUsageSummary: Equatable, Sendable {
+        let proactiveTokens: Int
+        let totalTokens: Int
+        let proactiveRequests: Int
+        /// Share (0...1) of total tokens spent on proactive runs, or `nil` when
+        /// there is no proactive (or total) token data recorded in that window.
+        var share: Double? {
+            guard totalTokens > 0, proactiveTokens > 0 else { return nil }
+            return Double(proactiveTokens) / Double(totalTokens)
+        }
+    }
+
+    /// Token usage breakdown for proactive runs over the last `days` days.
+    func proactiveUsageSummary(days: Int = 7, now: Date = Date()) -> ProactiveUsageSummary {
         let cutoff = now.addingTimeInterval(-Double(days) * 24 * 60 * 60)
         var total = 0
         var proactive = 0
+        var requests = 0
         for entry in recent {
             guard entry.at >= cutoff else { continue }
             guard entry.transport == .http || entry.transport == .cli else { continue }
@@ -358,10 +370,21 @@ final class RequestAudit: @unchecked Sendable {
             total += tokens
             if entry.surface == "proactive" {
                 proactive += tokens
+                requests += 1
             }
         }
-        guard total > 0, proactive > 0 else { return nil }
-        return Double(proactive) / Double(total)
+        return ProactiveUsageSummary(
+            proactiveTokens: proactive,
+            totalTokens: total,
+            proactiveRequests: requests
+        )
+    }
+
+    /// Share (0...1) of model tokens spent on proactive runs over the last
+    /// `days` days, or `nil` when there is no proactive (or total) token data
+    /// recorded in that window.
+    func proactiveUsageShare(days: Int = 7, now: Date = Date()) -> Double? {
+        proactiveUsageSummary(days: days, now: now).share
     }
 
     /// What was sent for one record, pretty-printed JSON. Nil when no copy was

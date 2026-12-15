@@ -3,6 +3,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
 import IOKit.pwr_mgt
+import Network
 import SwiftUI
 import SystemConfiguration
 import UniformTypeIdentifiers
@@ -57,6 +58,18 @@ final class SignalBridge: ObservableObject {
             .appendingPathComponent("Library/Logs/Notchi", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("signal.log")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? Int, size > 512 * 1024,
+           let existing = try? Data(contentsOf: url), existing.count > 256 * 1024 {
+            let tail = existing.suffix(256 * 1024)
+            let trimmed: Data
+            if let nl = tail.firstIndex(of: 0x0A) {
+                trimmed = Data(tail[tail.index(after: nl)...])
+            } else {
+                trimmed = Data(tail)
+            }
+            try? trimmed.write(to: url, options: .atomic)
+        }
         let stamp = ISO8601DateFormatter().string(from: Date())
         let data = Data("\(stamp) \(line)\n".utf8)
         if let h = try? FileHandle(forWritingTo: url) {
@@ -140,8 +153,24 @@ final class SignalBridge: ObservableObject {
     private var daemonStdin: FileHandle?
     private var activeProxyURL: String?
     private var proxyStore: SCDynamicStore?
+    private var proxyReloadTask: Task<Void, Never>?
     private var linkTask: Task<Void, Never>?
     private var installProcess: Process?
+
+    /// Active `subscribeReceive` ID in `--receive-mode=manual`, so we can tear
+    /// down and rebuild a stale WebSocket stream without restarting the JVM.
+    private var receiveSubscriptionID: Int?
+    private var lastReceiveActivityAt = Date()
+    private var lastReceiveRefreshAt = Date.distantPast
+    private var refreshingReceive = false
+    private var receiveWatchdogTask: Task<Void, Never>?
+    private var receiveRefreshTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
+    private var networkMonitor: NWPathMonitor?
+    private var lastNetworkSignature: String?
+
+    private static let receiveIdleRefreshSeconds: TimeInterval = 15 * 60
+    private static let stderrRefreshCooldownSeconds: TimeInterval = 30
 
     private var nextRpcID = 1
     private var pendingRPC: [Int: CheckedContinuation<[String: Any], Never>] = [:]
@@ -244,6 +273,7 @@ final class SignalBridge: ObservableObject {
     /// At app quit: terminate any running child processes cleanly.
     func stop() {
         stopWatchingSystemProxy()
+        stopWatchingWakeAndNetwork()
         cancelLink()
         stopDaemon()
         if let p = installProcess, p.isRunning { p.terminate() }
@@ -251,12 +281,21 @@ final class SignalBridge: ObservableObject {
     }
 
     /// Restarts the running `signal-cli` daemon when the resolved proxy changes
-    /// (Settings → General proxy field or macOS system proxy toggle).
+    /// (Settings → General proxy field or macOS system proxy toggle). Debounced
+    /// so transient `SCDynamicStore` bursts do not thrash the daemon.
     func reloadForProxyChange() {
         guard daemonTask != nil else { return }
         let next = ProxyConfig.resolved()?.url
         guard next != activeProxyURL else { return }
-        startDaemon(ensureGroup: isPaired)
+        proxyReloadTask?.cancel()
+        proxyReloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, let self, self.daemonTask != nil else { return }
+            let latest = ProxyConfig.resolved()?.url
+            guard latest != self.activeProxyURL else { return }
+            Self.log("daemon: proxy changed \(self.activeProxyURL ?? "direct") -> \(latest ?? "direct"), restarting")
+            self.startDaemon(ensureGroup: self.isPaired, reason: "proxyChange")
+        }
     }
 
     /// Begins setup: ensures the single multi-account `signal-cli jsonRpc`
@@ -611,18 +650,23 @@ final class SignalBridge: ObservableObject {
         // Daemon is already warm in the same JVM — set up the Notchi chat immediately.
         if daemonProcess?.isRunning == true {
             Task { @MainActor [weak self] in
-                await self?.ensureNotchiGroup()
+                guard let self else { return }
+                await self.ensureNotchiGroup()
+                await self.ensureReceiveSubscription(reason: "paired")
             }
         } else {
-            startDaemon(ensureGroup: true)
+            startDaemon(ensureGroup: true, reason: "paired")
         }
     }
 
     // MARK: - JSON-RPC Daemon (Single Multi-Account JVM)
 
-    private func startDaemon(ensureGroup: Bool) {
+    private func startDaemon(ensureGroup: Bool, reason: String = "start") {
         stopDaemon()
         startWatchingSystemProxy()
+        startWatchingWakeAndNetwork()
+        startReceiveWatchdog()
+        Self.log("daemon: starting reason=\(reason)")
         daemonTask = Task { [weak self] in
             var backoff: UInt64 = 2
             var shouldEnsure = ensureGroup
@@ -645,6 +689,12 @@ final class SignalBridge: ObservableObject {
     }
 
     private func stopDaemon() {
+        proxyReloadTask?.cancel()
+        proxyReloadTask = nil
+        receiveWatchdogTask?.cancel()
+        receiveWatchdogTask = nil
+        receiveRefreshTask?.cancel()
+        receiveRefreshTask = nil
         daemonTask?.cancel()
         daemonTask = nil
         activeProxyURL = nil
@@ -653,6 +703,8 @@ final class SignalBridge: ObservableObject {
 
     private func terminateDaemonProcess() {
         daemonStdin = nil
+        receiveSubscriptionID = nil
+        refreshingReceive = false
         if let p = daemonProcess {
             if p.isRunning { p.terminate() }
             daemonProcess = nil
@@ -665,26 +717,45 @@ final class SignalBridge: ObservableObject {
     }
 
     private func runDaemonSession(cli: String, ensureGroup: Bool) async {
-        // Multi-account JSON-RPC mode: one process handles linking, cleanup, groups, and messaging.
+        // Multi-account JSON-RPC mode with manual receive subscription:
+        // one process handles linking, cleanup, groups, and messaging, and we
+        // can explicitly tear down / rebuild the Signal receive WebSocket via
+        // `unsubscribeReceive` + `subscribeReceive` whenever a proxy or wake
+        // leaves the stream silently stuck.
         let proxy = ProxyConfig.resolved()
         activeProxyURL = proxy?.url
-        let p = Self.makeSignalProcess(cli, ["jsonRpc"], proxy: proxy)
+        let p = Self.makeSignalProcess(cli, ["jsonRpc", "--receive-mode=manual"], proxy: proxy)
         let inPipe = Pipe()
         let outPipe = Pipe()
+        let errPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = FileHandle.nullDevice
+        p.standardError = errPipe
 
         daemonProcess = p
         daemonStdin = inPipe.fileHandleForWriting
+        receiveSubscriptionID = nil
+        lastReceiveActivityAt = Date()
 
-        let buffer = LineBuffer()
+        let outBuffer = LineBuffer()
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
             guard !chunk.isEmpty else { return }
-            for lineData in buffer.appendLines(chunk) where !lineData.isEmpty {
+            for lineData in outBuffer.appendLines(chunk) where !lineData.isEmpty {
                 Task { @MainActor [weak self] in
                     self?.handleRPCLine(lineData)
+                }
+            }
+        }
+
+        let errBuffer = LineBuffer()
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else { return }
+            for lineData in errBuffer.appendLines(chunk) where !lineData.isEmpty {
+                guard let text = String(data: lineData, encoding: .utf8) else { continue }
+                Task { @MainActor [weak self] in
+                    self?.handleStderrLine(text)
                 }
             }
         }
@@ -692,7 +763,11 @@ final class SignalBridge: ObservableObject {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             p.terminationHandler = { [weak self] proc in
                 outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                let status = proc.terminationStatus
+                let reason = proc.terminationReason.rawValue
                 Task { @MainActor [weak self] in
+                    Self.log("daemon: exited status=\(status) reason=\(reason)")
                     if self?.daemonProcess === proc {
                         self?.terminateDaemonProcess()
                     }
@@ -701,13 +776,18 @@ final class SignalBridge: ObservableObject {
             }
             do {
                 try ShellEnvironment.runService(p)
-                if ensureGroup, let acc = self.account, !acc.isEmpty {
+                if let acc = self.account, !acc.isEmpty {
                     Task { @MainActor [weak self] in
                         guard let self, self.daemonProcess === p else { return }
-                        await self.ensureNotchiGroup()
+                        if ensureGroup {
+                            await self.ensureNotchiGroup()
+                        }
+                        guard self.daemonProcess === p else { return }
+                        await self.ensureReceiveSubscription(reason: "startup")
                     }
                 }
             } catch {
+                Self.log("daemon: launch failed error=\(error.localizedDescription)")
                 self.terminateDaemonProcess()
                 done.resume()
             }
@@ -793,9 +873,146 @@ final class SignalBridge: ObservableObject {
     }
 
     private func stopWatchingSystemProxy() {
+        proxyReloadTask?.cancel()
+        proxyReloadTask = nil
         if let store = proxyStore {
             SCDynamicStoreSetDispatchQueue(store, nil)
             proxyStore = nil
+        }
+    }
+
+    // MARK: - Receive Subscription Health & Recovery
+
+    /// Tears down any existing `subscribeReceive` subscription and creates a
+    /// fresh one so `signal-cli` opens a new Signal WebSocket and drains any
+    /// messages queued behind a dead proxy tunnel. Falls back to restarting the
+    /// daemon if the RPC itself fails or times out.
+    private func ensureReceiveSubscription(reason: String) async {
+        guard let account, !account.isEmpty, daemonProcess?.isRunning == true else { return }
+        guard !refreshingReceive else { return }
+        refreshingReceive = true
+        defer { refreshingReceive = false }
+
+        if let existing = receiveSubscriptionID {
+            receiveSubscriptionID = nil
+            let unsub = await rpc("unsubscribeReceive", [
+                "account": account,
+                "subscription": existing,
+            ], timeoutSeconds: 10)
+            if let err = unsub["error"] as? [String: Any] {
+                let msg = (err["message"] as? String) ?? "unknown"
+                Self.log("receive: unsubscribe id=\(existing) failed (\(msg)) reason=\(reason)")
+            }
+        }
+
+        guard daemonProcess?.isRunning == true else { return }
+        let sub = await rpc("subscribeReceive", ["account": account], timeoutSeconds: 15)
+        if let id = (sub["result"] as? NSNumber)?.intValue {
+            receiveSubscriptionID = id
+            let now = Date()
+            lastReceiveActivityAt = now
+            lastReceiveRefreshAt = now
+            Self.log("receive: subscribed id=\(id) reason=\(reason)")
+        } else {
+            let msg = ((sub["error"] as? [String: Any])?["message"] as? String) ?? "unknown"
+            Self.log("receive: subscribe failed (\(msg)) reason=\(reason), restarting daemon")
+            if daemonTask != nil {
+                startDaemon(ensureGroup: isPaired, reason: "subscribeFailed")
+            }
+        }
+    }
+
+    private func scheduleReceiveRefresh(reason: String, delaySeconds: Double) {
+        guard isPaired, daemonProcess?.isRunning == true else { return }
+        receiveRefreshTask?.cancel()
+        receiveRefreshTask = Task { @MainActor [weak self] in
+            if delaySeconds > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.ensureReceiveSubscription(reason: reason)
+        }
+    }
+
+    /// Periodically refreshes the receive subscription when no incoming Signal
+    /// traffic (messages, receipts, sync events) has arrived for 15 minutes,
+    /// recovering from proxies that silently drop idle WebSockets.
+    private func startReceiveWatchdog() {
+        receiveWatchdogTask?.cancel()
+        receiveWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard self.isPaired, self.daemonProcess?.isRunning == true else { continue }
+                let idle = Date().timeIntervalSince(self.lastReceiveActivityAt)
+                if self.receiveSubscriptionID == nil {
+                    await self.ensureReceiveSubscription(reason: "watchdogMissing")
+                } else if idle >= Self.receiveIdleRefreshSeconds {
+                    await self.ensureReceiveSubscription(reason: "idleWatchdog")
+                }
+            }
+        }
+    }
+
+    private func startWatchingWakeAndNetwork() {
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleReceiveRefresh(reason: "wake", delaySeconds: 3)
+                }
+            }
+        }
+        if networkMonitor == nil {
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                let ifaces = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+                let sig = "\(path.status)-\(ifaces)"
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let prev = self.lastNetworkSignature
+                    self.lastNetworkSignature = sig
+                    guard let prev, prev != sig, path.status == .satisfied else { return }
+                    self.scheduleReceiveRefresh(reason: "networkChange", delaySeconds: 3)
+                }
+            }
+            monitor.start(queue: DispatchQueue(label: "com.notchglass.signal.network"))
+            networkMonitor = monitor
+        }
+    }
+
+    private func stopWatchingWakeAndNetwork() {
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
+        if let monitor = networkMonitor {
+            monitor.cancel()
+            networkMonitor = nil
+        }
+        lastNetworkSignature = nil
+    }
+
+    private func handleStderrLine(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let lower = trimmed.lowercased()
+        let isDiagnostic = trimmed.hasPrefix("WARN ") || trimmed.hasPrefix("ERROR ")
+            || lower.contains("exception") || lower.contains("websocket")
+            || lower.contains("timeout") || lower.contains("connection reset")
+            || lower.contains("broken pipe") || lower.contains("unable to connect")
+        if isDiagnostic {
+            Self.log("stderr: \(String(trimmed.prefix(300)))")
+        }
+        let isStreamFailure = lower.contains("websocket") && (lower.contains("closed") || lower.contains("error") || lower.contains("fail") || lower.contains("disconnect") || lower.contains("timeout"))
+            || lower.contains("connection reset") || lower.contains("broken pipe")
+            || lower.contains("sockettimeoutexception")
+        if isStreamFailure,
+           Date().timeIntervalSince(lastReceiveRefreshAt) >= Self.stderrRefreshCooldownSeconds {
+            scheduleReceiveRefresh(reason: "stderr", delaySeconds: 3)
         }
     }
 
@@ -1144,8 +1361,21 @@ final class SignalBridge: ObservableObject {
             params.removeValue(forKey: "previewDescription")
             response = await rpc("send", params)
         }
+        if let error = response["error"] as? [String: Any] {
+            let msg = (error["message"] as? String) ?? "unknown"
+            Self.log("send: failed error=\(String(msg.prefix(200)))")
+        }
         if let result = response["result"] as? [String: Any],
            let ts = (result["timestamp"] as? NSNumber)?.int64Value {
+            if let results = result["results"] as? [[String: Any]] {
+                let failures = results.compactMap { item -> String? in
+                    let t = (item["type"] as? String) ?? ""
+                    return (t.isEmpty || t == "SUCCESS") ? nil : t
+                }
+                if !failures.isEmpty {
+                    Self.log("send: partial/delivery failure ts=\(ts) types=\(failures)")
+                }
+            }
             recordSentTimestamp(ts)
             return ts
         }
@@ -1214,11 +1444,16 @@ final class SignalBridge: ObservableObject {
     }
 
     private func handleReceive(_ params: [String: Any]) {
-        guard let account, let envelope = params["envelope"] as? [String: Any] else {
+        lastReceiveActivityAt = Date()
+        // In `--receive-mode=manual`, notifications arrive wrapped as
+        // `{subscription: N, result: {envelope: {...}, account: "..."}}`.
+        let payload = (params["result"] as? [String: Any]) ?? params
+        guard let account, let envelope = payload["envelope"] as? [String: Any] else {
             Self.log("receive: no account or envelope")
             return
         }
-        if let receiveAccount = params["account"] as? String, receiveAccount != account {
+        if let receiveAccount = (payload["account"] as? String) ?? (params["account"] as? String),
+           receiveAccount != account {
             Self.log("receive: other account")
             return
         }

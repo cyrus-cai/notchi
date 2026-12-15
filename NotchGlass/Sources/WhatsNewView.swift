@@ -423,6 +423,8 @@ struct WhatsNewView: View {
                 if SignalBridge.shared.state == .off {
                     Task { await SignalBridge.shared.beginSetup() }
                 }
+            case .mail:
+                model.openMailSettings()
             }
         } label: {
             Text(action.title)
@@ -439,7 +441,7 @@ struct WhatsNewView: View {
         switch action {
         case .forceClickPressure:
             !model.forceClickPressure.isEnabled
-        case .audit, .signal:
+        case .audit, .signal, .mail:
             true
         }
     }
@@ -469,7 +471,7 @@ struct WhatsNewView: View {
                             .strokeBorder(Tokens.hairline, lineWidth: 0.75)
                     )
                     .accessibilityHidden(true)
-            case .audit, .signal:
+            case .audit, .signal, .mail:
                 EmptyView()
             }
         }

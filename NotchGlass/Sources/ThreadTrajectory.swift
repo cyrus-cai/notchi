@@ -732,6 +732,18 @@ extension ThreadTrajectory {
         return steps
     }
 
+    /// Blocks the harness appends to a tool's result: the browser guide on
+    /// the run's first browser call and the round facts after each round.
+    static let appendedBlockHeads = ["\n\n[How to work a site", "\n\n[Harness note"]
+
+    /// `text` up to the first block the harness appended. On 2026-12-14 a
+    /// resumed NeoHeberg round listed 20 older browser calls whose line ends
+    /// were all the same round note, so the end of each page result was lost.
+    static func toolOwnText(_ text: String) -> String {
+        let cut = appendedBlockHeads.compactMap { text.range(of: $0)?.lowerBound }.min()
+        return cut.map { String(text[..<$0]) } ?? text
+    }
+
     /// The steps of the resumed round older than the ones `resumeReplay`
     /// replays, one line per call: the tool, the start of its arguments, and
     /// the start and end of its result. Nil when every step is replayed.
@@ -750,7 +762,7 @@ extension ThreadTrajectory {
                 let args = flat(String(call.arguments.prefix(160)))
                 var outcome = "no result recorded"
                 if let result = step.results[call.id] {
-                    let text = flat(result.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let text = flat(Self.toolOwnText(result.text).trimmingCharacters(in: .whitespacesAndNewlines))
                     outcome = text.count > 240
                         ? String(text.prefix(120)) + " … " + String(text.suffix(120))
                         : text

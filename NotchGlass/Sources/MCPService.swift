@@ -1116,11 +1116,14 @@ final class MCPHub: ObservableObject {
     }
 
     /// Strictly read-only MCP tools for unattended background wakes. Excludes
-    /// meta-executors that can dispatch arbitrary write actions.
-    func readOnlyAgentTools() -> [NotchTool] {
+    /// meta-executors that can dispatch arbitrary write actions. When
+    /// `allowedServers` is non-nil, only servers whose name is in the set are
+    /// included.
+    func readOnlyAgentTools(allowedServers: Set<String>? = nil) -> [NotchTool] {
         var out: [NotchTool] = []
         var taken = Set<String>()
         for name in connections.keys.sorted() {
+            if let allowedServers, !allowedServers.contains(name) { continue }
             guard let connection = connections[name] else { continue }
             for info in tools[name] ?? [] where info.readOnly {
                 let upper = info.name.uppercased()

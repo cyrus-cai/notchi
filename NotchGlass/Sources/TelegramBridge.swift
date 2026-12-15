@@ -1559,7 +1559,7 @@ final class TelegramBridge: ObservableObject {
             found.files.append(await audioAttachment(document, kind: "Audio", chatID: chatID))
             return found
         }
-        let text = await Task.detached { NotchModel.droppedFileText(url, type: type) }.value
+        let text = await Task.detached { await NotchModel.droppedFileText(url, type: type) }.value
         if let text {
             found.files.append(.init(name: name, text: text))
         } else {

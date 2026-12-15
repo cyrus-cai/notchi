@@ -1,7 +1,8 @@
 import AppKit
 import ApplicationServices
-import Darwin
+import CoreGraphics
 import Foundation
+import ScreenCaptureKit
 
 /// The last app other than Notchi that was frontmost. Opening the panel and
 /// typing in it can make Notchi the frontmost app, so "what the user is looking
@@ -37,301 +38,181 @@ final class FrontAppTracker {
     }
 }
 
-/// `current_context`: what the user has in front of them — the app, its window
-/// title, and for a browser the page (address and text), for Mail the selected
-/// message, for Terminal or iTerm the tab's folder and recent output. Lets
-/// "这篇文章讲了什么", "帮我回这封邮件" or "这个报错怎么修" work without copying.
-struct CurrentContextTool: NotchTool {
+/// Requests Screen Recording permission on demand (once per session), holding
+/// Notchi's panel open via `PermissionPromptGate` while the user allows it.
+@MainActor
+private enum ScreenContextPermission {
+    private static var prompted = false
+
+    /// Returns true if the guide was just opened in this call.
+    static func requestIfNeeded() -> Bool {
+        if CGPreflightScreenCaptureAccess() { return false }
+        guard !prompted else { return false }
+        prompted = true
+        PermissionPromptGate.enter()
+        ScreenPermissionGuideController.shared.showScreenRecordingGuide()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            PermissionPromptGate.exit()
+        }
+        return true
+    }
+}
+
+/// `current_context`: captures what is currently on the user's screen (excluding
+/// Notchi's own windows) via `ScreenCaptureKit`. Vision-capable models receive
+/// the screenshot directly; text-only models receive OCR text. Works across any
+/// browser or app with a single on-demand Screen Recording permission.
+struct CurrentContextTool: VisualTool {
     static let toolName = "current_context"
     let name = toolName
     let description = """
-    Reads what the user is looking at on this Mac: the app in front, its window \
-    title, the open web page (address and text) when it is a browser, the \
-    selected message when it is Mail, the selected files when it is Finder, and \
-    the working directory and recent output when it is Terminal or iTerm (run \
-    fixes in that directory). Call only when the question points at \
-    something on screen that they did not paste or select — "this article", \
-    "this page", "this email", "这篇", "这封", "这个页面" — and answer from the result.
+    Captures what is currently on the user's screen (excluding Notchi's own \
+    windows) together with the frontmost app name. Works for any browser, web \
+    page, document, image, terminal, or app. Call whenever the user points at \
+    something on screen they did not paste or attach — "this", "what is this", \
+    "this page", "this error", "这个干嘛用的", "这篇", "这个页面" — and answer \
+    directly from what you see.
     """
     let schema: [String: Any] = ["type": "object", "properties": [String: Any]()]
 
-    /// Page text and message bodies, cut to this.
-    private static let textLimit = 8000
+    /// Whether the active model accepts image inputs directly.
+    let supportsVision: Bool
 
-    private static let browsers: [String: Browser] = [
-        "com.apple.Safari": .safari,
-        "com.apple.SafariTechnologyPreview": .safari,
-        "com.google.Chrome": .chromium,
-        "com.google.Chrome.beta": .chromium,
-        "com.microsoft.edgemac": .chromium,
-        "com.brave.Browser": .chromium,
-        "company.thebrowser.Browser": .chromium,   // Arc
-        "com.vivaldi.Vivaldi": .chromium,
-    ]
-
-    private enum Browser { case safari, chromium }
-
-    /// What the model is told when a read did not work.
-    private struct Failure: Error {
-        let message: String
-        init(_ message: String) { self.message = message }
+    init(supportsVision: Bool = true) {
+        self.supportsVision = supportsVision
     }
 
+    private static let textLimit = 8000
+
     func execute(_ input: [String: Any]) async throws -> String {
-        guard let app = await MainActor.run(body: { FrontAppTracker.shared.current }) else {
-            return "No app is in front."
-        }
-        let appName = app.localizedName ?? "an app"
-        let bundleID = app.bundleIdentifier ?? ""
-        var lines = ["App in front: \(appName)" + (bundleID.isEmpty ? "" : " (\(bundleID))")]
-        if let title = Self.windowTitle(pid: app.processIdentifier) {
-            lines.append("Window: \(title)")
+        try await runVisual(input).text
+    }
+
+    func runVisual(_ input: [String: Any]) async throws -> (text: String, images: [ChatImage]) {
+        let app = await MainActor.run { FrontAppTracker.shared.current }
+        var lines: [String] = []
+        if let app {
+            let appName = app.localizedName ?? "an app"
+            let bundleID = app.bundleIdentifier ?? ""
+            lines.append("App in front: \(appName)" + (bundleID.isEmpty ? "" : " (\(bundleID))"))
+            if AXIsProcessTrusted(), let title = Self.windowTitle(pid: app.processIdentifier) {
+                lines.append("Window: \(title)")
+            }
         }
 
-        // The AppleScript reads below may raise the Automation prompt for this
-        // app: hold the panel while they run (`PermissionPromptGate`).
-        let mayAsk = PermissionPromptGate.automationMayAsk(pid: app.processIdentifier)
-        if mayAsk { PermissionPromptGate.enter() }
-        defer { if mayAsk { PermissionPromptGate.exit() } }
-
-        if let browser = Self.browsers[bundleID] {
-            switch Self.frontTab(browser: browser, appName: appName) {
-            case .success(let tab):
-                lines.append("Page title: \(tab.title)")
-                lines.append("Address: \(tab.url)")
-                if tab.url.hasPrefix("http"),
-                   let text = try? await ReadPageTool().execute(["url": tab.url]) {
-                    lines.append("Page text (fetched from the address, may differ from a signed-in view):\n"
-                                 + Self.cut(text))
-                }
-            case .failure(let failure):
-                lines.append(failure.message)
+        guard CGPreflightScreenCaptureAccess() else {
+            let promptedNow = await MainActor.run { ScreenContextPermission.requestIfNeeded() }
+            if promptedNow {
+                lines.append("Screen Recording permission is not granted yet. Notchi just opened the Screen Recording permission settings so the user can allow it — tell them to enable Screen Recording for Notchi and ask again.")
+            } else {
+                lines.append("Screen Recording permission is not granted, so Notchi cannot see the screen. Ask the user to enable Notchi in System Settings → Privacy & Security → Screen & System Audio Recording.")
             }
-        } else if bundleID == "com.apple.finder" {
-            switch Self.finderSelection() {
-            case .success(let files): lines.append(files)
-            case .failure(let failure): lines.append(failure.message)
-            }
-        } else if bundleID == "com.apple.mail" {
-            switch Self.selectedMail() {
-            case .success(let mail): lines.append(mail)
-            case .failure(let failure): lines.append(failure.message)
-            }
-        } else if let terminal = Self.terminals[bundleID] {
-            switch Self.terminalTab(terminal) {
-            case .success(let tab): lines.append(tab)
-            case .failure(let failure): lines.append(failure.message)
-            }
-        } else if let text = Self.focusedText(pid: app.processIdentifier) {
-            lines.append("Text in the focused field:\n" + Self.cut(text))
+            return (lines.joined(separator: "\n"), [])
         }
-        return lines.joined(separator: "\n")
+
+        guard let captured = await Self.captureScreen(frontPID: app?.processIdentifier) else {
+            lines.append("Failed to capture the current screen.")
+            return (lines.joined(separator: "\n"), [])
+        }
+
+        if supportsVision {
+            let nsImage = NSImage(cgImage: captured.image, size: captured.logicalSize)
+            if let jpegData = NotchModel.encodeJPEGForVision(nsImage) {
+                let chatImage = ChatImage(
+                    base64: jpegData.base64EncodedString(),
+                    mediaType: "image/jpeg"
+                )
+                lines.append("Current screen attached as an image (Notchi's own windows excluded). Answer based on what is shown on screen.")
+                return (lines.joined(separator: "\n"), [chatImage])
+            }
+        }
+
+        // Fallback for text-only models (or if JPEG encoding failed): OCR.
+        if let ocrText = await NotchModel.recognizedText(in: captured.image) {
+            lines.append("Visible text on screen:\n" + Self.cut(ocrText))
+        } else {
+            lines.append("Captured the screen, but found no readable text.")
+        }
+        return (lines.joined(separator: "\n"), [])
     }
 
     private static func cut(_ text: String) -> String {
         text.count > textLimit ? String(text.prefix(textLimit)) + "…" : text
     }
 
-    // MARK: Accessibility (window title, focused text) — skipped without the grant
+    // MARK: ScreenCaptureKit direct screen capture
+
+    private static func captureScreen(frontPID: pid_t?) async -> (image: CGImage, logicalSize: NSSize)? {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            )
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+
+            // Pick the display showing the frontmost app's window, falling back
+            // to the display under the mouse cursor, then the first display.
+            let targetDisplay: SCDisplay? = {
+                if let frontPID,
+                   let win = content.windows.first(where: {
+                       $0.owningApplication?.processID == frontPID
+                           && $0.isOnScreen
+                           && $0.windowLayer == 0
+                           && $0.frame.width >= 100
+                           && $0.frame.height >= 100
+                   }) {
+                    let center = CGPoint(x: win.frame.midX, y: win.frame.midY)
+                    if let hit = content.displays.first(where: { $0.frame.contains(center) }) {
+                        return hit
+                    }
+                }
+                return content.displays.first
+            }()
+
+            guard let scDisplay = targetDisplay else { return nil }
+
+            let ownApps = content.applications.filter { $0.processID == ownPID }
+            let filter = SCContentFilter(
+                display: scDisplay,
+                excludingApplications: ownApps,
+                exceptingWindows: []
+            )
+            let scale = await MainActor.run {
+                NSScreen.screens.first(where: {
+                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == scDisplay.displayID
+                })?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            }
+            let config = SCStreamConfiguration()
+            config.width = max(1, Int((CGFloat(scDisplay.width) * scale).rounded()))
+            config.height = max(1, Int((CGFloat(scDisplay.height) * scale).rounded()))
+            config.showsCursor = false
+
+            let cgImage = try await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: config
+            )
+            return (cgImage, NSSize(width: scDisplay.width, height: scDisplay.height))
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: Optional window title (only when Accessibility is already granted)
 
     private static func windowTitle(pid: pid_t) -> String? {
-        guard AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.5)
-        var window: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window) == .success,
-              let window, CFGetTypeID(window) == AXUIElementGetTypeID() else { return nil }
-        var title: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &title) == .success
-        else { return nil }
-        let text = (title as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text?.isEmpty == false ? text : nil
-    }
-
-    private static func focusedText(pid: pid_t) -> String? {
-        guard AXIsProcessTrusted() else { return nil }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.5)
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        let element = focused as! AXUIElement
-        var subrole: CFTypeRef?
-        AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
-        if (subrole as? String) == (kAXSecureTextFieldSubrole as String) { return nil }
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success
-        else { return nil }
-        let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text?.isEmpty == false ? text : nil
-    }
-
-    // MARK: AppleScript (browser tab, Mail selection) — the first call raises
-    // the Automation prompt for that app
-
-    private static func run(_ source: String) -> Result<NSAppleEventDescriptor, Failure> {
-        var error: NSDictionary?
-        guard let script = NSAppleScript(source: source) else { return .failure(Failure("Could not prepare the script.")) }
-        let result = script.executeAndReturnError(&error)
-        if let error {
-            let number = error[NSAppleScript.errorNumber] as? Int ?? 0
-            if number == -1743 || number == -1744 {
-                return .failure(Failure("Notchi is not allowed to read that app. The user can allow it in System Settings → Privacy & Security → Automation."))
+        AXUIElementSetMessagingTimeout(app, 0.3)
+        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            var winRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, attr as CFString, &winRef) == .success,
+                  let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else { continue }
+            var titleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(winRef as! AXUIElement, kAXTitleAttribute as CFString, &titleRef) == .success,
+               let text = (titleRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                return text
             }
-            return .failure(Failure(error[NSAppleScript.errorMessage] as? String ?? "The app did not answer."))
         }
-        return .success(result)
-    }
-
-    private static func frontTab(browser: Browser, appName: String) -> Result<(title: String, url: String), Failure> {
-        let name = appName.replacingOccurrences(of: "\"", with: "")
-        let source: String
-        switch browser {
-        case .safari:
-            source = """
-            tell application "\(name)" to return {name of front document, URL of front document}
-            """
-        case .chromium:
-            source = """
-            tell application "\(name)" to return {title of active tab of front window, URL of active tab of front window}
-            """
-        }
-        switch run(source) {
-        case .failure(let failure): return .failure(failure)
-        case .success(let list):
-            guard list.numberOfItems == 2,
-                  let url = list.atIndex(2)?.stringValue, !url.isEmpty else {
-                return .failure(Failure("No page is open in \(appName)."))
-            }
-            return .success((list.atIndex(1)?.stringValue ?? "", url))
-        }
-    }
-
-    /// The files selected in Finder (paths), or the front window's folder when
-    /// nothing is selected. read_file reads them when they are in Downloads,
-    /// Desktop or Documents.
-    private static func finderSelection() -> Result<String, Failure> {
-        let source = """
-        tell application "Finder"
-            set picked to selection as alias list
-            set out to {}
-            repeat with f in picked
-                set end of out to POSIX path of f
-            end repeat
-            if out is {} and (count of Finder windows) > 0 then
-                return {"folder", POSIX path of (target of front Finder window as alias)}
-            end if
-            return {"selection"} & out
-        end tell
-        """
-        switch run(source) {
-        case .failure(let failure): return .failure(failure)
-        case .success(let list):
-            let items = list.numberOfItems > 0 ? (1...list.numberOfItems).compactMap { list.atIndex($0)?.stringValue } : []
-            guard let head = items.first else { return .failure(Failure("Nothing is selected in Finder.")) }
-            let paths = items.dropFirst().map { ($0 as NSString).abbreviatingWithTildeInPath }
-            if head == "folder", let folder = paths.first {
-                return .success("Nothing selected. Front Finder window shows: \(folder)")
-            }
-            guard !paths.isEmpty else { return .failure(Failure("Nothing is selected in Finder.")) }
-            let shown = paths.prefix(50).map { "- \($0)" }.joined(separator: "\n")
-            return .success("Selected in Finder:\n\(shown)" + (paths.count > 50 ? "\n…and \(paths.count - 50) more." : ""))
-        }
-    }
-
-    private enum Terminal { case terminal, iterm }
-
-    private static let terminals: [String: Terminal] = [
-        "com.apple.Terminal": .terminal,
-        "com.googlecode.iterm2": .iterm,
-    ]
-
-    /// The front tab's working directory (of the job running in it, else its
-    /// shell) and the end of its scrollback — where an error usually is.
-    private static func terminalTab(_ terminal: Terminal) -> Result<String, Failure> {
-        let source: String
-        switch terminal {
-        case .terminal:
-            source = """
-            tell application "Terminal" to tell selected tab of front window to return {tty, history}
-            """
-        case .iterm:
-            source = """
-            tell application "iTerm2" to tell current session of current window to return {tty, contents}
-            """
-        }
-        switch run(source) {
-        case .failure(let failure): return .failure(failure)
-        case .success(let list):
-            guard list.numberOfItems == 2, let tty = list.atIndex(1)?.stringValue, !tty.isEmpty else {
-                return .failure(Failure("No terminal window is open."))
-            }
-            var lines: [String] = []
-            if let job = foregroundJob(tty: tty) {
-                if let dir = job.cwd { lines.append("Working directory: \((dir as NSString).abbreviatingWithTildeInPath)") }
-                lines.append("Running in the tab: \(job.command)")
-            }
-            let text = (list.atIndex(2)?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty {
-                let tail = text.count > textLimit ? "…" + String(text.suffix(textLimit)) : text
-                lines.append("Recent output in the tab:\n" + tail)
-            }
-            return .success(lines.joined(separator: "\n"))
-        }
-    }
-
-    /// The process in the tty's foreground (`+` in its ps state): a command
-    /// still running, else the shell itself.
-    private static func foregroundJob(tty: String) -> (command: String, cwd: String?)? {
-        let ps = Process()
-        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
-        ps.arguments = ["-t", (tty as NSString).lastPathComponent, "-o", "pid=,stat=,comm="]
-        let pipe = Pipe()
-        ps.standardOutput = pipe
-        ps.standardError = FileHandle.nullDevice
-        guard (try? ps.run()) != nil else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        ps.waitUntilExit()
-        let rows = String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { line -> (pid_t, String, String)? in
-            let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-            guard parts.count == 3, let pid = pid_t(parts[0]) else { return nil }
-            return (pid, String(parts[1]), String(parts[2]))
-        }
-        guard let row = rows.last(where: { $0.1.contains("+") }) ?? rows.first else { return nil }
-        return ((row.2 as NSString).lastPathComponent, workingDirectory(of: row.0))
-    }
-
-    private static func workingDirectory(of pid: pid_t) -> String? {
-        var info = proc_vnodepathinfo()
-        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
-        let path = withUnsafeBytes(of: info.pvi_cdir.vip_path) { raw in
-            String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
-        }
-        return path.isEmpty ? nil : path
-    }
-
-    private static func selectedMail() -> Result<String, Failure> {
-        let source = """
-        tell application "Mail"
-            set picked to selection
-            if picked is {} then return {}
-            set m to item 1 of picked
-            return {subject of m, sender of m, (date received of m) as string, content of m}
-        end tell
-        """
-        switch run(source) {
-        case .failure(let failure): return .failure(failure)
-        case .success(let list):
-            guard list.numberOfItems == 4 else { return .failure(Failure("No message is selected in Mail.")) }
-            let field = { (i: Int) in list.atIndex(i)?.stringValue ?? "" }
-            return .success("""
-            Selected message
-            Subject: \(field(1))
-            From: \(field(2))
-            Received: \(field(3))
-            \(cut(field(4)))
-            """)
-        }
+        return nil
     }
 }

@@ -68,12 +68,15 @@ final class WhatsNewService: ObservableObject {
             case audit
             /// Settings → Channels, starting Signal setup when not yet linked.
             case signal
+            /// Settings → Chat → Email, opening Notchi's email address setup.
+            case mail
 
             var title: String {
                 switch self {
                 case .forceClickPressure: L("whatsnew.action.forceClick")
                 case .audit: L("whatsnew.action.audit")
                 case .signal: L("whatsnew.action.signal")
+                case .mail: L("whatsnew.action.mail")
                 }
             }
         }
@@ -124,6 +127,27 @@ final class WhatsNewService: ObservableObject {
     /// English-only by design. Order doesn't matter — `sorted` puts the newest
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
+        Entry(
+            version: "0.9.71",
+            date: "2026-12-15",
+            headline: "Notchi has its own email.",
+            heroAssetName: "WhatsNewMailPromo",
+            blurb: "Give Notchi a dedicated @nonobot.app address so it can sign up for sites, read verification codes and links, and send mail for you.",
+            blurbAction: .mail,
+            features: [
+                "Give Notchi its own @nonobot.app email address in Settings → Chat → Email to receive verification codes, links, and send mail, with an inbox right in the sidebar.",
+                "Scroll up in a conversation to get a one-click button that glides back to the latest message.",
+                "Reading your current screen now asks for Screen Recording permission only when needed, sending screenshots to vision models and recognized text to text-only models.",
+            ],
+            improvements: [
+                "Link preview cards now match the conversation's Liquid Glass surface.",
+                "Proactive settings now let you pick which local apps and connected services Notchi may read independently of its initiative level.",
+            ],
+            fixes: [
+                "Fixed Signal missing incoming messages after proxy changes, sleep/wake, or silent connection drops.",
+                "Fixed message list scroll jumps when sending multiline prompts or when new replies expand.",
+            ]
+        ),
         Entry(
             version: "0.9.70",
             date: "2026-12-14",

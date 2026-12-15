@@ -215,6 +215,19 @@ final class PromptTextView: NSTextView {
         return pboard.setString(expandedText(in: selectedRange()), forType: .string)
     }
 
+    override func scrollRangeToVisible(_ range: NSRange) {
+        // Below the line cap the box grows instead of scrolling. AppKit's
+        // automatic caret-chase on newline/typing runs before SwiftUI has grown
+        // the frame, which yanked line 1 out of view for a frame.
+        guard enclosingScrollView?.hasVerticalScroller == true else { return }
+        super.scrollRangeToVisible(range)
+    }
+
+    override func scrollToVisible(_ rect: NSRect) -> Bool {
+        guard enclosingScrollView?.hasVerticalScroller == true else { return false }
+        return super.scrollToVisible(rect)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard string.isEmpty, !hasMarkedText(), !placeholder.isEmpty else { return }
@@ -923,9 +936,16 @@ struct PromptField: NSViewRepresentable {
                 let visible = scroll.contentView.bounds.height
                 let doc = tv.frame.height
                 let overflow = doc - visible
+                // One wrapped line's real step includes `lineSpacing` and CJK
+                // glyph fallback height — comparing against bare Latin `line`
+                // tripped this paste-only branch on a single ⇧⏎ in MenuBarChat.
+                let firstLineHeight: CGFloat = layout.numberOfGlyphs > 0
+                    ? layout.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil).height
+                    : line
+                let singleLineStep = max(line + parent.lineSpacing, firstLineHeight)
                 if scrollable {
                     if chaseCaret { tv.scrollRangeToVisible(tv.selectedRange()) }
-                } else if overflow > line * 1.5 {
+                } else if overflow > singleLineStep * 1.5 {
                     let target = NSPoint(x: 0, y: overflow.rounded())
                     if abs(scroll.contentView.bounds.origin.y - target.y) > 0.5 {
                         scroll.contentView.scroll(to: target)
@@ -1620,6 +1640,9 @@ struct ComposerBox<Header: View, Placeholder: View, Trailing: View>: View {
     }
 
     var body: some View {
+        let singleLinePad = max(0, (slotFloor - PromptField.lineHeight(for: fontSize)) / 2)
+        let editorSlotHeight = max(slotFloor, fieldHeight + singleLinePad)
+        let dropletSplit = !isEmpty && fieldHeight <= slotFloor + 2 && (totalHeight == 0 || totalHeight <= 44)
         // Bottom-aligned so the trailing control stays on the box's last line as
         // a long follow-up unfolds upward, instead of floating at its middle.
         let box = VStack(alignment: .leading, spacing: 0) {
@@ -1642,7 +1665,10 @@ struct ComposerBox<Header: View, Placeholder: View, Trailing: View>: View {
                         onPasteImage: onPasteImage,
                         onCommandSubmit: onCommandSubmit,
                         onCaretWidth: { caretWidth = $0 },
-                        onHeightChange: { if height != $0 { height = $0 } },
+                        onHeightChange: { h in
+                            guard abs(height - h) > 0.5 else { return }
+                            withAnimation(NotchBody.promptGrowth) { height = h }
+                        },
                         currentHeight: fieldHeight
                     )
                     .frame(height: fieldHeight)
@@ -1673,32 +1699,33 @@ struct ComposerBox<Header: View, Placeholder: View, Trailing: View>: View {
                             .transition(.opacity)
                     }
                 }
-                // One line at rest is 18pt but the row is pinned to the trailing
-                // control's slot — so a resting field centres in that slot and only
-                // a wrapped follow-up pushes the row taller.
-                .frame(height: max(slotFloor, fieldHeight))
+                // Top-anchored with fixed `singleLinePad` so line 1 never jumps
+                // vertically when the AppKit text view snaps to a new height while
+                // the surrounding box springs toward it.
+                .padding(.top, singleLinePad)
+                .frame(height: editorSlotHeight, alignment: .top)
+                .clipped()
                 // Drives the placeholder's fade during IME pre-composition: pinyin
                 // in the editor flips `caretWidth` while `text` is still empty, and
                 // without this key the label would hard-pop instead of fading.
                 .animation(.easeOut(duration: 0.16), value: caretWidth == 0)
                 .animation(.easeOut(duration: 0.16), value: text.isEmpty)
 
-                let dropletSplit = !isEmpty && (totalHeight == 0 || totalHeight <= 44)
                 trailing()
-                    .environment(\.composerDropletSize, dropletSplit ? max(slotFloor, fieldHeight) + 12 : nil)
-                    .frame(width: dropletSplit ? (max(slotFloor, fieldHeight) + 12) : nil,
+                    .environment(\.composerDropletSize, dropletSplit ? slotFloor + 12 : nil)
+                    .frame(width: dropletSplit ? (slotFloor + 12) : nil,
                            height: slotFloor)
-                    .padding(.leading, dropletSplit ? 6 : 0)
             }
             .padding(.leading, 13)
-            .padding(.trailing, (!isEmpty && (totalHeight == 0 || totalHeight <= 44)) ? 0 : 6)
+            .padding(.trailing, dropletSplit ? 0 : 6)
             .padding(.vertical, 6)
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { totalHeight = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+            if abs(totalHeight - h) > 0.5 { totalHeight = h }
+        }
         .modifier(ComposerBoxChrome(focused: focused, hasText: !isEmpty, contentHeight: totalHeight))
         .animation(.easeOut(duration: 0.2), value: focused)
         .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isEmpty)
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: fieldHeight)
 
         if let pulse {
             box.intentChangePulse(on: pulse, shape: shape, tint: pulseTint)
@@ -1775,6 +1802,7 @@ private struct ComposerBoxChrome: ViewModifier {
                     showsDroplet: false,
                     onClear: {}
                 )
+                .equatable()
                 .allowsHitTesting(false)
             }
     }
@@ -2396,13 +2424,20 @@ struct ProcessChip: View {
     let tip: String
     /// An asset image (a product logo) in place of the emoji.
     var logo: String? = nil
+    /// Short text label in place of the emoji, keeping the same compact 22pt chip.
+    var label: String? = nil
     var action: (() -> Void)? = nil
     @State private var hovering = false
     @Environment(\.chatBubbleGlass) private var glass
 
     @ViewBuilder
     private var mark: some View {
-        if let logo {
+        if let label {
+            Text(label)
+                .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                .foregroundStyle(Tokens.text2)
+                .lineLimit(1)
+        } else if let logo {
             Image(logo)
                 .resizable()
                 .interpolation(.high)
@@ -2419,7 +2454,7 @@ struct ProcessChip: View {
         let shape = Capsule(style: .continuous)
         Button { action?() } label: {
             mark
-                .padding(.horizontal, 7)
+                .padding(.horizontal, label != nil ? 9 : 7)
                 .frame(height: 22)
                 .background {
                     if glass {
@@ -2434,8 +2469,8 @@ struct ProcessChip: View {
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        .notchTooltip(tip, edge: .top, delay: 0.15)
-        .accessibilityLabel(tip)
+        .notchTooltip(tip, edge: .top, delay: 0.15, shows: !tip.isEmpty)
+        .accessibilityLabel(tip.isEmpty ? (label ?? emoji) : tip)
     }
 
     static func emoji(for kind: CaptureRequest.Kind) -> String {
@@ -3641,6 +3676,8 @@ struct AssistantTurnView: View {
     var onOpenCapture: ((NotchModel.Turn.Capture) -> Void)? = nil
     /// The "Undo" beside an "Updated memory" line.
     var onUndoCapture: ((NotchModel.Turn.Capture) -> Void)? = nil
+    /// Clicking the ✉️ process chip on the Notchi email intro message opens Settings → Chat → Email.
+    var mailSetupAction: (() -> Void)? = nil
     /// The turn this is, so the bubbles after the first land at a person's
     /// pace (`BubblePacer`). `nil` shows them all at once.
     var turnID: UUID? = nil
@@ -4123,7 +4160,7 @@ struct AssistantTurnView: View {
     }
 
     private var hasProcessChips: Bool {
-        !captures.isEmpty || showsCloudMark
+        !captures.isEmpty || showsCloudMark || mailSetupAction != nil
     }
 
     /// What this answer did, as emoji chips under its first bubble, ahead of
@@ -4139,6 +4176,9 @@ struct AssistantTurnView: View {
         }
         if showsCloudMark {
             ProcessChip(emoji: ProcessChip.cloudMachine, tip: L("agent.process.usedCloudMachine"))
+        }
+        if let mailSetupAction {
+            ProcessChip(emoji: "", tip: "", label: L("mailIntro.action"), action: mailSetupAction)
         }
     }
 
@@ -4752,27 +4792,6 @@ struct AssistantTurnView: View {
                     ))
                 }
                 sections.append(actions)
-
-                if showsFooterMetadata {
-                    var meta: [LGDropdownEntry] = []
-                    if let caption = Self.footerModelCaption(answerModel: answerModel, regenModel: regenModel) {
-                        meta.append(.item(
-                            title: L("result.modelUsed", caption),
-                            systemImage: "info.circle",
-                            disabled: true,
-                            action: {}
-                        ))
-                    }
-                    if let completedAt {
-                        meta.append(.item(
-                            title: L("result.completedAt", completedAt.formatted(date: .abbreviated, time: .shortened)),
-                            systemImage: "clock",
-                            disabled: true,
-                            action: {}
-                        ))
-                    }
-                    if !meta.isEmpty { sections.append(meta) }
-                }
             }
         case .link(let url, _):
             sections.append([
@@ -4810,6 +4829,33 @@ struct AssistantTurnView: View {
                 sections.append(copyActions)
             }
         }
+
+        var meta: [LGDropdownEntry] = []
+        if case .text = content, hasText, showsFooterMetadata,
+           let caption = Self.footerModelCaption(answerModel: answerModel, regenModel: regenModel) {
+            meta.append(.item(
+                title: L("result.modelUsed", caption),
+                systemImage: "info.circle",
+                disabled: true,
+                action: {}
+            ))
+        }
+        if case .text = content, hasText, showsFooterMetadata, let completedAt {
+            meta.append(.item(
+                title: L("result.completedAt", completedAt.formatted(date: .abbreviated, time: .shortened)),
+                systemImage: "clock",
+                disabled: true,
+                action: {}
+            ))
+        } else if !streaming, let sentAt {
+            meta.append(.item(
+                title: messageTimeStamp(sentAt),
+                systemImage: "clock",
+                disabled: true,
+                action: {}
+            ))
+        }
+        if !meta.isEmpty { sections.append(meta) }
 
         if let onDelete, !streaming {
             sections.append([
@@ -4854,28 +4900,6 @@ struct AssistantTurnView: View {
                         Label(L("result.replaceOriginal"), systemImage: "arrow.uturn.left")
                     }
                 }
-                if showsFooterMetadata {
-                    let caption = Self.footerModelCaption(answerModel: answerModel,
-                                                          regenModel: regenModel)
-                    if caption != nil || completedAt != nil {
-                        Divider()
-                    }
-                    if let caption {
-                        Button {} label: {
-                            Label(L("result.modelUsed", caption), systemImage: "info.circle")
-                        }
-                        .disabled(true)
-                    }
-                    if let completedAt {
-                        Button {} label: {
-                            Label(L("result.completedAt",
-                                    completedAt.formatted(date: .abbreviated,
-                                                          time: .shortened)),
-                                  systemImage: "clock")
-                        }
-                        .disabled(true)
-                    }
-                }
             }
         case .link(let url, _):
             Button {
@@ -4895,6 +4919,39 @@ struct AssistantTurnView: View {
             Button { ImageMenuActions.save(url) } label: {
                 Label(L("image.save"), systemImage: "square.and.arrow.down")
             }
+        }
+        let caption: String? = {
+            if case .text = content, hasText, showsFooterMetadata {
+                return Self.footerModelCaption(answerModel: answerModel, regenModel: regenModel)
+            }
+            return nil
+        }()
+        let completedStamp: Date? = {
+            if case .text = content, hasText, showsFooterMetadata { return completedAt }
+            return nil
+        }()
+        let fallbackSentAt: Date? = (completedStamp == nil && !streaming) ? sentAt : nil
+        if caption != nil || completedStamp != nil || fallbackSentAt != nil {
+            Divider()
+        }
+        if let caption {
+            Button {} label: {
+                Label(L("result.modelUsed", caption), systemImage: "info.circle")
+            }
+            .disabled(true)
+        }
+        if let completedStamp {
+            Button {} label: {
+                Label(L("result.completedAt",
+                        completedStamp.formatted(date: .abbreviated, time: .shortened)),
+                      systemImage: "clock")
+            }
+            .disabled(true)
+        } else if let fallbackSentAt {
+            Button {} label: {
+                Label(messageTimeStamp(fallbackSentAt), systemImage: "clock")
+            }
+            .disabled(true)
         }
         if let onDelete, !streaming {
             Divider()
@@ -5121,10 +5178,12 @@ struct QuestionTurnMenu: View {
     var onReply: (() -> Void)?
     var onEdit: (() -> Void)? = nil
     var onDelete: (() -> Void)?
+    var sentAt: Date? = nil
 
     static func entries(onReply: (() -> Void)?, onEdit: (() -> Void)? = nil, onDelete: (() -> Void)?,
                         reactions: [String] = [], onToggleReaction: ((String) -> Void)? = nil,
-                        image: URL? = nil, messageText: String? = nil) -> [LGDropdownEntry] {
+                        image: URL? = nil, messageText: String? = nil,
+                        sentAt: Date? = nil) -> [LGDropdownEntry] {
         var sections: [[LGDropdownEntry]] = []
         if let onToggleReaction {
             sections.append([.reactions(selected: reactions, toggle: onToggleReaction)])
@@ -5154,6 +5213,11 @@ struct QuestionTurnMenu: View {
                 sections.append([.item(title: L("message.edit"), systemImage: "pencil", action: onEdit)])
             }
         }
+        if let sentAt {
+            sections.append([
+                .item(title: messageTimeStamp(sentAt), systemImage: "clock", disabled: true, action: {})
+            ])
+        }
         if let onDelete {
             sections.append([
                 .item(title: L("message.delete"), systemImage: "trash", destructive: true, action: onDelete)
@@ -5173,8 +5237,15 @@ struct QuestionTurnMenu: View {
                 Label(L("message.edit"), systemImage: "pencil")
             }
         }
-        if let onDelete {
+        if let sentAt {
             if onReply != nil || onEdit != nil { Divider() }
+            Button {} label: {
+                Label(messageTimeStamp(sentAt), systemImage: "clock")
+            }
+            .disabled(true)
+        }
+        if let onDelete {
+            if onReply != nil || onEdit != nil || sentAt != nil { Divider() }
             Button(role: .destructive, action: onDelete) {
                 Label(L("message.delete"), systemImage: "trash")
             }
@@ -5303,7 +5374,6 @@ struct AnswerCard<Content: View>: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     cardHeight = $0
                 }
-                .modifier(BubbleHoverTimestamp(date: timestamp, enabled: visible && chrome && !flat))
         }
     }
 
@@ -5332,7 +5402,6 @@ struct AnswerCard<Content: View>: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     cardHeight = $0
                 }
-                .modifier(BubbleHoverTimestamp(date: timestamp, enabled: visible && chrome && !flat))
         }
     }
 }
@@ -7385,7 +7454,6 @@ struct MarkdownBlocks: View {
                                      isStreamingTail: streaming && i == parsed.count - 1)
                         .equatable()
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .modifier(BubbleHoverTimestamp(date: hoverTimestamp, enabled: hoverTimestamp != nil))
                 }
             }
         }
@@ -7880,8 +7948,13 @@ private struct MarkdownTableView: View {
 
     /// The width the table is given (the text column's).
     @State private var width: CGFloat = 0
-    /// The narrowest a column can be and still read as words.
-    private static let minColumn: CGFloat = 96
+    /// Measured full height of the horizontally scrollable table so the outer
+    /// `ScrollView(.horizontal)` matches its content height without clipping.
+    @State private var scrollTableHeight: CGFloat = 0
+    /// The narrowest a column can be and still read as words (84pt lets a
+    /// 3-column table fit cleanly inside the 327pt menu-bar card without
+    /// forcing a horizontal scroll, while 4+ columns still scroll).
+    private static let minColumn: CGFloat = 84
 
     /// A table whose columns cannot each have `minColumn` in the text column
     /// keeps a readable width per column and scrolls sideways inside the
@@ -7897,7 +7970,14 @@ private struct MarkdownTableView: View {
     var body: some View {
         Group {
             if scrolls {
-                NotchScrollView(.horizontal) { grid }
+                NotchScrollView(.horizontal) {
+                    scrollableTable
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                            if abs(scrollTableHeight - h) > 0.5 { scrollTableHeight = h }
+                        }
+                }
+                .frame(height: scrollTableHeight > 0 ? scrollTableHeight : nil)
             } else {
                 grid
             }
@@ -7916,6 +7996,64 @@ private struct MarkdownTableView: View {
             if hovering || copied { copyButton.padding(6).transition(.opacity) }
         }
         .onHover { inside in withAnimation(.easeOut(duration: Tokens.hoverFade)) { hovering = inside } }
+    }
+
+    /// Per-column fixed widths for horizontally scrollable tables. Giving each
+    /// cell an exact width inside `VStack`/`HStack` avoids SwiftUI `Grid`'s
+    /// height under-calculation for wrapped text under an unconstrained
+    /// horizontal `ScrollView` proposal (which clipped the last row).
+    private func measuredColumnWidths() -> [CGFloat] {
+        let headerFont = NSFont.systemFont(ofSize: baseFont - 1, weight: .semibold)
+        let bodyFont = NSFont.systemFont(ofSize: baseFont - 1, weight: .regular)
+        let headerAttrs: [NSAttributedString.Key: Any] = [.font: headerFont]
+        let bodyAttrs: [NSAttributedString.Key: Any] = [.font: bodyFont]
+        return (0..<columnCount).map { col in
+            var widest: CGFloat = 0
+            if col < header.count {
+                widest = max(widest, (header[col] as NSString).size(withAttributes: headerAttrs).width)
+            }
+            for row in rows where col < row.count {
+                widest = max(widest, (row[col] as NSString).size(withAttributes: bodyAttrs).width)
+            }
+            return min(max(ceil(widest) + 8, 56), 190)
+        }
+    }
+
+    private var scrollableTable: some View {
+        let colWidths = measuredColumnWidths()
+        let contentWidth = colWidths.reduce(0, +) + CGFloat(max(columnCount - 1, 0)) * 14
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 14) {
+                ForEach(Array(header.enumerated()), id: \.offset) { col, cell in
+                    cellText(cell, weight: .semibold, opacity: 0.85,
+                             fixedWidth: col < colWidths.count ? colWidths[col] : 120)
+                }
+            }
+            .padding(.vertical, 6)
+
+            Rectangle()
+                .fill(Tokens.hairline)
+                .frame(width: contentWidth, height: 0.5)
+
+            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(0..<columnCount, id: \.self) { col in
+                        let cell = col < row.count ? row[col] : ""
+                        cellText(cell, weight: .regular, opacity: 1,
+                                 fixedWidth: col < colWidths.count ? colWidths[col] : 120)
+                    }
+                }
+                .padding(.vertical, 6)
+
+                if index < rows.count - 1 {
+                    Rectangle()
+                        .fill(Tokens.hairline.opacity(0.6))
+                        .frame(width: contentWidth, height: 0.5)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 2)
     }
 
     private var grid: some View {
@@ -7984,17 +8122,16 @@ private struct MarkdownTableView: View {
     }
 
     @ViewBuilder
-    private func cellText(_ raw: String, weight: Font.Weight, opacity: Double) -> some View {
+    private func cellText(_ raw: String, weight: Font.Weight, opacity: Double,
+                          fixedWidth: CGFloat? = nil) -> some View {
         let text = InlineMarkdownText(raw, linkColor: color.opacity(opacity))
             .sfFont(baseFont - 1, weight: weight)
             .tracking(-0.05)
             .foregroundStyle(color.opacity(opacity))
             .textSelection(.enabled)
-        if scrolls {
-            // A sideways scroller offers unlimited width: cap each cell so a
-            // long one wraps instead of running out of sight.
-            text.fixedSize(horizontal: false, vertical: true)
-                .frame(minWidth: 56, maxWidth: 220, alignment: .leading)
+        if let fixedWidth {
+            text.frame(width: fixedWidth, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         } else {
             text.fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -10379,8 +10516,8 @@ struct MarqueeTailText<Content: View>: View {
     @State private var offset: CGFloat = 0
 
     private static var fade: CGFloat { 10 }
-    /// Slow, readable pan speed in points per second.
-    private static var pointsPerSecond: Double { 16 }
+    /// Readable pan speed in points per second.
+    private static var pointsPerSecond: Double { 32 }
 
     private var overflow: CGFloat { max(0, fullWidth - shownWidth) }
 
@@ -10416,18 +10553,18 @@ struct MarqueeTailText<Content: View>: View {
                 }
                 offset = 0
                 let travel = Double(overflow)
-                let duration = max(1.4, travel / Self.pointsPerSecond)
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                let duration = max(0.7, travel / Self.pointsPerSecond)
+                try? await Task.sleep(nanoseconds: 200_000_000)
                 while !Task.isCancelled {
                     withAnimation(.linear(duration: duration)) {
                         offset = -overflow
                     }
-                    try? await Task.sleep(nanoseconds: UInt64((duration + 1.4) * 1_000_000_000))
+                    try? await Task.sleep(nanoseconds: UInt64((duration + 0.9) * 1_000_000_000))
                     guard !Task.isCancelled else { break }
-                    withAnimation(.easeInOut(duration: 0.6)) {
+                    withAnimation(.easeInOut(duration: 0.45)) {
                         offset = 0
                     }
-                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
                 }
             }
     }

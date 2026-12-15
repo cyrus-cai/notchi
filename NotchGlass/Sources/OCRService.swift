@@ -26,45 +26,45 @@ enum OCRService {
     ]
 
     /// Runs OCR via Notchi's official gateway (`POST /v1/ocr`).
-    static func recognizeWithNotchi(at url: URL) -> Result {
+    static func recognizeWithNotchi(at url: URL) async -> Result {
         let token = APIKeyStore.stored(for: .nono)
         guard !token.isEmpty else { return .failed("no-token") }
         guard let prepared = imageDataWithMime(at: url) else {
             return .failed("unreadable-image")
         }
-        return callNotchiOCR(imageData: prepared.data, mimeType: prepared.mimeType, token: token)
+        return await callNotchiOCR(imageData: prepared.data, mimeType: prepared.mimeType, token: token)
     }
 
     /// Runs OCR via Notchi's official gateway on an in-memory `CGImage`.
-    static func recognizeWithNotchi(in image: CGImage) -> Result {
+    static func recognizeWithNotchi(in image: CGImage) async -> Result {
         let token = APIKeyStore.stored(for: .nono)
         guard !token.isEmpty else { return .failed("no-token") }
         guard let data = encodeJPEG(image) else {
             return .failed("encode-failed")
         }
-        return callNotchiOCR(imageData: data, mimeType: "image/jpeg", token: token)
+        return await callNotchiOCR(imageData: data, mimeType: "image/jpeg", token: token)
     }
 
     /// Runs Google Cloud Vision OCR on an image file when Google OCR is active.
-    static func recognizeWithGoogle(at url: URL) -> Result {
+    static func recognizeWithGoogle(at url: URL) async -> Result {
         guard let apiKey = APIKeyStore.currentGoogleOCRKey() else {
             return .failed("no-api-key")
         }
         guard let prepared = imageDataWithMime(at: url) else {
             return .failed("unreadable-image")
         }
-        return callGoogleVision(imageData: prepared.data, apiKey: apiKey)
+        return await callGoogleVision(imageData: prepared.data, apiKey: apiKey)
     }
 
     /// Runs Google Cloud Vision OCR on an in-memory `CGImage` when Google OCR is active.
-    static func recognizeWithGoogle(in image: CGImage) -> Result {
+    static func recognizeWithGoogle(in image: CGImage) async -> Result {
         guard let apiKey = APIKeyStore.currentGoogleOCRKey() else {
             return .failed("no-api-key")
         }
         guard let data = encodeJPEG(image) else {
             return .failed("encode-failed")
         }
-        return callGoogleVision(imageData: data, apiKey: apiKey)
+        return await callGoogleVision(imageData: data, apiKey: apiKey)
     }
 
     // MARK: - Image preparation
@@ -124,10 +124,7 @@ enum OCRService {
         return URL(string: "\(base)/ocr")
     }
 
-    private static func callNotchiOCR(imageData: Data, mimeType: String, token: String) -> Result {
-        guard !Thread.isMainThread else {
-            return .failed("main-thread")
-        }
+    private static func callNotchiOCR(imageData: Data, mimeType: String, token: String) async -> Result {
         guard let url = notchiOCREndpoint else {
             return .failed("bad-endpoint")
         }
@@ -144,28 +141,19 @@ enum OCRService {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.httpBody = body
 
-        let semaphore = DispatchSemaphore(value: 0)
-        var responseData: Data?
-        var httpResponse: HTTPURLResponse?
-        var transportError: Error?
-
-        let task = ProxyConfig.urlSession.dataTask(with: request) { data, response, error in
+        let responseData: Data?
+        let httpResponse: HTTPURLResponse?
+        do {
+            let (data, response) = try await ProxyConfig.urlSession.data(for: request)
             responseData = data
             httpResponse = response as? HTTPURLResponse
-            transportError = error
-            semaphore.signal()
-        }
-        task.resume()
-
-        if semaphore.wait(timeout: .now() + timeout + 1) == .timedOut {
-            task.cancel()
-            recordFailure("timeout", provider: "OCR/Notchi")
-            return .failed("timeout")
-        }
-
-        if let transportError {
-            recordFailure("transport", provider: "OCR/Notchi", error: transportError)
-            return .failed(transportError.localizedDescription)
+        } catch {
+            if (error as? URLError)?.code == .timedOut {
+                recordFailure("timeout", provider: "OCR/Notchi")
+                return .failed("timeout")
+            }
+            recordFailure("transport", provider: "OCR/Notchi", error: error)
+            return .failed(error.localizedDescription)
         }
 
         let status = httpResponse?.statusCode ?? 0
@@ -186,10 +174,7 @@ enum OCRService {
 
     // MARK: - Google Cloud Vision REST API
 
-    private static func callGoogleVision(imageData: Data, apiKey: String) -> Result {
-        guard !Thread.isMainThread else {
-            return .failed("main-thread")
-        }
+    private static func callGoogleVision(imageData: Data, apiKey: String) async -> Result {
 
         let payload: [String: Any] = [
             "requests": [
@@ -210,28 +195,19 @@ enum OCRService {
         request.setValue(apiKey, forHTTPHeaderField: "X-Goog-Api-Key")
         request.httpBody = body
 
-        let semaphore = DispatchSemaphore(value: 0)
-        var responseData: Data?
-        var httpResponse: HTTPURLResponse?
-        var transportError: Error?
-
-        let task = ProxyConfig.urlSession.dataTask(with: request) { data, response, error in
+        let responseData: Data?
+        let httpResponse: HTTPURLResponse?
+        do {
+            let (data, response) = try await ProxyConfig.urlSession.data(for: request)
             responseData = data
             httpResponse = response as? HTTPURLResponse
-            transportError = error
-            semaphore.signal()
-        }
-        task.resume()
-
-        if semaphore.wait(timeout: .now() + timeout + 1) == .timedOut {
-            task.cancel()
-            recordFailure("timeout")
-            return .failed("timeout")
-        }
-
-        if let transportError {
-            recordFailure("transport", error: transportError)
-            return .failed(transportError.localizedDescription)
+        } catch {
+            if (error as? URLError)?.code == .timedOut {
+                recordFailure("timeout")
+                return .failed("timeout")
+            }
+            recordFailure("transport", error: error)
+            return .failed(error.localizedDescription)
         }
 
         let status = httpResponse?.statusCode ?? 0
@@ -359,7 +335,7 @@ struct OCRTool: NotchTool {
         let type = UTType(filenameExtension: url.pathExtension)
         if type?.conforms(to: .pdf) == true {
             let text = await Task.detached(priority: .userInitiated) {
-                NotchModel.pdfText(url)
+                await NotchModel.pdfText(url)
             }.value
             guard let text, !text.isEmpty else {
                 return "No text found in \(url.lastPathComponent)."
@@ -371,7 +347,7 @@ struct OCRTool: NotchTool {
             return "Error: \(url.lastPathComponent) is not an image or PDF."
         }
         let text = await Task.detached(priority: .userInitiated) {
-            NotchModel.recognizedText(at: url)
+            await NotchModel.recognizedText(at: url)
         }.value
         guard let text, !text.isEmpty else {
             return "No text found in \(url.lastPathComponent)."
@@ -417,7 +393,7 @@ struct OCRTool: NotchTool {
             return "Error: URL did not return a readable image."
         }
         let text = await Task.detached(priority: .userInitiated) {
-            NotchModel.recognizedText(at: tempURL)
+            await NotchModel.recognizedText(at: tempURL)
         }.value
         guard let text, !text.isEmpty else {
             return "No text found in that image."
@@ -451,8 +427,8 @@ struct OCRTool: NotchTool {
         }
         let text: String? = await Task.detached(priority: .userInitiated) {
             switch item {
-            case .cgImage(let cg): return NotchModel.recognizedText(in: cg)
-            case .fileURL(let url): return NotchModel.recognizedText(at: url)
+            case .cgImage(let cg): return await NotchModel.recognizedText(in: cg)
+            case .fileURL(let url): return await NotchModel.recognizedText(at: url)
             }
         }.value
         guard let text, !text.isEmpty else {

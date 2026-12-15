@@ -18,9 +18,8 @@ import SwiftUI
 // width is `FractionWidthLayout`'s (hugging the text up to the column's
 // fraction), its padding and corner radius are `ChatBubbleChrome`'s, the
 // glass is `SmokedGlassDrawing` as a picture (`StaticGlassSnapshot`), the
-// text is `MessageText`'s layout with `MarkdownBlockRow`'s styles, the hover
-// timestamp is `TimestampPill`, and the context menu is the card's own
-// entries.
+// text is `MessageText`'s layout with `MarkdownBlockRow`'s styles, and the
+// context menu is the card's own entries.
 
 struct NativeMessageRow: NSViewRepresentable {
     struct Content {
@@ -292,20 +291,12 @@ struct NativeMessageRow: NSViewRepresentable {
         private let glass = StaticGlassSnapshot.LayerView(frame: .zero)
         private var textViews: [MessageLayoutTextView] = []
         private var lineLayers: [CALayer] = []
-        private let pill = CALayer()
-        private var pillFor: (label: String, scheme: ColorScheme)?
-        private var hoverArea: NSTrackingArea?
-        private var hovering = false
 
         override init(frame: NSRect) {
             super.init(frame: frame)
             wantsLayer = true
             layer?.masksToBounds = false
             addSubview(glass)
-            pill.opacity = 0
-            pill.zPosition = 10
-            pill.contentsGravity = .center
-            layer?.addSublayer(pill)
         }
 
         required init?(coder: NSCoder) { fatalError() }
@@ -360,8 +351,6 @@ struct NativeMessageRow: NSViewRepresentable {
                 layer?.addSublayer(line)
                 lineLayers.append(line)
             }
-            updateHoverArea(plan.bubble)
-            if hovering { placePill() }
         }
 
         // MARK: Growing out of the wait bubble
@@ -457,67 +446,6 @@ struct NativeMessageRow: NSViewRepresentable {
         func showMenu() {
             guard let entries = menuEntries?() else { return }
             LiquidGlassContextMenuPanel.show(entries: entries, isDark: inputs?.scheme != .light)
-        }
-
-        // MARK: The hover timestamp (`BubbleHoverTimestamp`)
-
-        private func updateHoverArea(_ bubble: CGRect) {
-            if let hoverArea { removeTrackingArea(hoverArea) }
-            hoverArea = nil
-            guard inputs?.sentAt != nil else { return }
-            let area = NSTrackingArea(rect: bubble, options: [.mouseEnteredAndExited, .activeAlways],
-                                      owner: self, userInfo: nil)
-            addTrackingArea(area)
-            hoverArea = area
-        }
-
-        override func mouseEntered(with event: NSEvent) { setHovering(true) }
-        override func mouseExited(with event: NSEvent) { setHovering(false) }
-
-        private func setHovering(_ on: Bool) {
-            guard on != hovering else { return }
-            hovering = on
-            if on { placePill() }
-            CATransaction.begin()
-            CATransaction.setAnimationDuration(Tokens.hoverFade)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
-            pill.opacity = on ? 1 : 0
-            pill.transform = on ? CATransform3DIdentity : CATransform3DMakeScale(0.92, 0.92, 1)
-            CATransaction.commit()
-        }
-
-        /// The pill's room for its shadow (radius 3, 1 pt down).
-        private static let pillMargin: CGFloat = 6
-
-        private func placePill() {
-            guard let inputs, let date = inputs.sentAt, let bubble = shown?.bubble else { return }
-            let label = messageTimeStamp(date)
-            let scale = window?.backingScaleFactor ?? 2
-            if pillFor?.label != label || pillFor?.scheme != inputs.scheme {
-                let renderer = ImageRenderer(content: TimestampPill(label: label)
-                    .padding(Self.pillMargin)
-                    .environment(\.colorScheme, inputs.scheme))
-                renderer.scale = scale
-                renderer.isOpaque = false
-                pill.contents = renderer.cgImage
-                pill.contentsScale = scale
-                pillFor = (label, inputs.scheme)
-            }
-            guard let image = pill.contents else { return }
-            let m = Self.pillMargin
-            let size = CGSize(width: CGFloat((image as! CGImage).width) / scale - 2 * m,
-                              height: CGFloat((image as! CGImage).height) / scale - 2 * m)
-            // On the bubble's trailing corner when it is wider than the pill;
-            // under a narrower bubble, from its leading edge.
-            let x = size.width <= bubble.width ? bubble.maxX - size.width : bubble.minX
-            let y = bubble.maxY - size.height + 7
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            let transform = pill.transform
-            pill.transform = CATransform3DIdentity
-            pill.frame = CGRect(x: x - m, y: y - m, width: size.width + 2 * m, height: size.height + 2 * m)
-            pill.transform = transform
-            CATransaction.commit()
         }
     }
 }

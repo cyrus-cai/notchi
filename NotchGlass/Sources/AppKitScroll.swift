@@ -50,6 +50,9 @@ final class NotchScrollController {
     /// shrinks, as long as the end was in view before the change
     /// (`defaultScrollAnchor(.bottom, for: .sizeChanges)`).
     var keepsEndOnResize = false
+    /// True while an arrival glide owns the clip origin (`MessagesScrollRef`);
+    /// size changes must not snap to the end and fight the glide.
+    var suppressesEndSnap: (() -> Bool)?
     /// The first layout with content shows the end
     /// (`defaultScrollAnchor(.bottom, for: .initialOffset)`).
     var opensAtEnd = false
@@ -129,6 +132,9 @@ final class NotchScrollController {
         let clip = sv.contentView
         let target = NSPoint(x: clip.bounds.minX, y: y.rounded(.toNearestOrEven))
         guard abs(clip.bounds.minY - target.y) > 0.25 else { return }
+        if target.y < 40, clip.bounds.minY > 300 {
+            ScrollJumpLog.write("setOffset to \(Int(target.y)) from \(Int(clip.bounds.minY))", stack: true)
+        }
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.3
@@ -313,7 +319,7 @@ struct AppKitScrollView<Content: View>: NSViewRepresentable {
             } else if controller.opensAtEnd, !controller.openedAtEnd {
                 controller.openedAtEnd = true
                 controller.scrollToEnd()
-            } else if controller.keepsEndOnResize, wasAtEnd {
+            } else if controller.keepsEndOnResize, wasAtEnd, controller.suppressesEndSnap?() != true {
                 controller.scrollToEnd()
             }
             if !sv.enabled, clip.bounds.minY != 0 { controller.setOffset(0, animated: false) }
