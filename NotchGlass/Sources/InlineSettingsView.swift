@@ -1705,6 +1705,10 @@ struct InlineSettingsView: View {
     @State private var surveyGrantSeen = SettingsNewMarks.surveyGrantSeen
 
     var body: some View {
+        attachBodyObservers(bodyContent)
+    }
+
+    private var bodyContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .zIndex(2)
@@ -1878,6 +1882,10 @@ struct InlineSettingsView: View {
             launchAtLogin = LaunchAtLogin.isEnabled
             hoverSensitivity = .current
         }
+    }
+
+    private func attachBodyObservers<Content: View>(_ content: Content) -> some View {
+        content
         // The panel's own model menu can switch the backend while this pane is
         // open — to Notchi (the rim lights, the rows stay put) or back off it.
         // A switch to one of theirs is a switch of the thing these rows DO name,
@@ -2043,19 +2051,20 @@ struct InlineSettingsView: View {
     /// Every category scrolls inside ONE shared frame (see
     /// `settingsPaneHeight`) instead of stretching the island taller, with the
     /// same ceiling and the same edge tapers.
-    @ViewBuilder
-    private var paneContent: some View {
+    private var paneContent: AnyView {
         if section == .whatsNew {
             // The release notes scroll in two columns of their own (the version
             // rail and the notes), so this page replaces the pane's scroller
             // instead of nesting inside it.
-            WhatsNewView(model: model, showsHeader: false, height: paneColumnHeight)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .transition(.asymmetric(insertion: .opacity, removal: .identity))
+            return AnyView(
+                WhatsNewView(model: model, showsHeader: false, height: paneColumnHeight)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .transition(.asymmetric(insertion: .opacity, removal: .identity))
+            )
         } else if section == .connect {
-            stickyConnectorsPane
+            return AnyView(stickyConnectorsPane)
         } else {
-            scrollingPaneContent
+            return AnyView(scrollingPaneContent)
         }
     }
 
