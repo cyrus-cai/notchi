@@ -1,0 +1,35 @@
+name: Release retry
+
+# GitHub cancels a macos-26 job that gets no runner within about 15 minutes
+# ("The job was not acquired by Runner of type hosted even after multiple
+# attempts"). 0.9.56, 0.9.57 and 0.9.71 each lost their first attempt this
+# way and waited for a manual `gh run rerun`. This reruns such a Release run.
+# A run cancelled after its job started (a manual cancel) is left alone.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'cancelled' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rerun if the build never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          starved="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '[.jobs[] | select(.name == "build" and .conclusion == "cancelled" and (.steps | length) == 0)] | length')"
+          if [ "$starved" = "0" ]; then
+            echo "Run $RUN_ID attempt $ATTEMPT was cancelled after the build started. Not rerunning."
+            exit 0
+          fi
+          echo "Run $RUN_ID attempt $ATTEMPT never got a macOS runner. Rerunning (attempt $((ATTEMPT + 1)))."
+          gh run rerun "$RUN_ID" --repo "$REPO"
