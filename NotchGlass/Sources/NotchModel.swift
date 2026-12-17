@@ -66,6 +66,12 @@ private let historyImageCache: NSCache<NSString, NSImage> = {
 /// Keeping full transcripts out of `NotchModel.history` drops tens of MB of resident
 /// `Swift.StringStorage` and `Turn` arrays while remaining transparent to every reader
 /// via `HistoryItem.conversation`.
+extension NotchModel {
+    /// When the user last sent a message of their own in any thread
+    /// (`HistoryTurnStore.lastUserMessageAt`).
+    nonisolated static var lastUserMessageAt: Date? { HistoryTurnStore.lastUserMessageAt }
+}
+
 private enum HistoryTurnStore {
     private final class Box: NSObject {
         let turns: [NotchModel.Turn]
@@ -162,7 +168,29 @@ private enum HistoryTurnStore {
         guard (try? data.write(to: url, options: .atomic)) != nil else { return false }
         cache.setObject(Box(turns), forKey: id.uuidString as NSString)
         remember(id.uuidString, pinned: false)
+        noteLastUserMessage(in: turns)
         return true
+    }
+
+    private static let lastUserMessageKey = "historyLastUserMessageAt"
+    private static let lastUserMessageLock = NSLock()
+
+    /// When the user last sent a message of their own in any thread, as of the
+    /// last save. `ProactiveEngine` reads it every minute; scanning `history`
+    /// for it loaded and decoded every thread file from disk on the main thread.
+    nonisolated static var lastUserMessageAt: Date? {
+        UserDefaults.standard.object(forKey: lastUserMessageKey) as? Date // internal-state: proactive settle timestamp
+    }
+
+    private nonisolated static func noteLastUserMessage(in turns: [NotchModel.Turn]) {
+        guard let at = turns.last(where: {
+            $0.role == "user" && $0.loopRound == nil && !$0.isLocal && $0.sentAt != nil
+        })?.sentAt else { return }
+        lastUserMessageLock.lock()
+        defer { lastUserMessageLock.unlock() }
+        if at > (lastUserMessageAt ?? .distantPast) {
+            UserDefaults.standard.set(at, forKey: lastUserMessageKey) // internal-state: proactive settle timestamp
+        }
     }
 
     /// Logs a save that leaves out turns the previous save of the same thread
@@ -5073,6 +5101,28 @@ final class NotchModel: ObservableObject {
             options: [copy.cancel, copy.run],
             inlineOptions: true)
         return choice == "The user chose: \"\(copy.run)\""
+    }
+
+    /// The card `mac_control` shows before it first touches an app in a thread,
+    /// and before a press or key that may send, delete, submit or buy.
+    func confirmMacControl(answerID: UUID, _ request: MacControlAsk) async throws -> Bool {
+        let question: String
+        let yes: String
+        switch request {
+        case .grant(let app):
+            question = L("macControl.ask.grant", app)
+            yes = L("macControl.allow")
+        case .press(let app, let control):
+            question = L("macControl.ask.press", control, app)
+            yes = L("macControl.press")
+        case .key(let app, let key):
+            question = L("macControl.ask.key", key, app)
+            yes = L("macControl.press")
+        }
+        let choice = try await awaitUserChoice(answerID: answerID, question: question,
+                                               options: [L("macControl.cancel"), yes],
+                                               inlineOptions: true)
+        return choice == "The user chose: \"\(yes)\""
     }
 
     /// Builds the `mailbox` tool when signed in, refreshing status once if needed.
@@ -12042,7 +12092,7 @@ final class NotchModel: ObservableObject {
         let provider = APIKeyStore.selectedProvider
         let model = APIKeyStore.effectiveModel(for: provider) ?? provider.defaultModel
         guard provider != .codex, provider != .claudeCode, provider != .grokCode,
-              provider != .piCode, provider != .cursorCode,
+              provider != .copilotCode, provider != .piCode, provider != .cursorCode,
               provider != .dshCode else { return false }
         return Provider.modelSupportsVision(model)
     }
@@ -12127,6 +12177,12 @@ final class NotchModel: ObservableObject {
     /// every provider we ship, while still holding many turns of normal chat.
     private static let wireContextCharBudget = 48_000
 
+    /// How far the oldest-turn cut moves at a time once a thread is past the
+    /// budget: the wired history then runs between 36,000 and 48,000
+    /// characters, and its start stays put for about 12,000 characters of new
+    /// conversation, so the provider's prompt cache keeps matching.
+    private static let wireContextCutStep = 12_000
+
     /// The wire copy of the thread for `submit()` (XII-88). Drops, besides the new
     /// round's placeholder, the assistant turns that never became a real answer:
     ///   - an *empty* turn left behind when a follow-up superseded a round before
@@ -12169,8 +12225,6 @@ final class NotchModel: ObservableObject {
                 unanswered[turns[i].id] = next.isError ? next.text : ""
             }
         }
-        // Newest first and lazy: the walk below stops at the budget, so a long
-        // thread's older turns are never filtered (the trim copies each answer).
         // An error card is carried by its question's mark; an empty bubble
         // shows nothing.
         let wirable = turns.reversed().lazy.filter { turn in
@@ -12188,16 +12242,26 @@ final class NotchModel: ObservableObject {
             }
             return true
         }
-        var kept: [Turn] = []
-        var used = 0
-        for turn in wirable {
-            // Admit the newest turn unconditionally; after that, stop once adding the
-            // next-older turn would blow the budget (older history just drops off).
-            if !kept.isEmpty && used + turn.text.count > wireContextCharBudget { break }
-            used += turn.text.count
-            kept.append(turn)
+        // The cut moves in steps of `wireContextCutStep`, not one turn per
+        // question. A cut recomputed from the newest turn moved the start of
+        // the history on every question once a thread passed the budget, so no
+        // request reused the provider's cached prefix: on 2026-12-17 an 80,000-
+        // token Command Code thread missed the cache on every question and took
+        // 30 to 48 s a step, against 4 to 11 s when the prefix matched.
+        var kept = Array(wirable.reversed())
+        let sizes = kept.map { $0.text.utf16.count }
+        let total = sizes.reduce(0, +)
+        if total > wireContextCharBudget, !kept.isEmpty {
+            let overflow = total - wireContextCharBudget
+            let target = (overflow + wireContextCutStep - 1) / wireContextCutStep * wireContextCutStep
+            var dropped = 0
+            var start = 0
+            while start < kept.count - 1, dropped < target {
+                dropped += sizes[start]
+                start += 1
+            }
+            kept = Array(kept[start...])
         }
-        kept.reverse()
         // The budget cut can land between a question and its answer, leaving an
         // assistant turn first, which Anthropic rejects (the conversation must
         // open with a user turn). Those turns go as a note on the user's next
@@ -13094,6 +13158,15 @@ final class NotchModel: ObservableObject {
                                                            request: request)
                 })
                 agentTools.append(CurrentContextTool(supportsVision: activeModelSupportsVision))
+                agentTools.append(MacControlTool(
+                    threadID: threadID, answerID: answerID,
+                    ask: { [weak self] request in
+                        guard let self else { throw CancellationError() }
+                        return try await self.confirmMacControl(answerID: answerID, request)
+                    },
+                    stop: { [weak self] in
+                        await MainActor.run { self?.stopAnswer(answerID: answerID) }
+                    }))
                 if ClipboardHistory.available { agentTools.append(ClipboardHistoryTool()) }
                 agentTools.append(ListFilesTool())
                 agentTools.append(ReadFileTool())

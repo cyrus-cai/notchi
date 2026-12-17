@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 extension URLRequest {
     /// Set `Authorization: Bearer …`, or leave the header off entirely when there
@@ -255,6 +256,12 @@ enum StreamRetry {
 /// nothing is sent again. The deadlines widen on each attempt and the last
 /// attempt has none, so a model that thinks silently before its first token
 /// still gets an answer.
+///
+/// The first-event deadline grows with the request's size: the upstream reads
+/// the whole prompt before its first token. On 2026-12-17 every step of an
+/// 80,000-token Command Code thread was cut at 12 s and again at 30 s, then
+/// answered after about 60 s on the third attempt: 105 s a step, of which 44 s
+/// were the two cut attempts. 30,000-token calls were cut once in most rounds.
 final class StreamWatchdog: @unchecked Sendable {
     struct Stall: Error, LocalizedError {
         let seconds: Int
@@ -270,6 +277,10 @@ final class StreamWatchdog: @unchecked Sendable {
         (12, 20), (30, 45), (nil, nil),
     ]
 
+    /// Seconds added to the first-event deadline per 1,000 prompt tokens,
+    /// counted as 4 request bytes a token.
+    private static let secondsPerKiloToken: TimeInterval = 1
+
     private let lock = NSLock()
     private var last = Date()
     private var started = false
@@ -278,8 +289,12 @@ final class StreamWatchdog: @unchecked Sendable {
 
     /// Starts watching `task` for attempt `attempt` (0-based).
     init(task: URLSessionTask, attempt: Int) {
-        let limits = Self.deadlines[min(attempt, Self.deadlines.count - 1)]
-        guard limits.first != nil || limits.gap != nil else { return }
+        let base = Self.deadlines[min(attempt, Self.deadlines.count - 1)]
+        guard base.first != nil || base.gap != nil else { return }
+        // The headers have arrived, so the whole body has been sent.
+        let sent = max(task.countOfBytesSent, Int64(task.originalRequest?.httpBody?.count ?? 0))
+        let promptAllowance = Double(sent) / 4 / 1000 * Self.secondsPerKiloToken
+        let limits = (first: base.first.map { $0 + promptAllowance }, gap: base.gap)
         Task.detached { [weak self, weak task] in
             while true {
                 try? await Task.sleep(nanoseconds: 500_000_000)
@@ -746,13 +761,14 @@ user for it or give them the site's reset link. \
 succeeds, use gh (gh repo list, gh issue list -R owner/name) for the user's \
 own repositories before searching the web, where a same-named repo is \
 usually someone else's.
-- What run_shell cannot do: click or type in another app's window on this Mac, \
-enter a password or a verification code there, or flip a switch in System \
+- Clicking or typing in another app's window on this Mac is mac_control, not \
+run_shell: do not use System Events for it. What neither does: enter a password \
+or a verification code, or flip a switch in Privacy & Security in System \
 Settings. A web page is not one of these when cloud_machine is listed: its \
 browser does that work. For a request that needs one of these, reply on the first turn with \
 the steps for the user to take, and the System Settings link \
-(x-apple.systempreferences:…) when there is one; do not try System Events or \
-other workarounds first. To open or share something, prefer open, URL schemes \
+(x-apple.systempreferences:…) when there is one; do not try \
+workarounds first. To open or share something, prefer open, URL schemes \
 and shortcuts run to AppleScript that clicks menus by name: menu names change \
 with the system language.
 """),
@@ -878,6 +894,16 @@ it, then action=read, and answer from its text. A file elsewhere → \
 action=find by name, action=grep by what it contains. Changing a text file \
 (a config, a script, notes on disk) → action=read, then action=edit, or \
 write_file for a new file; prefer these to sed or echo in run_shell.
+"""),
+    (["mac_control"], """
+- A step in another app on this Mac — press a button, tick a box, fill a field, \
+pick a menu item, change a setting in System Settings outside Privacy & \
+Security → mac_control, and you do it; do not answer with steps for the user \
+while mac_control can take the step. Read the window first (action=read), act \
+on the numbers it returns, and check the window it returns after each step. \
+When an app has nothing Notchi can read (a canvas, a game), look with \
+current_context and tell the user the step. The user can press Esc to stop you; \
+after that, do not control apps again in that answer.
 """),
     (["current_context"], """
 - "This page / article / email", "这篇 / 这封 / 这个页面" with nothing pasted, \
@@ -1387,6 +1413,15 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
     // pasted API key (`DEEPRELAY_API_KEY`) or the local `deeprelay login` CLI
     // credentials (`~/.config/deeprelay/credentials.json` / `deeprelay auth token`).
     case deeprelay
+    // Ollama Cloud (ollama.com) — the user's Ollama subscription (Pro / Max) or
+    // pay-as-you-go account, through its OpenAI-compatible `/v1` with an API key
+    // from ollama.com/settings/keys.
+    case ollama
+    // OpenCode Go (opencode.ai) — the user's Go subscription, through its
+    // OpenAI-compatible endpoint with a key from the OpenCode console. Go asks
+    // every client for its own User-Agent and a stable `x-opencode-session` per
+    // conversation (see `OpenCodeGoSession`).
+    case opencodeGo
     // International majors first, then domestic providers by familiarity.
     case openai
     // OpenAI's Codex CLI, driven as a keyless backend: it reuses the user's
@@ -1405,6 +1440,11 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
     // `XAI_API_KEY`), billed to their xAI / SuperGrok plan. Not an HTTP endpoint —
     // it shells out to the local `grok` binary (see `GrokCLIService`).
     case grokCode
+    // GitHub Copilot CLI, the same keyless pattern: Notch runs the user's own
+    // `copilot` binary (their `copilot login`, `gh` sign-in or token), billed to
+    // their Copilot plan. An aggregator like Cursor: its catalog spans Anthropic,
+    // OpenAI and Google models. See `CopilotCLIService`.
+    case copilotCode
     // Cursor's CLI, the same keyless pattern again — and, like Command Code and pi,
     // an *aggregator*: the user's own `cursor-agent login` account fronts OpenAI,
     // Anthropic, Google and xAI models beside Cursor's own Composer, billed to their
@@ -1562,6 +1602,27 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
                 signupHost: "deeprelay.ai",
                 signupURL: "https://deeprelay.ai/cloud/connect",
                 envVarName: "DEEPRELAY_API_KEY")
+        case .ollama:
+            return ProviderSpec(
+                displayName: "Ollama Cloud",
+                // The live `/v1/models` fetch fills the catalog; this shortlist is
+                // only the offline fallback.
+                endpoint: "https://ollama.com/v1/chat/completions",
+                models: ["glm-5.4", "kimi-k3", "deepseek-v4.1-flash", "gpt-oss:120b"],
+                signupHost: "ollama.com",
+                signupURL: "https://ollama.com/settings/keys",
+                envVarName: "OLLAMA_API_KEY")
+        case .opencodeGo:
+            return ProviderSpec(
+                displayName: "OpenCode Go",
+                // Every Go text model answers on chat/completions (the console
+                // translates the ones whose native API is another). The live
+                // `/v1/models` fetch fills the catalog; this is the fallback.
+                endpoint: "https://opencode.ai/inference/go/openai/v1/chat/completions",
+                models: ["glm-5.4", "kimi-k3.1-pro", "deepseek-v4.1-flash", "glm-5.3"],
+                signupHost: "opencode.ai",
+                signupURL: "https://opencode.ai/auth",
+                envVarName: "OPENCODE_API_KEY")
         case .mimo:
             return ProviderSpec(
                 displayName: "MiMo",
@@ -1629,6 +1690,18 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
                 signupHost: "docs.x.ai",
                 signupURL: "https://docs.x.ai/docs/cli",
                 envVarName: "GROK_CLI_UNUSED")
+        case .copilotCode:
+            // Not an HTTP backend — `CopilotCLIService` runs the local `copilot`
+            // binary; `endpoint` is a never-used placeholder. The sentinel means
+            // "the CLI's own configured model" (no `--model`). There is no key to
+            // create; sign-in is `copilot login`.
+            return ProviderSpec(
+                displayName: "GitHub Copilot",
+                endpoint: "https://api.githubcopilot.com/unused",
+                models: [CopilotCLIService.defaultSentinel],
+                signupHost: "docs.github.com",
+                signupURL: "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli",
+                envVarName: "COPILOT_CLI_UNUSED")
         case .cursorCode:
             // Not an HTTP backend — `CursorCLIService` shells out to the local
             // `cursor-agent` binary; `endpoint` is a never-used placeholder. The
@@ -1768,7 +1841,8 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
     /// and logged in (see each service's `isAvailable`).
     var isCLI: Bool {
         switch self {
-        case .codex, .claudeCode, .grokCode, .cursorCode, .commandCode, .piCode, .dshCode:
+        case .codex, .claudeCode, .grokCode, .copilotCode, .cursorCode, .commandCode, .piCode,
+             .dshCode:
             return true
         default: return false
         }
@@ -1786,6 +1860,7 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
         // Grok's model likewise isn't a curated shortlist — it's the account's own,
         // read from the CLI's model cache (see `GrokCLIService`).
         if self == .grokCode { return GrokCLIService.defaultModel }
+        if self == .copilotCode { return CopilotCLIService.defaultModel }
         // Command Code's list is the catalog its own CLI prints, so its default is
         // whichever row that catalog marks — never a curated shortlist of ours.
         if self == .commandCode { return CommandCodeCLIService.defaultModel }
@@ -1813,6 +1888,8 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
         // Grok's list is the account's real models from `~/.grok/models_cache.json`
         // (see `GrokCLIService`), falling back to the single "grok" sentinel.
         if self == .grokCode { return GrokCLIService.availableModelIDs }
+        // Copilot's list is what `copilot help config` accepts for `model`.
+        if self == .copilotCode { return CopilotCLIService.availableModelIDs }
         // Command Code's list is the account's real catalog from `cmd --list-models`
         // (see `CommandCodeCLIService`), falling back to the single sentinel.
         if self == .commandCode { return CommandCodeCLIService.availableModelIDs }
@@ -1859,7 +1936,8 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
         // The aggregator CLIs (Cursor, Command Code, pi) are the same kind: their
         // ids name their own vendor — pi's are `<pi-provider>/<model>`, whose
         // model half names the real lab (see `PiCLIService.vendor(forID:)`).
-        case .openrouter, .vercel, .deeprelay, .custom, .cursorCode, .commandCode, .piCode: return nil
+        case .openrouter, .vercel, .deeprelay, .ollama, .opencodeGo, .custom, .cursorCode,
+             .copilotCode, .commandCode, .piCode: return nil
         // nono's ids name no vendor on purpose — that is the product. The mark
         // the picker draws is Notchi's own, never the model actually running.
         case .nono:                   return "Notchi"
@@ -1889,7 +1967,10 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
         case .openrouter:  return "OpenRouter"
         case .vercel:      return "Vercel"
         case .deeprelay:   return "DeepRelay"
+        case .ollama:      return "Ollama"
+        case .opencodeGo:  return "OpenCode"
         case .cursorCode:  return "Cursor"
+        case .copilotCode: return "GitHub Copilot"
         case .commandCode: return "Command Code"
         case .piCode:      return "PI"
         case .dshCode:     return "DeepSeek"
@@ -1922,8 +2003,8 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
         // Anthropic speaks its native protocol; the CLI backends aren't HTTP
         // at all (subprocesses). All are routed to their own client, never the
         // shared one.
-        case .anthropic, .codex, .claudeCode, .grokCode, .cursorCode, .commandCode, .piCode,
-             .dshCode:
+        case .anthropic, .codex, .claudeCode, .grokCode, .copilotCode, .cursorCode, .commandCode,
+             .piCode, .dshCode:
             return false
         default:
             return true
@@ -1941,9 +2022,19 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
                     "X-Title": "Notchi"]
         case .nono:
             return NoNoRequestContext.headers
+        case .opencodeGo:
+            return ["User-Agent": OpenCodeGoSession.userAgent]
         default:
             return [:]
         }
+    }
+
+    /// Headers that depend on the conversation being sent. OpenCode Go routes and
+    /// caches by `x-opencode-session`, which must stay the same for every turn of
+    /// one conversation.
+    func conversationHeaders(firstUserText: String) -> [String: String] {
+        guard self == .opencodeGo else { return [:] }
+        return ["x-opencode-session": OpenCodeGoSession.id(firstUserText: firstUserText)]
     }
 
     /// Whether this provider's models reliably support function/tool calling, so
@@ -1960,7 +2051,7 @@ enum Provider: String, CaseIterable, Identifiable, Sendable {
         // other provider exposes a function-calling API the harness can drive.
         // Command Code's chat calls its gateway directly, so the harness drives it.
         switch self {
-        case .codex, .claudeCode, .grokCode, .cursorCode, .piCode, .dshCode:
+        case .codex, .claudeCode, .grokCode, .copilotCode, .cursorCode, .piCode, .dshCode:
             return false
         default:
             return true
@@ -2391,6 +2482,10 @@ struct OpenAICompatAIService: AIService {
                         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                         req.setBearer(apiKey)
                         for (field, value) in provider.extraHeaders {
+                            req.setValue(value, forHTTPHeaderField: field)
+                        }
+                        let firstUser = messages.first(where: { $0.role == "user" })?.content ?? ""
+                        for (field, value) in provider.conversationHeaders(firstUserText: firstUser) {
                             req.setValue(value, forHTTPHeaderField: field)
                         }
 
@@ -3794,7 +3889,7 @@ enum ModelCatalog {
         // local subprocesses, not HTTP), so there's nothing to fetch — their model
         // lists come from the CLIs themselves.
         if provider == .codex || provider == .grokCode || provider == .commandCode
-            || provider == .piCode || provider == .cursorCode || provider == .dshCode {
+            || provider == .copilotCode || provider == .piCode || provider == .cursorCode || provider == .dshCode {
             return nil
         }
         if !force, let hit = withCacheLock({ cache[provider] }),
@@ -3996,7 +4091,7 @@ enum ModelCatalog {
             ///     be read off the name (`ModalityFilter`). A missing `type` must not
             ///     mean "keep", or OpenAI's picker carries its entire non-chat catalog.
             var isChatModel: Bool {
-                if let type { return type == "language" }
+                if let type { return type == "language" || type == "chat" }
                 if let out = architecture?.outputModalities, !out.isEmpty {
                     return out.contains("text")
                 }
@@ -5511,6 +5606,13 @@ extension OpenAICompatAIService: AgentCapableService {
                         for (field, value) in provider.extraHeaders {
                             req.setValue(value, forHTTPHeaderField: field)
                         }
+                        let firstUser = messages.lazy.compactMap { message -> String? in
+                            if case .text("user", let text) = message.kind { return text }
+                            return nil
+                        }.first ?? ""
+                        for (field, value) in provider.conversationHeaders(firstUserText: firstUser) {
+                            req.setValue(value, forHTTPHeaderField: field)
+                        }
 
                         // Server-side web search (XII-118): for OpenAI-compatible
                         // vendors the native search rides in three different shapes.
@@ -6366,5 +6468,23 @@ extension AnthropicAIService: AgentCapableService {
             }
         }
         return out
+    }
+}
+
+/// What OpenCode Go asks of a client (opencode.ai/docs/console/go, "Where can I
+/// use it?"): its own User-Agent rather than a generic HTTP-library one, and a
+/// session id that stays the same for every turn of one conversation.
+enum OpenCodeGoSession {
+    static var userAgent: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        return "notchi/\(version)"
+    }
+
+    /// Derived from the conversation's first user message, which every later
+    /// turn resends unchanged, so the id holds for the whole conversation
+    /// without a thread id reaching the HTTP client.
+    static func id(firstUserText: String) -> String {
+        let digest = SHA256.hash(data: Data(firstUserText.utf8))
+        return "notchi-" + digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 }

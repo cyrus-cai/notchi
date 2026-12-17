@@ -1655,10 +1655,13 @@ enum SettingsRegistry {
         case "openrouter", "open_router": return .openrouter
         case "vercel": return .vercel
         case "deeprelay", "deep_relay": return .deeprelay
+        case "ollama", "ollama_cloud": return .ollama
+        case "opencodego", "opencode_go", "opencode": return .opencodeGo
         case "openai", "open_ai": return .openai
         case "codex": return .codex
         case "claudecode", "claude_code": return .claudeCode
         case "grokcode", "grok_code": return .grokCode
+        case "copilot", "copilotcode", "copilot_code", "github_copilot": return .copilotCode
         case "pi", "picode", "pi_code": return .piCode
         case "dsh", "dshcode", "dsh_code": return .dshCode
         case "cursor", "cursorcode", "cursor_code": return .cursorCode
@@ -1681,6 +1684,8 @@ enum SettingsRegistry {
         switch provider {
         case .claudeCode:  return "claude_code"
         case .grokCode:    return "grok_code"
+        case .copilotCode: return "copilot_code"
+        case .opencodeGo:  return "opencode_go"
         case .piCode:      return "pi_code"
         case .dshCode:     return "dsh_code"
         case .cursorCode:  return "cursor_code"

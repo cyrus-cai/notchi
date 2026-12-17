@@ -43,7 +43,9 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Notchi uses your location for the weather and to show which Wi-Fi network you are on.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Notchi transcribes the voice messages sent to your Telegram bot, on this Mac.</string>
+	<string>Notchi turns what you say into text in the input box, and transcribes the voice messages sent to your Telegram bot.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Notchi listens while you dictate into the input box.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Notchi reads the photos you ask about to answer questions about them.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>

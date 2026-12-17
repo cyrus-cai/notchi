@@ -128,6 +128,24 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.73",
+            date: "2026-12-17",
+            features: [
+                "Notchi can now click buttons, fill fields, scroll, and press shortcuts directly in other Mac apps, asking before touching a new app or taking send/delete/submit actions, with Esc to stop anytime.",
+                "Added GitHub Copilot CLI as a model provider using your local Copilot sign-in.",
+                "Added OpenCode Go as a model provider.",
+            ],
+            improvements: [
+                "Long threads now trim history in fixed chunks and keep previously loaded built-in tools active, improving prompt cache hit rates and speeding up follow-up replies.",
+                "Streaming stall detection now scales with prompt size and stays active while tool arguments stream, reducing premature retries on long threads.",
+                "Background checks now read the last message timestamp directly instead of loading full conversation history on the main thread every minute.",
+            ],
+            fixes: [
+                "Fixed clicks against the top pixel edge of the screen missing the Notchi menu bar icon.",
+                "Fixed the menu bar card sometimes taking two clicks to reopen after closing.",
+            ]
+        ),
+        Entry(
             version: "0.9.72",
             date: "2026-12-17",
             features: [

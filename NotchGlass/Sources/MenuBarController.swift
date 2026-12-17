@@ -73,6 +73,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let outro = NotchiOutro()
     /// When the last left click landed, to tell a double-click from a single one.
     private var lastClickAt: TimeInterval?
+    /// Watches presses on the screen's top pixel row (`topEdgePress`).
+    private var topEdgeMonitor: Any?
 
     init(actions: Actions) {
         self.actions = actions
@@ -211,10 +213,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
         statusItem = item
+        topEdgeMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] event in
+            MainActor.assumeIsolated { self?.topEdgePress(event) }
+        }
     }
 
     private func remove() {
         guard let item = statusItem else { return }
+        if let topEdgeMonitor { NSEvent.removeMonitor(topEdgeMonitor) }
+        topEdgeMonitor = nil
         removeEyesLayer()
         NSStatusBar.system.removeStatusItem(item)
         statusItem = nil
@@ -335,9 +344,32 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// The second click of a double-click keeps the card open and pins it. The
     /// menu is on right-click and control-click only.
     @objc private func statusItemClicked() {
-        let event = NSApp.currentEvent
-        if event?.type == .rightMouseDown || event?.type == .rightMouseUp
-            || event?.modifierFlags.contains(.control) == true {
+        guard let event = NSApp.currentEvent else { return handleClick(right: false) }
+        handleClick(right: event.type == .rightMouseDown || event.type == .rightMouseUp
+                    || event.modifierFlags.contains(.control))
+    }
+
+    /// The system menu bar (MenuBarAgent) owns the top pixel row of the whole
+    /// bar, above every third-party item. A press with the pointer pushed
+    /// against the screen's top edge lands there and never reaches the button,
+    /// so it is taken as a press on the item when it falls inside the item's
+    /// horizontal span. The item sits the same distance from the right edge
+    /// on every screen's menu bar.
+    private func topEdgePress(_ event: NSEvent) {
+        guard let window = statusItem?.button?.window, window.isVisible,
+              let itemScreen = window.screen else { return }
+        let p = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: {
+            $0.frame.minX <= p.x && p.x < $0.frame.maxX
+                && $0.frame.minY <= p.y && p.y <= $0.frame.maxY
+        }), p.y >= screen.frame.maxY - 1 else { return }
+        let maxX = screen.frame.maxX - (itemScreen.frame.maxX - window.frame.maxX)
+        guard p.x >= maxX - window.frame.width, p.x < maxX else { return }
+        handleClick(right: event.type == .rightMouseDown || event.modifierFlags.contains(.control))
+    }
+
+    private func handleClick(right: Bool) {
+        if right {
             showMenu()
             return
         }

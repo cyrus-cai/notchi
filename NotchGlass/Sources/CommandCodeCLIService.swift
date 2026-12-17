@@ -952,7 +952,11 @@ struct CommandCodeCLIService: AIService {
                                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                                   let type = obj["type"] as? String
                             else { continue }
-                            if ["text-delta", "reasoning-delta", "tool-call", "finish"].contains(type) {
+                            // A tool call's arguments stream as tool-input-* events
+                            // before the tool-call event; a long command or file
+                            // takes many seconds of them.
+                            if ["text-delta", "reasoning-delta", "tool-input-start", "tool-input-delta",
+                                "tool-call", "finish"].contains(type) {
                                 watchdog?.event()
                             }
                             switch type {

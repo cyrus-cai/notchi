@@ -685,6 +685,9 @@ struct NotchBody: View {
         let id = APIKeyStore.storedModel(for: p)
         if p == .codex, id.isEmpty || id == "codex" { return p.defaultModel }
         if p == .grokCode, id.isEmpty || id == "grok" { return p.defaultModel }
+        if p == .copilotCode, id.isEmpty || id == CopilotCLIService.defaultSentinel {
+            return p.defaultModel
+        }
         if p == .claudeCode, id.isEmpty || id == "claude" { return p.defaultModel }
         if p == .commandCode, id.isEmpty || id == CommandCodeCLIService.defaultSentinel {
             return p.defaultModel
@@ -1567,6 +1570,9 @@ private struct QuickReplyChoices: View {
                     if model.agentComposeActive || model.effectiveSubmitPanel == .chat {
                         attachChip
                             .transition(.opacity)
+                        // Dictation entry, hidden for now.
+                        // VoiceInputChip(model: model, flat: model.unifiedThreadsEnabled)
+                        //     .transition(.opacity)
                     }
                     if composerOnly {
                         // The menu bar chat has no button into Agent. While Agent
@@ -2010,6 +2016,7 @@ private struct QuickReplyChoices: View {
         if ClaudeCLIService.isAvailable { out.append(.claudeCode) }
         if CodexCLIService.isAvailable { out.append(.codex) }
         if GrokCLIService.isAvailable { out.append(.grokCode) }
+        if CopilotCLIService.isAvailable { out.append(.copilotCode) }
         if CursorCLIService.isAvailable { out.append(.cursorCode) }
         if CommandCodeCLIService.isAvailable { out.append(.commandCode) }
         if PiCLIService.isAvailable { out.append(.piCode) }
@@ -7240,6 +7247,8 @@ private struct QuickReplyChoices: View {
                 HStack(alignment: .bottom, spacing: 6) {
                     if !license.locked {
                         attachChip(flat: false, chipSize: Self.splitRailChip)
+                        // Dictation entry, hidden for now.
+                        // VoiceInputChip(model: model, flat: false, chipSize: Self.splitRailChip)
                     }
                     // Locked while a guide (unified threads, emoji reactions) runs in this thread.
                     followUpComposer

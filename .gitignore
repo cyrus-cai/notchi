@@ -91,3 +91,6 @@ scripts/notify-discord.mjs
 !default.mode2v3
 *.perspectivev3
 !default.perspectivev3
+
+# Local-only diagnostics (stall sampler); built by reinstall.sh, never shipped.
+NotchGlass/LocalDiag/

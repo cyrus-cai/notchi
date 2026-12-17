@@ -101,6 +101,7 @@ enum ToolCatalog {
         ("react_to_message", "Put an emoji reaction under a message in this conversation"),
         ("question_after_answer", "Send the user a question as its own message right after your answer"),
         ("open_url", "Open a URL in the user's browser, only when they ask to open a page"),
+        ("mac_control", "Click, type and read the controls in another app's window on this Mac"),
         ("recent_projects", "The project folders the user last ran agent tasks in"),
         ("mailbox", "Notchi's own email address: receive codes, send mail, sign up for sites"),
         ("credentials", "Get a password, API key or other secret from the user without it entering the chat; use it instead of asking for one in a message"),
@@ -492,6 +493,10 @@ struct LoadToolsTool: NotchTool {
 
     init(loadout: ToolLoadout, summaries: [String: String] = [:], apps: [ConnectedApp] = []) {
         self.loadout = loadout
+        // A fixed order: the servers connect in any order, and a description
+        // that changes between requests misses the provider's prompt cache
+        // (GitHub and Gmail swapped places between two requests on 2026-12-17).
+        let apps = apps.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         self.apps = apps
         let appTools = Set(apps.flatMap(\.tools))
         let lines = loadout.held.filter { !appTools.contains($0) }

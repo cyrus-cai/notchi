@@ -24,5 +24,8 @@
 	<!-- travel_time reads the home and work address on the user's own card. -->
 	<key>com.apple.security.personal-information.addressbook</key>
 	<true/>
+	<!-- Dictation in the composer (VoiceInput) records from the microphone. -->
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
 </dict>
 </plist>

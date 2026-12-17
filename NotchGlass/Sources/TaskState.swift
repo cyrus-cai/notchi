@@ -412,8 +412,16 @@ struct TaskProposalList: View {
 /// current tool of those apps on the wire, new ones included.
 enum ThreadApps {
     private static let key = "threadLoadedApps"
+    /// Marks a built-in held tool among the recorded MCP servers.
+    private static let builtinMarker = "tool:"
 
+    /// The MCP servers this thread loaded apps from.
     static func servers(_ thread: UUID) -> Set<String> {
+        entries(thread).filter { !$0.hasPrefix(builtinMarker) }
+    }
+
+    /// Servers, and built-in held tools under `builtinMarker`.
+    private static func entries(_ thread: UUID) -> Set<String> {
         let all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
         return Set(all[thread.uuidString] ?? [])
     }
@@ -425,7 +433,7 @@ enum ThreadApps {
     /// `ComposioRouter.appMarker` names `load_tools(app:)` reports.
     static func loadout(thread: UUID, mcpTools: [NotchTool], rename: [String: String] = [:])
         -> (preload: [String], record: @Sendable ([String]) -> Void) {
-        let known = servers(thread)
+        let known = entries(thread)
         var serverOf: [String: String] = [:]
         var preload: [String] = []
         for case let tool as MCPTool in mcpTools {
@@ -433,12 +441,22 @@ enum ThreadApps {
             if rename[tool.name] == nil { serverOf[wire] = tool.server }
             if known.contains(tool.server), !preload.contains(wire) { preload.append(wire) }
         }
+        // Built-in held tools (weather, calendar, …) this thread loaded before
+        // go on the wire from the first turn too. Loading one adds it to the
+        // tool list, which comes before the system prompt and the messages, so
+        // every load misses the provider's prompt cache; on 2026-12-17 one
+        // thread loaded weather again for each of three weather questions.
+        for name in known.sorted() where name.hasPrefix(builtinMarker) {
+            let tool = String(name.dropFirst(builtinMarker.count))
+            if !preload.contains(tool) { preload.append(tool) }
+        }
         let lookup = serverOf
         return (preload, { names in
             record(thread, servers: Set(names.compactMap { name in
                 if name.hasPrefix(ComposioRouter.appMarker) {
                     return String(name.dropFirst(ComposioRouter.appMarker.count))
                 }
+                if ToolCatalog.deferredNames.contains(name) { return builtinMarker + name }
                 return lookup[name]
             }))
         })

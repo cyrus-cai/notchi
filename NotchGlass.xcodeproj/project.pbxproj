@@ -39,6 +39,7 @@
 		A1000C81 /* LinkCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000C80 /* LinkCard.swift */; };
 		A1000C21 /* ImageStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000C20 /* ImageStack.swift */; };
 		A10007E1 /* PhosphorIcons.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10007E0 /* PhosphorIcons.swift */; };
+		A1000VC1 /* VoiceInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000VC0 /* VoiceInput.swift */; };
 		A1000B01 /* LoopService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000B00 /* LoopService.swift */; };
 		A100001C /* HotKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000D /* HotKey.swift */; };
 		A1000A21 /* ForceClickHerald.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A20 /* ForceClickHerald.swift */; };
@@ -51,6 +52,7 @@
 		A1000A03 /* PersonalDataTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A04 /* PersonalDataTools.swift */; };
 		A1000A05 /* UserMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A06 /* UserMemory.swift */; };
 		A1000A07 /* CurrentContextTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A08 /* CurrentContextTool.swift */; };
+		MCTL0001 /* MacControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = MCTL0002 /* MacControl.swift */; };
 		A1000A09 /* LocalFilesTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A0A /* LocalFilesTools.swift */; };
 		A1000A0B /* ClipboardHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A0C /* ClipboardHistory.swift */; };
 		A1000AF1 /* WeatherTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000AF2 /* WeatherTools.swift */; };
@@ -75,6 +77,7 @@
 		A1000076 /* OpenRouterAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000077 /* OpenRouterAuth.swift */; };
 		A1000790 /* CodexCLIService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000791 /* CodexCLIService.swift */; };
 		A1000900 /* GrokCLIService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000901 /* GrokCLIService.swift */; };
+		A1000910 /* CopilotCLIService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000911 /* CopilotCLIService.swift */; };
 		A1000920 /* CommandCodeCLIService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000921 /* CommandCodeCLIService.swift */; };
 		A1000B10 /* PiCLIService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000B11 /* PiCLIService.swift */; };
 		A1000D20 /* DshCLIService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000D21 /* DshCLIService.swift */; };
@@ -150,6 +153,7 @@
 		A1000A04 /* PersonalDataTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalDataTools.swift; sourceTree = "<group>"; };
 		A1000A06 /* UserMemory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserMemory.swift; sourceTree = "<group>"; };
 		A1000A08 /* CurrentContextTool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CurrentContextTool.swift; sourceTree = "<group>"; };
+		MCTL0002 /* MacControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacControl.swift; sourceTree = "<group>"; };
 		A1000A0A /* LocalFilesTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalFilesTools.swift; sourceTree = "<group>"; };
 		A1000A0C /* ClipboardHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardHistory.swift; sourceTree = "<group>"; };
 		A1000AF2 /* WeatherTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WeatherTools.swift; sourceTree = "<group>"; };
@@ -174,6 +178,7 @@
 		A1000077 /* OpenRouterAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenRouterAuth.swift; sourceTree = "<group>"; };
 		A1000791 /* CodexCLIService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexCLIService.swift; sourceTree = "<group>"; };
 		A1000901 /* GrokCLIService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GrokCLIService.swift; sourceTree = "<group>"; };
+		A1000911 /* CopilotCLIService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CopilotCLIService.swift; sourceTree = "<group>"; };
 		A1000921 /* CommandCodeCLIService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandCodeCLIService.swift; sourceTree = "<group>"; };
 		A1000B11 /* PiCLIService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiCLIService.swift; sourceTree = "<group>"; };
 		A1000D21 /* DshCLIService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DshCLIService.swift; sourceTree = "<group>"; };
@@ -241,6 +246,7 @@
 		A1000C80 /* LinkCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkCard.swift; sourceTree = "<group>"; };
 		A1000C20 /* ImageStack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageStack.swift; sourceTree = "<group>"; };
 		A10007E0 /* PhosphorIcons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhosphorIcons.swift; sourceTree = "<group>"; };
+		A1000VC0 /* VoiceInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceInput.swift; sourceTree = "<group>"; };
 		A1000B00 /* LoopService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoopService.swift; sourceTree = "<group>"; };
 		A100000D /* HotKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotKey.swift; sourceTree = "<group>"; };
 		A1000A20 /* ForceClickHerald.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForceClickHerald.swift; sourceTree = "<group>"; };
@@ -301,6 +307,7 @@
 				A1000A04 /* PersonalDataTools.swift */,
 				A1000A06 /* UserMemory.swift */,
 				A1000A08 /* CurrentContextTool.swift */,
+				MCTL0002 /* MacControl.swift */,
 				A1000A0A /* LocalFilesTools.swift */,
 				A1000A0C /* ClipboardHistory.swift */,
 				A1000AF2 /* WeatherTools.swift */,
@@ -324,6 +331,7 @@
 				A1000077 /* OpenRouterAuth.swift */,
 				A1000791 /* CodexCLIService.swift */,
 				A1000901 /* GrokCLIService.swift */,
+				A1000911 /* CopilotCLIService.swift */,
 				A1000921 /* CommandCodeCLIService.swift */,
 				A1000B11 /* PiCLIService.swift */,
 				A1000D21 /* DshCLIService.swift */,
@@ -396,6 +404,7 @@
 				A1000C80 /* LinkCard.swift */,
 				A1000C20 /* ImageStack.swift */,
 				A10007E0 /* PhosphorIcons.swift */,
+				A1000VC0 /* VoiceInput.swift */,
 				A1000B00 /* LoopService.swift */,
 				A100000D /* HotKey.swift */,
 				A1000A20 /* ForceClickHerald.swift */,
@@ -514,6 +523,7 @@
 				A1000A03 /* PersonalDataTools.swift in Sources */,
 				A1000A05 /* UserMemory.swift in Sources */,
 				A1000A07 /* CurrentContextTool.swift in Sources */,
+				MCTL0001 /* MacControl.swift in Sources */,
 				A1000A09 /* LocalFilesTools.swift in Sources */,
 				A1000A0B /* ClipboardHistory.swift in Sources */,
 				A1000AF1 /* WeatherTools.swift in Sources */,
@@ -537,6 +547,7 @@
 				A1000076 /* OpenRouterAuth.swift in Sources */,
 				A1000790 /* CodexCLIService.swift in Sources */,
 				A1000900 /* GrokCLIService.swift in Sources */,
+				A1000910 /* CopilotCLIService.swift in Sources */,
 				A1000920 /* CommandCodeCLIService.swift in Sources */,
 				A1000B10 /* PiCLIService.swift in Sources */,
 				A1000D20 /* DshCLIService.swift in Sources */,
@@ -609,6 +620,7 @@
 				A1000C81 /* LinkCard.swift in Sources */,
 				A1000C21 /* ImageStack.swift in Sources */,
 				A10007E1 /* PhosphorIcons.swift in Sources */,
+				A1000VC1 /* VoiceInput.swift in Sources */,
 				A1000B01 /* LoopService.swift in Sources */,
 				A100001C /* HotKey.swift in Sources */,
 				A1000A21 /* ForceClickHerald.swift in Sources */,
@@ -685,7 +697,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.72;
+				MARKETING_VERSION = 0.9.73;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -708,7 +720,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.72;
+				MARKETING_VERSION = 0.9.73;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;

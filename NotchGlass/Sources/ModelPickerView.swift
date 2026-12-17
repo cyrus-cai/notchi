@@ -1788,6 +1788,7 @@ final class ModelCatalogStore: ObservableObject {
         case .codex:      return CodexCLIService.isAvailable
         case .claudeCode: return ClaudeCLIService.isAvailable
         case .grokCode:   return GrokCLIService.isAvailable
+        case .copilotCode: return CopilotCLIService.isAvailable
         case .commandCode: return CommandCodeCLIService.isAvailable
         case .piCode:     return PiCLIService.isAvailable
         case .dshCode:    return DshCLIService.isAvailable
@@ -1956,6 +1957,19 @@ final class ModelCatalogStore: ObservableObject {
             }.value
             if ids != ["grok"] {
                 liveByProvider[.grokCode] = ids.map { ModelInfo(id: $0, vendor: "xAI") }
+            }
+        }
+        // GitHub Copilot is keyless too — its ids come from `copilot help config`,
+        // and each names its own lab (claude-…, gpt-…, gemini-…).
+        if force || liveByProvider[.copilotCode] == nil {
+            let ids = await Task.detached(priority: .userInitiated) { () -> [String] in
+                CopilotCLIService.refreshModels(force: force)
+                return CopilotCLIService.availableModelIDs
+            }.value
+            if ids != [CopilotCLIService.defaultSentinel] {
+                liveByProvider[.copilotCode] = ids.map {
+                    ModelInfo(id: $0, vendor: ModelRatings.vendor(for: $0, provider: .copilotCode))
+                }
             }
         }
         // pi is keyless too, and the widest aggregator of the five: its catalog is

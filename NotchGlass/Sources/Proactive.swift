@@ -639,8 +639,8 @@ final class ProactiveEngine: ObservableObject {
         let scheduled = nextCheck.map { $0 <= now } ?? false
         // The user talked with Notchi since the last run and has stopped: what
         // they said is what they care about now.
-        let settled = Self.lastUserMessage(in: model.history, after: lastRun ?? .distantPast)
-            .map { now.timeIntervalSince($0) >= Self.settleAfter } ?? false
+        let settled = NotchModel.lastUserMessageAt
+            .map { $0 > (lastRun ?? .distantPast) && now.timeIntervalSince($0) >= Self.settleAfter } ?? false
         guard wakeNow || scheduled || settled else { return }
         guard runsLeft > 0 else {
             if wakeNow { Self.trace("run skipped: no runs left today") }
@@ -663,19 +663,6 @@ final class ProactiveEngine: ObservableObject {
             await self.runCheck(service: service, model: model, level: level, items: items,
                                 reason: reason, now: now)
         }
-    }
-
-    /// The time of the user's last own message in any conversation, when it is
-    /// later than `after`.
-    private static func lastUserMessage(in history: [NotchModel.HistoryItem], after: Date) -> Date? {
-        var latest: Date?
-        for item in history {
-            guard let turn = item.conversation.last(where: {
-                $0.role == "user" && $0.loopRound == nil && !$0.isLocal && $0.sentAt != nil
-            }), let at = turn.sentAt, at > after else { continue }
-            if at > (latest ?? .distantPast) { latest = at }
-        }
-        return latest
     }
 
     /// Run generation jobs serially so `UserMemory` writes never race.

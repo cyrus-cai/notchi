@@ -13,7 +13,8 @@ import Carbon.HIToolbox
 // faster than hourly, ask first; other settings and loops apply directly. Notes
 // and reminders are written directly, the same way a typed `:` capture is;
 // `run_shell` runs directly except for the commands `ShellRisk` flags, which ask
-// first. There are still no computer-use tools.
+// first. Clicking and typing in other apps' windows is `mac_control`
+// (MacControl.swift), through Accessibility.
 //
 // The model sees them through `ToolCatalog`: tools about one thing are grouped
 // under one name, and the rarely needed ones wait behind `load_tools`. Growing
@@ -2842,8 +2843,8 @@ enum ShellRisk {
         guard walks.contains(where: lowered.contains) else { return nil }
         return """
         Not run: run_shell does not click or read controls inside another app's window. \
-        Tell the user the one step to take in that app (which window, which button) and \
-        go on with the rest of the task.
+        Use mac_control (action=read, then click, fill, type or key by element number); \
+        load it with load_tools when it is not in your tools.
         """
     }
 

@@ -308,8 +308,8 @@ final class ScreenWatchIndicator {
     /// Widest the reason line may grow before it truncates.
     private static let maxTextWidth: CGFloat = 220
 
-    private static func size(reason: String?) -> NSSize {
-        let label = (L("screenWatch.label") as NSString)
+    private static func size(reason: String?, label title: String? = nil) -> NSSize {
+        let label = ((title ?? L("screenWatch.label")) as NSString)
             .size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width
         let detail = reason.map {
             ($0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
@@ -323,12 +323,13 @@ final class ScreenWatchIndicator {
     static let margin: CGFloat = 12
 
     /// Shows the capsule on every screen, with the model's reason under the label.
-    func show(reason: String? = nil) {
+    /// `label` replaces "Using screen" (mac_control shows the app it controls).
+    func show(reason: String? = nil, label: String? = nil) {
         hide?.cancel()
         hide = nil
         let screens = NSScreen.screens
         while panels.count < screens.count { panels.append(makePanel()) }
-        let size = Self.size(reason: reason)
+        let size = Self.size(reason: reason, label: label)
         for (index, panel) in panels.enumerated() {
             guard index < screens.count else { panel.orderOut(nil); continue }
             let screen = screens[index]
@@ -344,6 +345,7 @@ final class ScreenWatchIndicator {
         // makes the hosting view ask for another update, which AppKit throws on.
         DispatchQueue.main.async { [state] in
             state.reason = reason
+            state.label = label
             withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { state.visible = true }
         }
     }
@@ -385,6 +387,7 @@ final class ScreenWatchIndicator {
 final class ScreenWatchState: ObservableObject {
     @Published var visible = false
     @Published var reason: String?
+    @Published var label: String?
 }
 
 struct ScreenWatchCapsule: View {
@@ -397,7 +400,7 @@ struct ScreenWatchCapsule: View {
             NotchiMark(mood: .searching, eyeHeight: 9, shared: nil)
                 .frame(width: NotchiFace.slotWidth, height: 14)
             VStack(alignment: .leading, spacing: 1) {
-                Text(L("screenWatch.label"))
+                Text(state.label ?? L("screenWatch.label"))
                     .font(.system(size: 12))
                     .foregroundStyle(Color.black.opacity(0.6))
                 if let reason = state.reason {

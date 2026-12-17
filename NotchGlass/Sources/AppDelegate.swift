@@ -63,6 +63,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if provider == .grokCode {
             return GrokCLIService(model: APIKeyStore.effectiveModel(for: .grokCode))
         }
+        // GitHub Copilot CLI is the same keyless pattern — the user's own
+        // `copilot login` / `gh` sign-in, no key of ours. See `CopilotCLIService`.
+        if provider == .copilotCode {
+            return CopilotCLIService(model: APIKeyStore.effectiveModel(for: .copilotCode))
+        }
         // Cursor CLI is the same keyless pattern — the user's own
         // `cursor-agent login` (browser OAuth) or `CURSOR_API_KEY`, no key of ours.
         // See `CursorCLIService`.
@@ -119,6 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if provider == .grokCode {
             return GrokCLIService(model: model)
         }
+        if provider == .copilotCode {
+            return CopilotCLIService(model: model)
+        }
         if provider == .cursorCode {
             return CursorCLIService(model: model)
         }
@@ -148,6 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if provider == .codex { return CodexCLIService.isAvailable }
         if provider == .claudeCode { return ClaudeCLIService.isAvailable }
         if provider == .grokCode { return GrokCLIService.isAvailable }
+        if provider == .copilotCode { return CopilotCLIService.isAvailable }
         if provider == .cursorCode { return CursorCLIService.isAvailable }
         if provider == .commandCode { return CommandCodeCLIService.isAvailable }
         if provider == .piCode { return PiCLIService.isAvailable }
@@ -379,6 +388,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Trace the click level's press → unfurl path (see `ClickOpenProbe`) —
         // temporary instrumentation for the "sometimes takes two clicks" report.
         ClickOpenProbe.shared.start(model: model)
+        #if DEBUG
+        // Local-only diagnostics, present only when scripts/reinstall.sh built
+        // the gitignored NotchGlass/LocalDiag into this bundle.
+        if let dir = Bundle.main.privateFrameworksPath {
+            dlopen(dir + "/libNotchLocalDiag.dylib", RTLD_NOW)
+        }
+        #endif
 
         // Local-only UI smoothness & responsiveness monitor (FPS, hitch rate,
         // open latency, main-thread stalls → Application Support/Notchi/perf-metrics.json).
@@ -431,6 +447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CodexCLIService.warmUp()
         ClaudeCLIService.warmUp()
         GrokCLIService.warmUp()
+        CopilotCLIService.warmUp()
         CursorCLIService.warmUp()
         CommandCodeCLIService.warmUp()
         APIKeyStore.warmDeepRelayCLIToken()
@@ -2410,6 +2427,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if panel.frame.origin != frame.origin { panel.setFrame(frame, display: false) }
             panel.alphaValue = 1
             if model.cardRetracting != out { model.cardRetracting = out }
+            // The panel was ordered out while closed. Brought back, its hosting
+            // view does not always get an update scheduled: the open state then
+            // stays uncommitted (card at opacity 0) until the next event, so the
+            // first click shows nothing and the second one plays open and close.
+            // Run the update now.
+            if !out, let host = panel.contentView {
+                host.needsLayout = true
+                host.layoutSubtreeIfNeeded()
+            }
             return
         }
         // A card the user moved away from the corner fades where it is.

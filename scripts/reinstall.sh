@@ -81,6 +81,13 @@ if [ "$CONFIG" = "Debug" ]; then
     || die "SettingsRegistry round-trip verification failed."
 fi
 
+# --- local-only diagnostics ------------------------------------------------
+# NotchGlass/LocalDiag/ is gitignored, so CI and release builds never have it.
+if [ "$CONFIG" = "Debug" ] && [ -x NotchGlass/LocalDiag/build.sh ]; then
+  NotchGlass/LocalDiag/build.sh "$src/Contents/Frameworks" || die "LocalDiag build failed."
+  ok "Bundled local diagnostics."
+fi
+
 # --- sign ------------------------------------------------------------------
 # Sign the dev build with the same certificate CI uses. Xcode's default
 # "Sign to Run Locally" is an ad-hoc signature whose designated requirement is

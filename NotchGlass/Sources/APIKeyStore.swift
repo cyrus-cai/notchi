@@ -732,6 +732,10 @@ enum APIKeyStore {
         if provider == .grokCode, stored.isEmpty || stored == "grok" {
             return provider.defaultModel
         }
+        if provider == .copilotCode,
+           stored.isEmpty || stored == CopilotCLIService.defaultSentinel {
+            return provider.defaultModel
+        }
         // Command Code: same shape once more — an empty override or the
         // "commandcode" sentinel both mean "use the CLI's own default model"
         // (read from the catalog `cmd --list-models` prints).

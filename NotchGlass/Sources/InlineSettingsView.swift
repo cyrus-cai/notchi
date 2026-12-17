@@ -3756,6 +3756,8 @@ struct InlineSettingsView: View {
             claudeAccountRow
         } else if keyScope == .grokCode {
             grokAccountRow
+        } else if keyScope == .copilotCode {
+            copilotAccountRow
         } else if keyScope == .commandCode {
             commandCodeAccountRow
         } else if keyScope == .cursorCode {
@@ -5849,6 +5851,43 @@ struct InlineSettingsView: View {
             Text(installed
                  ? (signedIn ? L("grok.status.hint.ready") : L("grok.status.hint.login"))
                  : L("grok.status.hint.install"))
+                .settingsDescription()
+                .padding(.leading, SettingsMetrics.fieldIndent)
+        }
+    }
+
+    // MARK: - GitHub Copilot CLI sign-in status
+
+    /// Copilot is keyless like Grok and has the same in-app sign-in: `copilot
+    /// login --web-flow` opens the browser OAuth flow. Install link only when the
+    /// CLI is missing.
+    @ViewBuilder
+    private var copilotAccountRow: some View {
+        let installed = CopilotCLIService.resolvedBinaryIfReady() != nil
+        let signedIn = CopilotCLIService.authExists()
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Text(L("model.account"))
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(Tokens.text1)
+                    .frame(width: SettingsMetrics.fieldLabelWidth, alignment: .leading)
+
+                if !installed {
+                    codexPillButton(L("copilot.status.get")) {
+                        LinkGate.shared.open(Provider.copilotCode.signupURL)
+                    }
+                } else if signedIn {
+                    statusPill(ok: true, message: L("copilot.status.connected"))
+                    Spacer(minLength: 8)
+                    codexPillButton(L("grok.action.reauthorize")) { CopilotCLIService.reauthorize() }
+                } else {
+                    codexPillButton(L("grok.action.signIn")) { CopilotCLIService.reauthorize() }
+                }
+            }
+
+            Text(installed
+                 ? (signedIn ? L("copilot.status.hint.ready") : L("copilot.status.hint.login"))
+                 : L("copilot.status.hint.install"))
                 .settingsDescription()
                 .padding(.leading, SettingsMetrics.fieldIndent)
         }

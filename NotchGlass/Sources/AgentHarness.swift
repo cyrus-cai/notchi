@@ -2598,6 +2598,11 @@ struct AgentHarness {
                  MemoryDeleteTool.toolName, ToolCatalog.memory.name:
                 return L("agent.activity.memory")
             case CurrentContextTool.toolName: return L("agent.activity.screen")
+            case MacControlTool.toolName:
+                if let app = (first.input["app"] as? String)?.trimmingCharacters(in: .whitespaces), !app.isEmpty {
+                    return L("agent.activity.macControl", app)
+                }
+                return L("agent.activity.macControlPlain")
             case ListFilesTool.toolName, RecentProjectsTool.toolName, ToolCatalog.files.name:
                 return L("agent.activity.listFiles")
             case ReadPhotosTool.toolName, ReadMailTool.toolName, DraftMailTool.toolName, ToolCatalog.mail.name:
