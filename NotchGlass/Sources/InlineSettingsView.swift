@@ -782,7 +782,7 @@ struct InlineSettingsView: View {
     @ObservedObject private var memory = UserMemory.shared
     @ObservedObject private var proactive = ProactiveEngine.shared
     @State private var proactiveUsage = RequestAudit.ProactiveUsageSummary(
-        proactiveTokens: 0, totalTokens: 0, proactiveRequests: 0
+        proactiveTokens: 0, totalTokens: 0, proactiveRuns: 0
     )
     @ObservedObject private var mcp = MCPHub.shared
     @ObservedObject private var connectorAuth = MCPConnectorAuth.shared
@@ -7865,7 +7865,7 @@ struct InlineSettingsView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             if hasData {
-                SettingInfo(L("proactive.usage.sentence", "\(proactiveUsage.proactiveRequests)", sharePctText))
+                SettingInfo(L("proactive.usage.sentence", "\(proactiveUsage.proactiveRuns)", sharePctText))
             } else {
                 SettingInfo(proactive.level.dailyRuns > 0
                             ? L("proactive.usage.typical.\(proactive.level.rawValue)")
@@ -11136,22 +11136,30 @@ struct InlineSettingsView: View {
     /// other Settings pane.
     @ViewBuilder
     private var privacySection: some View {
-        settingsSection(L("sidebar.audit"), searchKey: "sidebar.audit") {
+        VStack(alignment: .leading, spacing: SettingsMetrics.cardHeadingGap) {
             HStack(alignment: .center, spacing: 12) {
-                Text(L("stats.privacy.info"))
-                    .font(.sf(Tokens.TypeSize.meta))
-                    .foregroundStyle(Tokens.text3)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(L("sidebar.audit"))
+                    .settingsHeading()
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .searchTarget("sidebar.audit", active: highlightedSearchKey)
                 if let url = RequestAudit.shared.fileURL {
                     SettingActionButton(title: L("audit.viewRawData")) {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
                 }
             }
-            cardDivider
-            AuditPane(onInAppCopy: { model.rebaselineClipboardAfterInAppWrite() })
+            .padding(.leading, SettingsMetrics.cardInset)
+            settingsCard {
+                Text(L("stats.privacy.info"))
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .foregroundStyle(Tokens.text3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                cardDivider
+                AuditPane(onInAppCopy: { model.rebaselineClipboardAfterInAppWrite() })
+            }
         }
+        .padding(.top, SettingsMetrics.cardHeadingGap)
 
         VStack(alignment: .leading, spacing: SettingsMetrics.cardHeadingGap) {
             Text(L("privacy.section.data"))
@@ -13099,9 +13107,9 @@ private struct NonoPrivacyNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             group("route", count: 3)
-            group("stored", count: 4)
+            group("stored", count: 5)
             group("sent", count: 5)
-            group("thirdParty", count: 2)
+            group("thirdParty", count: 3)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -13135,29 +13143,48 @@ private struct NonoPrivacyNote: View {
                 else if hovered == key { hovered = nil }
             }
         } content: {
-            VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: 9) {
                 ForEach(1...count, id: \.self) { i in
-                    bullet(L("nono.privacy.\(key).\(i)"),
-                           emphasized: key == "stored" && i == 4)
+                    paragraph(L("nono.privacy.\(key).\(i)"),
+                              emphasized: key == "stored" && i == 4)
                 }
             }
             .padding(.top, 2)
         }
     }
 
-    private func bullet(_ text: String, emphasized: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 9) {
-            Circle()
-                .fill(emphasized ? Tokens.text2 : Tokens.text4)
-                .frame(width: 3, height: 3)
-                .padding(.top, 6)
-            Text(text)
-                .font(.sf(Tokens.TypeSize.meta, weight: emphasized ? .medium : .regular))
-                .lineSpacing(3)
-                .foregroundStyle(emphasized ? Tokens.text1 : Tokens.text2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+    private static let partnerLinks: [(name: String, url: URL)] = [
+        ("Cloudflare", URL(string: "https://www.cloudflare.com/privacypolicy/")!),
+        ("Supabase", URL(string: "https://supabase.com/privacy")!),
+        ("OpenAI", URL(string: "https://openai.com/policies/privacy-policy")!),
+        ("Stripe", URL(string: "https://stripe.com/privacy")!),
+        ("Composio", URL(string: "https://composio.dev/privacy")!),
+    ]
+
+    private func paragraph(_ text: String, emphasized: Bool = false) -> some View {
+        Text(Self.linked(text))
+            .font(.sf(Tokens.TypeSize.meta, weight: emphasized ? .medium : .regular))
+            .lineSpacing(3)
+            .foregroundStyle(emphasized ? Tokens.text1 : Tokens.text2)
+            .tint(Tokens.text1)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .environment(\.openURL, OpenURLAction { url in
+                LinkGate.shared.open(url)
+                return .handled
+            })
+    }
+
+    private static func linked(_ raw: String) -> AttributedString {
+        var out = AttributedString(raw)
+        for (name, url) in partnerLinks {
+            if let range = out.range(of: name) {
+                out[range].link = url
+                out[range].foregroundColor = Tokens.text1
+                out[range].underlineStyle = .single
+            }
         }
+        return out
     }
 }
 

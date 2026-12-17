@@ -302,11 +302,6 @@ struct NotchBody: View {
                 .padding(.bottom, 8)
                 .transition(moduleTransition)
             }
-            if !model.agentComposeActive, model.mode == .result, showsQuickReplies {
-                quickReplyRow
-                    .padding(.bottom, 10)
-                    .transition(moduleTransition)
-            }
             // A failed Ask: the island's capsule (Open Settings, Try again with
             // its model list, Retry on Notchi, Add credit) over the prompt.
             if !model.agentComposeActive, let askError = model.visibleAskError {
@@ -955,7 +950,36 @@ struct NotchBody: View {
         return guide.threadID == nil
     }
 
-    /// The Auto retirement guide's invitation, in the same slot.
+    /// Tap-to-send answers to a decision the last answer waits on
+/// (`NotchModel.quickReplies`), under that answer once its last bubble has
+/// landed. Drawn like `WelcomeGuideChoices`.
+private struct QuickReplyChoices: View {
+    @ObservedObject var model: NotchModel
+    let answerID: UUID
+    let replies: [String]
+    @ObservedObject private var pacer = BubblePacer.shared
+
+    var body: some View {
+        if !pacer.typing(answerID) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { buttons }
+                VStack(alignment: .leading, spacing: 8) { buttons }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder private var buttons: some View {
+        ForEach(replies, id: \.self) { reply in
+            GlassTextButton(title: reply, fontSize: Tokens.TypeSize.form) {
+                model.sendQuickReply(reply)
+            }
+        }
+    }
+}
+
+/// The Auto retirement guide's invitation, in the same slot.
     private var showsAutoRetireInvite: Bool {
         guard showsMainThreadPeek, !showsLicenseThanks, !showsWelcomeInvite, !showsUnifiedIntroInvite,
               let guide = model.autoRetire else { return false }
@@ -5247,6 +5271,11 @@ struct NotchBody: View {
                guide.threadID == model.threadHistoryID {
                 WelcomeGuideChoices(model: model, answerID: answerID)
             }
+            // Quick replies to the last answer, drawn like the guides' choices.
+            if showsQuickReplies, let last = model.turns.last {
+                QuickReplyChoices(model: model, answerID: last.id,
+                                  replies: model.followUpQuickReplies)
+            }
         }
     }
 
@@ -7195,10 +7224,6 @@ struct NotchBody: View {
 
     private var followUpRow: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if showsQuickReplies {
-                quickReplyRow
-                    .transition(.opacity)
-            }
             if let original = model.activeEditOriginal {
                 SelectionContextChip(selection: original, icon: "pencil", label: L("message.editing")) {
                     withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.cancelEdit() }
@@ -7271,35 +7296,13 @@ struct NotchBody: View {
                    value: agentFollowUpMetadata)
         .animation(.spring(response: 0.3, dampingFraction: 0.86),
                    value: model.activeReplyQuote != nil)
-        .animation(.easeOut(duration: Tokens.hoverFade), value: showsQuickReplies)
     }
 
-    /// Quick replies show over an empty field, outside an edit.
+    /// Quick replies show under the last answer, outside an edit.
     private var showsQuickReplies: Bool {
-        !model.followUpQuickReplies.isEmpty && !model.hasText
+        model.mode == .result && !model.agentComposeActive
+            && !model.followUpQuickReplies.isEmpty
             && model.activeEditOriginal == nil && !license.locked && !model.guideLocksInput
-    }
-
-    /// Tap-to-send answers to a decision the last answer waits on
-    /// (`NotchModel.quickReplies`), in the capsule the resume row uses.
-    private var quickReplyRow: some View {
-        HStack(spacing: 6) {
-            ForEach(model.followUpQuickReplies, id: \.self) { reply in
-                Button {
-                    model.sendQuickReply(reply)
-                } label: {
-                    Text(reply)
-                        .sfFont(Tokens.TypeSize.form, weight: .medium)
-                        .foregroundStyle(Tokens.text1)
-                        .lineLimit(1)
-                        .padding(.horizontal, 13)
-                        .frame(height: Tokens.Control.rail)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(SetupModelButtonStyle())
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// The agent report's old footer metadata, consolidated into the command chip
@@ -10326,8 +10329,6 @@ struct SlashCommandMenu: View {
         switch match {
         case .shortcut(let shortcut): return shortcut.shortcut?.displayString
         case .skill: return "Skill"
-        case .mode(let command) where command == .loop:
-            return LoopInterval.short(LoopInterval.lastMinutes)
         case .mode, .mention: return nil
         }
     }
@@ -10354,9 +10355,7 @@ struct SlashCommandMenu: View {
             return MenuCard.width(titles: NotchModel.MentionCommand.allCases.map { ($0.title, nil) }, max: 260)
                 + MenuCard.symbolWidth + 6
         }
-        let modes = NotchModel.SlashCommand.allCases.map { command -> (String, String?) in
-            (command.title, command == .loop ? LoopInterval.short(LoopInterval.lastMinutes) : nil)
-        }
+        let modes = NotchModel.SlashCommand.allCases.map { ($0.title, String?.none) }
         let shortcuts = PromptShortcutStore.current.filter(\.isReady)
             .map { ($0.displayName, $0.shortcut?.displayString) }
         let skills = model.agentSkills.map { ($0.displayName, String?.some("Skill")) }

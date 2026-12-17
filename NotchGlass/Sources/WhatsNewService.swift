@@ -128,6 +128,28 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.72",
+            date: "2026-12-17",
+            features: [
+                "Audit now includes a Permissions lane showing every Screen Recording and Accessibility access.",
+                "A capsule in the top-right corner appears whenever Notchi reads your screen, showing why it is looking.",
+                "Cloud browser now supports passkeys, creating and reusing them across sign-ups and sign-ins.",
+                "Type `@screenshot` in the prompt to capture and attach your screen from the `@` menu.",
+            ],
+            improvements: [
+                "Quick reply buttons now appear directly beneath Notchi's latest answer instead of above the input field.",
+                "Less-used tools and connected apps now load on demand with shared schemas, cutting input token usage.",
+                "Privacy notes in Settings now detail stored data, background checks, and third-party services with links to each partner's privacy policy.",
+                "Unavailable model errors from Command Code now guide you to switch models in Notchi's menu instead of showing CLI commands.",
+            ],
+            fixes: [
+                "Fixed Signal and Telegram resending older conversation answers whenever a new reply arrived.",
+                "Fixed streaming replies hanging indefinitely when a model stopped sending tokens; Notchi now detects stalls and retries automatically.",
+                "Fixed the 7-day proactive usage summary undercounting on active Macs.",
+                "Fixed recurring loops repeatedly retrying sites blocked by browser checks instead of finding another way.",
+            ]
+        ),
+        Entry(
             version: "0.9.71",
             date: "2026-12-15",
             headline: "Notchi has its own email.",

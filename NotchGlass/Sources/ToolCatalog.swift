@@ -80,10 +80,31 @@ enum ToolCatalog {
     }
 
     /// Held back until the model loads them, with the line `load_tools` lists
-    /// for each. Empty since 2026-10-29: every built-in tool is on the wire
-    /// from the first turn, which saves the extra `load_tools` round. The
-    /// mechanism stays for the connectors' MCP tools, which always wait.
-    static let deferred: [(name: String, summary: String)] = []
+    /// for each. Empty from 2026-10-29 to 2026-12-17, to save the extra
+    /// `load_tools` round. In the 12-01 to 12-17 trajectories (about 12,000
+    /// model turns) each of these was called five times or fewer, and together
+    /// their schemas were 37,000 characters, about 10,000 input tokens on every
+    /// request; a turn that needs one now pays one `load_tools` step instead.
+    /// The connectors' MCP tools always wait here as well.
+    static let deferred: [(name: String, summary: String)] = [
+        ("calendar", "Read or add events in the user's Apple Calendar"),
+        ("notes", "Save or read the user's notes (Apple Notes or their Markdown folder)"),
+        ("weather", "Current weather and the forecast for up to 16 days"),
+        ("travel_time", "How long a trip between two places takes, by car, on foot or by transit"),
+        ("read_photos", "Photos from the user's Photos library in a date range, with the text in them"),
+        ("recent_songs", "Songs the user played recently in the Music app"),
+        ("wifi_status", "The Wi-Fi network this Mac is on, signal and speed"),
+        ("account_usage", "The user's Notchi Balance: credit left and what it was spent on"),
+        ("schedule_action", "Run one shell command on this Mac once, minutes from now"),
+        ("send_message", "Send an iMessage or SMS from this Mac"),
+        ("text_agent", "Talk to the user's AI agents in Messages"),
+        ("react_to_message", "Put an emoji reaction under a message in this conversation"),
+        ("question_after_answer", "Send the user a question as its own message right after your answer"),
+        ("open_url", "Open a URL in the user's browser, only when they ask to open a page"),
+        ("recent_projects", "The project folders the user last ran agent tasks in"),
+        ("mailbox", "Notchi's own email address: receive codes, send mail, sign up for sites"),
+        ("credentials", "Get a password, API key or other secret from the user without it entering the chat; use it instead of asking for one in a message"),
+    ]
 
     static var deferredNames: Set<String> { Set(deferred.map(\.name)) }
 
@@ -380,6 +401,14 @@ final class ToolLoadout: @unchecked Sendable {
 
     var loaded: [String] { lock.lock(); defer { lock.unlock() }; return order }
 
+    private var apps: Set<String> = []
+
+    /// True the first time `app` is loaded in this run.
+    func firstLoad(app: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return apps.insert(app).inserted
+    }
+
     func isHeld(_ name: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
         return held.contains(name) && !order.contains(name)
@@ -415,6 +444,18 @@ struct ConnectedApp: Sendable {
     /// What the app connects to, in one line: the devices a smart-home app
     /// last listed (`ConnectorReach`), or the connector's summary.
     var reach: String? = nil
+
+    /// The same app with its tools under their merged names
+    /// (`ComposioRouter.merge`).
+    func renamed(_ map: [String: String]) -> ConnectedApp {
+        guard !map.isEmpty else { return self }
+        func names(_ list: [String]) -> [String] {
+            var seen = Set<String>()
+            return list.map { map[$0] ?? $0 }.filter { seen.insert($0).inserted }
+        }
+        return ConnectedApp(title: title, tools: names(tools), defaults: names(defaults),
+                            server: server, reach: reach)
+    }
 }
 
 /// The line a connected app's own tools last gave about what it reaches,
@@ -506,8 +547,14 @@ struct LoadToolsTool: NotchTool {
         }
         // The app's common tool schemas, the first time it loads in this run,
         // so its first call needs no search round.
-        if let appServer, !added.isEmpty, let primer = await ComposioCatalog.primer(server: appServer) {
-            out += "\n\n" + primer
+        // Composio apps share their tools (`ComposioRouter`), so the second app
+        // adds none: the primer goes by the app, and the app is reported to
+        // `ThreadApps` by name.
+        if let appServer, loadout.firstLoad(app: appServer) {
+            loadout.onLoad?([ComposioRouter.appMarker + appServer])
+            if let primer = await ComposioCatalog.primer(server: appServer) {
+                out += "\n\n" + primer
+            }
         }
         let guide = notchToolStances(for: Set(added))
         if !guide.isEmpty { out += "\n\nHow to use them:\n" + guide }

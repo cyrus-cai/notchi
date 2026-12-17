@@ -3581,7 +3581,6 @@ struct AttachedTaskLink: Equatable, Identifiable {
 
 struct AssistantTurnView: View {
     @Environment(\.cardWidthFraction) private var cardWidthFraction
-    @Environment(\.bubblesGone) private var bubblesGone
     let text: String
     /// Still in flight. Gates the wait overlay until real answer text lands.
     var streaming: Bool = false
@@ -4217,7 +4216,7 @@ struct AssistantTurnView: View {
         let landed = turnID.map { pacer.shown($0, total: layout.rest.count, streaming: streaming) }
             ?? layout.rest.count
         let typing = turnID.map { pacer.typing($0) } ?? false
-        let restItems = Self.keyed(Array(layout.rest.prefix(landed).dropFirst(max(0, bubblesGone - 1))))
+        let restItems = Self.keyed(Array(layout.rest.prefix(landed)))
         let allRestLanded = layout.hasMore && landed >= layout.rest.count && !typing
         let lastRestID = restItems.last?.id
         let lastRestIsText: Bool = {
@@ -4228,7 +4227,7 @@ struct AssistantTurnView: View {
                spacing: pendingQuestion != nil && !hasText ? 0 : 6) {
             // An answer that opens with a card has no first bubble unless the
             // reading block or the work trail needs one.
-            if (cardHasContent || !layout.hasMore) && bubblesGone == 0 {
+            if cardHasContent || !layout.hasMore {
                 AnswerCard(visible: cardHasContent,
                            idealAtLeast: FractionWidthLayout.minimumLineWidth(layout.lead, fontSize: cardFont),
                            chrome: true,
@@ -5781,19 +5780,6 @@ extension EnvironmentValues {
     }
 }
 
-private struct BubblesGoneKey: EnvironmentKey {
-    static let defaultValue = 0
-}
-
-extension EnvironmentValues {
-    /// How many of an answer's bubbles have left, oldest first: a card
-    /// unfolded for a reply (`NotchModel.replyBubblesGone`).
-    var bubblesGone: Int {
-        get { self[BubblesGoneKey.self] }
-        set { self[BubblesGoneKey.self] = newValue }
-    }
-}
-
 private struct OwnMessagesTrailingKey: EnvironmentKey {
     static let defaultValue = false
 }
@@ -5988,30 +5974,10 @@ struct InlineMarkdownText: View {
         }
     }
 
-    /// NSDataDetector does not stop a URL at CJK punctuation: in
-    /// `…/468714，营销侧文档…` it takes everything up to the next space. Cut the
-    /// match at the first CJK or full-width punctuation mark, then drop trailing
-    /// ASCII sentence punctuation. CJK letters inside a path are kept.
+    /// The match cut at `MarkdownParser.autolinkEnd`.
     private static func trimmedLink(_ text: String, _ range: Range<String.Index>)
         -> (Range<String.Index>, URL)? {
-        var end = range.upperBound
-        if let cut = text[range].firstIndex(where: { ch in
-            ch.unicodeScalars.contains { s in
-                (0x3000...0x303F).contains(s.value)      // 、。「」【】《》 …
-                    || (0xFF00...0xFF0F).contains(s.value) // ！＂＃…（）＊＋，－．／
-                    || (0xFF1A...0xFF20).contains(s.value) // ：；＜＝＞？＠
-                    || (0xFF3B...0xFF40).contains(s.value)
-                    || (0xFF5B...0xFF65).contains(s.value)
-                    || (0x2018...0x201F).contains(s.value) // ‘’“”
-                    || s.value == 0x2026                   // …
-            }
-        }) {
-            end = cut
-        }
-        while end > range.lowerBound,
-              let last = text[range.lowerBound..<end].last, ".,;:!?".contains(last) {
-            end = text.index(before: end)
-        }
+        let end = MarkdownParser.autolinkEnd(text, range)
         let found = range.lowerBound..<end
         guard !found.isEmpty, let url = URL(string: String(text[found])) else { return nil }
         return (found, url)
@@ -6840,7 +6806,7 @@ enum MarkdownParser {
     /// `**` runs padded for cmark's flanking rule first (see
     /// `paddingStrongDelimiters`). `nil` when the parse fails.
     static func parseInline(_ source: String) -> AttributedString? {
-        let padded = paddingStrongDelimiters(source)
+        let padded = paddingStrongDelimiters(bracketingBareURLs(source))
         guard var parsed = try? AttributedString(
             markdown: padded,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -6851,6 +6817,71 @@ enum MarkdownParser {
             }
         }
         return parsed
+    }
+
+    private static let urlDetector = try? NSDataDetector(
+        types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    /// Code spans, `[label](url)` links and existing `<…>` autolinks. A bare
+    /// URL inside one of these is left as written.
+    private static let urlProtected = try? NSRegularExpression(
+        pattern: #"(`+)[\s\S]*?\1|\[[^\]]*\]\([^)]*\)|<[^<>\s]+>"#)
+
+    /// cmark's extended autolink runs a bare URL to the next whitespace, so
+    /// `https://a.com/x；**粗体**（说明` becomes one link and the `**` print as
+    /// text. Wrap each bare `http(s)://` URL in `<…>` before the parse, cut at
+    /// the same boundary `autolinkEnd` gives, so the link ends where the URL
+    /// ends and the markdown after it is parsed normally.
+    static func bracketingBareURLs(_ line: String) -> String {
+        guard line.range(of: "http", options: .caseInsensitive) != nil,
+              let detector = urlDetector else { return line }
+        let ns = line as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        let protected = urlProtected?.matches(in: line, range: full).map(\.range) ?? []
+        var out = ""
+        var cursor = line.startIndex
+        for match in detector.matches(in: line, range: full) {
+            guard !protected.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
+                  let range = Range(match.range, in: line), range.lowerBound >= cursor
+            else { continue }
+            let head = line[range].lowercased()
+            guard head.hasPrefix("http://") || head.hasPrefix("https://") else { continue }
+            let end = autolinkEnd(line, range, trailing: ".,;:!?*_~")
+            guard end > range.lowerBound else { continue }
+            out += line[cursor..<range.lowerBound]
+            out += "<" + line[range.lowerBound..<end] + ">"
+            cursor = end
+        }
+        guard cursor != line.startIndex else { return line }
+        out += line[cursor...]
+        return out
+    }
+
+    /// Where a detected URL really ends. NSDataDetector does not stop at CJK
+    /// punctuation: in `…/468714，营销侧文档…` it takes everything up to the next
+    /// space. Cut at the first CJK or full-width punctuation mark, then drop
+    /// trailing characters in `trailing`. CJK letters inside a path are kept.
+    static func autolinkEnd(_ text: String, _ range: Range<String.Index>,
+                            trailing: String = ".,;:!?") -> String.Index {
+        var end = range.upperBound
+        if let cut = text[range].firstIndex(where: { ch in
+            ch.unicodeScalars.contains { s in
+                (0x3000...0x303F).contains(s.value)      // 、。「」【】《》 …
+                    || (0xFF00...0xFF0F).contains(s.value) // ！＂＃…（）＊＋，－．／
+                    || (0xFF1A...0xFF20).contains(s.value) // ：；＜＝＞？＠
+                    || (0xFF3B...0xFF40).contains(s.value)
+                    || (0xFF5B...0xFF65).contains(s.value)
+                    || (0x2018...0x201F).contains(s.value) // ‘’“”
+                    || s.value == 0x2026                   // …
+            }
+        }) {
+            end = cut
+        }
+        while end > range.lowerBound,
+              let last = text[range.lowerBound..<end].last, trailing.contains(last) {
+            end = text.index(before: end)
+        }
+        return end
     }
 
     /// A Unicode space (Zs, so cmark counts it as whitespace) that answers don't

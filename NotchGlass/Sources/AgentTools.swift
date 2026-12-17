@@ -2496,10 +2496,17 @@ struct ReadPageTool: NotchTool {
                 // gone or private. On 2026-12-08 linux.do answered this way and
                 // the reply told the user the post "returned 403".
                 if let wall = Self.browserCheck(data) {
+                    // The cloud browser's own record at this host decides what
+                    // is said next: on 2026-12-16 this line sent six hourly
+                    // rounds to a cloud browser that had failed every round.
+                    let next = url.host.flatMap { BrowserCheckLedger.note(host: $0) }
+                        .map { " \($0) Find the same facts another way (a search for the title or its words, "
+                            + "another post or site), or give the user the link." }
+                        ?? " A browser that runs scripts may get through (cloud_machine action=browse when "
+                            + "that tool is listed)."
                     return "Error: \(url.host ?? raw) answered with \(wall)'s browser check page "
                         + "(HTTP \(http.statusCode)), not the page: it was not read here. The page is "
-                        + "not known to be missing or private. A browser that runs scripts may get "
-                        + "through (cloud_machine action=browse when that tool is listed)."
+                        + "not known to be missing or private." + next
                 }
                 return "Error: \(url.host ?? raw) returned HTTP \(http.statusCode)."
             }

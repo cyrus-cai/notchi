@@ -1910,6 +1910,7 @@ private struct TooltipLabel: View {
     /// An exact capsule width for a tip that has to wrap, or `nil` for the
     /// ordinary one-line capsule that sizes to its own text.
     let width: CGFloat?
+    @Environment(\.colorScheme) private var colorScheme
 
     init(text: String, width: CGFloat? = nil) {
         self.text = text
@@ -1956,25 +1957,33 @@ private struct TooltipLabel: View {
         // instead of blowing its corners out into half-circles that eat into the
         // text.
         let shape = RoundedRectangle.window
+        let light = colorScheme == .light
         Self.sizedText(text, width: width)
             .background(
                 ZStack {
                     shape.fill(.clear)
-                        .nativeGlass(in: shape, tintOpacity: GlassMaterial.bakedTint)
-                        .overlay(shape.fill(Color.black.opacity(0.30)))
-                    shape
-                        .fill(LinearGradient(colors: [.white.opacity(0.12), .clear],
-                                             startPoint: .top, endPoint: .center))
-                        .blendMode(.plusLighter)
-                    shape.strokeBorder(
-                        LinearGradient(colors: [.white.opacity(0.34), .white.opacity(0.08)],
-                                       startPoint: .top, endPoint: .bottom),
-                        lineWidth: 0.6)
+                        .nativeGlass(in: shape,
+                                     tintOpacity: GlassMaterial.bakedTint,
+                                     tint: light ? .white : .black,
+                                     frosted: light)
+                        .overlay(shape.fill(light ? Color.white.opacity(0.42) : Color.black.opacity(0.30)))
+                    if light {
+                        shape.fill(LinearGradient(colors: [.white.opacity(0.40), .clear],
+                                                  startPoint: .top, endPoint: .center))
+                        shape.strokeBorder(Color.white.opacity(0.95), lineWidth: 0.75)
+                    } else {
+                        shape
+                            .fill(LinearGradient(colors: [.white.opacity(0.12), .clear],
+                                                 startPoint: .top, endPoint: .center))
+                            .blendMode(.plusLighter)
+                        shape.strokeBorder(
+                            LinearGradient(colors: [.white.opacity(0.34), .white.opacity(0.08)],
+                                           startPoint: .top, endPoint: .bottom),
+                            lineWidth: 0.6)
+                    }
                 }
             )
-            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
-            // Dark glass in a light window too, so the text keeps the dark ink.
-            .environment(\.colorScheme, .dark)
+            .shadow(color: .black.opacity(light ? 0.14 : 0.35), radius: 8, y: 3)
     }
 }
 

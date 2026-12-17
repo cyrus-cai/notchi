@@ -655,6 +655,7 @@ final class ProactiveEngine: ObservableObject {
         nextCheck = nil
         lastRun = now
         runDates = runDates + [now]
+        RequestAudit.shared.noteProactiveRun(at: now)
         Self.trace("run (\(reason)): \(items.count) items, \(runsLeft) runs left")
         enqueue { [weak self] in
             guard let self else { return }

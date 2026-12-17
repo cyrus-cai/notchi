@@ -2023,6 +2023,8 @@ struct CloudMachineTool: NotchTool {
     for the characters, and end the turn without reloading. Fill exactly what they reply. A captcha with no \
     such field (image grid, slider, puzzle) expires before a reply arrives: say the step needs the user at \
     the page and give its link.
+    - A site that signs up or signs in with a passkey: press its button. The browser makes and keeps the \
+    passkey on the cloud machine and uses it on later sign-ins there.
     - A cookie banner → reject or necessary-only, unless the user asked otherwise. A sign-up that needs a \
     code sent to the user's phone → do not start it when the user is away; pick a site that needs only \
     email. Stop and say what is left only at a phone code or a payment.
@@ -2493,17 +2495,23 @@ struct CloudMachineTool: NotchTool {
     /// displays after action=click left a check box unchanged; none landed.
     /// The browser actions read element frames and click with the mouse
     /// themselves. Reading window geometry or searching windows is left alone.
-    /// A refusal for a shell command that drives the cloud browser over its
-    /// debugging port. On 2026-11-27 a model wrote 25 Python CDP scripts in four
-    /// minutes against a sign-up form the browser actions had already filled;
-    /// the page was held by a Turnstile check none of them could pass.
+    /// A refusal for a shell command, or a file saved by write or edit, that
+    /// drives the cloud browser over its debugging port. On 2026-11-27 a model
+    /// wrote 25 Python CDP scripts in four minutes against a sign-up form the
+    /// browser actions had already filled; the page was held by a Turnstile
+    /// check none of them could pass. On 2026-12-16 the check on the command
+    /// alone let eight saved Playwright files (connect_over_cdp to 9333) run as
+    /// `python3 reg.py`; one of them registered a second account under an
+    /// address the user had not been asked about.
     static func browserScripting(_ command: String) -> String? {
-        let pattern = #"\b(9222|9333)\b|webSocketDebuggerUrl|devtools/page|Runtime\.evaluate|Input\.dispatch|Page\.navigate|from cdp2? import|import websocket"#
+        let pattern = #"\b(9222|9333)\b|webSocketDebuggerUrl|devtools/page|Runtime\.evaluate|Input\.dispatch|Page\.navigate|WebAuthn\.|addVirtualAuthenticator|connect_?over_?cdp|puppeteer\.connect|from cdp2? import|import websocket"#
         guard command.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
         return """
         Not run: the cloud browser is driven only through the browser actions (browse, \
-        fill_form, click, fill, select, key, page_state). If those cannot get past a step, \
-        a script will not either: stop and give the user the page's link to finish it.
+        fill_form, click, fill, select, key, page_state), whether the script is a command or a \
+        file saved to run later. Passkey (WebAuthn) sign-up and sign-in work in those actions: \
+        press the site's button. If they cannot get past a step, a script will not either: \
+        stop and give the user the page's link to finish it.
         """
     }
 
@@ -2780,6 +2788,7 @@ struct CloudMachineTool: NotchTool {
     private func write(_ input: [String: Any]) async throws -> String {
         guard let raw = Self.text(input, "path") else { return "Error: path is required." }
         guard let content = input["content"] as? String else { return "Error: content is required." }
+        if let refusal = Self.browserScripting(content) { return refusal }
         let path = Self.remotePath(raw)
         try await CloudMachineAccount.activeMachine.write(Data(content.utf8), to: path)
         return "Saved \(path) on the cloud machine."
@@ -2793,6 +2802,7 @@ struct CloudMachineTool: NotchTool {
         guard let raw = Self.text(input, "path") else { return "Error: path is required." }
         guard let old = input["old_text"] as? String, !old.isEmpty,
               let new = input["new_text"] as? String else { return "Error: give old_text and new_text." }
+        if let refusal = Self.browserScripting(new) { return refusal }
         let path = Self.remotePath(raw)
         let data = try await CloudMachineAccount.activeMachine.read(path)
         guard let text = String(data: data, encoding: .utf8) else {
@@ -3944,6 +3954,82 @@ enum CloudDesktopBridge {
 /// every keystroke. Over CDP a page read takes under 0.1 s and a click about 1 s
 /// with the page settling. Typed text reaches React fields, which the old path
 /// left empty. Other apps on the desktop still go through `CloudDesktopBridge`.
+/// What the cloud browser met at each site's browser check page, kept across
+/// rounds and threads. On 2026-12-16 a loop opened six linux.do posts in the
+/// cloud browser, one per hourly round, after read_page met Cloudflare's check;
+/// all six stayed on the check page for 25 seconds and took 30 to 50 seconds
+/// each. Each round began without knowing the round before had failed the same
+/// way, and read_page's error pointed to the cloud browser every time. The
+/// record lets read_page and browse give that history as a fact.
+enum BrowserCheckLedger {
+    struct Entry: Codable {
+        var failures: [Date] = []
+        var lastPass: Date?
+    }
+
+    private static let lock = NSLock()
+    private static var file: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Notchi/browser-checks.json")
+    }
+
+    static func key(_ host: String) -> String {
+        let h = host.lowercased()
+        return h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+    }
+
+    private static func load() -> [String: Entry] {
+        guard let data = try? Data(contentsOf: file) else { return [:] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([String: Entry].self, from: data)) ?? [:]
+    }
+
+    private static func save(_ all: [String: Entry]) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(all) else { return }
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: file, options: .atomic)
+    }
+
+    /// Records one cloud-browser open of `host`. A pass is kept only for a host
+    /// that has met a check before.
+    static func record(host: String, passed: Bool, at date: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        var all = load()
+        let k = key(host)
+        var entry = all[k] ?? Entry()
+        if passed {
+            guard all[k] != nil else { return }
+            entry.lastPass = date
+            entry.failures = []
+        } else {
+            entry.failures = (entry.failures + [date]).filter { date.timeIntervalSince($0) < 7 * 86400 }.suffix(20)
+        }
+        all[k] = entry
+        save(all)
+    }
+
+    /// The cloud browser's recent tries at `host`'s check page since it last
+    /// got through, as a fact for the model, or nil when there is none in the
+    /// last two days.
+    static func note(host: String, now: Date = Date()) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = load()[key(host)] else { return nil }
+        let recent = entry.failures.filter { now.timeIntervalSince($0) < 2 * 86400 }
+        guard let first = recent.first, let last = recent.last else { return nil }
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        let tries = recent.count == 1 ? "its last try (\(f.string(from: last)))"
+            : "its last \(recent.count) tries (\(f.string(from: first)) to \(f.string(from: last)))"
+        let pass = entry.lastPass.map { "It last got through on \(f.string(from: $0))." }
+            ?? "It has not got through there in the record."
+        return "The cloud browser stayed on \(key(host))'s check page in \(tries); each try took about "
+            + "30 to 50 seconds. \(pass)"
+    }
+}
+
 enum CloudBrowserCDP {
     static var path: String { "\(CloudMachineAccount.activeHomeDirectory)/.notchi/cdp-bridge.mjs" }
     /// Words in a result that mean the step needs the user (the bot-check stop
@@ -4021,6 +4107,11 @@ enum CloudBrowserCDP {
                 output += "\n[Note: Mac proxy unavailable; this request accessed the site from the cloud machine IP, so verification challenges may appear more often.]"
             }
             if result.timedOut { return "[stopped after \(Int(timeout)) seconds] " + output }
+            if job["op"] as? String == "open", let raw = job["url"] as? String, let host = URL(string: raw)?.host {
+                let stopped = output.contains("browser check page, not the site's page")
+                BrowserCheckLedger.record(host: host, passed: !stopped)
+                if stopped, let note = BrowserCheckLedger.note(host: host) { output += "\n[\(note)]" }
+            }
             return output
         }
         return "Error: the browser script could not be written to the cloud machine."
@@ -4640,6 +4731,70 @@ const COPY_HOOK = `(() => {
   }, 0), true);
 })()`;
 
+// MARK: Passkeys
+//
+// The cloud browser has no platform authenticator, so a site that signs up or
+// signs in only with a passkey (WebAuthn) waited for one forever. On
+// 2026-12-16 thundervps.cloud stayed at "正在等待 Passkey 验证…" after the
+// submit, and the round wrote eight Playwright scripts against CDP_PORT to add
+// a virtual authenticator itself; the passkey it made lived only for that
+// script's connection, so the account it registered could not sign in again.
+//
+// Each call adds a virtual authenticator to its page session and loads the
+// passkeys kept in PASSKEY_FILE into it; at the end of the call the
+// authenticator's passkeys are written back. A virtual authenticator is removed
+// when its session closes, so the file is what carries a passkey to later calls.
+const PASSKEY_FILE = `${HOME}/.notchi/passkeys.json`;
+
+const readPasskeys = () => {
+  try { const a = JSON.parse(fs.readFileSync(PASSKEY_FILE, 'utf8')); return Array.isArray(a) ? a : []; } catch { return []; }
+};
+
+// Returns { id, before } or null when the browser does not offer WebAuthn over CDP.
+async function addPasskeys(page) {
+  try {
+    await page.send('WebAuthn.enable', { enableUI: false }, 3000);
+    const r = await page.send('WebAuthn.addVirtualAuthenticator', { options: {
+      protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true,
+      hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
+    } }, 3000);
+    const before = new Map();
+    for (const c of readPasskeys()) {
+      try {
+        await page.send('WebAuthn.addCredential', { authenticatorId: r.authenticatorId, credential: c }, 3000);
+        before.set(c.credentialId, c);
+      } catch {}
+    }
+    return { id: r.authenticatorId, before };
+  } catch { return null; }
+}
+
+// Writes the authenticator's passkeys to PASSKEY_FILE and returns lines for
+// the result: a passkey made or used in this call, by site.
+async function keepPasskeys(page, pk) {
+  if (!pk) return [];
+  let now;
+  try { now = (await page.send('WebAuthn.getCredentials', { authenticatorId: pk.id }, 3000)).credentials || []; } catch { return []; }
+  const all = new Map(readPasskeys().map((c) => [c.credentialId, c]));
+  const out = [];
+  for (const c of now) {
+    const old = pk.before.get(c.credentialId);
+    if (!old) out.push(`A passkey for ${c.rpId}${c.userName ? ` (${c.userName})` : ''} was created in the cloud browser `
+      + `and kept on the cloud machine (${PASSKEY_FILE}). Later sign-ins to ${c.rpId} in the cloud browser use it by `
+      + 'themselves: press the site\'s passkey button. It is the only passkey that account has; tell the user it lives '
+      + 'on the cloud machine, so on their own devices they sign in another way (a recovery code or email) and add their own.');
+    else if ((c.signCount || 0) > (old.signCount || 0)) out.push(`Signed in to ${c.rpId} with the passkey kept on the cloud machine.`);
+    all.set(c.credentialId, c);
+  }
+  pk.before = new Map(now.map((c) => [c.credentialId, c]));
+  if (!out.length) return out;
+  try {
+    fs.mkdirSync(`${HOME}/.notchi`, { recursive: true });
+    fs.writeFileSync(PASSKEY_FILE, JSON.stringify([...all.values()]), { mode: 0o600 });
+  } catch (e) { out.push(`The passkey could not be kept on the cloud machine (${e.message}): it is lost when this call ends.`); }
+  return out;
+}
+
 const ACCEPT_ALL = /^(accept|allow) (all|cookies)\b|^(接受|同意)(全部|所有)|^全部(接受|同意)/i;
 
 class Browser {
@@ -4730,10 +4885,15 @@ class Browser {
     const start = Date.now();
     let last = '';
     let quietSince = 0;
+    // The last check that was not quiet, so a timeout in the timing log says
+    // which condition held it: open requests, a changing page, a page with no
+    // text, a document not ready, or a failed read. On 2026-12-15 an open of a
+    // linux.do post waited the full 12 s and the log could not say why.
+    let held = '';
     for (;;) {
       const loading = net.navigating && !net.loaded;
       if (Date.now() - start >= (loading ? Math.max(maxMs, NAV_WAIT_MS) : maxMs)) {
-        return loading ? 'nav-timeout' : 'timeout';
+        return loading ? 'nav-timeout' : `timeout:${held || 'none'}`;
       }
       await sleep(150);
       if (net.navigating && !net.loaded) { quietSince = 0; continue; }
@@ -4744,10 +4904,13 @@ class Browser {
       try {
         sig = await this.eval('document.readyState + ":" + (document.body ? document.body.innerText.length '
           + '+ ":" + document.body.getElementsByTagName("*").length : "0:0")', 3000);
-      } catch { quietSince = 0; continue; }
+      } catch { quietSince = 0; held = 'eval'; continue; }
       const ready = /^(complete|interactive):/.test(sig);
       const empty = /^[a-z]+:0:/.test(sig) && now - start < Math.min(maxMs, EMPTY_WAIT_MS);
-      if (!ready || busy || empty || sig !== last) { last = sig; quietSince = 0; continue; }
+      if (!ready || busy || empty || sig !== last) {
+        held = !ready ? 'not-ready' : busy ? 'requests' : empty ? 'empty' : 'changing';
+        last = sig; quietSince = 0; continue;
+      }
       if (!quietSince) quietSince = now;
       else if (now - quietSince >= QUIET_MS) return 'quiet';
     }
@@ -4967,6 +5130,8 @@ async function run() {
   let page = await connect(target.webSocketDebuggerUrl);
   await page.send('Page.enable');
   await track(page);
+  let passkey = await addPasskeys(page);
+  const passkeyLines = [];
   // A native alert, confirm or beforeunload dialog stops every script on the
   // page until it is answered, so each later Runtime.evaluate times out and
   // the call ends without the page. The dialog is answered here and its text
@@ -5089,11 +5254,13 @@ async function run() {
     const now = (await json('/json/list')).filter(isPage);
     const fresh = now.find((p) => !all.some((a) => a.id === p.id));
     if (fresh) {
+      passkeyLines.push(...await keepPasskeys(page, passkey));
       page.close();
       fs.writeFileSync(TARGET_FILE, fresh.id);
       page = await connect(fresh.webSocketDebuggerUrl);
       await page.send('Page.enable');
       await track(page);
+      passkey = await addPasskeys(page);
       watchDialogs(page);
       b = new Browser(page);
       lines.push(`It opened a new tab: ${fresh.url}`);
@@ -5176,7 +5343,8 @@ async function run() {
         + 'Do not repeat the step, reload, restart the browser or open the page again until page_state shows it did not take.'
       : `Error: the page did not answer (${e.message}), so its state is not shown.`);
   }
-  lines.push(...dialogs);
+  passkeyLines.push(...await keepPasskeys(page, passkey).catch(() => []));
+  lines.push(...dialogs, ...passkeyLines);
   if (state) lines.push(state);
   if (process.env.NOTCHI_BROWSER_PROXY_WANTED === '1') {
     let fellBack = !process.env.NOTCHI_BROWSER_PROXY;

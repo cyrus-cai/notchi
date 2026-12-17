@@ -222,6 +222,7 @@ final class TelegramBridge: ObservableObject {
                     Self.pausedKey, Self.threadsKey, Self.messagesKey] {
             UserDefaults.standard.removeObject(forKey: key)
         }
+        ledger.reset()
         pairingUntil = nil
         state = .off
         Task { await PagesService.shared.clearTelegram() }
@@ -1106,25 +1107,58 @@ final class TelegramBridge: ObservableObject {
         return lastID
     }
 
+    /// Which main-thread lines the owner's chat holds (`ChannelLedger`).
+    private lazy var ledger: ChannelLedger = {
+        // The line → messages map kept before the ledger, so lines sent then
+        // can still be taken back.
+        let legacyKey = "telegram.lineMessages"
+        let legacy = (UserDefaults.standard.dictionary(forKey: legacyKey) as? [String: [String]] ?? [:]) // internal-state: telegram line messages
+            .reduce(into: [UUID: [String]]()) { out, pair in
+                if let id = UUID(uuidString: pair.key) { out[id] = pair.value }
+            }
+        UserDefaults.standard.removeObject(forKey: legacyKey) // internal-state: telegram line messages
+        return ChannelLedger(key: "telegram.channelLedger", legacy: legacy)
+    }()
+
+    /// Keeps the owner's chat a copy of the main thread. Called only by
+    /// `NotchModel.syncChannels`.
+    func sync(threadID: UUID, lines: [ChannelLine]) {
+        let mode: ChannelLedger.Mode
+        switch state {
+        case .connected: mode = .send
+        case .checking: mode = .wait
+        default: mode = .hold
+        }
+        let (send, gone) = ledger.plan(threadID: threadID, lines: lines, mode: mode)
+        for (_, refs) in gone where !refs.isEmpty { deleteMessages(refs) }
+        for line in send {
+            // A question asked in Telegram was answered here as it ran.
+            if line.askedFrom == .telegram { ledger.hold(line.turnID); continue }
+            mirror(threadID: threadID,
+                   question: line.askedFrom == .signal ? "" : line.question,
+                   answer: line.answer, turnID: line.turnID)
+        }
+    }
+
     /// One line of the main thread, sent to the owner's chat with the question
-    /// it answers quoted above it. Called only by `NotchModel.syncChannels`,
-    /// which keeps the chat a copy of the main thread: the messages are
-    /// recorded against `turnID`, so `retract` can take them back when the line
-    /// leaves the main thread.
-    func mirror(threadID: UUID, question: String, answer: String, turnID: UUID) {
-        guard case .connected = state, let owner else { return }
-        guard model?.channelAccepts(threadID) ?? true else { return }
+    /// it answers quoted above it. The messages are recorded in the ledger
+    /// against `turnID` once Telegram took them, so a line that left the main
+    /// thread can be taken back, and a send that failed is tried again.
+    private func mirror(threadID: UUID, question: String, answer: String, turnID: UUID) {
+        guard case .connected = state, let owner,
+              model?.channelAccepts(threadID) ?? true else { ledger.failed(turnID); return }
         let (withoutVisuals, charts) = Self.renderVisuals(answer)
         let (shownText, photos) = Self.localImages(withoutVisuals)
         let pictures = photos + charts
         let body = shownText.trimmingCharacters(in: .whitespacesAndNewlines)
         let asked = String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
-        guard !body.isEmpty || !pictures.isEmpty else { return }
+        guard !body.isEmpty || !pictures.isEmpty else { ledger.hold(turnID); return }
         setThread(threadID, chat: owner)
         let previous = chains["\(owner)"]
         chains["\(owner)"] = Task { [weak self] in
             await previous?.value
             guard let self else { return }
+            var refs: [String] = []
             let rewritten = body.isEmpty ? "" : await PagesService.shared.rewriteWithAccessKeys(in: body)
             let pageButtons = await self.pageWebAppButtons(in: answer)
             let parts = rewritten.isEmpty ? [] : Self.split(rewritten)
@@ -1155,37 +1189,26 @@ final class TelegramBridge: ObservableObject {
                 }
                 if let id = Self.messageID(result) {
                     self.remember(messageID: id, chatID: owner, thread: threadID)
-                    self.rememberLine(turnID, chatID: owner, messageID: id)
+                    refs.append("\(owner):\(id)")
                 }
             }
             for picture in pictures {
                 let result = await self.sendPhoto(picture, chatID: owner, silent: true)
                 if let id = Self.messageID(result) {
                     self.remember(messageID: id, chatID: owner, thread: threadID)
-                    self.rememberLine(turnID, chatID: owner, messageID: id)
+                    refs.append("\(owner):\(id)")
                 }
             }
             for chart in charts { try? FileManager.default.removeItem(at: chart) }
+            if refs.isEmpty { self.ledger.failed(turnID) } else { self.ledger.delivered(turnID, refs: refs) }
         }
     }
 
-    /// The messages sent for each main-thread line, "chat:message" by turn id.
-    private static let lineMessagesKey = "telegram.lineMessages"
-
-    private func rememberLine(_ turnID: UUID, chatID: Int64, messageID: Int) {
-        var all = UserDefaults.standard.dictionary(forKey: Self.lineMessagesKey) as? [String: [String]] ?? [:]
-        all[turnID.uuidString, default: []].append("\(chatID):\(messageID)")
-        if all.count > 600 { for key in all.keys.sorted().prefix(all.count - 600) { all[key] = nil } }
-        UserDefaults.standard.set(all, forKey: Self.lineMessagesKey)
-    }
-
-    /// Delete the messages a main-thread line was sent as: the line left the
-    /// main thread (a loop's newer report replaced it, or the round moved to
-    /// a sub-thread).
-    func retract(turnID: UUID) {
-        var all = UserDefaults.standard.dictionary(forKey: Self.lineMessagesKey) as? [String: [String]] ?? [:]
-        guard let refs = all.removeValue(forKey: turnID.uuidString), case .connected = state, let owner else { return }
-        UserDefaults.standard.set(all, forKey: Self.lineMessagesKey)
+    /// Delete the messages a main-thread line was sent as, "chat:message"
+    /// each: the line left the main thread (a loop's newer report replaced
+    /// it, or the round moved to a sub-thread).
+    private func deleteMessages(_ refs: [String]) {
+        guard case .connected = state, let owner else { return }
         let previous = chains["\(owner)"]
         chains["\(owner)"] = Task { [weak self] in
             await previous?.value

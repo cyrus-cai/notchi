@@ -420,17 +420,28 @@ enum ThreadApps {
 
     /// For one round's registry: the held tools to put on the wire at once,
     /// and the listener that records the apps the round loads.
-    static func loadout(thread: UUID, mcpTools: [NotchTool])
+    /// `rename` maps a merged Composio tool to its wire name
+    /// (`ComposioRouter.merge`); those apps are recorded through the
+    /// `ComposioRouter.appMarker` names `load_tools(app:)` reports.
+    static func loadout(thread: UUID, mcpTools: [NotchTool], rename: [String: String] = [:])
         -> (preload: [String], record: @Sendable ([String]) -> Void) {
         let known = servers(thread)
         var serverOf: [String: String] = [:]
         var preload: [String] = []
         for case let tool as MCPTool in mcpTools {
-            serverOf[tool.name] = tool.server
-            if known.contains(tool.server) { preload.append(tool.name) }
+            let wire = rename[tool.name] ?? tool.name
+            if rename[tool.name] == nil { serverOf[wire] = tool.server }
+            if known.contains(tool.server), !preload.contains(wire) { preload.append(wire) }
         }
         let lookup = serverOf
-        return (preload, { names in record(thread, servers: Set(names.compactMap { lookup[$0] })) })
+        return (preload, { names in
+            record(thread, servers: Set(names.compactMap { name in
+                if name.hasPrefix(ComposioRouter.appMarker) {
+                    return String(name.dropFirst(ComposioRouter.appMarker.count))
+                }
+                return lookup[name]
+            }))
+        })
     }
 
     static func record(_ thread: UUID, servers new: Set<String>) {

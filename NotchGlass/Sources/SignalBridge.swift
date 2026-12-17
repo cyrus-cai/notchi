@@ -399,6 +399,7 @@ final class SignalBridge: ObservableObject {
             UserDefaults.standard.removeObject(forKey: key)
         }
         sentTimestamps.removeAll()
+        ledger.reset()
         settingUpChat = false
         state = relink ? .checking : .off
 
@@ -1861,22 +1862,52 @@ final class SignalBridge: ObservableObject {
     /// quoted above it. Called only by `NotchModel.syncChannels`. A line that
     /// later leaves the main thread stays in Signal: Signal shows a deleted
     /// message as "deleted this message", so retracting it adds a line.
-    func mirror(threadID: UUID, question: String, answer: String, turnID: UUID) {
-        guard case .connected = state else { return }
-        guard model?.channelAccepts(threadID) ?? true else { return }
+    /// Which main-thread lines the Notchi chat holds (`ChannelLedger`).
+    private let ledger = ChannelLedger(key: "signal.channelLedger")
+
+    /// Keeps the Notchi chat a copy of the main thread. Called only by
+    /// `NotchModel.syncChannels`. A line that left the main thread stays in
+    /// Signal, where a deleted message still shows as "deleted this message".
+    func sync(threadID: UUID, lines: [ChannelLine]) {
+        let mode: ChannelLedger.Mode
+        switch state {
+        case .connected: mode = .send
+        case .checking: mode = .wait
+        default: mode = .hold
+        }
+        let (send, _) = ledger.plan(threadID: threadID, lines: lines, mode: mode)
+        for line in send {
+            // A question asked in Signal was answered here as it ran.
+            if line.askedFrom == .signal { ledger.hold(line.turnID); continue }
+            mirror(threadID: threadID,
+                   question: line.askedFrom == .telegram ? "" : line.question,
+                   answer: line.answer, turnID: line.turnID)
+        }
+    }
+
+    /// One line of the main thread, sent to the Notchi chat with the question
+    /// it answers quoted above it. Recorded in the ledger once signal-cli
+    /// took a message of it; a send that failed is tried again.
+    private func mirror(threadID: UUID, question: String, answer: String, turnID: UUID) {
+        guard case .connected = state,
+              model?.channelAccepts(threadID) ?? true else { ledger.failed(turnID); return }
         let (withoutVisuals, charts) = TelegramBridge.renderVisuals(answer)
         let (shownText, photos) = TelegramBridge.localImages(withoutVisuals)
         let pictures = photos + charts
         let body = shownText.trimmingCharacters(in: .whitespacesAndNewlines)
         let asked = String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
-        guard !body.isEmpty || !pictures.isEmpty else { return }
+        guard !body.isEmpty || !pictures.isEmpty else { ledger.hold(turnID); return }
         currentThread = threadID
 
         let previous = chains["main"]
         chains["main"] = Task { [weak self] in
             await previous?.value
             guard let self else { return }
-            defer { for chart in charts { try? FileManager.default.removeItem(at: chart) } }
+            var refs: [String] = []
+            defer {
+                for chart in charts { try? FileManager.default.removeItem(at: chart) }
+                if refs.isEmpty { self.ledger.failed(turnID) } else { self.ledger.delivered(turnID, refs: refs) }
+            }
             let rewritten = body.isEmpty ? "" : await PagesService.shared.rewriteWithAccessKeys(in: body)
             let parts = rewritten.isEmpty ? [] : TelegramBridge.split(rewritten)
             if parts.isEmpty {
@@ -1884,6 +1915,7 @@ final class SignalBridge: ObservableObject {
                 if !asked.isEmpty { message.append("› \(asked)", styles: ["ITALIC"]) }
                 if let ts = await self.sendStyled(message, attachments: pictures.map(\.path)) {
                     self.remember(timestamp: ts, thread: threadID)
+                    refs.append(String(ts))
                 }
                 return
             }
@@ -1900,6 +1932,7 @@ final class SignalBridge: ObservableObject {
                 if preview != nil { sentPreview = true }
                 if let ts = await self.sendStyled(message, attachments: atts, linkPreview: preview) {
                     self.remember(timestamp: ts, thread: threadID)
+                    refs.append(String(ts))
                 }
             }
         }

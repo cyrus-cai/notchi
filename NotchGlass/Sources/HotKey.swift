@@ -1602,12 +1602,48 @@ enum SelectedTextCapture {
     static func current(promptForPermission: Bool = true,
                         front: NSRunningApplication? = nil,
                         appScoped: Bool = false) -> CaptureResult {
-        switch currentAX(promptForPermission: promptForPermission,
-                         front: front,
-                         appScoped: appScoped) {
-        case .text(let selected): return .text(selected)
-        case .permissionRequired: return .permissionRequired
-        case .noSelection, .secure: return .noSelection
+        let appName = (front ?? NSWorkspace.shared.frontmostApplication)?.localizedName
+        let ticket = RequestAudit.shared.beginPermission(.accessibility, action: "selected_text")
+        let result = currentAX(promptForPermission: promptForPermission,
+                               front: front,
+                               appScoped: appScoped)
+        switch result {
+        case .text(let selected):
+            ticket.permissionPayload(
+                ["permission": RequestAudit.SensitivePermission.accessibility.rawValue,
+                 "action": "selected_text",
+                 "app": appName ?? "",
+                 "result": "text",
+                 "length": selected.count],
+                callName: appName != nil ? "app" : nil,
+                call: appName
+            )
+            ticket.finish(.ok)
+            return .text(selected)
+        case .permissionRequired:
+            ticket.permissionPayload(
+                ["permission": RequestAudit.SensitivePermission.accessibility.rawValue,
+                 "action": "selected_text",
+                 "app": appName ?? "",
+                 "result": "permission_required"],
+                callName: appName != nil ? "app" : nil,
+                call: appName
+            )
+            ticket.finish(.failed, kind: "denied")
+            return .permissionRequired
+        case .noSelection, .secure:
+            let resultKind: String
+            if case .secure = result { resultKind = "secure" } else { resultKind = "empty" }
+            ticket.permissionPayload(
+                ["permission": RequestAudit.SensitivePermission.accessibility.rawValue,
+                 "action": "selected_text",
+                 "app": appName ?? "",
+                 "result": resultKind],
+                callName: appName != nil ? "app" : nil,
+                call: appName
+            )
+            ticket.finish(.ok)
+            return .noSelection
         }
     }
 
@@ -1673,19 +1709,43 @@ enum SelectedTextCapture {
                         pasteboardDidChange: (() -> Void)? = nil,
                         completion: @escaping (CaptureResult) -> Void) {
         let front = NSWorkspace.shared.frontmostApplication
+        let appName = front?.localizedName
+        let ticket = RequestAudit.shared.beginPermission(.accessibility, action: "selected_text")
+        let finishAndComplete: (CaptureResult, String) -> Void = { result, kindLabel in
+            var payload: [String: Any] = [
+                "permission": RequestAudit.SensitivePermission.accessibility.rawValue,
+                "action": "selected_text",
+                "app": appName ?? "",
+                "result": kindLabel,
+            ]
+            if case .text(let text) = result {
+                payload["length"] = text.count
+            }
+            ticket.permissionPayload(
+                payload,
+                callName: appName != nil ? "app" : nil,
+                call: appName
+            )
+            if case .permissionRequired = result {
+                ticket.finish(.failed, kind: "denied")
+            } else {
+                ticket.finish(.ok)
+            }
+            completion(result)
+        }
         let first = currentAX(promptForPermission: promptForPermission,
                               front: front,
                               appScoped: false)
         switch first {
         case .text(let selected):
-            completion(.text(selected))
+            finishAndComplete(.text(selected), "text")
             return
         case .permissionRequired:
-            completion(.permissionRequired)
+            finishAndComplete(.permissionRequired, "permission_required")
             return
         case .secure:
             // Never synthesize Copy while a password field owns focus.
-            completion(.noSelection)
+            finishAndComplete(.noSelection, "secure")
             return
         case .noSelection:
             break
@@ -1702,7 +1762,7 @@ enum SelectedTextCapture {
         let keepReading = {
             firstPassEmpty?()
             guard retryWebTree else {
-                completion(.noSelection)
+                finishAndComplete(.noSelection, "empty")
                 return
             }
             DispatchQueue.global(qos: .userInitiated).async {
@@ -1712,16 +1772,16 @@ enum SelectedTextCapture {
                                      front: front,
                                      appScoped: true) {
                     case .text(let selected):
-                        DispatchQueue.main.async { completion(.text(selected)) }
+                        DispatchQueue.main.async { finishAndComplete(.text(selected), "text_web_retry") }
                         return
                     case .secure:
-                        DispatchQueue.main.async { completion(.noSelection) }
+                        DispatchQueue.main.async { finishAndComplete(.noSelection, "secure") }
                         return
                     case .permissionRequired, .noSelection:
                         break
                     }
                 }
-                DispatchQueue.main.async { completion(.noSelection) }
+                DispatchQueue.main.async { finishAndComplete(.noSelection, "empty") }
             }
         }
 
@@ -1732,7 +1792,7 @@ enum SelectedTextCapture {
         copiedSelection(from: front) { copied, changedByProbe in
             if changedByProbe { pasteboardDidChange?() }
             if let copied {
-                completion(.text(copied))
+                finishAndComplete(.text(copied), "text_copy_probe")
                 return
             }
             keepReading()

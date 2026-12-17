@@ -69,21 +69,25 @@ final class RequestAudit: @unchecked Sendable {
         /// from the provider or transport label. Nil on records from before it
         /// was kept; `servedByNotchi` falls back to the stored host for those.
         var viaNotchi: Bool? = nil
+        /// Input tokens the provider read from its prompt cache, when its usage
+        /// said (Command Code's `cacheReadTokens`); part of `inputTokens`.
+        var cachedInputTokens: Int? = nil
 
         var tokens: Int { inputTokens + outputTokens }
 
-        /// Whether Notchi served this request. Tool runs never leave the app.
+        /// Whether Notchi served this request. Tool and permission runs never leave the app.
         var servedByNotchi: Bool {
-            guard transport != .tool else { return false }
+            guard transport != .tool, transport != .permission else { return false }
             return viaNotchi ?? (host == RequestAudit.notchiHost)
         }
     }
 
-    /// How the request left the app: an HTTP call, a local agent CLI run — or a
-    /// tool the turn ran. Tools share the record shape so the flow chart can draw
-    /// them on the same clock; they are never sent anywhere, so they carry no
-    /// endpoint or token counts.
-    enum Transport: String, Codable { case http, cli, tool, jev }
+    /// How the request left the app: an HTTP call, a local agent CLI run, a
+    /// tool the turn ran, or a local sensitive permission access. Tools and
+    /// permissions share the record shape so the flow chart can draw them on the
+    /// same clock; they are never sent anywhere, so they carry no endpoint or
+    /// token counts.
+    enum Transport: String, Codable { case http, cli, tool, jev, permission }
 
     enum Outcome: String, Codable { case ok, failed, cancelled }
 
@@ -115,6 +119,7 @@ final class RequestAudit: @unchecked Sendable {
         private var status: Int?
         private var input = 0
         private var output = 0
+        private var cachedInput: Int?
         private var attempts = 0
         private var finished = false
         private var url: String?
@@ -158,6 +163,15 @@ final class RequestAudit: @unchecked Sendable {
             lock.lock(); self.payload = payload; self.call = call; lock.unlock()
         }
 
+        /// Keep metadata for a sensitive permission access (never raw screen
+        /// pixels, selected text, or personal content).
+        func permissionPayload(_ payload: [String: Any], callName: String? = nil, call: String? = nil) {
+            lock.lock()
+            self.payload = payload
+            if let call { self.call = (callName ?? "target", call) }
+            lock.unlock()
+        }
+
         /// One request going out on the wire. A retry calls this again.
         func attempt() {
             lock.lock(); attempts += 1; lock.unlock()
@@ -171,6 +185,11 @@ final class RequestAudit: @unchecked Sendable {
             let i = max(0, input), o = max(0, output)
             guard i > 0 || o > 0 else { return }
             lock.lock(); self.input += i; self.output += o; lock.unlock()
+        }
+
+        /// Input tokens served from the provider's prompt cache.
+        func cached(_ tokens: Int) {
+            lock.lock(); cachedInput = (cachedInput ?? 0) + max(0, tokens); lock.unlock()
         }
 
         /// Mark the first streamed token. Safe to call on every chunk.
@@ -193,6 +212,7 @@ final class RequestAudit: @unchecked Sendable {
             finished = true
             let code = explicitStatus ?? status
             let (inTokens, outTokens, tries) = (input, output, attempts)
+            let cachedTokens = cachedInput
             let ttft = firstTokenAt
             let elapsed = Int(Date().timeIntervalSince(started) * 1000)
             let (sentURL, sentRequest, sent) = (url, self.sentRequest, payload)
@@ -227,15 +247,17 @@ final class RequestAudit: @unchecked Sendable {
                                              hasPayload: sent != nil || sentRequest != nil,
                                              call: sentCall?.value,
                                              callName: sentCall?.name,
-                                             viaNotchi: transport == .tool ? false
-                                                 : (sentRequest?.url?.host ?? host) == RequestAudit.notchiHost),
+                                             viaNotchi: (transport == .tool || transport == .permission) ? false
+                                                 : (sentRequest?.url?.host ?? host) == RequestAudit.notchiHost,
+                                             cachedInputTokens: cachedTokens),
                                        request: sentRequest,
                                        payload: sent)
-            if let trajectoryThread, transport != .tool, transport != .jev, outcome == .ok {
+            if let trajectoryThread, transport != .tool, transport != .permission, transport != .jev, outcome == .ok {
                 ThreadTrajectory.shared.record(.init(
                     kind: "usage", at: started.addingTimeInterval(Double(elapsed) / 1000),
                     model: model, provider: provider, inputTokens: inTokens,
-                    outputTokens: outTokens, milliseconds: elapsed), thread: trajectoryThread)
+                    outputTokens: outTokens, cachedTokens: cachedTokens,
+                    milliseconds: elapsed), thread: trajectoryThread)
             }
         }
     }
@@ -303,9 +325,49 @@ final class RequestAudit: @unchecked Sendable {
         Ticket(provider: "Jev", model: surface, host: host, transport: .jev, surface: surface)
     }
 
+    enum SensitivePermission: String {
+        case screenRecording = "Screen Recording"
+        case accessibility = "Accessibility"
+    }
+
+    /// One sensitive permission access (Screen Recording, Accessibility, …).
+    /// `model` holds the permission name and `provider` holds the action
+    /// (`capture`, `window_title`, `selected_text`, …).
+    func beginPermission(_ permission: SensitivePermission,
+                         action: String,
+                         surface: String? = nil) -> Ticket {
+        Ticket(provider: action,
+               model: permission.rawValue,
+               host: "",
+               transport: .permission,
+               surface: surface ?? RequestAudit.purpose ?? NoNoRequestContext.current?.surface)
+    }
+
+    /// Convenience for quick or synchronous permission accesses.
+    func recordPermission(_ permission: SensitivePermission,
+                          action: String,
+                          surface: String? = nil,
+                          target: String? = nil,
+                          targetName: String = "target",
+                          details: [String: Any] = [:],
+                          outcome: Outcome = .ok,
+                          kind: String? = nil,
+                          error: Error? = nil) {
+        let ticket = beginPermission(permission, action: action, surface: surface)
+        var payload: [String: Any] = [
+            "permission": permission.rawValue,
+            "action": action,
+        ]
+        if let target { payload[targetName] = target }
+        for (k, v) in details { payload[k] = v }
+        ticket.permissionPayload(payload, callName: target != nil ? targetName : nil, call: target)
+        ticket.finish(outcome, error: error, kind: kind)
+    }
+
     fileprivate func append(_ entry: Entry, request: URLRequest?, payload: [String: Any]?) {
         writes.async { [fileURL, payloadDirectory] in
             var current = self.loadFromDisk()
+            self.addToLedger(entry)
             let before = Set(current.suffix(self.maxPayloads).map(\.id))
             current.append(entry)
             self.prune(&current, now: entry.at)
@@ -347,7 +409,9 @@ final class RequestAudit: @unchecked Sendable {
     struct ProactiveUsageSummary: Equatable, Sendable {
         let proactiveTokens: Int
         let totalTokens: Int
-        let proactiveRequests: Int
+        /// Proactive checks (agent runs), not model requests: one check makes
+        /// a request per tool round.
+        let proactiveRuns: Int
         /// Share (0...1) of total tokens spent on proactive runs, or `nil` when
         /// there is no proactive (or total) token data recorded in that window.
         var share: Double? {
@@ -356,28 +420,93 @@ final class RequestAudit: @unchecked Sendable {
         }
     }
 
-    /// Token usage breakdown for proactive runs over the last `days` days.
-    func proactiveUsageSummary(days: Int = 7, now: Date = Date()) -> ProactiveUsageSummary {
-        let cutoff = now.addingTimeInterval(-Double(days) * 24 * 60 * 60)
-        var total = 0
-        var proactive = 0
-        var requests = 0
-        for entry in recent {
-            guard entry.at >= cutoff else { continue }
-            guard entry.transport == .http || entry.transport == .cli else { continue }
-            let tokens = entry.tokens
-            guard tokens > 0 else { continue }
-            total += tokens
-            if entry.surface == "proactive" {
-                proactive += tokens
-                requests += 1
-            }
+    // MARK: - Daily usage ledger
+
+    /// Per-day token totals and proactive check counts, kept apart from the
+    /// 1,000-record log. That log fills in about a day on a busy Mac, so a
+    /// 7-day figure read from it covered far less than 7 days.
+    /// `day -> ["total": tokens, "proactive": tokens, "runs": checks]`.
+    private static let ledgerKey = "requestAudit.usageByDay"
+    private static let ledgerDays = 8
+
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static func dayKey(_ date: Date) -> String { dayFormatter.string(from: date) }
+
+    /// Called on `writes`.
+    private func loadLedger(seedingRunsBefore cutoff: Date = .distantFuture) -> [String: [String: Int]] {
+        if let ledger = UserDefaults.standard.dictionary(forKey: Self.ledgerKey) as? [String: [String: Int]] { // internal-state: usage ledger
+            return ledger
         }
-        return ProactiveUsageSummary(
-            proactiveTokens: proactive,
-            totalTokens: total,
-            proactiveRequests: requests
-        )
+        return seedLedger(runsBefore: cutoff)
+    }
+
+    /// First run with the ledger: start it from the records the log still
+    /// holds, and the proactive run log (last 24 hours), so the card doesn't
+    /// open empty.
+    private func seedLedger(runsBefore cutoff: Date) -> [String: [String: Int]] {
+        var ledger: [String: [String: Int]] = [:]
+        for entry in loadFromDisk() {
+            Self.add(entry, to: &ledger)
+        }
+        let runs = UserDefaults.standard.array(forKey: "proactive.generations") as? [Date] ?? [] // internal-state: run log
+        for at in runs where at < cutoff {
+            ledger[Self.dayKey(at), default: [:]]["runs", default: 0] += 1
+        }
+        return ledger
+    }
+
+    private static func add(_ entry: Entry, to ledger: inout [String: [String: Int]]) {
+        guard entry.transport == .http || entry.transport == .cli else { return }
+        let tokens = entry.tokens
+        guard tokens > 0 else { return }
+        let key = dayKey(entry.at)
+        ledger[key, default: [:]]["total", default: 0] += tokens
+        if entry.surface == "proactive" {
+            ledger[key, default: [:]]["proactive", default: 0] += tokens
+        }
+    }
+
+    /// Called on `writes`.
+    private func saveLedger(_ ledger: [String: [String: Int]], now: Date) {
+        let oldest = Self.dayKey(now.addingTimeInterval(-Double(Self.ledgerDays) * 24 * 60 * 60))
+        let kept = ledger.filter { $0.key >= oldest }
+        UserDefaults.standard.set(kept, forKey: Self.ledgerKey) // internal-state: usage ledger
+    }
+
+    fileprivate func addToLedger(_ entry: Entry) {
+        var ledger = loadLedger()
+        Self.add(entry, to: &ledger)
+        saveLedger(ledger, now: entry.at)
+    }
+
+    /// One proactive check started (`ProactiveEngine.maybeRun`).
+    func noteProactiveRun(at date: Date = Date()) {
+        writes.async {
+            var ledger = self.loadLedger(seedingRunsBefore: date)
+            ledger[Self.dayKey(date), default: [:]]["runs", default: 0] += 1
+            self.saveLedger(ledger, now: date)
+        }
+    }
+
+    /// Token usage breakdown for proactive runs over the last `days` calendar
+    /// days, today included.
+    func proactiveUsageSummary(days: Int = 7, now: Date = Date()) -> ProactiveUsageSummary {
+        let ledger = writes.sync { loadLedger() }
+        let oldest = Self.dayKey(now.addingTimeInterval(-Double(days - 1) * 24 * 60 * 60))
+        var total = 0, proactive = 0, runs = 0
+        for (day, row) in ledger where day >= oldest {
+            total += row["total"] ?? 0
+            proactive += row["proactive"] ?? 0
+            runs += row["runs"] ?? 0
+        }
+        return ProactiveUsageSummary(proactiveTokens: proactive, totalTokens: total, proactiveRuns: runs)
     }
 
     /// Share (0...1) of model tokens spent on proactive runs over the last

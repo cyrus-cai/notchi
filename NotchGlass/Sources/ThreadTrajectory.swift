@@ -53,6 +53,8 @@ final class ThreadTrajectory: @unchecked Sendable {
         var provider: String? = nil
         var inputTokens: Int? = nil
         var outputTokens: Int? = nil
+        /// Input tokens the provider read from its prompt cache, when it said.
+        var cachedTokens: Int? = nil
         var milliseconds: Int? = nil
         /// On a "session" entry: what the session is, e.g. one loop round
         /// ("loop <id> round 7"). A run of the same round after the app quit

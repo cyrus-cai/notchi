@@ -678,6 +678,28 @@ struct CommandCodeCLIService: AIService {
         }
     }
 
+    /// Models whose gateway request refused `reasoning_effort` with a 400, for
+    /// this launch.
+    private static var effortRefused: Set<String> = []
+
+    /// The `reasoning_effort` to send for `hint` on `modelID`: the hint when the
+    /// model's probed levels include it, or when they are not known yet (a 400
+    /// then drops it, `refuseEffort`); nil for a model with no adjustable effort.
+    static func wireEffort(_ hint: String?, for modelID: String?) -> String? {
+        guard let hint else { return nil }
+        probeEfforts(for: modelID)
+        let key = effortKey(modelID)
+        effortLock.lock(); defer { effortLock.unlock() }
+        if effortRefused.contains(key) { return nil }
+        if let levels = cachedEfforts[key] { return levels.contains(hint) ? hint : nil }
+        return hint
+    }
+
+    static func refuseEffort(for modelID: String?) {
+        let key = effortKey(modelID)
+        effortLock.lock(); effortRefused.insert(key); effortLock.unlock()
+    }
+
     /// The cache key for a model pick: the id itself, or the sentinel standing for
     /// "no `-m` at all", which is a distinct question from any named model.
     private static func effortKey(_ modelID: String?) -> String {
@@ -868,8 +890,16 @@ struct CommandCodeCLIService: AIService {
                                          uniquingKeysWith: { a, _ in a })
                 var emittedAny = false
                 var attempt = 0
+                // The harness's effort for this round (`ReasoningEffortHint`), when
+                // the model takes it. The CLI sends it as `params.reasoning_effort`.
+                var effort = Self.wireEffort(ReasoningEffortHint.current, for: picked)
+                // The thread's id, in the field where the CLI sends its session
+                // id. Whether the gateway's prompt cache uses it is read from
+                // `cachedInputTokens` in the request log.
+                let threadID = ThreadTrajectory.current?.uuidString
                 while true {
                     audit.attempt()
+                    var watchdog: StreamWatchdog?
                     do {
                         var req = URLRequest(url: Self.gatewayURL)
                         req.httpMethod = "POST"
@@ -884,7 +914,8 @@ struct CommandCodeCLIService: AIService {
                         req.setValue("false", forHTTPHeaderField: "x-co-flag")
                         req.httpBody = try JSONSerialization.data(
                             withJSONObject: Self.requestBody(model: modelID, system: system,
-                                                             messages: wireMessages, tools: tools),
+                                                             messages: wireMessages, tools: tools,
+                                                             effort: effort, threadID: threadID),
                             options: [.sortedKeys])
 
                         audit.request(req)
@@ -896,8 +927,19 @@ struct CommandCodeCLIService: AIService {
                         audit.status(http.statusCode)
                         guard (200..<300).contains(http.statusCode) else {
                             let body = await OpenAICompatAIService.drainErrorBody(bytes.lines)
+                            // A model that refuses the effort: remember it and send
+                            // the same turn without one.
+                            if http.statusCode == 400, effort != nil,
+                               body.lowercased().contains("effort") {
+                                Self.refuseEffort(for: picked)
+                                effort = nil
+                                continue
+                            }
                             throw Self.httpError(status: http.statusCode, body: body, response: http)
                         }
+
+                        watchdog = StreamWatchdog(task: bytes.task, attempt: attempt)
+                        defer { watchdog?.stop() }
 
                         var reportedReasoning = false
                         var finishReason: String?
@@ -910,6 +952,9 @@ struct CommandCodeCLIService: AIService {
                                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                                   let type = obj["type"] as? String
                             else { continue }
+                            if ["text-delta", "reasoning-delta", "tool-call", "finish"].contains(type) {
+                                watchdog?.event()
+                            }
                             switch type {
                             case "text-delta":
                                 if let t = obj["text"] as? String, !t.isEmpty {
@@ -952,6 +997,11 @@ struct CommandCodeCLIService: AIService {
                                     let output = usage["outputTokens"] as? Int ?? 0
                                     TokenMeter.shared.record(input: input, output: output)
                                     audit.tokens(input: input, output: output)
+                                    // Part of `inputTokens`, as the CLI reads it.
+                                    if let details = usage["inputTokenDetails"] as? [String: Any],
+                                       let cached = details["cacheReadTokens"] as? Int {
+                                        audit.cached(cached)
+                                    }
                                 }
                                 finishReason = (obj["finishReason"] as? String)
                                     ?? (obj["rawFinishReason"] as? String)
@@ -988,6 +1038,7 @@ struct CommandCodeCLIService: AIService {
                         continuation.finish()
                         return
                     } catch {
+                        let error: Error = watchdog?.stall ?? error
                         if !emittedAny, attempt < StreamRetry.maxRetries,
                            StreamRetry.isRetryable(error) {
                             attempt += 1
@@ -1126,7 +1177,8 @@ struct CommandCodeCLIService: AIService {
     /// The `/alpha/generate` envelope, in the shape the CLI sends. The `config`
     /// block describes an empty workspace: Notch has no project to report.
     private static func requestBody(model: String, system: String,
-                                    messages: [[String: Any]], tools: [ToolSpec]) -> [String: Any] {
+                                    messages: [[String: Any]], tools: [ToolSpec],
+                                    effort: String? = nil, threadID: String? = nil) -> [String: Any] {
         #if arch(arm64)
         let environment = "darwin-arm64"
         #else
@@ -1138,7 +1190,16 @@ struct CommandCodeCLIService: AIService {
             ["name": $0.name, "description": $0.description,
              "input_schema": clientSchema($0.schema)]
         }
-        return [
+        var params: [String: Any] = [
+            "model": model,
+            "messages": messages,
+            "tools": wireTools,
+            "system": system,
+            "max_tokens": maxTokens,
+            "stream": true,
+        ]
+        if let effort { params["reasoning_effort"] = effort }
+        var body: [String: Any] = [
             "config": [
                 "workingDir": NSTemporaryDirectory(),
                 "date": day,
@@ -1154,15 +1215,10 @@ struct CommandCodeCLIService: AIService {
             "taste": "",
             "skills": NSNull(),
             "permissionMode": "standard",
-            "params": [
-                "model": model,
-                "messages": messages,
-                "tools": wireTools,
-                "system": system,
-                "max_tokens": maxTokens,
-                "stream": true,
-            ] as [String: Any],
+            "params": params,
         ]
+        if let threadID { body["threadId"] = threadID }
+        return body
     }
 
     /// Plain chat turns as gateway messages. A text-only turn is a flat string; a
@@ -1330,6 +1386,7 @@ struct CommandCodeCLIService: AIService {
                                                            retryAfter: StreamRetry.retryAfter(response))
         default:
             if CommandCodeError.isAuthFailure(detail) { return CommandCodeError.authExpired }
+            if status == 403 { return CommandCodeError.modelRefused(CommandCodeError.reasonWithoutCLISteps(detail)) }
             return CommandCodeError.runFailed(detail.isEmpty ? "HTTP \(status)" : detail)
         }
     }
@@ -1344,6 +1401,7 @@ struct CommandCodeCLIService: AIService {
         if status == 429 { return CommandCodeError.rateLimited }
         if status == 402 { return CommandCodeError.outOfCredits }
         if status == 401 || CommandCodeError.isAuthFailure(message) { return CommandCodeError.authExpired }
+        if status == 403 { return CommandCodeError.modelRefused(CommandCodeError.reasonWithoutCLISteps(message)) }
         return CommandCodeError.runFailed(message.isEmpty ? "unknown error" : message)
     }
 }
@@ -1369,6 +1427,10 @@ enum CommandCodeError: LocalizedError {
     case authExpired
     case rateLimited
     case outOfCredits
+    /// 403 for the chosen model (a free window that ended, a model the account
+    /// may not use). Carries the gateway's reason with its CLI-only steps
+    /// ("Run /model …") removed, since Notchi switches models in its own menu.
+    case modelRefused(String)
     case spawnFailed(String)
     case runFailed(String)
     case noOutput
@@ -1393,6 +1455,24 @@ enum CommandCodeError: LocalizedError {
             || m.contains("failed to authenticate")
             || m.contains("invalid api key")
             || (m.contains("session") && m.contains("expired"))
+    }
+
+    /// The gateway's reason without the sentences that tell a `cmd` user what to
+    /// type ("Run /model and pick …") or link the CLI's model page: those steps
+    /// do not exist in Notchi.
+    static func reasonWithoutCLISteps(_ message: String) -> String {
+        let sentences = message
+            .replacingOccurrences(of: "\n", with: " ")
+            .components(separatedBy: ". ")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { s in
+                !s.isEmpty && !s.contains("/model") && !s.lowercased().hasPrefix("run ")
+                    && !s.contains("`") && !s.contains("http")
+            }
+        guard !sentences.isEmpty else { return "" }
+        var text = sentences.joined(separator: ". ")
+        if !text.hasSuffix(".") { text += "." }
+        return text
     }
 
     /// Wrap a CLI failure in the right case: the exit code decides when it says
@@ -1425,6 +1505,10 @@ enum CommandCodeError: LocalizedError {
         case .runFailed(let d):
             let base = L("commandcode.error.runFailed")
             return d.isEmpty ? base : "\(base) \(d)"
+        case .modelRefused(let reason):
+            return L("commandcode.error.modelRefused", reason)
+                .replacingOccurrences(of: "  ", with: " ")
+                .replacingOccurrences(of: "。 ", with: "。")
         }
     }
 }

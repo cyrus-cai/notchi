@@ -51,27 +51,6 @@ final class WindowFlight: NSObject {
     }
 }
 
-/// Reading-time helpers for reply bubbles that auto-dismiss after reading.
-enum ReplyTiming {
-    /// How long a bubble stays: the time to read its text, plus a margin.
-    /// About 7 CJK characters or 17 other characters a second.
-    static func hold(for body: String) -> TimeInterval {
-        var cjk = 0
-        var other = 0
-        for scalar in body.unicodeScalars where !scalar.properties.isWhitespace {
-            switch scalar.value {
-            case 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xAC00...0xD7AF,
-                 0xF900...0xFAFF, 0xFF00...0xFFEF:
-                cjk += 1
-            default:
-                other += 1
-            }
-        }
-        let reading = Double(cjk) / 7 + Double(other) / 17
-        return min(max(2.5 + reading, 4), 20)
-    }
-}
-
 /// A click on a card lands while another app is active, so it must not be spent
 /// on activating the window.
 final class ToastHostingView<Content: View>: NSHostingView<Content> {

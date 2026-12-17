@@ -613,13 +613,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, let id = self.model.activeDisplay else { return false }
             return self.anchoredCorners.contains(id)
         }
-        model.unfoldCardOnThread = { [weak self] id, live in
-            guard let self else { return false }
-            self.openWithoutKey = true
-            self.openMenuBarCard { $0.openThreadFromNotification(id: id, live: live) }
-            self.openWithoutKey = false
-            return self.model.open
-        }
         model.onCardFlight = { [weak self] flying in
             guard let self else { return }
             if flying {
@@ -685,10 +678,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.syncFullScreenPoll(isOpen: isOpen)
                 if isOpen, let active { self.lastPageDisplay = active }
                 if isOpen {
-                    // An open for a reply leaves the keyboard with the app
-                    // the user is in.
-                    let takesKey = !self.openWithoutKey
-                        && !(active == NotchModel.workspaceDisplay
+                    let takesKey = !(active == NotchModel.workspaceDisplay
                              && WorkspaceWindowController.shared.quietReclaim)
                     // This fires synchronously inside the hover handler ($open
                     // publishes on willSet) — BEFORE SwiftUI commits the open
@@ -785,6 +775,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.menuBar?.apply()
             }
 
+        // Debug aid: NOTCH_DEMO_SCREEN_WATCH=1 shows the screen-watch capsule
+        // for 20 seconds after launch.
+        if ProcessInfo.processInfo.environment["NOTCH_DEMO_SCREEN_WATCH"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                ScreenWatchIndicator.shared.show(reason: "Reading the terminal error")
+                ScreenWatchIndicator.shared.finish(after: 20)
+            }
+        }
         // Debug aid: NOTCH_OPEN=1 opens the panel at launch (and optionally seeds
         // a result via NOTCH_DEMO=1) so the expanded glass can be inspected
         // without a live hover. No effect in normal use.
@@ -2192,9 +2190,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if tip { model.offerMenuBarCardTip() }
         }
     }
-
-    /// Set while the card opens for a reply (`NotchModel.unfoldCardOnThread`).
-    private var openWithoutKey = false
 
     /// Open the card on the screen the mouse is on, then run `body` on the model.
     private func openMenuBarCard(_ body: (NotchModel) -> Void) {

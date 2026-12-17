@@ -32,9 +32,13 @@ Icon
 AGENTS.md
 CLAUDE.md
 copy-rewrite.md
+GROWTH-CONSTITUTION.md
 
 # Local hosted-model gateway — contains nono's private upstream routing.
 backend/
+
+# Liquid Glass build for docs/ and backend/ pages — local only, like both of them.
+glass/
 # Wrangler's local secrets, at any depth. Today backend/.dev.vars is covered
 # by the line above, but only for as long as the whole directory stays out of
 # the repo. The moment one file in it is committed, that cover is gone and the

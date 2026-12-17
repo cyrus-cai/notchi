@@ -111,10 +111,10 @@ enum ComposioCatalog {
         }
         let found = SchemaCache.shared.schemas(slugs, partial: true) ?? [:]
         guard !found.isEmpty else { return nil }
-        let execute = MCPTool.wireName(server: server, tool: executeTool)
+        let execute = MCPTool.wireName(server: ComposioRouter.server, tool: executeTool)
         var lines = [
             "Common tools of this app, with complete argument schemas. Run them through \(execute) "
-                + "as {\"tools\":[{\"tool_slug\":\"…\",\"arguments\":{…}}]}, several in one call. "
+                + "as {\"app\":\"\(server)\",\"tools\":[{\"tool_slug\":\"…\",\"arguments\":{…}}]}, several in one call. "
                 + "Use the search and schema tools only for an action not listed here.",
         ]
         if server == "googlesheets" {
@@ -264,5 +264,96 @@ final class SchemaCache: @unchecked Sendable {
         try? FileManager.default.createDirectory(at: Self.file.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
         try? data.write(to: Self.file, options: .atomic)
+    }
+}
+
+// MARK: - One set of meta tools for every Composio app
+
+/// Every Composio connector is its own MCP server with the same three meta
+/// tools, so a thread with Gmail, Outlook and Drive loaded sent nine schemas,
+/// about 44,000 characters, on every request (the largest request on
+/// 2026-12-17: 142,000 characters of tools). `merge` replaces them with one
+/// tool per meta tool, `mcp_composio_COMPOSIO_…`, whose `app` argument picks
+/// the server: about 15,000 characters whatever the number of apps.
+struct ComposioRouterTool: NotchTool {
+    let name: String
+    let description: String
+    let schema: [String: Any]
+    /// The app's tool, by connector id.
+    let routes: [String: MCPTool]
+
+    func execute(_ input: [String: Any]) async throws -> String {
+        let apps = routes.keys.sorted()
+        guard let raw = input["app"] as? String else {
+            return "Error: give app, one of \(apps.joined(separator: ", "))."
+        }
+        let wanted = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        let tool = routes[wanted] ?? routes.first { _, tool in
+            MCPConnector.find(tool.server)?.title.lowercased() == wanted
+        }?.value
+        guard let tool else {
+            return "Error: no connected app \(raw). Connected: \(apps.joined(separator: ", "))."
+        }
+        var rest = input
+        rest.removeValue(forKey: "app")
+        return try await tool.execute(rest)
+    }
+}
+
+enum ComposioRouter {
+    /// The server name in the merged tools' wire names.
+    static let server = "composio"
+    /// What `load_tools(app:)` reports to `ThreadApps` for a Composio app,
+    /// whose tools no longer name their server.
+    static let appMarker = "composio-app:"
+
+    /// The tool a Composio app's MCP tool goes on the wire as.
+    static func routedName(_ tool: MCPTool) -> String? {
+        guard tool.info.name.hasPrefix("COMPOSIO_"),
+              MCPConnector.find(tool.server)?.composio == true else { return nil }
+        return MCPTool.wireName(server: server, tool: tool.info.name)
+    }
+
+    /// `tools` with each Composio meta tool merged across apps, and the new
+    /// name of every MCP tool that was merged.
+    static func merge(_ tools: [NotchTool]) -> (tools: [NotchTool], rename: [String: String]) {
+        var groups: [String: [MCPTool]] = [:]
+        var rename: [String: String] = [:]
+        for case let tool as MCPTool in tools {
+            guard let routed = routedName(tool) else { continue }
+            groups[routed, default: []].append(tool)
+            rename[tool.name] = routed
+        }
+        guard !groups.isEmpty else { return (tools, [:]) }
+        var out: [NotchTool] = []
+        var placed = Set<String>()
+        for tool in tools {
+            guard let routed = rename[tool.name] else { out.append(tool); continue }
+            guard placed.insert(routed).inserted, let members = groups[routed],
+                  let first = members.first else { continue }
+            out.append(router(routed, members: members, first: first))
+        }
+        return (out, rename)
+    }
+
+    private static func router(_ name: String, members: [MCPTool], first: MCPTool) -> ComposioRouterTool {
+        var routes: [String: MCPTool] = [:]
+        for tool in members where routes[tool.server] == nil { routes[tool.server] = tool }
+        let apps = routes.keys.sorted()
+        let named = apps.map { id in MCPConnector.find(id).map { "\(id) (\($0.title))" } ?? id }
+        var text = first.info.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { text = first.info.title ?? first.info.name }
+        if text.count > 1000 { text = text.prefix(1000) + "…" }
+        text += "\n\n(A tool of the user's connected apps through Composio. `app` picks the app: "
+            + named.joined(separator: ", ") + ".)"
+        var schema = first.schema
+        var properties = schema["properties"] as? [String: Any] ?? [:]
+        properties["app"] = ["type": "string", "enum": apps,
+                             "description": "The connected app this call is for."]
+        schema["properties"] = properties
+        var required = schema["required"] as? [String] ?? []
+        if !required.contains("app") { required.insert("app", at: 0) }
+        schema["required"] = required
+        return ComposioRouterTool(name: name, description: text, schema: schema, routes: routes)
     }
 }

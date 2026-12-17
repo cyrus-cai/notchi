@@ -61,13 +61,14 @@ struct AuditPane: View {
 
 // MARK: - Flow
 
-/// The chart itself: four lanes over one day.
+/// The chart itself: five lanes over one day.
 ///
 /// `Input` is the wait between sending and the first token — prefill, queueing,
 /// connect. `Customize Models` is what follows, up to the last token, on a key
 /// or CLI the user set up. `Notchi Models` is Notchi's own models, Jev included. `Tools` is the tool
 /// runs a turn made, in their own lane so they read as work happening beside the
-/// model calls, not as more waiting.
+/// model calls, not as more waiting. `Permissions` marks local sensitive
+/// permission accesses (such as Screen Recording and Accessibility).
 private struct AuditFlow: View {
     /// Newest first.
     let entries: [RequestAudit.Entry]
@@ -79,7 +80,6 @@ private struct AuditFlow: View {
     /// Everything the lanes draw, rebuilt only when the records, the page or
     /// the lanes' width change — never on a hover or a scroll step.
     @State private var chart = Chart.empty
-    @Environment(\.settingsWindowPaneHeight) private var windowPane
 
     init(entries: [RequestAudit.Entry], onInAppCopy: (() -> Void)?, laidOut: Bool = false) {
         self.entries = entries
@@ -91,6 +91,7 @@ private struct AuditFlow: View {
     /// width is the same duration on every day; a day longer than the pane
     /// scrolls sideways instead of being squeezed to fit.
     fileprivate static let pointsPerSecond: CGFloat = 2
+    fileprivate static let laneCount = 5
     private static let laneHeight: CGFloat = 14
     private static let laneGap: CGFloat = 5
     /// Idle gaps are drawn no wider than this. Without the cap, a chart of a
@@ -178,6 +179,7 @@ private struct AuditFlow: View {
                         laneLabel(L("audit.lane.model"))
                         laneLabel(L("audit.lane.notchi"))
                         laneLabel(L("audit.lane.tools"))
+                        laneLabel(L("audit.lane.permissions"), showNew: Self.showsPermissionsNewTag)
                     }
                     .fixedSize()
                     .background(GeometryReader { geo in
@@ -199,7 +201,7 @@ private struct AuditFlow: View {
                     // day, and is consumed here so nothing around the card moves.
                     .background(AuditScrollMonitor(active: hoveringLanes) { scroll(by: $0) })
                     .onHover { hoveringLanes = $0 }
-                .frame(height: Self.laneHeight * 4 + Self.laneGap * 3)
+                .frame(height: Self.laneHeight * CGFloat(Self.laneCount) + Self.laneGap * CGFloat(Self.laneCount - 1))
             }
             axis
             if let current {
@@ -207,7 +209,7 @@ private struct AuditFlow: View {
                     .fill(Tokens.ink.opacity(0.07))
                     .frame(height: 0.5)
                     .padding(.vertical, 2)
-                AuditDetail(entry: current, defaultDetailed: windowPane != nil, onInAppCopy: onInAppCopy)
+                AuditDetail(entry: current, defaultDetailed: true, onInAppCopy: onInAppCopy)
                     .equatable()
             }
         }
@@ -220,25 +222,51 @@ private struct AuditFlow: View {
 
     // MARK: Lanes
 
-    private func laneLabel(_ text: String) -> some View {
-        Text(text)
-            .font(AuditType.text(Tokens.TypeSize.caption))
-            .foregroundStyle(Tokens.text4)
-            .lineLimit(1)
-            .frame(height: Self.laneHeight)
+    private static let permissionsNewFirstShownKey = "audit.permissionsLane.firstShown"
+    private static let permissionsNewLifetime: TimeInterval = 7 * 24 * 60 * 60
+
+    private static var showsPermissionsNewTag: Bool {
+        let now = Date().timeIntervalSince1970
+        let defaults = UserDefaults.standard // internal-state: first-shown timestamp for 7-day Permissions lane New badge
+        if let first = defaults.object(forKey: permissionsNewFirstShownKey) as? Double {
+            return now - first < permissionsNewLifetime
+        }
+        defaults.set(now, forKey: permissionsNewFirstShownKey)
+        return true
     }
 
-    /// All four lanes drawn in one `Canvas` over the visible stretch only:
-    /// avoids 4 separate Canvas backing stores and avoids a nested SwiftUI
+    private func laneLabel(_ text: String, showNew: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Text(text)
+                .font(AuditType.text(Tokens.TypeSize.caption))
+                .foregroundStyle(Tokens.text4)
+                .lineLimit(1)
+            if showNew {
+                Text(L("tag.new"))
+                    .font(.sf(9.5, weight: .medium))
+                    .tracking(0.3)
+                    .foregroundStyle(Tokens.accent)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 4.5)
+                    .frame(height: Self.laneHeight)
+                    .background(Tokens.accent.opacity(0.16), in: Capsule(style: .continuous))
+            }
+        }
+        .frame(height: Self.laneHeight)
+    }
+
+    /// All lanes drawn in one `Canvas` over the visible stretch only:
+    /// avoids separate Canvas backing stores and avoids a nested SwiftUI
     /// `.mask` inside the masked Settings `ScrollView` by applying the
     /// leading/trailing edge fades in-pass with `.destinationOut`.
     private func lanesCanvas(start: CGFloat, viewport: CGFloat,
                              fadeLeading: Bool, fadeTrailing: Bool) -> some View {
         let selected = hovered?.id
-        let totalHeight = Self.laneHeight * 4 + Self.laneGap * 3
+        let totalHeight = Self.laneHeight * CGFloat(Self.laneCount) + Self.laneGap * CGFloat(Self.laneCount - 1)
         return Canvas { context, size in
             let stride = Self.laneHeight + Self.laneGap
-            for laneIndex in 0..<4 {
+            for laneIndex in 0..<Self.laneCount {
                 let y = CGFloat(laneIndex) * stride
                 // A faint track clipped to the viewport, so an empty lane still
                 // reads as a lane without building a multi-thousand-pt path.
@@ -293,7 +321,7 @@ private struct AuditFlow: View {
             guard case .active(let point) = phase else { return }
             let stride = Self.laneHeight + Self.laneGap
             let laneIndex = Int(point.y / stride)
-            guard laneIndex >= 0, laneIndex < 4,
+            guard laneIndex >= 0, laneIndex < Self.laneCount,
                   let segment = nearest(in: chart.lanes[laneIndex], to: point.x + start),
                   hovered?.id != segment.entry.id else { return }
             hovered = segment.entry
@@ -400,8 +428,8 @@ private struct AuditFlow: View {
         var items: [RequestAudit.Entry] = []
         var placements: [Placement] = []
         var axisLength: TimeInterval = 1
-        /// Input, Customize Models, Notchi Models, Tools.
-        var lanes: [[Segment]] = [[], [], [], []]
+        /// Input, Customize Models, Notchi Models, Tools, Permissions.
+        var lanes: [[Segment]] = Array(repeating: [], count: AuditFlow.laneCount)
 
         static let empty = Chart()
 
@@ -458,6 +486,9 @@ private struct AuditFlow: View {
                 case .tool:
                     // Tool runs sit in their own lane, one bar per run.
                     lanes[3].append(bar(placement.start, placement.seconds))
+                case .permission:
+                    // Sensitive permission accesses sit in the bottom lane.
+                    lanes[4].append(bar(placement.start, placement.seconds))
                 case .jev:
                     // One round trip, no stream to wait on: a single bar, in the
                     // Notchi lane, or in the user's lane when it went to TypeSafe
@@ -498,12 +529,12 @@ private struct AuditFlow: View {
         switch entry.outcome {
         case .failed:    return Tokens.danger
         case .cancelled: return Tokens.text4
-        case .ok:        return Tokens.text2
+        case .ok:        return entry.transport == .permission ? Tokens.retire : Tokens.text2
         }
     }
 
     private func barLabel(_ entry: RequestAudit.Entry) -> String {
-        entry.transport == .tool
+        (entry.transport == .tool || entry.transport == .permission)
             ? "\(entry.model), \(AuditDetail.duration(entry.milliseconds))"
             : "\(entry.provider), \(AuditDetail.duration(entry.milliseconds))"
     }
@@ -552,9 +583,7 @@ private struct AuditDetail: View, Equatable {
         lhs.entry.id == rhs.entry.id && lhs.defaultDetailed == rhs.defaultDetailed
     }
 
-    /// Whether the secondary half is unfolded. Expanded by default in the full
-    /// Settings window where there is room; closed by default in the compact
-    /// notch panel.
+    /// Whether the secondary half is unfolded. Expanded by default.
     @State private var detailed: Bool
     @State private var hoveringDetails = false
     /// The payload of `entry`, read from disk while Details is open: the
@@ -584,10 +613,10 @@ private struct AuditDetail: View, Equatable {
                 }
                 field(L("audit.status"), statusText, tint: statusTint)
                 field(L("audit.duration"), Self.duration(entry.milliseconds))
-                if entry.transport != .tool, entry.tokens > 0 {
+                if !isLocalEntry, entry.tokens > 0 {
                     field(L("audit.tokens"), tokensText)
                 }
-                if entry.transport != .tool {
+                if !isLocalEntry {
                     field(L("audit.source"), sourceText)
                 }
                 if detailed {
@@ -599,7 +628,7 @@ private struct AuditDetail: View, Equatable {
                     if let rate = throughputText {
                         field(L("audit.throughput"), rate)
                     }
-                    if entry.transport != .tool, !entry.model.isEmpty, entry.model != nameText {
+                    if !isLocalEntry, !entry.model.isEmpty, entry.model != nameText {
                         field(L("audit.modelID"), entry.model)
                     }
                     if entry.attempts > 1 {
@@ -660,11 +689,14 @@ private struct AuditDetail: View, Equatable {
         }
     }
 
+    private var isLocalEntry: Bool {
+        entry.transport == .tool || entry.transport == .permission
+    }
+
     /// What the call asked for — the search query, the page, the command, the
-    /// file — when the record kept it. Only a tool run has one: a request's own
-    /// content is in its payload, and the payload is not parsed for the card.
+    /// file, or the permission target — when the record kept it.
     private var callText: String? {
-        guard entry.transport == .tool else { return nil }
+        guard isLocalEntry else { return nil }
         return entry.call
     }
 
@@ -677,6 +709,9 @@ private struct AuditDetail: View, Equatable {
         case "command":           return L("audit.call.command")
         case "file_path", "path": return L("audit.call.path")
         case "pattern":           return L("audit.call.pattern")
+        case "target":            return L("audit.call.target")
+        case "app":               return L("audit.call.app")
+        case "action":            return L("audit.call.action")
         default:                  return L("audit.call.input")
         }
     }
@@ -690,26 +725,33 @@ private struct AuditDetail: View, Equatable {
         return name == key ? surface : name
     }
 
-    /// What the selected bar is: a tool run, or a request (to a model or to Jev).
-    /// It is the first row's label, in the same register as "Status".
+    /// What the selected bar is: a tool run, a sensitive permission access, or
+    /// a request (to a model or to Jev). It is the first row's label, in the
+    /// same register as "Status".
     private var kindLabel: String {
-        entry.transport == .tool ? L("audit.detail.tool") : L("audit.detail.request")
+        switch entry.transport {
+        case .tool:       return L("audit.detail.tool")
+        case .permission: return L("audit.detail.permission")
+        default:          return L("audit.detail.request")
+        }
     }
 
     private var nameText: String {
         switch entry.transport {
-        case .tool: return entry.model
-        case .jev:  return entry.provider
-        default:    return modelText
+        case .tool, .permission: return entry.model
+        case .jev:               return entry.provider
+        default:                 return modelText
         }
     }
 
     private static let labelKeys = [
-        "audit.detail.request", "audit.detail.tool", "audit.status", "audit.duration",
+        "audit.detail.request", "audit.detail.tool", "audit.detail.permission",
+        "audit.status", "audit.duration",
         "audit.tokens", "audit.source", "audit.started", "audit.ttfb",
         "audit.generation", "audit.throughput", "audit.from", "audit.modelID",
         "audit.attempts", "audit.error", "audit.call.query", "audit.call.url",
-        "audit.call.command", "audit.call.path", "audit.call.pattern", "audit.call.input",
+        "audit.call.command", "audit.call.path", "audit.call.pattern",
+        "audit.call.target", "audit.call.app", "audit.call.action", "audit.call.input",
     ]
 
     private func field(_ label: String, _ value: String, tint: Color = Tokens.text1,
@@ -742,7 +784,7 @@ private struct AuditDetail: View, Equatable {
     /// Where it went: the endpoint for an HTTP request, the binary for a CLI run,
     /// the tool's own name for a tool run.
     private var sourceText: String {
-        if entry.transport == .tool { return entry.model }
+        if isLocalEntry { return entry.model }
         if let url = entry.url, let parts = URLComponents(string: url), let host = parts.host {
             return host + parts.path
         }

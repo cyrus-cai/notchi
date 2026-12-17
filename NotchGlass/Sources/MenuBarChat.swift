@@ -140,11 +140,7 @@ struct MenuBarChat: View {
         let room = NotchMetrics.canvasHeight - NotchMetrics.chatTopGap - 10 - shownComposerHeight - 12
         return max(messagesCap, min(Self.expandedMessagesHeight, room))
     }
-    private var shownComposerHeight: CGFloat { showsComposer ? composerHeight : 0 }
-    /// A card unfolded for a reply shows its composer once the pointer is over it.
-    private var showsComposer: Bool {
-        !model.replyOnly || model.replyComposerShown
-    }
+    private var shownComposerHeight: CGFloat { composerHeight }
     /// The messages have outgrown `maxMessagesHeight` for this thread. Held
     /// once true, so the lazy list's height estimates, which shift as rows
     /// scroll into view, stop resizing the scroll view and re-rendering the
@@ -219,11 +215,6 @@ struct MenuBarChat: View {
         // prompt shows no messages above it.
         if model.agentComposeActive, !showsCopies { return [] }
         if showsCopies { return thread.filter(\.isDrawn) }
-        // Unfolded for a reply: the messages after the last question only.
-        if model.replyOnly {
-            let start = thread.lastIndex(where: { $0.role == "user" }).map { $0 + 1 } ?? 0
-            return Array(thread[start...])
-        }
         return thread.filter { turn in
             !(turn.role == "user" && turn.hidesUserBubble)
                 && !arrivalPacer.isHeld(turn.id)
@@ -287,7 +278,7 @@ struct MenuBarChat: View {
                         .background { if !inWindow { GlassToastAnchor() } }
                         .padding(.top, inWindow ? 12 : 10)
                     }
-                    .padding(.bottom, overflows && showsComposer ? -Self.composerOverlap : 0)
+                    .padding(.bottom, overflows ? -Self.composerOverlap : 0)
                     .transition(.opacity)
                     .transaction(stillWhileClosed)
             } else if inWindow {
@@ -300,11 +291,8 @@ struct MenuBarChat: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomLeading)))
                     .transaction(stillWhileClosed)
             }
-            if showsComposer {
-                composer
-                    .transition(.opacity)
-                    .transaction(stillWhileClosed)
-            }
+            composer
+                .transaction(stillWhileClosed)
         }
         .padding(.bottom, inWindow ? Self.windowBottomMargin : 0)
         .frame(width: columnWidth)
@@ -313,7 +301,7 @@ struct MenuBarChat: View {
         // flies out of the composer box across the gap into its landing slot
         // while the scroll view's 120Hz spring glides older messages upward.
         .overlay(alignment: .bottomLeading) {
-            if isOpen, !reduceMotion, showsComposer, noteFeedback == nil,
+            if isOpen, !reduceMotion, noteFeedback == nil,
                composerHeight > 0,
                let flying = arrivalPacer.flyingUserMessage,
                // Not only as the last message: Notchi's wait bubble comes in
@@ -365,16 +353,11 @@ struct MenuBarChat: View {
         .background(CardFoldAnchor(fold: fold))
         .padding(.top, inWindow ? 0 : NotchMetrics.chatTopGap)
         .environment(\.chatBubbleGlass, true)
-        .environment(\.bubblesGone, model.replyOnly ? model.replyBubblesGone : 0)
         .environment(\.cardWidthFraction, bubbleFraction)
         .environment(\.ownMessagesTrailing, false)
         .animation(!reduceMotion && !overflows ? MessageArrivalPacer.pushUpSpring : nil, value: turns.count)
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: noteFeedback)
-        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: showsComposer)
         .onChange(of: arrivalPacer.flyingUserMessage?.id) { _, _ in flightBelow = [:] }
-        .onChange(of: model.pointerInside) { _, inside in
-            if !inWindow { model.replyCardHovered(inside) }
-        }
         .onAppear {
             scroll.isOpen = isOpen
             if isOpen { opened() }
@@ -478,7 +461,7 @@ struct MenuBarChat: View {
             model.attachLiveMainThreadRound()
         }
         scroll.atBottom = true
-        if !inWindow && (model.replyOnly || model.openedFromNotification) {
+        if !inWindow && model.openedFromNotification {
             heightPull.expand(animated: false)
         } else {
             heightPull.reset()
@@ -834,7 +817,7 @@ struct MenuBarChat: View {
                         enabled: isOpen && arrivalPacer.flyingUserMessage?.id != id,
                         openedAt: openedAt,
                         translatesUpward: !overflows))
-                    .opacity(isOpen && !reduceMotion && showsComposer && noteFeedback == nil
+                    .opacity(isOpen && !reduceMotion && noteFeedback == nil
                              && composerHeight > 0 && arrivalPacer.flyingUserMessage?.id == id
                              ? 0 : 1)
                     .background {
@@ -1150,7 +1133,7 @@ struct MenuBarChat: View {
             contentHeight = scroll.measured
         }
         recentCardsCache.clear()
-        if !inWindow && (model.replyOnly || model.openedFromNotification) {
+        if !inWindow && model.openedFromNotification {
             heightPull.expand(animated: false)
         } else {
             heightPull.reset()
@@ -1186,11 +1169,6 @@ struct MenuBarChat: View {
                 && event.window != nil && event.window === scrollRef.view?.window
         }
         heightPull.dismiss = { model.fullClose() }
-        heightPull.revealsThread = { [scrollRef] event in
-            model.replyOnly && model.isPointerOverIsland()
-                && event.window != nil && event.window === scrollRef.view?.window
-        }
-        heightPull.revealThread = { model.showWholeThreadFromReply() }
         heightPull.observed = { [scroll, scrollRef] event in
             if event.window != nil, event.window === scrollRef.view?.window {
                 scroll.lastWheelAt = Date()
@@ -2538,17 +2516,13 @@ final class ChatHeightPull: ObservableObject {
     var acceptsDismiss: (NSEvent) -> Bool = { _ in false }
     /// Closes the card: a swipe up at the short height, at the end of the list.
     var dismiss: () -> Void = {}
-    /// The card unfolded for a reply and the event is over it: a pull down
-    /// shows the whole thread (`revealThread`) before the height can move.
-    var revealsThread: (NSEvent) -> Bool = { _ in false }
-    var revealThread: () -> Void = {}
     /// Every scroll event the pull leaves to the list.
     var observed: (NSEvent) -> Void = { _ in }
 
     /// Points a swipe up travels at the short height before it closes the card.
     private static let dismissDistance: CGFloat = 24
 
-    private enum Gesture { case none, pendingOpen, pendingClose, pendingDismiss, pendingReveal, tracking, ignoring, coasting }
+    private enum Gesture { case none, pendingOpen, pendingClose, pendingDismiss, tracking, ignoring, coasting }
     private var gesture: Gesture = .none
     private var closing = false
     private var distance: CGFloat = 0
@@ -2618,7 +2592,6 @@ final class ChatHeightPull: ObservableObject {
         let dy = event.scrollingDeltaY
         // A mouse wheel has no phases: one notch plays the whole move.
         if event.phase == [] {
-            if dy > 0, revealsThread(event) { revealThread(); return true }
             guard ticker == nil, room > 1, accepts(event), atEnd() else { return false }
             if dy > 0, progress == 0 { settle(open: true, velocity: 0); return true }
             if dy < 0, progress == 1 { settle(open: false, velocity: 0); return true }
@@ -2628,11 +2601,6 @@ final class ChatHeightPull: ObservableObject {
         case .began:
             samples = []
             distance = 0
-            if revealsThread(event) {
-                // Not consumed until it turns out to be a pull down.
-                gesture = .pendingReveal
-                return false
-            }
             guard ticker == nil, room > 1, accepts(event), atEnd() else {
                 // No room to grow, or not over the messages: only the close.
                 if ticker == nil, progress == 0, acceptsDismiss(event), atEnd() {
@@ -2656,18 +2624,6 @@ final class ChatHeightPull: ObservableObject {
             return false
         case .changed:
             switch gesture {
-            case .pendingReveal:
-                if dy < 0 || (dy != 0 && abs(event.scrollingDeltaX) > 2 * abs(dy)) {
-                    gesture = .ignoring
-                    return false
-                }
-                guard dy > 0 else { return false }
-                // The rest of this gesture is spent; the next pull moves the
-                // height of the thread now on screen.
-                gesture = .coasting
-                let reveal = revealThread
-                DispatchQueue.main.async { reveal() }
-                return true
             case .pendingOpen:
                 // Up, at the short height, is the close.
                 if dy < 0, abs(event.scrollingDeltaX) <= 2 * abs(dy), acceptsDismiss(event) {
@@ -2718,7 +2674,7 @@ final class ChatHeightPull: ObservableObject {
             case .pendingOpen, .coasting:
                 gesture = .coasting
                 return true
-            case .pendingClose, .pendingDismiss, .pendingReveal, .none, .ignoring:
+            case .pendingClose, .pendingDismiss, .none, .ignoring:
                 gesture = .none
                 return false
             }

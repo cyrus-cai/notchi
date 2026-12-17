@@ -171,6 +171,7 @@ enum StreamRetry {
     /// malformed request won't fix itself, so we fail fast and let the UI offer
     /// "Open Settings" instead of stalling through pointless retries.
     static func isRetryable(_ error: Error) -> Bool {
+        if error is StreamWatchdog.Stall { return true }
         if let svc = error as? OpenAICompatAIService.ServiceError {
             switch svc {
             case .http(_, let status, _, _):
@@ -236,6 +237,84 @@ enum StreamRetry {
 
     /// How long a retry after a lost connection waits for the network to return.
     static let offlineWait: TimeInterval = 60
+}
+
+/// Ends a streaming model response that has stopped producing model events.
+///
+/// `URLRequest.timeoutInterval` restarts on every byte, and a gateway's SSE
+/// keep-alive lines (`: ping`) are bytes. A request whose upstream stopped
+/// generating therefore never timed out: in the 12-01 to 12-17 trajectories,
+/// 47 Command Code calls ran past 30 s at three times their expected length
+/// (one 1,932 s after a 1 s first token, another 777 s to its first token),
+/// 10,352 s past their expected time. Median first event is 1.9 s, p95 4.5 s.
+///
+/// The watchdog counts only model events (text, reasoning, a tool call, the
+/// finish), which the stream loop reports with `event()`. Past the deadline it
+/// cancels the response's data task; the loop's error then reads `stall`, which
+/// `StreamRetry.isRetryable` accepts, so an attempt that has shown the caller
+/// nothing is sent again. The deadlines widen on each attempt and the last
+/// attempt has none, so a model that thinks silently before its first token
+/// still gets an answer.
+final class StreamWatchdog: @unchecked Sendable {
+    struct Stall: Error, LocalizedError {
+        let seconds: Int
+        let beforeFirstEvent: Bool
+        var errorDescription: String? {
+            beforeFirstEvent ? "The model sent nothing for \(seconds) seconds."
+                : "The model stopped responding for \(seconds) seconds."
+        }
+    }
+
+    /// (first event, gap between events) for attempt 0, 1, 2…; nil = no limit.
+    private static let deadlines: [(first: TimeInterval?, gap: TimeInterval?)] = [
+        (12, 20), (30, 45), (nil, nil),
+    ]
+
+    private let lock = NSLock()
+    private var last = Date()
+    private var started = false
+    private var fired: Stall?
+    private var done = false
+
+    /// Starts watching `task` for attempt `attempt` (0-based).
+    init(task: URLSessionTask, attempt: Int) {
+        let limits = Self.deadlines[min(attempt, Self.deadlines.count - 1)]
+        guard limits.first != nil || limits.gap != nil else { return }
+        Task.detached { [weak self, weak task] in
+            while true {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self else { return }
+                self.lock.lock()
+                if self.done { self.lock.unlock(); return }
+                let idle = Date().timeIntervalSince(self.last)
+                let limit = self.started ? limits.gap : limits.first
+                if let limit, idle > limit {
+                    self.fired = Stall(seconds: Int(limit), beforeFirstEvent: !self.started)
+                    self.done = true
+                    self.lock.unlock()
+                    task?.cancel()
+                    return
+                }
+                self.lock.unlock()
+            }
+        }
+    }
+
+    /// A model event arrived.
+    func event() {
+        lock.lock(); last = Date(); started = true; lock.unlock()
+    }
+
+    /// The response ended; stop watching.
+    func stop() {
+        lock.lock(); done = true; lock.unlock()
+    }
+
+    /// Set once the watchdog cancelled the request.
+    var stall: Stall? {
+        lock.lock(); defer { lock.unlock() }
+        return fired
+    }
 }
 
 extension AIService {
@@ -5422,6 +5501,7 @@ extension OpenAICompatAIService: AgentCapableService {
                 var noEffortHint = false
                 while true {
                     audit.attempt()
+                    var watchdog: StreamWatchdog?
                     do {
                         var req = URLRequest(url: endpoint)
                         req.httpMethod = "POST"
@@ -5560,6 +5640,9 @@ extension OpenAICompatAIService: AgentCapableService {
                                                     retryAfter: StreamRetry.retryAfter(http))
                         }
 
+                        watchdog = StreamWatchdog(task: bytes.task, attempt: attempt)
+                        defer { watchdog?.stop() }
+
                         // Tool calls arrive in fragments across many SSE chunks: the
                         // first delta for a call carries its `index`, `id`, and
                         // `function.name`; subsequent deltas for the same `index`
@@ -5591,6 +5674,7 @@ extension OpenAICompatAIService: AgentCapableService {
                                 let output = usage["completion_tokens"] as? Int ?? 0
                                 TokenMeter.shared.record(input: input, output: output)
                                 audit.tokens(input: input, output: output)
+                                if let cached = Self.cachedPromptTokens(usage) { audit.cached(cached) }
                             }
                             // Search-grounded chat models such as Perplexity Sonar
                             // carry the source map beside the ordinary OpenAI
@@ -5620,8 +5704,10 @@ extension OpenAICompatAIService: AgentCapableService {
                             if let fr = choice["finish_reason"] as? String {
                                 finishReason = fr
                                 terminated = true
+                                watchdog?.event()
                             }
                             guard let delta = choice["delta"] as? [String: Any] else { continue }
+                            if Self.carriesModelEvent(delta) { watchdog?.event() }
 
                             // Several OpenAI-compatible providers stream a thinking
                             // channel before the visible answer. Its arrival is a
@@ -5752,6 +5838,7 @@ extension OpenAICompatAIService: AgentCapableService {
                         continuation.finish()
                         return
                     } catch {
+                        let error: Error = watchdog?.stall ?? error
                         if !emittedAny, ModelGateway.absorbRateLimit(
                             error, provider: provider.displayName, waited: &rateWaited) {
                             continue
@@ -5777,6 +5864,27 @@ extension OpenAICompatAIService: AgentCapableService {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    /// Prompt tokens read from the provider's cache, in either spelling:
+    /// OpenAI's `prompt_tokens_details.cached_tokens` or DeepSeek's
+    /// `prompt_cache_hit_tokens`.
+    static func cachedPromptTokens(_ usage: [String: Any]) -> Int? {
+        if let details = usage["prompt_tokens_details"] as? [String: Any],
+           let cached = details["cached_tokens"] as? Int { return cached }
+        return usage["prompt_cache_hit_tokens"] as? Int
+    }
+
+    /// Whether a chunk's `delta` carries model output (text, reasoning or a
+    /// tool-call fragment), as opposed to an empty role-only chunk. What
+    /// `StreamWatchdog` counts as progress.
+    static func carriesModelEvent(_ delta: [String: Any]) -> Bool {
+        for key in ["content", "reasoning_content", "reasoning"] {
+            if let t = delta[key] as? String, !t.isEmpty { return true }
+        }
+        if let calls = delta["tool_calls"] as? [Any], !calls.isEmpty { return true }
+        if let details = delta["reasoning_details"] as? [Any], !details.isEmpty { return true }
+        return false
     }
 
     /// Normalize the citation metadata used by OpenAI-compatible search models.
