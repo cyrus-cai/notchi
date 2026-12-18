@@ -2237,6 +2237,12 @@ struct InlineSettingsView: View {
                             case .jev:    EmptyView()
                             case .jevKey: decisionField(label: L("decision.key"), placeholder: L("model.pasteKey"),
                                                         text: $typeSafeKey, secure: true) { TypeSafeKey.value = $0 }
+                                          if typeSafeKey.isEmpty {
+                                              Text(L("decision.keyNeeded"))
+                                                  .font(.sf(Tokens.TypeSize.meta))
+                                                  .foregroundStyle(Tokens.text3)
+                                                  .padding(.leading, SettingsMetrics.fieldIndent)
+                                          }
                                           decisionTestRow
                             case .custom: decisionEndpointRows
                                           decisionTestRow

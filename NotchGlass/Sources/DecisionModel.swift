@@ -55,6 +55,10 @@ enum DecisionModel: String, CaseIterable, Identifiable {
             .flatMap { $0 == .jev ? nil : $0 } ?? .jevKey
     }
 
+    /// Whether the calls go to Jev on the Notchi gateway: only when the user
+    /// picked Notchi. An own choice that is not set up does not fall back here.
+    static var usesGateway: Bool { current == .jev }
+
     /// Whether the calls skip the gateway: Jev with the user's key, or the
     /// custom endpoint, picked and filled in.
     static var usesOwn: Bool {

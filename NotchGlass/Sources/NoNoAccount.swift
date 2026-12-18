@@ -594,9 +594,10 @@ final class NoNoAccount: ObservableObject {
     var canUseRemoteSense: Bool { canDecide }
 
     /// Whether the decision calls (sense, react, link check, follow-up) can
-    /// run: through Jev with a token, or on the user's endpoint
-    /// or Jev with the user's own key (`DecisionModel`), with none.
-    var canDecide: Bool { hasToken || DecisionModel.usesOwn }
+    /// run: through Jev on the gateway with a token, when the user picked
+    /// Notchi, or on the user's own key or endpoint once it is set up. An own
+    /// choice that is not set up runs nothing: it never falls back to the gateway.
+    var canDecide: Bool { DecisionModel.usesOwn || (DecisionModel.usesGateway && hasToken) }
 
     /// Whether Copy Sense should ask Jev for this copy: the account qualifies
     /// and the user picked Jev in Settings.
@@ -703,7 +704,7 @@ final class NoNoAccount: ObservableObject {
     /// needed. Nil on any failure. The caller must have run `ClipPrivacy` first.
     func react(to text: String, previous: String) async -> ReactVerdict? {
         if DecisionModel.usesOwn { return await OwnDecisionModel.react(to: text, previous: previous) }
-        guard hasToken else { return nil }
+        guard DecisionModel.usesGateway, hasToken else { return nil }
         guard var request = try? jsonRequest("/react", body: ["text": text, "previous": previous],
                                              authorized: true) else { return nil }
         request.timeoutInterval = 5
@@ -723,7 +724,7 @@ final class NoNoAccount: ObservableObject {
     /// account with a token. Nil on any failure; the caller then opens the link.
     func checkLink(_ address: String) async -> LinkVerdict? {
         if DecisionModel.usesOwn { return await OwnDecisionModel.checkLink(address) }
-        guard hasToken else { return nil }
+        guard DecisionModel.usesGateway, hasToken else { return nil }
         guard var request = try? jsonRequest("/linkcheck", body: ["url": address],
                                              authorized: true) else { return nil }
         // The click is waiting on this.
@@ -748,7 +749,7 @@ final class NoNoAccount: ObservableObject {
         if DecisionModel.usesOwn {
             return await OwnDecisionModel.checkFollowUp(question: question, answer: answer)
         }
-        guard hasToken else { return nil }
+        guard DecisionModel.usesGateway, hasToken else { return nil }
         guard var request = try? jsonRequest("/followup", body: ["question": question, "answer": answer],
                                              authorized: true) else { return nil }
         request.timeoutInterval = 4
@@ -771,7 +772,7 @@ final class NoNoAccount: ObservableObject {
         if DecisionModel.usesOwn {
             return await OwnDecisionModel.checkMemory(question: question, answer: answer)
         }
-        guard hasToken else { return nil }
+        guard DecisionModel.usesGateway, hasToken else { return nil }
         guard var request = try? jsonRequest("/memorycheck", body: ["question": question, "answer": answer],
                                              authorized: true) else { return nil }
         request.timeoutInterval = 4
@@ -801,7 +802,7 @@ final class NoNoAccount: ObservableObject {
             return await OwnDecisionModel.checkProactive(kind: kind, message: message, localTime: localTime,
                                                          sentToday: sentToday, watching: watching)
         }
-        guard hasToken else { return nil }
+        guard DecisionModel.usesGateway, hasToken else { return nil }
         var body: [String: Any] = ["kind": kind, "message": message,
                                    "local_time": localTime, "sent_today": sentToday]
         if kind == "incoming" { body["watching"] = String(watching.prefix(1000)) }

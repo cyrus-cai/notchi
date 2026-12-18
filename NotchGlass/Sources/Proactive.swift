@@ -607,7 +607,7 @@ final class ProactiveEngine: ObservableObject {
     /// Asks the Decision Model whether any new item is worth a run before the
     /// scheduled check. Without an answer the items wait for that check.
     private func scoreForWake(_ items: [ProactiveScanner.ScannedItem], now: Date) async {
-        guard DecisionModel.usesOwn || NoNoAccount.shared.hasToken else { return }
+        guard NoNoAccount.shared.canDecide else { return }
         let clock = Self.stampFormatter("EEEE HH:mm").string(from: now)
         let list = String(notes.prefix(1000))
         var best = 0.0

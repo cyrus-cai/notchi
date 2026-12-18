@@ -3263,9 +3263,12 @@ extension ToolRegistry {
                 tools.append(WebSearchTool(provider: AnySearchProvider()))
             }
         }
-        // Posts and videos on social platforms, through the Notchi gateway,
-        // whatever the web search backend is.
-        tools.append(SocialSearchTool())
+        // Posts and videos on social platforms, through the Notchi gateway:
+        // only when the user picked Notchi as the search service, so a user on
+        // their own search key sends no query to the gateway.
+        if APIKeyStore.resolvedSearchBackend() == .notchi {
+            tools.append(SocialSearchTool())
+        }
         return ToolRegistry(tools)
     }
 

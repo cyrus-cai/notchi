@@ -1056,6 +1056,13 @@ struct AgentHarness {
     /// round itself, spent 44 seconds re-checking the task's work.
     var backingCalls: (@MainActor () -> [ToolInvocation])?
 
+    /// The message this run answers stopped an answer still running on the
+    /// thread. The app did the stopping, so a reply that says it stopped is
+    /// true without a call. On 2026-12-17 22:57 "停了。后天上海的天气还没查" was
+    /// questioned as a claim with no tool, and the next reply said nothing had
+    /// been running (`replyIntent`).
+    var stoppedByMessage = false
+
     /// Whether work handed off earlier (a background task) is still running.
     /// A reply saying the work is under way is then true without a call.
     var hasRunningWork: (@MainActor () -> Bool)?
@@ -1688,7 +1695,8 @@ struct AgentHarness {
                    !registry.isEmpty {
                     let intent = await Self.replyIntent(service: checkService,
                                                         question: question,
-                                                        answer: assistantText)
+                                                        answer: assistantText,
+                                                        stoppedPrevious: stoppedByMessage)
                     // Also after calls in the same answer: on 2026-12-10 15:57 two
                     // shell calls measured an image, the reply ended "现在把原图遮掉、
                     // 做成能点的领券交互" and nothing ran until the user asked seven
@@ -2226,7 +2234,8 @@ struct AgentHarness {
     /// Asked from `service` with reasoning off (`ModelGateway.quick`), so the
     /// model reading the reply decides, not a word list. Without a service, or
     /// when the request fails, falls back to `ToolTrail.claimsDone`.
-    static func replyIntent(service: AIService?, question: String, answer: String) async -> ReplyIntent {
+    static func replyIntent(service: AIService?, question: String, answer: String,
+                            stoppedPrevious: Bool = false) async -> ReplyIntent {
         let fallback: ReplyIntent = ToolTrail.claimsDone(answer) ? .done : .neither
         guard let service else { return fallback }
         let system = """
@@ -2245,8 +2254,13 @@ struct AgentHarness {
         "I can't access your inbox").
         NONE otherwise: it only answers, asks the user something, offers, suggests, or says what \
         the user could do.
+        When the user's message is marked as having stopped an answer that was still running, the \
+        app already did that stopping: a reply that says it stopped or is no longer doing it is NONE.
         """
-        let user = "User's message:\n" + String(question.suffix(1200))
+        let stopped = stoppedPrevious
+            ? "[This message stopped the assistant's previous answer while it was still running.]\n"
+            : ""
+        let user = "User's message:\n" + stopped + String(question.suffix(1200))
             + "\n\nAssistant's reply:\n" + String(answer.suffix(1500))
         var out = ""
         do {

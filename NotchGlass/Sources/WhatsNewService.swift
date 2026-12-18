@@ -128,6 +128,18 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.74",
+            date: "2026-12-18",
+            improvements: [
+                "Decision model settings now say its features stay off until your key or endpoint is filled in.",
+            ],
+            fixes: [
+                "Fixed emoji reactions, link checks and other decision model features using the Notchi gateway when Use Your Key was picked but no key was entered.",
+                "Fixed social search running through the Notchi gateway when Search service uses your own key.",
+                "Fixed Notchi saying nothing was running after your message stopped its previous reply.",
+            ]
+        ),
+        Entry(
             version: "0.9.73",
             date: "2026-12-17",
             features: [

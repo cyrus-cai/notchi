@@ -12685,6 +12685,10 @@ final class NotchModel: ObservableObject {
             }
         }
 
+        // Whether this message stops a round still running on the thread
+        // (`AgentHarness.stoppedByMessage`).
+        let stoppedOnArrival = !firstTurn
+            && inFlightRounds.contains { $0.threadID == threadHistoryID }
         // Never queue behind an earlier streaming round on the same thread:
         // stop any in-flight round on this thread immediately (settling partial
         // text if any, or dropping its empty assistant slot) so the new message
@@ -13452,6 +13456,7 @@ final class NotchModel: ObservableObject {
                     // A reply that ends the round is checked for work it says
                     // is done or is starting (`AgentHarness.replyIntent`).
                     harness.checkService = askService
+                    harness.stoppedByMessage = stoppedOnArrival
                     // A round that reports a task's result is backed by the
                     // task's calls; read when the check runs, after
                     // `taskReportRounds` names this answer.
@@ -16267,7 +16272,7 @@ final class NotchModel: ObservableObject {
             collapseOnLeave(from: activeDisplay)
             return
         }
-        guard DecisionModel.usesOwn || NoNoAccount.shared.hasToken,
+        guard NoNoAccount.shared.canDecide,
               !ClipPrivacy.containsSecret(jevQuestion),
               !ClipPrivacy.containsSecret(jevAnswer) else { return }
 
