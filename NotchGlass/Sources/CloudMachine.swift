@@ -2049,6 +2049,8 @@ struct CloudMachineTool: NotchTool {
     """
 
     func execute(_ input: [String: Any]) async throws -> String {
+        await ComputerPointerDock.shared.cloudCallBegan()
+        defer { Task { @MainActor in ComputerPointerDock.shared.cloudCallEnded() } }
         var out = try await perform(input)
         let action = (input["action"] as? String) ?? Self.inferAction(input)
         let isBrowser = Self.browserActions.contains(action)
@@ -5497,5 +5499,244 @@ struct CloudMachineStatusMenuRow: View {
             }
             .accessibilityElement(children: .combine)
         }
+    }
+}
+
+// MARK: - Computer pointers
+
+/// What the card's two pointers show: the blue one for computer use on this
+/// Mac, the green one for the cloud computer. Also where the blue one stands
+/// on the screen, so `MacControlCursor` takes off from it and lands back on it
+/// while the card is open.
+@MainActor
+final class ComputerPointerDock: ObservableObject {
+    static let shared = ComputerPointerDock()
+
+    /// Notchi controls an app on this Mac (`MacControlSession.arm`).
+    @Published var localActive = false
+    /// `MacControlCursor` is out on the screen.
+    @Published var localAway = false
+    /// Notchi can control this Mac: Accessibility is granted.
+    @Published private(set) var localReady = AXIsProcessTrusted()
+    /// A `cloud_machine` call is running, or ended a moment ago.
+    @Published private(set) var cloudBusy = false
+
+    private var cloudCalls = 0
+    private var cloudLinger: DispatchWorkItem?
+    /// The blue pointer's image in the open card.
+    private weak var anchor: NSView?
+
+    func refresh() {
+        let ready = AXIsProcessTrusted()
+        if ready != localReady { localReady = ready }
+    }
+
+    func setAnchor(_ view: NSView?, active: Bool) {
+        if active, let view {
+            anchor = view
+        } else if anchor === view {
+            anchor = nil
+        }
+    }
+
+    /// The menu bar card is open. Set by `ComputerPointerBadges`, which is
+    /// mounted whether or not a pointer shows, so the capsule knows before
+    /// the blue pointer appears.
+    private var cardOpen = false
+
+    func setCardOpen(_ open: Bool) {
+        guard open != cardOpen else { return }
+        cardOpen = open
+        syncCapsule()
+    }
+
+    /// The "Controlling" capsule's text while Notchi controls this Mac.
+    private var capsule: (reason: String, label: String)?
+
+    func controlStarted(reason: String, label: String) {
+        localActive = true
+        capsule = (reason, label)
+        syncCapsule()
+    }
+
+    func controlEnded() {
+        localActive = false
+        capsule = nil
+    }
+
+    /// The capsule under the menu bar stands in for the card's pointer: it
+    /// shows while Notchi controls this Mac and the card is closed, and goes
+    /// while the card is open.
+    private func syncCapsule() {
+        guard localActive, let capsule else { return }
+        if cardOpen {
+            ScreenWatchIndicator.shared.finish(after: 0)
+        } else {
+            ScreenWatchIndicator.shared.show(reason: capsule.reason, label: capsule.label, pointer: true)
+        }
+    }
+
+    /// The blue pointer's tip on the screen (window coordinates, bottom-left
+    /// origin), while the card that holds it is on screen.
+    func home() -> NSPoint? {
+        guard let view = anchor, let window = view.window, window.isVisible,
+              window.alphaValue > 0.5, window.occlusionState.contains(.visible) else { return nil }
+        let frame = window.convertToScreen(view.convert(view.bounds, to: nil))
+        guard frame.width > 0 else { return nil }
+        let hot = MacControlPointerArt.hotSpot
+        let scale = ComputerPointerBadges.scale
+        return NSPoint(x: frame.minX + hot.x * scale, y: frame.maxY - hot.y * scale)
+    }
+
+    func cloudCallBegan() {
+        cloudCalls += 1
+        cloudLinger?.cancel()
+        cloudLinger = nil
+        if !cloudBusy { cloudBusy = true }
+    }
+
+    /// Stays busy a moment after the last call, so the pointer keeps moving
+    /// between two calls of one answer.
+    func cloudCallEnded() {
+        cloudCalls = max(0, cloudCalls - 1)
+        guard cloudCalls == 0 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.cloudCalls == 0 else { return }
+            self.cloudBusy = false
+        }
+        cloudLinger = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+}
+
+/// The card's header, left: the blue pointer while Notchi can control this
+/// Mac, the green one while a cloud computer is on, in one glass capsule like
+/// the header's right-hand cluster. At rest each is translucent; hovering
+/// names it. While Notchi controls this Mac the blue pointer flies out from
+/// here and a dashed outline holds its place. The green one glows while it
+/// connects or has failed, and moves about while in use.
+struct ComputerPointerBadges: View {
+    let isOpen: Bool
+    @ObservedObject private var dock = ComputerPointerDock.shared
+    @ObservedObject private var cloud = CloudMachineAccount.shared
+
+    /// The pointer art drawn at this share of its size, so its arrow is as
+    /// large as the header's 12pt glyphs.
+    static let scale: CGFloat = 0.8
+
+    /// Each pointer shows only while its computer is in use.
+    private var showsLocal: Bool { dock.localActive }
+    /// The cloud computer shows only while a call on it runs.
+    private var showsCloud: Bool { cloudStatus == .connected && dock.cloudBusy }
+    private var cloudStatus: CloudMachineAccount.Status {
+        DebugFeatureFlags.cloudMachine ? cloud.status : .off
+    }
+
+    private var localTooltip: String {
+        L(dock.localActive ? "pointer.local.active" : "pointer.local.standby")
+    }
+
+    private var cloudTooltip: String {
+        switch cloudStatus {
+        case .connecting: return L("pointer.cloud.connecting")
+        case .failed: return L("pointer.cloud.failed")
+        default: return L(dock.cloudBusy ? "pointer.cloud.active" : "pointer.cloud.standby")
+        }
+    }
+
+    var body: some View {
+        // Always one view, so the open/close callbacks run with no pointer shown.
+        ZStack(alignment: .leading) {
+            Color.clear.frame(width: 0, height: 0)
+            if showsLocal || showsCloud {
+                GlassSegmentCluster(segments: {
+                    var segs: [GlassSegmentCluster.Segment] = []
+                    if showsLocal {
+                        segs.append(.init(id: "local", tooltip: localTooltip, action: {}) {
+                            LocalPointer(isOpen: isOpen)
+                        })
+                    }
+                    if showsCloud {
+                        segs.append(.init(id: "cloud", tooltip: cloudTooltip, action: {}) {
+                            CloudPointer(status: cloudStatus, busy: dock.cloudBusy)
+                        })
+                    }
+                    return segs
+                }(), showsTooltips: true, glass: true)
+                .padding(.horizontal, 4)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: showsLocal)
+        .animation(.easeOut(duration: 0.2), value: showsCloud)
+        .onAppear { dock.setCardOpen(isOpen) }
+        .onChange(of: isOpen) { _, open in dock.setCardOpen(open) }
+        .onDisappear { dock.setCardOpen(false) }
+    }
+}
+
+private struct LocalPointer: View {
+    let isOpen: Bool
+    @ObservedObject private var dock = ComputerPointerDock.shared
+    private static let solid = Image(nsImage: MacControlPointerArt.image(.local))
+    private static let dashed = Image(nsImage: MacControlPointerArt.dashed(.local))
+
+    var body: some View {
+        ZStack {
+            if dock.localActive && dock.localAway {
+                Self.dashed.resizable()
+            } else {
+                Self.solid.resizable().opacity(dock.localActive ? 1 : 0.85)
+            }
+        }
+        .frame(width: 29 * ComputerPointerBadges.scale, height: 29.6 * ComputerPointerBadges.scale)
+        .background(PointerDockAnchor(active: isOpen))
+    }
+}
+
+/// Puts the blue pointer's view in `ComputerPointerDock` while the card is open.
+private struct PointerDockAnchor: NSViewRepresentable {
+    let active: Bool
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        ComputerPointerDock.shared.setAnchor(view, active: active)
+    }
+
+    static func dismantleNSView(_ view: NSView, coordinator: ()) {
+        MainActor.assumeIsolated { ComputerPointerDock.shared.setAnchor(view, active: false) }
+    }
+}
+
+/// The cloud computer: a monitor glyph, green. It breathes while it
+/// connects, turns red once it has failed, and is fully lit while in use.
+private struct CloudPointer: View {
+    let status: CloudMachineAccount.Status
+    let busy: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private static let green = Image(nsImage: MacControlPointerArt.monitor(.cloud))
+    private static let red = Image(nsImage: MacControlPointerArt.monitor(.cloudFailed))
+
+    private var inUse: Bool { status == .connected && busy }
+    private var breathes: Bool { !reduceMotion && (status == .connecting || inUse) }
+
+    var body: some View {
+        let scale = ComputerPointerBadges.scale
+        let size = MacControlPointerArt.monitorSize
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !breathes)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            (status == .failed ? Self.red : Self.green)
+                .resizable()
+                .opacity(opacity(t))
+                .frame(width: size.width * scale, height: size.height * scale)
+        }
+    }
+
+    private func opacity(_ t: TimeInterval) -> Double {
+        if status == .failed { return 0.75 }
+        if status == .connecting { return reduceMotion ? 0.7 : 0.45 + 0.4 * (0.5 + 0.5 * sin(t * 4)) }
+        if inUse { return reduceMotion ? 1 : 0.8 + 0.2 * (0.5 + 0.5 * sin(t * 3)) }
+        return 0.85
     }
 }

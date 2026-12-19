@@ -184,6 +184,10 @@ private final class SystemPermissionCenter: ObservableObject {
     /// grants it; the rest raise the system prompt and re-read the state after.
     func request(_ permission: SystemPermission) {
         let current = status[permission] ?? .checking
+        if permission == .accessibility {
+            ScreenPermissionGuideController.shared.showAccessibilityGuide()
+            return
+        }
         if permission == .screenRecording {
             ScreenPermissionGuideController.shared.showScreenRecordingGuide()
             return
@@ -192,7 +196,7 @@ private final class SystemPermissionCenter: ObservableObject {
             ScreenPermissionGuideController.shared.showFullDiskAccessGuide()
             return
         }
-        if current == .denied || current == .limited || current == .granted || permission == .accessibility {
+        if current == .denied || current == .limited || current == .granted {
             openSettings(for: permission)
             return
         }

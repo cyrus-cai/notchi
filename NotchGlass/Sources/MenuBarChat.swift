@@ -82,12 +82,9 @@ struct MenuBarChat: View {
     /// Room under the last message while the messages scroll. None: the
     /// column's own 10pt gap is the only space above the composer.
     private static let bottomFade: CGFloat = 0
-    /// The band above the composer where scrolling messages blur out. No
-    /// taller than the gap, so the resting last message stays sharp.
-    private static let bottomBlur: CGFloat = 10
     /// How far the scrolling messages run on under the composer: the gap
     /// above it plus the depth of its rounded corners, so no strip of
-    /// backdrop shows between the two and a message blurs on behind it.
+    /// backdrop shows between the two and a message fades on behind it.
     private static let composerOverlap: CGFloat = 10 + 24
     /// Between messages: the gap between two bubbles of one answer
     /// (`AssistantTurnView`'s 6pt), so a question and its answer sit as
@@ -127,9 +124,9 @@ struct MenuBarChat: View {
         if case .window(_, let height) = surface {
             // The column's height above the composer, less the gap between
             // them and the window's bottom margin.
-            return max(120, height - 10 - shownComposerHeight - Self.windowBottomMargin)
+            return max(120, height - 10 - composerHeight - Self.windowBottomMargin)
         }
-        let room = NotchMetrics.canvasHeight - NotchMetrics.chatTopGap - 10 - shownComposerHeight - 12
+        let room = NotchMetrics.canvasHeight - NotchMetrics.chatTopGap - 10 - composerHeight - 12
         return max(120, min(Self.maxMessagesHeight, room))
     }
     /// Under the composer, to the window's bottom edge.
@@ -137,10 +134,15 @@ struct MenuBarChat: View {
     /// The messages' taller height (`expandedMessagesHeight`).
     private var expandedCap: CGFloat {
         if inWindow { return messagesCap }
-        let room = NotchMetrics.canvasHeight - NotchMetrics.chatTopGap - 10 - shownComposerHeight - 12
+        let room = NotchMetrics.canvasHeight - NotchMetrics.chatTopGap - 10 - composerHeight - 12
         return max(messagesCap, min(Self.expandedMessagesHeight, room))
     }
-    private var shownComposerHeight: CGFloat { composerHeight }
+    /// How much further the list runs on under the composer than
+    /// `composerOverlap`: down to the capsule's top, so folding the composer
+    /// shows the messages behind it (as Safari's page sits behind its
+    /// toolbar) without changing any frame. An inset of the same size keeps
+    /// the last message resting above the open composer.
+    private var tuckGain: CGFloat { overflows ? max(composerHeight - Self.tuckedHeight, 0) : 0 }
     /// The messages have outgrown `maxMessagesHeight` for this thread. Held
     /// once true, so the lazy list's height estimates, which shift as rows
     /// scroll into view, stop resizing the scroll view and re-rendering the
@@ -161,6 +163,13 @@ struct MenuBarChat: View {
     /// `scroll.atBottom` as view state, for the size-change anchor. It changes
     /// only when the reader leaves or returns to the end.
     @State private var followsEnd = true
+    /// How far the composer has folded into its capsule, following the
+    /// reader's scroll (`ComposerTuck`).
+    /// Held as plain state, not `@StateObject`: an observed object here
+    /// rebuilt the whole card (and its message table) on every fold frame.
+    /// Only the fold's own views (`TuckingComposer`, `TuckFadeMask`,
+    /// `TuckFade`) observe it.
+    @State private var tuck = ComposerTuck()
     @State private var recentCardsCache = RecentCardsCache()
     /// Each message's native row, worked out once per state of the row
     /// (`NativeRowCache`).
@@ -178,8 +187,6 @@ struct MenuBarChat: View {
     /// bubble), by id. The line lands above them, so it rides up with the list
     /// as they come in: one motion from the composer to its slot.
     @State private var flightBelow: [UUID: CGFloat] = [:]
-    /// The pointer is over the composer: its bottom row shows.
-    @State private var composerHovering = false
     /// Redraws the header when the cloud machine turns on or off (its ⋯).
     @ObservedObject private var cloudAccount = CloudMachineAccount.shared
     /// Coordinates staggered IM turn arrivals so the user's bubble lands before
@@ -254,6 +261,11 @@ struct MenuBarChat: View {
                     // edge.
                     .overlay(alignment: .topLeading) {
                         HStack(spacing: 6) {
+                            // The computer pointers: blue for this Mac, green
+                            // for the cloud computer. The notch keeps its own.
+                            if !inWindow, !showsCopies, !model.threadSearchOpen {
+                                ComputerPointerBadges(isOpen: isOpen && revealed)
+                            }
                             if showsCopies { subThreadTitle }
                             // ⌘F: the notch's thread search bar, in the
                             // chips' place while it is up.
@@ -278,7 +290,7 @@ struct MenuBarChat: View {
                         .background { if !inWindow { GlassToastAnchor() } }
                         .padding(.top, inWindow ? 12 : 10)
                     }
-                    .padding(.bottom, overflows ? -Self.composerOverlap : 0)
+                    .padding(.bottom, overflows ? -(Self.composerOverlap + tuckGain) : 0)
                     .transition(.opacity)
                     .transaction(stillWhileClosed)
             } else if inWindow {
@@ -296,6 +308,11 @@ struct MenuBarChat: View {
         }
         .padding(.bottom, inWindow ? Self.windowBottomMargin : 0)
         .frame(width: columnWidth)
+        // Folding is allowed only while the box holds nothing of the reader's.
+        .onChange(of: tuckAllowed, initial: true) { _, allowed in
+            tuck.enabled = allowed
+            if !allowed { tuck.unfold() }
+        }
         // Unclipped composer-to-thread launch overlay (iMessage / Telegram
         // `ChatMessageTransitionNode` pattern): the sent user bubble visibly
         // flies out of the composer box across the gap into its landing slot
@@ -550,18 +567,7 @@ struct MenuBarChat: View {
     private func headerChips(sidePageOpen: Bool = false) -> some View {
         let jevPinned = model.isAnswerPinned && model.pinIsAuto && jevPinLabelVisible && !sidePageOpen
         return HStack(spacing: 6) {
-            // History, Release notes and Settings: one ⋯ of its own, left of the
-            // cluster. GlassMenu: its glass grows into the menu.
-            LiquidGlassGrowMenu(isOpen: $model.isCardMoreMenuOpen, triggerSize: 32) {
-                Image(icon: "ellipsis")
-                    .foregroundStyle(Tokens.ink)
-            } content: {
-                cardMoreMenu
-            }
-            // As the composer's ⋯ group did: pointing at it looks for a build,
-            // which then shows as the composer's update chip.
-            .onHover { if $0 { UpdaterService.shared.check(ifOlderThan: 60) } }
-            .zIndex(1)
+            // History, Release notes and Settings are in the composer's ⋯.
             // Jev set the pin (`NotchModel.judgeCardPin`): briefly shows the
             // label pill, then folds back into the cluster's engaged pin icon.
             if jevPinned {
@@ -580,7 +586,12 @@ struct MenuBarChat: View {
                     segs.append(.init(id: "maximize",
                                       engaged: false,
                                       tooltip: shortcutHelp("detached.open", action: .detach),
-                                      action: { model.openWorkspace() }) {
+                                      action: {
+                                          #if DEBUG
+                                          TMPClickProbe.log("maximize tapped")
+                                          #endif
+                                          model.openWorkspace()
+                                      }) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.system(size: 11, weight: .medium))
                     })
@@ -628,11 +639,6 @@ struct MenuBarChat: View {
     /// the cloud machine's row follows while it is on. Same rows as the
     /// notch's ⋯ menu (`ResultTrailingCluster.cloudMenu`).
     /// The ⋯ menu's list; `LiquidGlassGrowMenu` draws the glass under it.
-    private var cardMoreMenu: some View {
-        LGMenuList(entries: Self.moreMenuEntries(model: model, opensWindow: false),
-                   onClose: { model.isCardMoreMenuOpen = false })
-    }
-
     /// The ⋯ menu's rows, shared by the card and the Notchi window's
     /// titlebar: the window, History, Release notes and Settings.
     static func moreMenuEntries(model: NotchModel, opensWindow: Bool) -> [LGDropdownEntry] {
@@ -730,20 +736,13 @@ struct MenuBarChat: View {
         .padding(.leading, 10)
         .padding(.trailing, 4)
         .background {
-            ZStack {
-                BackdropBlur(radius: 12, spot: true)
-                    .padding(-Self.chipBlurSpread)
-                Capsule(style: .continuous)
-                    .fill(colorScheme == .light ? Color.white.opacity(0.92) : Color.black.opacity(0.7))
-                    .padding(-4)
-                    .blur(radius: 8)
-            }
-            .allowsHitTesting(false)
+            Capsule(style: .continuous)
+                .fill(colorScheme == .light ? Color.white.opacity(0.92) : Color.black.opacity(0.7))
+                .padding(-4)
+                .blur(radius: 8)
+                .allowsHitTesting(false)
         }
     }
-
-    /// How far the blur behind the sub-thread title spreads past it.
-    private static let chipBlurSpread: CGFloat = 16
 
     // MARK: - Messages
 
@@ -924,12 +923,12 @@ struct MenuBarChat: View {
                 .background(EnclosingScrollViewReporter(report: scrollViewReady))
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { rowsHeightChanged($0) }
                 .padding(.top, overflows ? scrollTopInset : 0)
-                .padding(.bottom, overflows ? Self.bottomFade + Self.composerOverlap : 0)
+                .padding(.bottom, overflows ? Self.bottomFade + Self.composerOverlap + tuckGain : 0)
                 Color.clear.frame(height: 0).id(Self.bottomID)
               }
               // In the window a short thread sits on the composer, as in a
               // chat app, and grows up from it.
-              .frame(minHeight: inWindow ? messagesCap + Self.composerOverlap : nil, alignment: .bottom)
+              .frame(minHeight: inWindow ? messagesCap + Self.composerOverlap + tuckGain : nil, alignment: .bottom)
               // Room for the glass's lit edge, which the scroll view would
               // otherwise cut flat at the column's sides.
               .padding(.horizontal, Self.glassGutter)
@@ -939,9 +938,9 @@ struct MenuBarChat: View {
             // The same rows in an `NSTableView` (`MessageTable`).
             MessageTable(controller: scrollController, ids: shown, gap: Self.bubbleGap,
                          topInset: overflows ? scrollTopInset : Self.glassGutter,
-                         bottomInset: overflows ? Self.bottomFade + Self.composerOverlap : Self.glassGutter,
+                         bottomInset: overflows ? Self.bottomFade + Self.composerOverlap + tuckGain : Self.glassGutter,
                          sideInset: Self.glassGutter,
-                         minHeight: inWindow ? messagesCap + Self.composerOverlap : nil,
+                         minHeight: inWindow ? messagesCap + Self.composerOverlap + tuckGain : nil,
                          scrollEnabled: overflows, trackpadGain: inWindow ? 1.5 : 1,
                          search: model.threadSearch,
                          estimate: { byID[$0].map(Self.estimatedHeight) ?? 80 },
@@ -966,16 +965,15 @@ struct MenuBarChat: View {
             }
             .modifier(TrackScrollEnd(position: scroll, controller: scrollController, changed: { end in
                 if followsEnd != end { followsEnd = end }
-            }, userScrolled: {
+            }, tuck: tuck, userScrolled: {
                 scrollRef.cancelArrivalSpring()
             }))
             .modifier(PulledHeight(
                 pull: heightPull,
                 overflows: overflows,
-                collapsed: messagesCap + Self.composerOverlap,
-                expanded: expandedCap + Self.composerOverlap,
+                collapsed: messagesCap + Self.composerOverlap + tuckGain,
+                expanded: expandedCap + Self.composerOverlap + tuckGain,
                 natural: contentHeight + Self.glassGutter * 2,
-                blurHeight: Self.bottomBlur + Self.composerOverlap,
                 mask: AnyView(fadeMask),
                 // The height moves only with the list at its end: keep it
                 // there through every frame of the move. Not gated on
@@ -987,26 +985,6 @@ struct MenuBarChat: View {
                 }))
             .padding(.horizontal, -Self.glassGutter)
             .padding(.vertical, overflows ? 0 : -Self.glassGutter)
-            // Scrolled up into the history: a button back to the newest message.
-            // The animation covers the button only: on the list it also
-            // animated the list's height and padding whenever the button came
-            // or went.
-            .overlay(alignment: .bottom) {
-                ZStack {
-                    if overflows, !followsEnd, !showsCopies {
-                        // Centered on the composer, which is `composerWidth`
-                        // wide at the column's leading edge; the overlay is the
-                        // column plus a gutter on each side.
-                        JumpToLatestButton { jumpToLatest() }
-                            .frame(width: composerWidth)
-                            .padding(.leading, Self.glassGutter)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.bottom, Self.composerOverlap - 4)
-                            .transition(.opacity.combined(with: .scale(scale: 0.8, anchor: .bottom)))
-                    }
-                }
-                .animation(.spring(duration: 0.3, bounce: 0), value: overflows && !followsEnd && !showsCopies)
-            }
             // The gaps between bubbles take the wheel too, instead of passing
             // it to the window underneath, and a right-click.
             .background(Color.black.opacity(0.001)
@@ -1183,6 +1161,7 @@ struct MenuBarChat: View {
         scroll.atBottom = true
         scroll.pinnedUntil = .distantPast
         followsEnd = true
+        tuck.unfold()
         if reduceMotion {
             scrollRef.scrollToEnd()
         } else {
@@ -1248,19 +1227,15 @@ struct MenuBarChat: View {
     @ViewBuilder
     private var fadeMask: some View {
         if overflows {
-            GeometryReader { geo in
-                let h = max(geo.size.height, 1)
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: (inWindow ? Self.windowTopInset - 8 : Self.scrollEdgeFade) / h),
-                        // The bottom fades out behind the composer, so a
-                        // message is never cut off by the column's edge.
-                        .init(color: .black, location: 1 - Self.composerOverlap / h),
-                        .init(color: .clear, location: 1),
-                    ],
-                    startPoint: .top, endPoint: .bottom)
-            }
+            // The bottom fades out behind the composer, so a message is never
+            // cut off by the column's edge. Open, the fade ends on the
+            // composer's top; folded, it is longer and ends on the capsule's
+            // bottom edge.
+            TuckFadeMask(tuck: tuck,
+                         topFade: inWindow ? Self.windowTopInset - 8 : Self.scrollEdgeFade,
+                         open: (lift: tuckGain, fade: Self.composerOverlap),
+                         folded: (lift: Self.composerOverlap - Self.tuckedHeight,
+                                  fade: Self.foldedFade))
         } else {
             Color.black
         }
@@ -1293,29 +1268,43 @@ struct MenuBarChat: View {
     /// bottom row hover-only like every other state, so pinning doesn't grow
     /// the composer by a row height.
     private var composer: some View {
-        let shape = NotchShape(bottomRadius: Tokens.Radius.shell,
-                               topCornerRadius: Tokens.Radius.shell)
+        let radius = Self.composerRadius(composerHeight)
+        let shape = NotchShape(bottomRadius: radius, topCornerRadius: radius)
         // The window has the room to keep the bottom row (model, attach)
         // in view, as a chat app's field keeps its buttons.
-        return NotchBody(model: model, composerOnly: true,
-                         showsBottomRow: inWindow || composerHovering || bottomRowMenuOpen)
-            .background(GlassMaterial(bottomRadius: Tokens.Radius.shell,
-                                      topCornerRadius: Tokens.Radius.shell,
-                                      expanded: true,
-                                      cameraZone: 0,
-                                      sweepsOnOpen: false,
-                                      floating: true))
+        return NotchBody(model: model, composerOnly: true, showsBottomRow: true,
+                         composerHasMore: !inWindow)
             .clipShape(shape)
-            .overlay(IslandRim(shape: shape))
-            .background(LightGlassShadow(shape: shape))
             .contentShape(shape)
             .contextMenu { chatMenu }
-            .onHover { hovering in
-                withAnimation(.easeOut(duration: Tokens.hoverFade)) { composerHovering = hovering }
-            }
             .frame(width: composerWidth)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                composerHeight = $0
+            }
+            .modifier(TuckingComposer(tuck: tuck, width: composerWidth, height: composerHeight,
+                                      label: (model.threadIsAgentRun ? nil : model.followUpSuggestion)
+                                          ?? L("composer.continue"),
+                                      reduceMotion: reduceMotion,
+                                      showsJump: overflows && !followsEnd && !showsCopies,
+                                      jump: { jumpToLatest() }))
     }
+
+    /// Folded, how far up from the capsule's bottom the messages fade out.
+    static let foldedFade: CGFloat = 64
+
+    /// The composer's corners: fully round (a capsule) at one line; a box
+    /// that has grown taller keeps the one-line box's corner, so its text
+    /// and chips are not cut by a deep curve.
+    static func composerRadius(_ height: CGFloat) -> CGFloat {
+        height > 0 ? min(height / 2, 36) : Tokens.Radius.shell
+    }
+
+    /// The folded composer's text size: one step under the messages'.
+    static let tuckedFont: CGFloat = Tokens.TypeSize.stepDown(answerFont)
+
+    /// The folded composer's height.
+    static let tuckedHeight: CGFloat = 32
 
     /// Attaches background-task link turns directly following an assistant
     /// message onto that message's bubble so they don't float bare over the
@@ -1352,6 +1341,17 @@ struct MenuBarChat: View {
         }
         return (ids, attached, tightTop)
     }
+
+    /// The composer may fold: the list overflows and the box holds nothing of
+    /// the reader's.
+    private var tuckAllowed: Bool {
+        // The Notchi window has the room for its composer: it never folds.
+        !inWindow && overflows && !showsCopies
+            && model.text.isEmpty && model.askComposeImages.isEmpty
+            && model.activeReplyQuote == nil && model.activeEditOriginal == nil
+            && !bottomRowMenuOpen
+    }
+
 
     /// A menu opened from the bottom row is up. The pointer has left the
     /// composer for the menu, and the row (the menu's anchor) has to stay.
@@ -2471,7 +2471,6 @@ private struct PulledHeight: ViewModifier {
     let collapsed: CGFloat
     let expanded: CGFloat
     let natural: CGFloat
-    let blurHeight: CGFloat
     let mask: AnyView
     let resized: () -> Void
 
@@ -2482,15 +2481,6 @@ private struct PulledHeight: ViewModifier {
         content
             .frame(height: height)
             .mask(mask)
-            // Messages scrolling down toward the composer blur out instead of
-            // fading to clear.
-            .overlay(alignment: .bottom) {
-                if overflows {
-                    BackdropBlur(radius: 14)
-                        .frame(height: blurHeight)
-                        .allowsHitTesting(false)
-                }
-            }
             .onChange(of: pull.progress) { _, _ in resized() }
     }
 }
@@ -2522,8 +2512,11 @@ final class ChatHeightPull: ObservableObject {
     /// Points a swipe up travels at the short height before it closes the card.
     private static let dismissDistance: CGFloat = 24
 
-    private enum Gesture { case none, pendingOpen, pendingClose, pendingDismiss, tracking, ignoring, coasting }
+    private enum Gesture { case none, pendingOpen, pendingOpenScrolled, pendingClose, pendingDismiss, tracking, ignoring, coasting }
     private var gesture: Gesture = .none
+    /// The list was given this gesture's start (`pendingOpenScrolled`), so it
+    /// is given the end too.
+    private var listHasGesture = false
     private var closing = false
     private var distance: CGFloat = 0
     private var samples: [(time: TimeInterval, delta: CGFloat)] = []
@@ -2592,16 +2585,25 @@ final class ChatHeightPull: ObservableObject {
         let dy = event.scrollingDeltaY
         // A mouse wheel has no phases: one notch plays the whole move.
         if event.phase == [] {
-            guard ticker == nil, room > 1, accepts(event), atEnd() else { return false }
+            guard ticker == nil, room > 1, accepts(event) else { return false }
+            // Down at the short height opens, wherever the list is scrolled.
             if dy > 0, progress == 0 { settle(open: true, velocity: 0); return true }
-            if dy < 0, progress == 1 { settle(open: false, velocity: 0); return true }
+            if dy < 0, progress == 1, atEnd() { settle(open: false, velocity: 0); return true }
             return false
         }
         switch event.phase {
         case .began:
             samples = []
             distance = 0
-            guard ticker == nil, room > 1, accepts(event), atEnd() else {
+            listHasGesture = false
+            // A height left between the two (a gesture whose end never came
+            // here) would ignore every later pull: settle it first.
+            if ticker == nil, progress > 0, progress < 1 {
+                settle(open: progress > 0.5, velocity: 0)
+                gesture = .ignoring
+                return false
+            }
+            guard ticker == nil, room > 1, accepts(event), progress == 0 || atEnd() else {
                 // No room to grow, or not over the messages: only the close.
                 if ticker == nil, progress == 0, acceptsDismiss(event), atEnd() {
                     gesture = .pendingDismiss
@@ -2611,6 +2613,14 @@ final class ChatHeightPull: ObservableObject {
                 return false
             }
             if progress == 0 {
+                // Scrolled back from the end: a pull down still opens, but
+                // until it turns out to be one, it may be a scroll, and the
+                // list needs its start.
+                guard atEnd() else {
+                    gesture = .pendingOpenScrolled
+                    listHasGesture = true
+                    return false
+                }
                 gesture = .pendingOpen
                 return true
             }
@@ -2636,6 +2646,16 @@ final class ChatHeightPull: ObservableObject {
                     return false
                 }
                 guard dy > 0 else { return true }
+                closing = false
+                gesture = .tracking
+                track(dy)
+                return true
+            case .pendingOpenScrolled:
+                if dy < 0 || (dy != 0 && abs(event.scrollingDeltaX) > 2 * abs(dy)) {
+                    gesture = .ignoring
+                    return false
+                }
+                guard dy > 0 else { return false }
                 closing = false
                 gesture = .tracking
                 track(dy)
@@ -2670,11 +2690,11 @@ final class ChatHeightPull: ObservableObject {
             case .tracking:
                 gesture = .coasting
                 release()
-                return true
+                return !listHasGesture
             case .pendingOpen, .coasting:
                 gesture = .coasting
-                return true
-            case .pendingClose, .pendingDismiss, .none, .ignoring:
+                return !listHasGesture
+            case .pendingOpenScrolled, .pendingClose, .pendingDismiss, .none, .ignoring:
                 gesture = .none
                 return false
             }
@@ -2906,6 +2926,8 @@ private struct TrackScrollEnd: ViewModifier {
     let position: ChatScrollEnd
     let controller: NotchScrollController
     var changed: (Bool) -> Void = { _ in }
+    /// The composer's fold, moved by the reader's scroll.
+    var tuck: ComposerTuck? = nil
     /// A scroll by the reader ended: a trackpad stroke's momentum stopped,
     /// or a mouse wheel went quiet.
     var settled: () -> Void = {}
@@ -2923,11 +2945,18 @@ private struct TrackScrollEnd: ViewModifier {
         let position = position
         let controller = controller
         let changed = changed
+        let tuck = tuck
         let settled = settled
         let userScrolled = userScrolled
         controller.liveScrollChanged = { live in
             position.userScrolling = live
             if live { userScrolled() } else { DispatchQueue.main.async { settled() } }
+        }
+        if let tuck {
+            controller.readerScrolled = { [weak controller] delta in
+                guard tuck.enabled, let geo = controller?.geometry else { return }
+                tuck.scrolled(by: delta, below: geo.content - (geo.offset + geo.viewport))
+            }
         }
         controller.wheeled = {
             position.lastWheelAt = Date()
@@ -2957,6 +2986,10 @@ private struct TrackScrollEnd: ViewModifier {
                 position.atBottom = true
             }
             let atBottom = position.atBottom
+            // The composer unfolds at the list's real end. Its folding
+            // follows the reader's scroll input (`readerScrolled`, set above),
+            // not offset changes, which rows settling also make.
+            if new.end { tuck?.unfold() }
             guard atBottom != reported else { return }
             reported = atBottom
             // Out of AppKit's scroll pass, as a state write.
@@ -2977,167 +3010,6 @@ extension NotchModel {
     var chatLiveStatus: ChatLiveStatus {
         ChatLiveStatus(activity: currentActivity, orb: thinkingOrbState,
                        word: currentThinkingWord, since: thinkingStartedAt)
-    }
-}
-
-/// A blur of what the window draws under it, and nothing else: where no
-/// message is underneath, it stays clear. The blur is none at the top edge and
-/// `radius` at the bottom (a variable blur driven by a gradient mask image), so
-/// the band has no edge of its own. A backdrop layer with a blur filter;
-/// neither has public API on macOS. A SwiftUI `.mask` does not reach a
-/// backdrop layer, so the gradient is set on the layer itself.
-private struct BackdropBlur: NSViewRepresentable {
-    var radius: CGFloat
-    /// A round patch, whole at the centre and fading out to its edges, instead
-    /// of a band fading in from the top.
-    var spot: Bool = false
-
-    func makeNSView(context: Context) -> BackdropBlurView { BackdropBlurView(radius: radius, spot: spot) }
-    func updateNSView(_ view: BackdropBlurView, context: Context) {}
-}
-
-private final class BackdropBlurView: NSView {
-    private let radius: CGFloat
-    private let spot: Bool
-    /// The filter is a variable blur (`inputMaskImage`), or a plain Gaussian
-    /// when the system has no variable blur; the plain one is faded in by a
-    /// gradient mask on the layer instead.
-    private var variable = false
-    private var maskedSize: CGSize = CGSize(width: -1, height: -1)
-
-    init(radius: CGFloat, spot: Bool = false) {
-        self.radius = radius
-        self.spot = spot
-        super.init(frame: .zero)
-        wantsLayer = true
-        // After another window or app comes forward, the backdrop kept showing
-        // what was behind the card before the switch. Rebuild it on those events.
-        let center = NotificationCenter.default
-        let workspace = NSWorkspace.shared.notificationCenter
-        observers = [
-            workspace.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
-                                  object: nil, queue: .main) { [weak self] _ in self?.refresh() },
-            center.addObserver(forName: NSWindow.didBecomeKeyNotification,
-                               object: nil, queue: .main) { [weak self] _ in self?.refresh() },
-            center.addObserver(forName: NSWindow.didResignKeyNotification,
-                               object: nil, queue: .main) { [weak self] _ in self?.refresh() },
-        ]
-    }
-
-    private var observers: [NSObjectProtocol] = []
-
-    deinit {
-        observers.forEach {
-            NotificationCenter.default.removeObserver($0)
-            NSWorkspace.shared.notificationCenter.removeObserver($0)
-        }
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        refresh()
-    }
-
-    /// Takes the backdrop off and puts it back a frame later, so the window
-    /// server samples it again instead of reusing the old capture.
-    private func refresh() {
-        guard let layer, window != nil else { return }
-        let filters = layer.filters
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.setValue(false, forKey: "enabled")
-        layer.filters = nil
-        CATransaction.commit()
-        DispatchQueue.main.async { [weak layer] in
-            guard let layer else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.filters = filters
-            layer.setValue(true, forKey: "enabled")
-            CATransaction.commit()
-        }
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-    override func makeBackingLayer() -> CALayer {
-        guard let backdrop = NSClassFromString("CABackdropLayer") as? CALayer.Type else {
-            return CALayer()
-        }
-        let layer = backdrop.init()
-        // The window server caches the filtered backdrop and on screen kept
-        // showing what was behind the card before (screenshots re-render and
-        // did not show it). Filter every frame from the current backdrop.
-        layer.setValue(true, forKey: "disableFilterCache")
-        if !spot, let filter = Self.filter("variableBlur") {
-            filter.setValue(radius, forKey: "inputRadius")
-            filter.setValue(true, forKey: "inputNormalizeEdges")
-            filter.setValue(Self.rampImage(), forKey: "inputMaskImage")
-            layer.filters = [filter]
-            variable = true
-        } else if let filter = Self.filter("gaussianBlur") {
-            filter.setValue(radius, forKey: "inputRadius")
-            filter.setValue(true, forKey: "inputNormalizeEdges")
-            layer.filters = [filter]
-        }
-        return layer
-    }
-
-    override func layout() {
-        super.layout()
-        guard let layer, bounds.size != maskedSize else { return }
-        maskedSize = bounds.size
-        if spot {
-            // Whole in the middle, clear at the edges.
-            let gradient = CAGradientLayer()
-            gradient.type = .radial
-            gradient.frame = layer.bounds
-            gradient.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
-            gradient.locations = [0, 0.45, 1]
-            gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
-            gradient.endPoint = CGPoint(x: 1, y: 1)
-            layer.mask = gradient
-            return
-        }
-        // The fade of the band itself: clear at the top, whole at the bottom.
-        let gradient = CAGradientLayer()
-        gradient.frame = layer.bounds
-        gradient.colors = [NSColor.clear.cgColor, NSColor.black.cgColor]
-        gradient.locations = variable ? [0, 0.35] : [0, 1]
-        // AppKit layers are flipped relative to the gradient's unit space.
-        gradient.startPoint = CGPoint(x: 0.5, y: layer.contentsAreFlipped() ? 0 : 1)
-        gradient.endPoint = CGPoint(x: 0.5, y: layer.contentsAreFlipped() ? 1 : 0)
-        layer.mask = gradient
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    private static func filter(_ type: String) -> NSObject? {
-        guard let filterClass = NSClassFromString("CAFilter") as AnyObject as? NSObjectProtocol else {
-            return nil
-        }
-        return filterClass.perform(NSSelectorFromString("filterWithType:"), with: type)?
-            .takeUnretainedValue() as? NSObject
-    }
-
-    /// The variable blur's strength, top to bottom: alpha 0 is no blur, alpha
-    /// 1 is `radius`. The filter stretches it over the layer.
-    private static func rampImage() -> CGImage? {
-        let height = 64
-        guard let context = CGContext(data: nil, width: 1, height: height,
-                                      bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-              let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                        colors: [CGColor(red: 0, green: 0, blue: 0, alpha: 0),
-                                                 CGColor(red: 0, green: 0, blue: 0, alpha: 1)] as CFArray,
-                                        locations: [0, 1])
-        else { return nil }
-        // CoreGraphics' origin is the bottom: draw full strength there.
-        context.drawLinearGradient(gradient,
-                                   start: CGPoint(x: 0, y: CGFloat(height)),
-                                   end: .zero, options: [])
-        return context.makeImage()
     }
 }
 
@@ -3292,5 +3164,287 @@ enum ScrollJumpLog {
         } else {
             try? Data(text.utf8).write(to: url)
         }
+    }
+}
+
+
+/// How far the card composer has folded into its capsule: 0 open, 1 folded.
+/// The reader's scroll picks open or folded (`ComposerTuck.scrolled`), and
+/// one eased move goes between them. Only the views that move with it
+/// observe it, so a fold frame does not rebuild the card.
+final class ComposerTuck: ObservableObject {
+    /// What is drawn, 0 open to 1 folded. Between the two only while it
+    /// moves from one to the other: the fold has two states, and the scroll
+    /// picks one; it never holds the fold part way.
+    @Published private(set) var progress: CGFloat = 0
+    /// The state the fold is in or on its way to.
+    private(set) var folded = false
+    /// The capsule's width: its label's, measured.
+    @Published var capsuleWidth: CGFloat = 120
+    /// The box holds nothing of the reader's and the list overflows.
+    var enabled = false
+    /// `scripts/scroll-bench.sh` with TUCK=0: the fold stays open, to compare.
+    static var off = false
+
+    /// Points scrolled toward older messages before the composer folds, and
+    /// toward newer ones before it unfolds.
+    private static let foldTravel: CGFloat = 48
+    private static let unfoldTravel: CGFloat = 24
+    /// It folds only with at least this much below the view.
+    private static let foldBelow: CGFloat = 80
+    /// One move between the states: its length, on one ease-in-out curve.
+    private static let duration: Double = 0.26
+
+    /// Points scrolled in the current direction: + toward the end.
+    private var travel: CGFloat = 0
+    private var from: CGFloat = 0
+    private var startedAt: CFTimeInterval = 0
+    private var timer: Timer?
+
+    /// A reader's scroll of `delta` points (+ toward the end), with `below`
+    /// points of list left under the view.
+    func scrolled(by delta: CGFloat, below: CGFloat) {
+        guard delta != 0 else { return }
+        if (delta > 0) != (travel > 0) { travel = 0 }
+        travel += delta
+        if !folded, travel < -Self.foldTravel, below > Self.foldBelow {
+            move(to: true)
+        } else if folded, travel > Self.unfoldTravel {
+            move(to: false)
+        }
+    }
+
+    func unfold() {
+        travel = 0
+        if folded || progress > 0 { move(to: false) }
+    }
+
+    private func move(to fold: Bool) {
+        let fold = fold && !Self.off
+        guard fold != folded || progress != (fold ? 1 : 0) else { return }
+        folded = fold
+        travel = 0
+        from = progress
+        startedAt = CACurrentMediaTime()
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func tick() {
+        let to: CGFloat = folded ? 1 : 0
+        // A move that turns back part way covers only what is left, in the
+        // same time per fold.
+        let span = max(abs(Double(to - from)), 0.001)
+        let t = min((CACurrentMediaTime() - startedAt) / (Self.duration * span), 1)
+        // Ease in-out (smoothstep): no start jump, no long tail.
+        let e = t * t * (3 - 2 * t)
+        write(from + (to - from) * CGFloat(e))
+        if t >= 1 {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    private func write(_ value: CGFloat) {
+        guard value != progress else { return }
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) { progress = value }
+    }
+}
+
+private func tuckLerp(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat { a + (b - a) * t }
+
+/// The list's fade mask, moving with the fold: top fade, then the bottom
+/// fade of `fade` points ending `lift` points above the list's bottom.
+private struct TuckFadeMask: View {
+    @ObservedObject var tuck: ComposerTuck
+    let topFade: CGFloat
+    let open: (lift: CGFloat, fade: CGFloat)
+    let folded: (lift: CGFloat, fade: CGFloat)
+
+    var body: some View {
+        GeometryReader { geo in
+            let h = max(geo.size.height, 1)
+            let p = tuck.progress
+            let lift = tuckLerp(open.lift, folded.lift, p)
+            let fade = tuckLerp(open.fade, folded.fade, p)
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black, location: topFade / h),
+                    .init(color: .black, location: max(1 - (lift + fade) / h, topFade / h)),
+                    .init(color: .clear, location: 1 - lift / h),
+                    .init(color: .clear, location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom)
+        }
+    }
+}
+
+/// A rounded rect of `size`, centered on its frame's bottom edge: the composer's
+/// glass as it folds. Only the path changes, so the native glass under it is
+/// never resized.
+private struct TuckShape: InsettableShape {
+    var progress: CGFloat
+    var capsuleWidth: CGFloat
+    var capsuleHeight: CGFloat
+    var inset: CGFloat = 0
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        // Use the live `rect` geometry rather than a snapped `onGeometryChange`
+        // height so `GlassMaterial`, `IslandRim`, and `LightGlassShadow` grow
+        // and shrink in lockstep when pasting an image or typing multiple lines.
+        let w = tuckLerp(rect.width, capsuleWidth, progress)
+        let h = tuckLerp(rect.height, capsuleHeight, progress)
+        let openRadius = MenuBarChat.composerRadius(rect.height)
+        let radius = tuckLerp(openRadius, capsuleHeight / 2, progress)
+        let r = CGRect(x: rect.midX - w / 2, y: rect.maxY - h,
+                       width: w, height: h).insetBy(dx: inset, dy: inset)
+        guard r.width > 0, r.height > 0 else { return Path() }
+        return Path(roundedRect: r, cornerRadius: max(min(radius - inset, r.height / 2), 0),
+                    style: .continuous)
+    }
+    func inset(by amount: CGFloat) -> TuckShape {
+        var s = self
+        s.inset += amount
+        return s
+    }
+}
+
+/// The card composer and its fold. The glass keeps its material, rim and
+/// shadow; its outline goes from the box to a capsule on the box's bottom
+/// edge, and the box's contents are cut to that outline and fade out in the
+/// first half. The placeholder comes back in the capsule a size smaller. The
+/// box keeps its frame and stays mounted, so it keeps the caret (typing
+/// unfolds it); the list already runs on behind it, and shows as it folds.
+/// The ↓ above it moves down with it, to just above the capsule.
+/// A modifier, not a container: a fold frame re-runs this body, while the
+/// composer it wraps (`content`) is not rebuilt or re-diffed.
+private struct TuckingComposer: ViewModifier {
+    @ObservedObject var tuck: ComposerTuck
+    let width: CGFloat
+    let height: CGFloat
+    let label: String
+    let reduceMotion: Bool
+    let showsJump: Bool
+    let jump: () -> Void
+    /// The pointer is on the folded capsule.
+    @State private var capsuleHovered = false
+
+    func body(content: Content) -> some View {
+        let p = tuck.progress
+        let capsule = MenuBarChat.tuckedHeight
+        let h = max(height, capsule)
+        let shape = TuckShape(progress: p,
+                              capsuleWidth: tuck.capsuleWidth,
+                              capsuleHeight: capsule)
+        let folded = p >= 0.5
+        content
+            .opacity(Double(1 - min(p * 2, 1)))
+            .clipShape(shape)
+            .allowsHitTesting(!folded)
+            .accessibilityHidden(folded)
+            .background {
+                GlassMaterial(bottomRadius: MenuBarChat.composerRadius(height),
+                              topCornerRadius: MenuBarChat.composerRadius(height),
+                              expanded: true,
+                              cameraZone: 0,
+                              sweepsOnOpen: false,
+                              floating: true)
+                    .clipShape(shape)
+                    .overlay {
+                        IslandRim(shape: shape)
+                    }
+                    .background(LightGlassShadow(shape: shape))
+            }
+            .overlay(alignment: .bottom) {
+                Button {
+                    tuck.unfold()
+                } label: {
+                    CappedLabelWidth(maxWidth: min(220, max(80, width - 64))) {
+                        Text(label)
+                            .sfFont(MenuBarChat.tuckedFont)
+                            .foregroundStyle(Tokens.text4)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                        .padding(.horizontal, 14)
+                        .frame(height: capsule)
+                        .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+                    if tuck.capsuleWidth != $0 { tuck.capsuleWidth = $0 }
+                }
+                .scaleEffect(reduceMotion ? 1
+                             : tuckLerp(MenuBarChat.answerFont / MenuBarChat.tuckedFont, 1, p),
+                             anchor: .center)
+                // Held at the middle of the glass as it shrinks, both ways,
+                // instead of waiting at the bottom for the glass to arrive.
+                .offset(y: -(tuckLerp(h, capsule, p) - capsule) / 2)
+                .opacity(Double(max(p * 2 - 1, 0)))
+                .allowsHitTesting(folded)
+                .accessibilityHidden(!folded)
+                .onHover { capsuleHovered = $0 }
+            }
+            // Pointing at the folded capsule swells it, glass and text, as
+            // the ↓'s liquid glass does (`LiquidGlassButtonGroup.hoverScale`).
+            .scaleEffect(folded && capsuleHovered && !reduceMotion ? 1.04 : 1,
+                         anchor: UnitPoint(x: 0.5, y: 1 - capsule / 2 / max(h, 1)))
+            .animation(.spring(response: 0.32, dampingFraction: 0.62), value: capsuleHovered)
+            // The ↓ stands 8pt clear of the glass under it: above the open
+            // composer's top edge, or above the folded capsule.
+            .overlay(alignment: .bottom) {
+                ZStack {
+                    if showsJump {
+                        JumpToLatestButton(action: jump)
+                            .transition(.opacity.combined(with: .scale(scale: 0.8, anchor: .bottom)))
+                    }
+                }
+                .frame(height: capsule)
+                .offset(y: -tuckLerp(h + 8, capsule + 8, p))
+                .animation(.spring(duration: 0.3, bounce: 0), value: showsJump)
+            }
+    }
+}
+
+/// One line of text that hugs its content up to `maxWidth`; past that it
+/// truncates with an ellipsis.
+private struct CappedLabelWidth: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let label = subviews.first else { return .zero }
+        let ideal = label.sizeThatFits(.unspecified)
+        let width = min(ceil(ideal.width), maxWidth)
+        let fitted = label.sizeThatFits(ProposedViewSize(width: width, height: nil))
+        return CGSize(width: width, height: fitted.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
+                       subviews: Subviews, cache: inout ()) {
+        guard let label = subviews.first else { return }
+        label.place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center,
+                    proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
+}
+
+/// Fades a view out with the first half of the composer's fold.
+private struct TuckFade: ViewModifier {
+    @ObservedObject var tuck: ComposerTuck
+    func body(content: Content) -> some View {
+        content
+            .opacity(Double(1 - min(tuck.progress * 2, 1)))
+            .allowsHitTesting(tuck.progress < 0.5)
     }
 }

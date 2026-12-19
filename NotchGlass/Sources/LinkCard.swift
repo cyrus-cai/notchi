@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CryptoKit
 import ImageIO
 import LinkPresentation
@@ -89,6 +90,7 @@ enum LinkCardSplitter {
     private static func layoutUncached(_ text: String, streaming: Bool, trust: Trust,
                                        recent: Set<String>, params: String) -> LinkCardLayout {
         let mayLink = text.contains("http") || text.contains("![")
+            || text.localizedCaseInsensitiveContains("x-apple.systempreferences:")
             || (streaming && text.contains("["))
             || text.range(of: "share", options: .caseInsensitive) != nil
         let mayBreak = text.contains("\n\n") || text.contains("\n \n")
@@ -298,6 +300,12 @@ enum LinkCardSplitter {
                 let kept = split.links.filter(trust.allows)
                 if takeCards(kept, after: split.text, of: line) { continue }
             }
+            // Any System Settings URI embedded anywhere on the line becomes a
+            // native authorization card so raw `x-apple.systempreferences:…`
+            // text never leaks into a bubble.
+            if let extracted = LinkLine.extractSystemSettings(trimmed) {
+                if takeCards(extracted.links, after: extracted.text, of: line) { continue }
+            }
             breakBefore(line)
             append(line, trimmed)
         }
@@ -384,7 +392,9 @@ enum LinkCardSplitter {
         var hosts: Set<String>
 
         func allows(_ link: (URL, String?)) -> Bool {
-            pages.contains(LinkLine.key(link.0)) || hosts.contains(LinkLine.host(link.0))
+            SystemSettingsLink.isAllowed(link.0)
+                || pages.contains(LinkLine.key(link.0))
+                || hosts.contains(LinkLine.host(link.0))
         }
     }
 
@@ -468,7 +478,8 @@ extension Array where Element == NotchModel.Turn {
             let layout = LinkCardSplitter.layout(
                 text, streaming: false, sources: turn.sources,
                 question: question(at: j), shared: turn.sharedLinks)
-            for case .link(let url, _) in layout.rest where PagesService.slug(from: url) == nil {
+            for case .link(let url, _) in layout.rest
+            where PagesService.slug(from: url) == nil && !SystemSettingsLink.isAllowed(url) {
                 keys.insert(LinkLine.key(url))
             }
         }
@@ -493,7 +504,7 @@ extension Array where Element == NotchModel.Turn {
             question: question(at: i), shared: turn.sharedLinks,
             recent: recentCards(at: i))
         var links: [(URL, String?)] = []
-        for case .link(let url, let label) in layout.rest {
+        for case .link(let url, let label) in layout.rest where !SystemSettingsLink.isAllowed(url) {
             let target = url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let title = turn.sources.first {
                 $0.url.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == target
@@ -543,7 +554,9 @@ struct LinkCardView: View {
     @Environment(\.lgGrowsIn) private var growsIn
 
     var body: some View {
-        if let slug = PagesService.slug(from: url) {
+        if let settings = SystemSettingsLink.parse(url) {
+            SystemSettingsCard(settings: settings)
+        } else if let slug = PagesService.slug(from: url) {
             NotchiPageCard(url: url, slug: slug, fallbackTitle: title, timestamp: timestamp)
         } else if Self.isNotchiHome(url) {
             NotchiShareCard(url: url, timestamp: timestamp, includesContextMenu: false)
@@ -667,8 +680,194 @@ struct LinkCardView: View {
     }
 }
 
-/// Bespoke card for a Notchi page (`https://<slug>.notch.website`): a compact
-/// warm-ivory paper card matching the webpage's `#fbfbfa` editorial canvas.
+/// Parsed representation of a whitelisted macOS `x-apple.systempreferences:` URL
+/// so permission and System Settings links render as native Liquid Glass action
+/// cards instead of raw unclickable URI strings.
+struct SystemSettingsLink: Equatable {
+    enum Kind: Equatable {
+        case accessibility
+        case screenRecording
+        case fullDiskAccess
+        case automation
+        case calendar
+        case reminders
+        case contacts
+        case photos
+        case location
+        case notifications
+        case generic
+    }
+
+    let url: URL
+    let kind: Kind
+
+    /// Only allow real macOS System Settings panes (no arbitrary schemes or whitespace).
+    static func isAllowed(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "x-apple.systempreferences" else { return false }
+        let raw = url.absoluteString
+        guard !raw.contains(where: \.isWhitespace) else { return false }
+        let body = String(raw.dropFirst("x-apple.systempreferences:".count))
+        guard !body.isEmpty else { return false }
+        return body.hasPrefix("com.apple.")
+    }
+
+    static func parse(_ url: URL) -> SystemSettingsLink? {
+        guard isAllowed(url) else { return nil }
+        let lower = url.absoluteString.lowercased()
+        let kind: Kind
+        if lower.contains("privacy_accessibility") {
+            kind = .accessibility
+        } else if lower.contains("privacy_screencapture") {
+            kind = .screenRecording
+        } else if lower.contains("privacy_allfiles") {
+            kind = .fullDiskAccess
+        } else if lower.contains("privacy_automation") {
+            kind = .automation
+        } else if lower.contains("privacy_calendars") {
+            kind = .calendar
+        } else if lower.contains("privacy_reminders") {
+            kind = .reminders
+        } else if lower.contains("privacy_contacts") {
+            kind = .contacts
+        } else if lower.contains("privacy_photos") {
+            kind = .photos
+        } else if lower.contains("privacy_locationservices") {
+            kind = .location
+        } else if lower.contains("notifications") {
+            kind = .notifications
+        } else {
+            kind = .generic
+        }
+        return SystemSettingsLink(url: url, kind: kind)
+    }
+
+    var title: String {
+        switch kind {
+        case .accessibility:   return L("permissions.accessibility")
+        case .screenRecording: return L("permissions.screenRecording")
+        case .fullDiskAccess:  return L("permissions.fullDiskAccess")
+        case .automation:      return L("permissions.title")
+        case .calendar:        return L("permissions.calendar")
+        case .reminders:       return L("permissions.reminders")
+        case .contacts:        return L("permissions.contacts")
+        case .photos:          return L("permissions.photos")
+        case .location:        return L("permissions.location")
+        case .notifications:   return L("permissions.notifications")
+        case .generic:         return L("screenshot.permission.openSettings")
+        }
+    }
+
+    var supportsLiveStatus: Bool {
+        switch kind {
+        case .accessibility, .screenRecording, .fullDiskAccess: return true
+        default: return false
+        }
+    }
+
+    @MainActor
+    func isGranted() -> Bool {
+        switch kind {
+        case .accessibility:   return AXIsProcessTrusted()
+        case .screenRecording: return CGPreflightScreenCaptureAccess()
+        case .fullDiskAccess:  return TextAgentStore.canRead()
+        default:               return false
+        }
+    }
+
+    @MainActor
+    func open() {
+        switch kind {
+        case .accessibility:
+            ScreenPermissionGuideController.shared.showAccessibilityGuide()
+        case .screenRecording:
+            ScreenPermissionGuideController.shared.showScreenRecordingGuide()
+        case .fullDiskAccess:
+            ScreenPermissionGuideController.shared.showFullDiskAccessGuide()
+        default:
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+/// Native Liquid Glass authorization / System Settings card rendered whenever
+/// an answer includes a whitelisted `x-apple.systempreferences:` link.
+private struct SystemSettingsCard: View {
+    let settings: SystemSettingsLink
+
+    @Environment(\.cardWidthFraction) private var cardWidthFraction
+    @Environment(\.chatBubbleGlass) private var onDesktop
+    @Environment(\.lgGrowsIn) private var growsIn
+    @State private var cardHeight: CGFloat = 0
+    @State private var granted = false
+
+    private var cardRadius: CGFloat {
+        if onDesktop {
+            return ChatBubbleChrome.glassRadius(forHeight: cardHeight)
+        }
+        return ChatBubbleChrome.radius(forHeight: cardHeight)
+    }
+
+    var body: some View {
+        let radius = cardRadius
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+
+        FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
+            Button {
+                settings.open()
+            } label: {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(settings.title)
+                            .sfFont(Tokens.TypeSize.form, weight: .medium)
+                            .foregroundStyle(Tokens.text1)
+                            .lineLimit(1)
+                        Text(granted ? L("permissions.status.granted") : L("screenshot.permission.openSettings"))
+                            .sfFont(Tokens.TypeSize.meta)
+                            .foregroundStyle(Tokens.text3)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Image(icon: granted ? "checkmark" : "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Tokens.text3)
+                }
+                .padding(.horizontal, 15)
+                .padding(.vertical, 10)
+                .frame(minWidth: 220, maxWidth: 310, alignment: .leading)
+                .modifier(OptionalSmokedGlass(radius: radius, on: onDesktop))
+                .background {
+                    if !onDesktop {
+                        AnswerBubbleBackground(shape: shape)
+                    }
+                }
+                .contentShape(shape)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                    if abs(cardHeight - h) > 0.5 { cardHeight = h }
+                }
+            }
+            .buttonStyle(PlatePressStyle()).exemptsDoubleClickPin()
+            .modifier(LGGrowOnAppear(active: growsIn))
+            .transition(.opacity)
+        }
+        .task(id: settings.url) {
+            guard settings.supportsLiveStatus else { return }
+            granted = settings.isGranted()
+            while !granted, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled else { return }
+                let now = settings.isGranted()
+                if now != granted {
+                    withAnimation(.easeOut(duration: 0.2)) { granted = now }
+                }
+            }
+        }
+    }
+}
+
+/// Bespoke card for a Notchi page (`https://<slug>.notch.website`), styled with
+/// the conversation's own Liquid Glass bubble surface (`OptionalSmokedGlass` on
+/// the desktop card, `AnswerBubbleBackground` inside the notch panel).
 private struct NotchiPageCard: View {
     let url: URL
     let slug: String
@@ -677,7 +876,9 @@ private struct NotchiPageCard: View {
 
     @ObservedObject private var pages = PagesService.shared
     @Environment(\.cardWidthFraction) private var cardWidthFraction
-    @State private var hovering = false
+    @Environment(\.chatBubbleGlass) private var onDesktop
+    @Environment(\.lgGrowsIn) private var growsIn
+    @State private var cardHeight: CGFloat = 0
 
     private var summary: PagesService.PageSummary? {
         pages.pages.first { $0.slug == slug }
@@ -691,12 +892,16 @@ private struct NotchiPageCard: View {
         summary?.isPublic == true
     }
 
+    private var cardRadius: CGFloat {
+        if onDesktop {
+            return ChatBubbleChrome.glassRadius(forHeight: cardHeight)
+        }
+        return ChatBubbleChrome.radius(forHeight: cardHeight)
+    }
+
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: ChatBubbleChrome.glassPillRadius, style: .continuous)
-        let ink = Color(red: 0x1D / 255, green: 0x1D / 255, blue: 0x1F / 255)
-        let muted = Color(red: 0x7A / 255, green: 0x7A / 255, blue: 0x80 / 255)
-        let paperTop = Color(red: 0xFC / 255, green: 0xFB / 255, blue: 0xF8 / 255)
-        let paperBottom = Color(red: 0xF3 / 255, green: 0xF2 / 255, blue: 0xEE / 255)
+        let radius = cardRadius
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
 
         FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
             Button {
@@ -705,7 +910,7 @@ private struct NotchiPageCard: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(displayTitle)
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(ink)
+                        .foregroundStyle(Tokens.text1)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
@@ -720,34 +925,25 @@ private struct NotchiPageCard: View {
                         }
                     }
                     .font(.system(size: 11.5))
-                    .foregroundStyle(muted)
+                    .foregroundStyle(Tokens.text3)
                 }
                 .padding(.horizontal, 15)
                 .padding(.vertical, 10)
                 .frame(minWidth: 230, maxWidth: 310, alignment: .leading)
-                .background(
-                    shape.fill(
-                        LinearGradient(
-                            colors: [paperTop, paperBottom],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                )
-                .overlay(
-                    shape.strokeBorder(
-                        Color.black.opacity(hovering ? 0.14 : 0.08),
-                        lineWidth: 0.75
-                    )
-                )
-                .shadow(color: Color.black.opacity(hovering ? 0.16 : 0.10),
-                        radius: hovering ? 10 : 7, x: 0, y: hovering ? 4 : 2)
+                .modifier(OptionalSmokedGlass(radius: radius, on: onDesktop))
+                .background {
+                    if !onDesktop {
+                        AnswerBubbleBackground(shape: shape)
+                    }
+                }
                 .contentShape(shape)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                    if abs(cardHeight - h) > 0.5 { cardHeight = h }
+                }
             }
             .buttonStyle(PlatePressStyle())
-            .onHover { over in
-                withAnimation(.easeOut(duration: 0.16)) { hovering = over }
-            }
+            .modifier(LGGrowOnAppear(active: growsIn))
+            .transition(.opacity)
         }
         .task(id: slug) {
             if summary == nil && PagesService.cachedTitle(forSlug: slug) == nil {
@@ -2097,6 +2293,9 @@ final class BubblePacer: ObservableObject {
             records[id] = Record(items: items, ready: items.count, shown: 0,
                                  streaming: false, lastLanded: Date())
             advance(id)
+            #if DEBUG
+            if typing(id) != typingBefore { BenchCount.hit("TMPpacerBumpHeld") }
+            #endif
             if typing(id) != typingBefore { revision += 1 }
             return
         }
@@ -2144,6 +2343,10 @@ final class BubblePacer: ObservableObject {
         }
         records[id] = record
         advance(id)
+        #if DEBUG
+        BenchCount.hit("TMPpacerSync")
+        if typing(id) != typingBefore { BenchCount.hit("TMPpacerBump \(typingBefore)->\(typing(id)) streaming=\(streaming) shown=\(record.shown)/\(record.items.count)") }
+        #endif
         if typing(id) != typingBefore { revision += 1 }
     }
 

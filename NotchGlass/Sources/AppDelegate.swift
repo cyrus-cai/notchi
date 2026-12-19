@@ -828,6 +828,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // `scripts/scroll-bench.sh`: scroll timing off screen, in this
         // running app (`OffscreenScrollBench`).
         OffscreenScrollBench.install(model: model)
+        TMPClickProbe.install()
         if let out = env["NOTCH_SCROLLBENCH"] {
             let surface = env["NOTCH_SCROLLBENCH_SURFACE"] ?? "window"
             let island = NSScreen.screens.first { CGDisplayIsBuiltin($0.displayID ?? 0) != 0 }?.displayID
@@ -3548,3 +3549,37 @@ private extension CGRect {
         return dx * dx + dy * dy
     }
 }
+
+
+#if DEBUG
+/// TEMP: click-latency probe (remove after). Logs mouse-downs, the pin
+/// action and main-thread stalls over 50 ms to /tmp/notchi-click-probe.log.
+enum TMPClickProbe {
+    nonisolated(unsafe) static var t0 = CACurrentMediaTime()
+    static func log(_ s: String) {
+        let line = String(format: "%.3f %@\n", CACurrentMediaTime() - t0, s)
+        if let h = FileHandle(forWritingAtPath: "/tmp/notchi-click-probe.log") {
+            h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
+        } else {
+            try? line.write(toFile: "/tmp/notchi-click-probe.log", atomically: true, encoding: .utf8)
+        }
+    }
+    static func install() {
+        NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { e in
+            log(e.type == .leftMouseDown ? "mouseDown" : "mouseUp")
+            return e
+        }
+        var woke: CFTimeInterval = 0
+        let obs = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity([.afterWaiting, .beforeWaiting]).rawValue, true, 0) { _, a in
+            let now = CACurrentMediaTime()
+            if a == .afterWaiting { woke = now }
+            else if woke > 0 {
+                let ms = (now - woke) * 1000
+                if ms > 50 { log(String(format: "stall %.0fms", ms)) }
+                woke = 0
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), obs, .commonModes)
+    }
+}
+#endif

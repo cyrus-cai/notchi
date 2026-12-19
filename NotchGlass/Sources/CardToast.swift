@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import SwiftUI
 
 /// Moves a window along a straight line, one step per display frame. Moving a
@@ -68,10 +69,12 @@ final class ScreenPermissionGuideController {
 
     /// The Privacy & Security list the guide is for.
     enum Kind {
-        case screenRecording, fullDiskAccess
+        case accessibility, screenRecording, fullDiskAccess
 
         var settingsURL: URL? {
             switch self {
+            case .accessibility:
+                return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
             case .screenRecording:
                 return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
             case .fullDiskAccess:
@@ -81,6 +84,7 @@ final class ScreenPermissionGuideController {
 
         var granted: Bool {
             switch self {
+            case .accessibility:   return AXIsProcessTrusted()
             case .screenRecording: return CGPreflightScreenCaptureAccess()
             case .fullDiskAccess:  return TextAgentStore.canRead()
             }
@@ -99,6 +103,12 @@ final class ScreenPermissionGuideController {
     }
 
     private init() {}
+
+    func showAccessibilityGuide() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        show(.accessibility)
+    }
 
     func showScreenRecordingGuide() {
         _ = CGRequestScreenCaptureAccess()

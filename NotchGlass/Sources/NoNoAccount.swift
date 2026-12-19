@@ -732,6 +732,71 @@ final class NoNoAccount: ObservableObject {
         return try? await jev("linkcheck") { try await send(request) as LinkVerdict }
     }
 
+    // MARK: - Locate
+
+    /// Jev's answer for one step of `mac_control action=run` (`POST /v1/locate`).
+    /// `index` is the chosen candidate's number, `present` the probability
+    /// that a candidate is the step's control, `confidence` the pick's; `done`
+    /// the probability that the window shows the previous step worked. Each is
+    /// nil when the request did not ask it.
+    struct LocateVerdict: Decodable, Equatable {
+        var index: Int?
+        var present: Double?
+        var confidence: Double?
+        var done: Double?
+        var asksClick: Double?
+    }
+
+    /// One question over the window as it is now: which candidate is the
+    /// step's control (`target`), and whether the previous step worked
+    /// (`previous`). Free for every account with a token. Nil on any failure.
+    func locate(_ q: MacControlLocate.Question) async -> LocateVerdict? {
+        if DecisionModel.usesOwn { return await OwnDecisionModel.locate(q) }
+        guard DecisionModel.usesGateway, hasToken else { return nil }
+        var body: [String: Any] = ["app": q.app, "window": q.window,
+                                   "elements": q.elements.map { ["n": $0.n, "line": $0.line] }]
+        if let target = q.target { body["target"] = target }
+        if let message = q.message { body["message"] = message }
+        if let previous = q.previous {
+            body["previous"] = ["step": previous.step, "expect": previous.expect]
+            body["text"] = q.text
+        }
+        guard var request = try? jsonRequest("/locate", body: body, authorized: true) else { return nil }
+        // A step is waiting on this.
+        request.timeoutInterval = 5
+        return try? await jev("locate") { try await send(request) as LocateVerdict }
+    }
+
+    // MARK: - Drive
+
+    /// Jev's answer for one iteration of `mac_control action=drive` (`POST /v1/drive`).
+    struct DriveVerdict: Decodable, Equatable {
+        var done: Double
+        var canHandle: Double
+        var index: Int?
+        var confidence: Double?
+    }
+
+    /// One autonomous step decision: is the goal done, can Jev click one
+    /// control right now, and which control number? Free for every account
+    /// with a token. Nil on any failure.
+    func drive(_ q: MacControlDrive.Question) async -> DriveVerdict? {
+        if DecisionModel.usesOwn { return await OwnDecisionModel.drive(q) }
+        guard DecisionModel.usesGateway, hasToken else { return nil }
+        let body: [String: Any] = [
+            "app": q.app,
+            "window": q.window,
+            "goal": q.goal,
+            "stop_when": q.stopWhen,
+            "elements": q.elements.map { ["n": $0.n, "line": $0.line] },
+            "text": q.text,
+            "history": q.history,
+        ]
+        guard var request = try? jsonRequest("/drive", body: body, authorized: true) else { return nil }
+        request.timeoutInterval = 5
+        return try? await jev("drive") { try await send(request) as DriveVerdict }
+    }
+
     // MARK: - Follow-up check
 
     /// Jev's verdict on whether an exchange is worth a predicted next question
@@ -754,6 +819,31 @@ final class NoNoAccount: ObservableObject {
                                              authorized: true) else { return nil }
         request.timeoutInterval = 4
         return try? await jev("followup") { try await send(request) as FollowUpVerdict }
+    }
+
+    // MARK: - Context pick
+
+    /// Which earlier exchanges a new message needs (`POST /v1/contextpick`):
+    /// 0-based indices into `turns`.
+    struct ContextPick: Decodable, Equatable {
+        var keep: [Int]
+        var probabilities: [Double]
+    }
+
+    /// Ask Jev which of `turns` (earlier exchanges, oldest first) are needed to
+    /// understand `message`. Nil on any failure, and with a custom decision
+    /// endpoint; the caller then picks by recency. The caller must have run
+    /// `ClipPrivacy` first.
+    func pickContext(message: String, turns: [String]) async -> ContextPick? {
+        guard !turns.isEmpty else { return nil }
+        if DecisionModel.current == .jevKey, !TypeSafeKey.value.isEmpty {
+            return await TypeSafeJevClient.pickContext(message: message, turns: turns)
+        }
+        guard DecisionModel.usesGateway, hasToken else { return nil }
+        guard var request = try? jsonRequest("/contextpick", body: ["message": message, "turns": turns],
+                                             authorized: true) else { return nil }
+        request.timeoutInterval = 2.5
+        return try? await jev("contextpick") { try await send(request) as ContextPick }
     }
 
     // MARK: - Memory check

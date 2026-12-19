@@ -9,7 +9,8 @@
 #
 # Environment: SPAN=<pt> (steady: only the last that many points),
 # SECS (default 8), TABLE=0 (the SwiftUI stack instead of the AppKit list),
-# NATIVE=0 (SwiftUI rows only), RUNS (default 1).
+# NATIVE=0 (SwiftUI rows only), TUCK=0 (the card composer never folds),
+# RUNS (default 1).
 # Reads the user's current thread only. Measures main-thread work a step, not
 # frame pacing or the window server.
 set -u
@@ -26,7 +27,7 @@ for _ in $(seq 1 "${RUNS:-1}"); do
     out=$(mktemp)
     rm -f "$out"
     "$POST" out="$out" mode="$mode" span="${SPAN:-}" secs="${SECS:-8}" \
-      table="${TABLE:-1}" native="${NATIVE:-1}"
+      table="${TABLE:-1}" native="${NATIVE:-1}" tuck="${TUCK:-1}"
     for _ in $(seq 1 120); do [ -s "$out" ] && break; sleep 0.25; done
     cat "$out" 2>/dev/null || echo "mode=$mode error=timeout (is the running Notchi a Debug build with OffscreenScrollBench?)"
     rm -f "$out"

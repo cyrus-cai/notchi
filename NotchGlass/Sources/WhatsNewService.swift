@@ -128,6 +128,28 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.75",
+            date: "2026-12-19",
+            features: [
+                "In menu bar mode, scrolling up through a conversation now folds the composer into a compact capsule for more reading room, expanding back when you tap it or jump to the latest message.",
+                "When Notchi controls a Mac app, its own pointer flies out from the card header or top-right capsule to click and returns without moving your cursor; the header also shows a live indicator while using the cloud computer.",
+                "System Settings and macOS permission links in replies now appear as clickable Liquid Glass cards instead of raw URLs, and Mac control opens an Accessibility guide when permission is needed.",
+                "Asking Notchi about your screen now captures all connected displays at once and knows which app and window are in front.",
+            ],
+            improvements: [
+                "Controlling Mac apps is faster for direct clicks and multi-step flows, works on covered windows, and remembers per-app approval across conversations.",
+                "While waiting for a reply, Notchi now shows what it is working on right away and updates with live first-person progress instead of a generic \"Thinking…\" line.",
+                "The menu bar card composer now keeps attachments and the more menu (model picker, history, release notes, and settings) on the input row, and Notchi page cards now match the Liquid Glass style.",
+                "Command Code's Zero Data Retention setting now applies to all requests and CLI calls, and models that do not support images fall back cleanly instead of failing.",
+            ],
+            fixes: [
+                "Fixed confirmation prompts from background tasks not showing in the main conversation; they now appear directly beneath the task's status line.",
+                "Fixed resumed background tasks showing internal restart notes inside your message bubble and recent history titles.",
+                "Fixed the remove button on attached image thumbnails being hard to click when multiple images are lined up, and sent images now appear in your bubble immediately.",
+                "Fixed finished background tasks posting redundant reports when the main conversation already shared the result.",
+            ]
+        ),
+        Entry(
             version: "0.9.74",
             date: "2026-12-18",
             improvements: [

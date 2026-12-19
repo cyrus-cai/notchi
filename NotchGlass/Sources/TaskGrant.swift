@@ -28,6 +28,11 @@ struct TaskGrant: Codable, Sendable {
     /// The user's message the task was started from, word for word.
     let userWords: String
     let grantedAt: Date
+    /// The user's message behind the task's newest round, when the task was
+    /// given more work after it ended (`start_task` with task_id). On
+    /// 2026-12-19 00:36 "继续" resumed a task whose round still read the
+    /// first request's words ("2002 10 09"), and it stopped after two surveys.
+    var latestWords: String?
 }
 
 /// The grants of background tasks, by sub-thread id, in
@@ -70,6 +75,23 @@ final class TaskGrantStore: @unchecked Sendable {
         }
         let snapshot = Dictionary(uniqueKeysWithValues: grants.map { ($0.key.uuidString, $0.value) })
         lock.unlock()
+        save(snapshot)
+    }
+
+    /// The user's words behind a round that gives an existing task more work.
+    func setLatestWords(thread: UUID, words: String) {
+        let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lock.lock()
+        guard var grant = grants[thread] else { lock.unlock(); return }
+        grant.latestWords = trimmed
+        grants[thread] = grant
+        let snapshot = Dictionary(uniqueKeysWithValues: grants.map { ($0.key.uuidString, $0.value) })
+        lock.unlock()
+        save(snapshot)
+    }
+
+    private func save(_ snapshot: [String: TaskGrant]) {
         guard let url = fileURL, let data = try? JSONEncoder().encode(snapshot) else { return }
         try? data.write(to: url, options: .atomic)
     }

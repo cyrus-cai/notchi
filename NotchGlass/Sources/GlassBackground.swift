@@ -535,8 +535,8 @@ struct GlassMaterial: View {
 /// Lives as its own view (not a layer inside `GlassMaterial`'s masked group) so it
 /// can be stamped over the island after the body is composited — the highlight
 /// traces the edge crisply instead of being masked away with the fill.
-struct IslandRim: View, Animatable {
-    var shape: NotchShape
+struct IslandRim<S: InsettableShape>: View, Animatable {
+    var shape: S
     /// The glass capsule: it touches no bezel, so the rim runs all the way
     /// round, lit at the top as well as the bottom.
     /// 0 to 1; animatable so the top light fades in and out with the morph.

@@ -1821,6 +1821,11 @@ struct ComposeImagesAttachedLine: View {
     /// A task can carry 20 images, far more than fits across the panel or a
     /// detached window, so the strip shows the first few and counts the rest.
     private static let stripMax = 6
+    /// How far the remove badge's center sits past the thumbnail's corner.
+    private static let badgeOverhang: CGFloat = 5
+    /// How far the hover area reaches past the corner: to the badge's far edge
+    /// (its 15 pt circle around a center `badgeOverhang` out).
+    private static let badgeReach: CGFloat = 13
     /// The remove badge: dark on the notch glass, white in a light window,
     /// where the dark badge hid its dark xmark.
     private static let removeFill = Tokens.adaptive(dark: .black.withAlphaComponent(0.66),
@@ -1854,10 +1859,19 @@ struct ComposeImagesAttachedLine: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain).exemptsDoubleClickPin()
-                    .offset(x: 5, y: -5)
+                    .offset(x: Self.badgeOverhang, y: -Self.badgeOverhang)
                     .opacity(hoveredIndex == index ? 1 : 0)
                     .allowsHitTesting(hoveredIndex == index)
                 }
+                // The badge sticks out past the thumbnail's top-right corner,
+                // over the next thumbnail. The hover area takes in that corner,
+                // so moving onto the badge keeps this thumbnail hovered, and the
+                // hovered thumbnail draws above its neighbour, so the click
+                // reaches its badge and not the next thumbnail. Without both, a
+                // badge that overlaps a neighbour could never be clicked.
+                .padding(.top, Self.badgeReach)
+                .padding(.trailing, Self.badgeReach)
+                .contentShape(Rectangle())
                 .onHover { inside in
                     withAnimation(.easeOut(duration: Tokens.rowFade)) {
                         hoveredIndex = inside
@@ -1865,6 +1879,9 @@ struct ComposeImagesAttachedLine: View {
                             : (hoveredIndex == index ? nil : hoveredIndex)
                     }
                 }
+                .padding(.top, -Self.badgeReach)
+                .padding(.trailing, -Self.badgeReach)
+                .zIndex(hoveredIndex == index ? 1 : 0)
             }
             if images.count > Self.stripMax {
                 Button { presentLightbox(at: Self.stripMax) } label: {
@@ -2490,23 +2507,47 @@ struct ProcessChip: View {
     static let subThread = "🧵"
 }
 
-/// The action line under an answer: "Continue" on a cut-off answer. The capture
-/// line's face, below the answer instead of above it.
+/// The action pill under an answer: "Continue" on a cut-off answer, and the
+/// choice buttons under `UserQuestionCard`. Wears the conversation's own Liquid
+/// Glass bubble surface (`OptionalSmokedGlass` on the desktop card so it stays
+/// legible over any wallpaper, `AnswerBubbleBackground` inside the notch panel).
 struct AnswerLineButton: View {
     let title: String
     let font: CGFloat
     let action: () -> Void
+    @Environment(\.chatBubbleGlass) private var onDesktop
     @State private var hovering = false
+    @State private var pillHeight: CGFloat = 0
+
+    private var pillRadius: CGFloat {
+        guard pillHeight > 0 else {
+            return onDesktop ? ChatBubbleChrome.glassPillRadius : ChatBubbleChrome.pillRadius
+        }
+        return pillHeight / 2
+    }
 
     var body: some View {
+        let radius = pillRadius
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         Button(action: action) {
             Text(title)
-                .sfFont(font)
+                .sfFont(font, weight: .medium)
                 .lineLimit(1)
-                .foregroundStyle(hovering ? Tokens.text2 : Tokens.text3)
-                .contentShape(Rectangle())
+                .foregroundStyle(hovering ? Tokens.text1 : Tokens.text2)
+                .padding(.horizontal, onDesktop ? 14 : 12)
+                .padding(.vertical, onDesktop ? 7 : 5)
+                .modifier(OptionalSmokedGlass(radius: radius, on: onDesktop))
+                .background {
+                    if !onDesktop {
+                        AnswerBubbleBackground(shape: shape)
+                    }
+                }
+                .contentShape(shape)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                    if abs(pillHeight - h) > 0.5 { pillHeight = h }
+                }
         }
-        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .buttonStyle(PlatePressStyle()).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
     }
@@ -3735,6 +3776,8 @@ struct AssistantTurnView: View {
     @State private var userExpanded: Bool? = nil
     /// The wait line's ideal width, which sizes the card before the answer has text.
     @State private var waitRowWidth: CGFloat = 0
+    /// The last non-nil `activity` of this round (see `waitLine`).
+    @State private var heldActivity: String? = nil
 
     /// False until the block has drawn once, so its first appearance can OPEN
     /// rather than pop in at full height.
@@ -3921,7 +3964,9 @@ struct AssistantTurnView: View {
 
     /// The reading block is up while the round is still reading results, then
     /// disappears once the answer starts (no settled "Searched the web" label).
-    private var showsReadingBlock: Bool { !sources.isEmpty && streaming && !hasText }
+    /// The source list under the search line is not shown: the wait row says
+    /// what is being searched and nothing more.
+    private var showsReadingBlock: Bool { false }
 
     /// Open while the round is still reading, shut once it has spoken — unless the
     /// reader has taken the block over, in which case their call stands.
@@ -3954,6 +3999,9 @@ struct AssistantTurnView: View {
     /// line, or the mood word. nil = nothing to show.
     private var waitLine: String? {
         if let activity { return activity }
+        // A cleared activity keeps the last line up until the next one
+        // replaces it: the row never drops back to the bare mark mid-round.
+        if streaming, let heldActivity { return heldActivity }
         return thinkingWord.isEmpty ? nil : thinkingWord
     }
 
@@ -4355,7 +4403,6 @@ struct AssistantTurnView: View {
             if !streaming, hasText, !typing, let onContinue {
                 AnswerLineButton(title: L("result.continue"),
                                  font: waitFont, action: onContinue)
-                    .padding(.leading, flat ? 0 : ChatBubbleChrome.horizontalPad)
                     .transition(.opacity)
             }
         }
@@ -4375,7 +4422,13 @@ struct AssistantTurnView: View {
             syncPacer(layout)
         }
         .onChange(of: layout.rest) { _, _ in syncPacer(linkLayout) }
-        .onChange(of: streaming) { _, _ in syncPacer(linkLayout) }
+        .onChange(of: streaming) { _, now in
+            syncPacer(linkLayout)
+            if !now { heldActivity = nil }
+        }
+        .onChange(of: activity, initial: true) { _, now in
+            if let now { heldActivity = now }
+        }
     }
 
     /// A chat answer is held back while it streams: its bubble keeps the
@@ -4420,9 +4473,11 @@ struct AssistantTurnView: View {
                 waitRow(waitLine)
                     .padding(.leading, -waitOrbPull)
                     .frame(height: Self.lineHeight(cardFont), alignment: .leading)
+                    .transition(.opacity)
             } else {
                 ThinkingDots(minHeight: Self.lineHeight(cardFont))
                     .fixedSize()
+                    .transition(.opacity)
             }
         }
         .allowsHitTesting(false)
@@ -5702,19 +5757,17 @@ struct UserQuestionCard: View {
                 }
             }
             if question.inlineOptions {
-                HStack(spacing: 16) {
+                HStack(spacing: 8) {
                     ForEach(Array(question.options.enumerated()), id: \.element) { index, option in
                         AnswerLineButton(title: option, font: font) { pick(option, at: index) }
                     }
                 }
-                .padding(.leading, flat ? 0 : ChatBubbleChrome.horizontalPad)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(question.options.enumerated()), id: \.element) { index, option in
                         AnswerLineButton(title: option, font: font) { pick(option, at: index) }
                     }
                 }
-                .padding(.leading, flat ? 0 : ChatBubbleChrome.horizontalPad)
             }
         }
     }

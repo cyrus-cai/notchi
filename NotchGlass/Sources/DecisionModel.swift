@@ -98,6 +98,15 @@ enum OwnDecisionModel {
         DecisionModel.current == .jevKey ? await TypeSafeJevClient.checkLink(address)
             : await DecisionEndpointClient.checkLink(address)
     }
+    /// Only Jev answers this; with another endpoint `mac_control` hands the
+    /// step back to the main model.
+    static func locate(_ q: MacControlLocate.Question) async -> NoNoAccount.LocateVerdict? {
+        DecisionModel.current == .jevKey ? await TypeSafeJevClient.locate(q) : nil
+    }
+    /// Autonomous multi-step UI loop; only Jev answers this.
+    static func drive(_ q: MacControlDrive.Question) async -> NoNoAccount.DriveVerdict? {
+        DecisionModel.current == .jevKey ? await TypeSafeJevClient.drive(q) : nil
+    }
     /// Settings' Test: one link check of a plain address through the picked
     /// model, so it probes the key, the endpoint and the reply format at once.
     static func test() async -> ConnectivityTest.Result {
@@ -302,6 +311,22 @@ enum TypeSafeJevClient {
                                         emoji: tapback.emoji.isEmpty ? nil : tapback.emoji)
     }
 
+    /// The same request as the gateway's `/v1/locate` (`backend/src/locate.ts`).
+    static func locate(_ q: MacControlLocate.Question) async -> NoNoAccount.LocateVerdict? {
+        let request = MacControlLocate.request(q)
+        guard let answers = await ask(surface: "locate", state: request.state, questions: request.questions,
+                                      timeout: 5) else { return nil }
+        return MacControlLocate.verdict(answers)
+    }
+
+    /// The same request as the gateway's `/v1/drive` (`backend/src/locate.ts`).
+    static func drive(_ q: MacControlDrive.Question) async -> NoNoAccount.DriveVerdict? {
+        let request = MacControlDrive.request(q)
+        guard let answers = await ask(surface: "drive", state: request.state, questions: request.questions,
+                                      timeout: 5) else { return nil }
+        return MacControlDrive.verdict(answers)
+    }
+
     static func checkLink(_ address: String) async -> NoNoAccount.LinkVerdict? {
         let host = URL(string: address)?.host ?? ""
         let questions: [String: Any] = ["risky": ["type": "noul", "instructions": linkInstructions,
@@ -322,6 +347,37 @@ enum TypeSafeJevClient {
               let p = ((answers["continues"] as? [String: Any])?["noul"] as? NSNumber)?.doubleValue
         else { return nil }
         return NoNoAccount.FollowUpVerdict(verdict: p >= 0.5 ? "suggest" : "skip", probability: p)
+    }
+
+    private static let contextInstructions = "`new_message` is the newest message a person sent to their assistant. `EXCHANGE` is one earlier exchange from the same conversation. Decide whether `EXCHANGE` is needed to understand what `new_message` asks: what it refers to, compares, narrows down, or continues. The text may be in any language."
+    private static let contextCriteria: [String: String] = [
+        "true": "Without this exchange the new message is ambiguous or would be misread: it refers back to something here (a product, a plan, a name, a choice, a condition such as 'which of them supports X'), continues this task, or asks about this answer.",
+        "false": "The new message is understood the same way without this exchange: it stands on its own or is about a different subject.",
+    ]
+
+    /// Same questions as the gateway's `/v1/contextpick` (`backend/src/contextpick.ts`).
+    static func pickContext(message: String, turns: [String]) async -> NoNoAccount.ContextPick? {
+        var state: [String: Any] = ["new_message": message]
+        var questions: [String: Any] = [:]
+        for (i, turn) in turns.enumerated() {
+            let key = "exchange_\(i + 1)"
+            state[key] = turn
+            questions["needed_\(i + 1)"] = [
+                "type": "noul",
+                "instructions": contextInstructions.replacingOccurrences(of: "EXCHANGE", with: key),
+                "criteria": contextCriteria,
+            ]
+        }
+        guard let answers = await ask(surface: "contextpick", state: state,
+                                      questions: questions, timeout: 2.5) else { return nil }
+        var probabilities: [Double] = []
+        for i in turns.indices {
+            guard let p = ((answers["needed_\(i + 1)"] as? [String: Any])?["noul"] as? NSNumber)?.doubleValue
+            else { return nil }
+            probabilities.append(p)
+        }
+        let keep = probabilities.indices.filter { probabilities[$0] >= 0.5 }
+        return NoNoAccount.ContextPick(keep: keep, probabilities: probabilities)
     }
 
     static func checkMemory(question: String, answer: String) async -> NoNoAccount.MemoryCheckVerdict? {

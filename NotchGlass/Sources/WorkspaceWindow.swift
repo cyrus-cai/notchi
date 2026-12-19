@@ -54,14 +54,23 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
     /// `from` is the island's glass in screen points: a first open grows the
     /// window out of it.
     func present(model: NotchModel, from spawn: NSRect? = nil) {
+        #if DEBUG
+        TMPClickProbe.log("present start")
+        #endif
         self.model = model
         let resolvedSpawn = spawn
             ?? NSApp.windows.first(where: { $0 is NotchPanel && $0.isVisible })?.frame
         let isNew = window == nil
         let window = self.window ?? makeWindow(model: model)
         let wasShown = window.isVisible && !window.isMiniaturized
+        #if DEBUG
+        TMPClickProbe.log("window ready new=\(isNew) shown=\(wasShown)")
+        #endif
         model.workspaceShown = true
         model.claimWorkspace()
+        #if DEBUG
+        TMPClickProbe.log("claimed")
+        #endif
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         if wasShown {
@@ -72,6 +81,10 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         }
         if !wasShown { onVisibilityChange?(true) }
         model.requestInputFocus()
+        #if DEBUG
+        TMPClickProbe.log("present end")
+        DispatchQueue.main.async { TMPClickProbe.log("next runloop") }
+        #endif
     }
 
     /// The summon hot key while the window holds the conversation: put away

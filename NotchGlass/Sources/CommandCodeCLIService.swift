@@ -493,6 +493,7 @@ struct CommandCodeCLIService: AIService {
         req.timeoutInterval = 10
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue(cliVersion, forHTTPHeaderField: "x-command-code-version")
+        applyZeroDataRetention(to: &req)
         let done = DispatchSemaphore(value: 0)
         var ids: [String] = []
         ProxyConfig.urlSession.dataTask(with: req) { data, response, _ in
@@ -543,6 +544,7 @@ struct CommandCodeCLIService: AIService {
     /// `startupError` reports.
     private static func probe(_ path: String) -> (models: [CatalogEntry]?, error: String?) {
         let p = ShellEnvironment.makeProcess(path, ["--list-models", "--no-auto-update"])
+        applyZeroDataRetention(to: p)
         let out = Pipe()
         let err = Pipe()
         p.standardOutput = out
@@ -717,6 +719,7 @@ struct CommandCodeCLIService: AIService {
         }
         let p = ShellEnvironment.makeProcess(path, args,
                                              cwd: FileManager.default.temporaryDirectory)
+        applyZeroDataRetention(to: p)
         let pipe = Pipe()
         // The refusal goes to **stderr** (verified on v1.26.0; exit status 1), but
         // both streams land in one pipe so a build that moves it to stdout doesn't
@@ -814,6 +817,18 @@ struct CommandCodeCLIService: AIService {
     static let zeroDataRetentionKey = "commandCode.zeroDataRetention"
     static var zeroDataRetention: Bool { UserDefaults.standard.bool(forKey: zeroDataRetentionKey) }
 
+    /// Command Code's ZDR opt-in is the `x-cmd-zdr: 1` header on every HTTP
+    /// request, and `CMD_ZDR=1` in the environment of every CLI process.
+    private static func applyZeroDataRetention(to req: inout URLRequest) {
+        guard zeroDataRetention else { return }
+        req.setValue("1", forHTTPHeaderField: "x-cmd-zdr")
+    }
+
+    private static func applyZeroDataRetention(to p: Process) {
+        guard zeroDataRetention else { return }
+        p.environment?["CMD_ZDR"] = "1"
+    }
+
     /// `x-command-code-version` when the installed CLI's `package.json` can't be
     /// read. The gateway refuses a request without a version.
     private static let fallbackCLIVersion = "1.84.0"
@@ -890,6 +905,7 @@ struct CommandCodeCLIService: AIService {
                                          uniquingKeysWith: { a, _ in a })
                 var emittedAny = false
                 var attempt = 0
+                var sendMessages = wireMessages
                 // The harness's effort for this round (`ReasoningEffortHint`), when
                 // the model takes it. The CLI sends it as `params.reasoning_effort`.
                 var effort = Self.wireEffort(ReasoningEffortHint.current, for: picked)
@@ -908,13 +924,11 @@ struct CommandCodeCLIService: AIService {
                         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
                         req.setValue(Self.cliVersion, forHTTPHeaderField: "x-command-code-version")
                         req.setValue("production", forHTTPHeaderField: "x-cli-environment")
-                        if Self.zeroDataRetention {
-                            req.setValue("1", forHTTPHeaderField: "x-cmd-zdr")
-                        }
+                        Self.applyZeroDataRetention(to: &req)
                         req.setValue("false", forHTTPHeaderField: "x-co-flag")
                         req.httpBody = try JSONSerialization.data(
                             withJSONObject: Self.requestBody(model: modelID, system: system,
-                                                             messages: wireMessages, tools: tools,
+                                                             messages: sendMessages, tools: tools,
                                                              effort: effort, threadID: threadID),
                             options: [.sortedKeys])
 
@@ -933,6 +947,15 @@ struct CommandCodeCLIService: AIService {
                                body.lowercased().contains("effort") {
                                 Self.refuseEffort(for: picked)
                                 effort = nil
+                                continue
+                            }
+                            // A model that refuses images: remember it (the next
+                            // round's tools then return text) and send this turn
+                            // with each image replaced by a line saying so.
+                            if (400..<500).contains(http.statusCode), Self.hasImages(sendMessages),
+                               VisionProbe.isSignal(body) {
+                                VisionProbe.remember(picked)
+                                sendMessages = Self.withoutImages(sendMessages)
                                 continue
                             }
                             throw Self.httpError(status: http.statusCode, body: body, response: http)
@@ -1133,6 +1156,7 @@ struct CommandCodeCLIService: AIService {
         req.timeoutInterval = 10
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue(cliVersion, forHTTPHeaderField: "x-command-code-version")
+        applyZeroDataRetention(to: &req)
         guard let (data, response) = try? await ProxyConfig.urlSession.data(for: req),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1242,6 +1266,30 @@ struct CommandCodeCLIService: AIService {
         }
     }
 
+    /// Whether any gateway message carries an image part.
+    fileprivate static func hasImages(_ messages: [[String: Any]]) -> Bool {
+        messages.contains { m in
+            (m["content"] as? [[String: Any]])?.contains { $0["type"] as? String == "image" } ?? false
+        }
+    }
+
+    /// The messages with every image part replaced by a text part that says
+    /// the model cannot read images.
+    fileprivate static func withoutImages(_ messages: [[String: Any]]) -> [[String: Any]] {
+        messages.map { m in
+            guard let parts = m["content"] as? [[String: Any]],
+                  parts.contains(where: { $0["type"] as? String == "image" }) else { return m }
+            var copy = m
+            copy["content"] = parts.map { part -> [String: Any] in
+                guard part["type"] as? String == "image" else { return part }
+                return ["type": "text",
+                        "text": "[An image was here. This model cannot read images: use text results, "
+                            + "such as mac_control action=read, or OCR.]"]
+            }
+            return copy
+        }
+    }
+
     /// Harness conversation as gateway messages. A tool call is an assistant
     /// `tool-call` part; its result is a `tool` turn whose `tool-result` names the
     /// same call id and tool.
@@ -1277,6 +1325,23 @@ struct CommandCodeCLIService: AIService {
                             "output": ["type": r.isError ? "error-text" : "text", "value": value]]
                 }
                 out.append(["role": "tool", "content": parts])
+                // A tool-result part carries text only, so a capture (mac_control
+                // look, current_context) goes in a user turn after it, as
+                // `OpenAICompatAIService` sends it. Before this, every Command
+                // Code model got "attached as an image" and no image: on
+                // 2026-12-19 16:02 a survey task looked at Ardia four times, saw
+                // nothing, and spent minutes on screencapture and OCR.
+                let images = results.flatMap(\.images)
+                if !images.isEmpty {
+                    var imageParts: [[String: Any]] = [["type": "text",
+                                                        "text": "Captured screen image from tool result:"]]
+                    imageParts += images.map {
+                        ["type": "image",
+                         "image": "data:\($0.mediaType);base64,\($0.base64)",
+                         "mimeType": $0.mediaType]
+                    }
+                    out.append(["role": "user", "content": imageParts])
+                }
             }
         }
         return out
@@ -1391,6 +1456,7 @@ struct CommandCodeCLIService: AIService {
         default:
             if CommandCodeError.isAuthFailure(detail) { return CommandCodeError.authExpired }
             if status == 403 { return CommandCodeError.modelRefused(CommandCodeError.reasonWithoutCLISteps(detail)) }
+            if CommandCodeError.isBusy(detail) { return CommandCodeError.modelBusy }
             return CommandCodeError.runFailed(detail.isEmpty ? "HTTP \(status)" : detail)
         }
     }
@@ -1406,6 +1472,7 @@ struct CommandCodeCLIService: AIService {
         if status == 402 { return CommandCodeError.outOfCredits }
         if status == 401 || CommandCodeError.isAuthFailure(message) { return CommandCodeError.authExpired }
         if status == 403 { return CommandCodeError.modelRefused(CommandCodeError.reasonWithoutCLISteps(message)) }
+        if status == 503 || status == 529 || CommandCodeError.isBusy(message) { return CommandCodeError.modelBusy }
         return CommandCodeError.runFailed(message.isEmpty ? "unknown error" : message)
     }
 }
@@ -1438,6 +1505,11 @@ enum CommandCodeError: LocalizedError {
     case spawnFailed(String)
     case runFailed(String)
     case noOutput
+    /// The upstream model has no capacity. On 2026-12-19 16:00 the gateway
+    /// sent "Failed after 3 attempts. Last error: The model is at capacity"
+    /// mid-stream, and the user read it as raw English after a long Thinking
+    /// with no sign of whose fault it was.
+    case modelBusy
 
     /// The CLI's documented exit codes — the most reliable classifier it offers,
     /// since the human-readable reason is free text that changes with every release.
@@ -1459,6 +1531,13 @@ enum CommandCodeError: LocalizedError {
             || m.contains("failed to authenticate")
             || m.contains("invalid api key")
             || (m.contains("session") && m.contains("expired"))
+    }
+
+    /// Whether a failure says the provider's model has no capacity right now.
+    static func isBusy(_ message: String) -> Bool {
+        let m = message.lowercased()
+        return m.contains("at capacity") || m.contains("overloaded")
+            || m.contains("no capacity") || m.contains("service unavailable")
     }
 
     /// The gateway's reason without the sentences that tell a `cmd` user what to
@@ -1492,6 +1571,7 @@ enum CommandCodeError: LocalizedError {
         default: break
         }
         if isAuthFailure(message) { return .authExpired }
+        if isBusy(message) { return .modelBusy }
         return .runFailed(message)
     }
 
@@ -1503,6 +1583,7 @@ enum CommandCodeError: LocalizedError {
         case .rateLimited:  return L("commandcode.error.rateLimited")
         case .outOfCredits: return L("commandcode.error.outOfCredits")
         case .noOutput:     return L("commandcode.error.noOutput")
+        case .modelBusy:    return L("commandcode.error.modelBusy")
         case .spawnFailed(let d):
             let base = L("commandcode.error.spawnFailed")
             return d.isEmpty ? base : "\(base) (\(d))"

@@ -237,9 +237,57 @@ enum LinkLine {
         return out
     }
 
+    /// Extracts any allowed `x-apple.systempreferences:` URLs appearing anywhere
+    /// on `line` (bare, backtick-wrapped, parenthesized, or markdown-linked) so
+    /// raw System Settings URIs never leak as ugly unclickable text in a bubble.
+    static func extractSystemSettings(_ line: String) -> (text: String?, links: [(URL, String?)])? {
+        guard line.localizedCaseInsensitiveContains("x-apple.systempreferences:") else { return nil }
+        // Match markdown `[label](x-apple.systempreferences:...)` first, then bare URIs.
+        let pattern = #"\[([^\]]+)\]\(\s*(x-apple\.systempreferences:[^\s\)<>`"]+)\s*\)|[`<(（]?(x-apple\.systempreferences:[^\s\)<>`"，。；：！？]+)[`>)）]?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let ns = line as NSString
+        let matches = regex.matches(in: line, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return nil }
+
+        var links: [(URL, String?)] = []
+        var keptRanges: [NSRange] = []
+        for match in matches {
+            let isMarkdown = match.range(at: 2).location != NSNotFound
+            let urlRange = isMarkdown ? match.range(at: 2) : match.range(at: 3)
+            var rawURL = ns.substring(with: urlRange)
+            while let last = rawURL.last, ".,;:!?。，；：！？、".contains(last) { rawURL.removeLast() }
+            guard let url = URL(string: rawURL), SystemSettingsLink.isAllowed(url) else { continue }
+            let label: String? = isMarkdown ? ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces) : nil
+            links.append((url, label?.isEmpty == false ? label : nil))
+            keptRanges.append(match.range)
+        }
+        guard !links.isEmpty else { return nil }
+
+        var cleaned = line
+        for range in keptRanges.reversed() {
+            if let swiftRange = Range(range, in: cleaned) {
+                cleaned.removeSubrange(swiftRange)
+            }
+        }
+        cleaned = cleaned
+            .replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        // Drop dangling lead-in colon left behind when a line was e.g. "也可以直接点这个跳转：<uri>".
+        while let last = cleaned.last, ":：".contains(last) {
+            cleaned.removeLast()
+            cleaned = cleaned.trimmingCharacters(in: .whitespaces)
+        }
+        return (cleaned.isEmpty ? nil : cleaned, links)
+    }
+
     /// The same page written two ways (`https://obsidian.md` and
     /// `https://www.obsidian.md/`) has one key.
     static func key(_ url: URL) -> String {
+        if SystemSettingsLink.isAllowed(url) {
+            return url.absoluteString.lowercased()
+        }
         var path = url.path
         while path.hasSuffix("/") { path.removeLast() }
         return host(url) + path + (url.query.map { "?" + $0 } ?? "")
@@ -274,8 +322,12 @@ enum LinkLine {
         while let last = s.last, ".,;:!?。，；：！？、".contains(last) { s.removeLast() }
         guard !s.isEmpty, !s.contains(where: \.isWhitespace),
               let url = URL(string: s),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
+              let scheme = url.scheme?.lowercased()
+        else { return nil }
+        if SystemSettingsLink.isAllowed(url) {
+            return (url, label?.isEmpty == false ? label : nil)
+        }
+        guard (scheme == "http" || scheme == "https"),
               let host = url.host, !host.isEmpty
         else { return nil }
         return (url, label?.isEmpty == false ? label : nil)
@@ -323,7 +375,9 @@ enum LinkLine {
         }
         guard !s.contains(where: \.isWhitespace) else { return false }
         let lower = s.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") { return true }
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            || lower.hasPrefix("x-apple.systempreferences:") { return true }
+        if lower.count >= 6, "x-apple.systempreferences:".hasPrefix(lower) { return true }
         return lower.count >= 4 && ("https://".hasPrefix(lower) || "http://".hasPrefix(lower))
     }
 
@@ -2843,7 +2897,7 @@ enum ShellRisk {
         guard walks.contains(where: lowered.contains) else { return nil }
         return """
         Not run: run_shell does not click or read controls inside another app's window. \
-        Use mac_control (action=read, then click, fill, type or key by element number); \
+        Use mac_control (action=run with the steps); \
         load it with load_tools when it is not in your tools.
         """
     }
@@ -3367,6 +3421,13 @@ struct StartTaskTool: NotchTool {
         + "finish line come from the user. How to do the work is yours: choose tools from their own "
         + "descriptions. A tool, source or command named below is a suggestion unless the context "
         + "says the user asked for it.]"
+
+    /// The brief as the user reads it: without `delegationHeader`.
+    static func visibleBrief(_ text: String) -> String {
+        guard text.hasPrefix(delegationHeader) else { return text }
+        return String(text.dropFirst(delegationHeader.count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 /// Sends a running task more instructions, or gives a finished one its next

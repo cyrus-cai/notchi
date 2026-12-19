@@ -1,5 +1,25 @@
 import Foundation
 
+/// Turns a streaming reasoning channel into a status line for the wait row:
+/// the latest finished sentence, at most once every `interval` seconds, so the
+/// row says what the model is working on instead of a fixed "Thinking…".
+struct ReasoningStatusTicker {
+    static let interval: TimeInterval = 5
+    private var last: String? = nil
+    private var lastAt = Date.distantPast
+
+    /// The line to show now, or nil when the row should keep what it has.
+    mutating func next(from reasoning: String, now: Date = Date()) -> String? {
+        guard now.timeIntervalSince(lastAt) >= Self.interval,
+              let line = ReasoningPreview.settledLine(from: reasoning, limit: 60),
+              line != last
+        else { return nil }
+        last = line
+        lastAt = now
+        return line
+    }
+}
+
 enum ReasoningPreview {
     /// Last non-empty line of a thinking block, clipped for the wait line / fold
     /// preview. Markdown wrappers are presentation noise here.
@@ -649,8 +669,8 @@ extension NotchTool {
 }
 
 /// Optional `activity` parameter injected into advertised tool schemas so the
-/// model can supply a short, user-language present-tense status line ("Checking
-/// installed CLIs", "正在检查本机 CLI") instead of surfacing raw commands.
+/// model can supply a short, user-language first-person status line ("I'm checking
+/// which CLIs are installed", "我在查本机装了哪些 CLI") instead of surfacing raw commands.
 /// Stripped before `tool.execute` whenever the tool itself didn't declare it,
 /// so strict schemas (such as MCP servers) never reject the extra key.
 enum ToolActivityParam {
@@ -668,9 +688,13 @@ enum ToolActivityParam {
         var props = (out["properties"] as? [String: Any]) ?? [:]
         props[key] = [
             "type": "string",
-            "description": "Short present-tense phrase in the user's language telling them what you're doing right now (e.g. \"Checking installed CLIs\" or \"正在检查本机 CLI\"). Keep it brief; no raw commands or paths.",
+            "description": "One short first-person sentence in the user's language: what you are doing right now, on what, and the work it takes (e.g. \"I'm comparing flights from Shanghai to Tokyo across airlines and dates\" or \"我在逐个对比上海到东京各家航司、各个日期的航班\"). Never make it sound quick or trivial. Shown to the user as the status line while they wait. No raw commands or paths.",
         ]
         out["properties"] = props
+        // Required, so every call carries the line the wait row shows.
+        var required = (out["required"] as? [String]) ?? []
+        if !required.contains(key) { required.append(key) }
+        out["required"] = required
         return out
     }
 
@@ -983,6 +1007,10 @@ struct AgentHarness {
     /// Optional per-turn override (e.g. "medium" for planning/closing turns,
     /// "low" for routine tool execution). Falls back to `reasoningEffort`.
     var reasoningEffortForTurn: ((_ iteration: Int, _ forceNoTools: Bool) -> String?)? = nil
+    /// Awaited once, before the first step shows text or runs a tool. True
+    /// means another path answered the message (`MacControlTool.fastClick`)
+    /// and the run ends without output.
+    var firstOutputGate: (() async -> Bool)? = nil
 
     /// When true, the first turn of a question whose answer moves with time is
     /// issued with `web_search` required — the model cannot skip it and reply
@@ -1146,6 +1174,7 @@ struct AgentHarness {
              onRetract: RetractSink? = nil,
              onLead: LeadSink? = nil) async throws {
         var convo = messages
+        var outputGate = firstOutputGate
         // Set once the first tool turn's opening sentence was kept as the lead.
         var leadKept = false
         // The lead on the user's screen that the model has not yet been told
@@ -1263,6 +1292,9 @@ struct AgentHarness {
         // The held reply said it would act now (`ReplyIntent.willDo`): it stays
         // on screen whatever the check turn does, and that turn's text follows it.
         var heldReplyStays = false
+        // The held reply was judged to say something was done with no tool run
+        // at all: it is never shown again, whatever the check round answers.
+        var heldReplyFalse = false
         // Tools taken off the wire after failing the same way again and again
         // (`repeatFailureLimit`), and the failure counts that decide it.
         var withdrawn: Set<String> = []
@@ -1359,8 +1391,6 @@ struct AgentHarness {
             // an intermittent provider glitch. The filter swallows that markup so
             // the user never sees raw `<|DSML|invoke …>` soup in the answer.
             var markupFilter = ToolMarkupFilter()
-            var lastReasoningStatus: String? = nil
-            var lastReasoningStatusAt = Date.distantPast
             var turnModel: String? = nil
 
             if let thread = trajectoryThread {
@@ -1387,28 +1417,26 @@ struct AgentHarness {
             do {
                 for try await event in turnEvents {
                     try Task.checkCancellation()
+                    if let gate = outputGate {
+                        switch event {
+                        case .text, .toolCallStarted, .toolCall, .finished:
+                            outputGate = nil
+                            if await gate() { return }
+                        default: break
+                        }
+                    }
                     switch event {
                 case .reasoningStarted:
                     // A real provider event replaces the previously silent
                     // pre-tool wait without exposing the model's private notes.
-                    if !preserveFetchCue && !holdingToolActivity {
-                        onActivity(L("agent.activity.thinking"), .composing)
-                    }
+                    // No line yet: the row shows only the orb until a
+                    // tool or the answer gives it one.
+                    break
                 case .reasoningSummary(let summary):
-                    // Only provider-designated summaries reach this event. Keep
-                    // the one-line status compact enough for the result panel,
-                    // and only swap once a thought has settled — a growing
-                    // summary would otherwise melt the wait line on every token.
-                    if !preserveFetchCue && !holdingToolActivity,
-                       let label = Self.reasoningStatusLabel(summary),
-                       label != lastReasoningStatus {
-                        let now = Date()
-                        if now.timeIntervalSince(lastReasoningStatusAt) >= 1.2 {
-                            lastReasoningStatus = label
-                            lastReasoningStatusAt = now
-                            onActivity(label, .composing)
-                        }
-                    }
+                    // Reasoning is the model's private notes ("The user asks…"),
+                    // written about the user in the third person: it never
+                    // becomes the status line. The line comes from tool calls'
+                    // own `activity` sentences.
                     if reasoningAcc.isEmpty {
                         reasoningAcc = summary
                         onReasoning?(reasoningAcc)
@@ -1477,16 +1505,9 @@ struct AgentHarness {
                         }
                         isToolTurn = true
                     }
-                    let canonicalName = service.canonicalToolName(name)
-                    // While holding the previous round's status across the gap,
-                    // keep it steady until the assembled calls land with the
-                    // next real status rather than flashing an argument-less
-                    // preview ("Working…").
-                    if !holdingToolActivity || canonicalName == "ask_user" {
-                        let preview = [ToolInvocation(id: "", name: canonicalName, input: [:])]
-                        onActivity(activityLabel(for: preview, isRepeatRound: didTool),
-                                   Self.orbState(for: preview, isRepeatRound: didTool))
-                    }
+                    // The arguments, and the model's own status line in them,
+                    // have not landed yet: the current line stays until they do.
+                    _ = name
                     preserveFetchCue = false
                     // Text after this point is call-adjacent prose, not the answer
                     // displacing the label — don't let it clear the line.
@@ -1520,7 +1541,7 @@ struct AgentHarness {
                         onRetract?(shownThisTurn)
                         if spokenText.count >= shownThisTurn { spokenText.removeLast(shownThisTurn) }
                     }
-                    onActivity(L("agent.activity.thinking"), .composing)
+                    onActivity(nil, .composing)
                     try await StreamRetry.waitBeforeRetry(midTurnDrops, after: error)
                     continue
                 }
@@ -1588,8 +1609,19 @@ struct AgentHarness {
                 heldReply = nil
                 let stays = heldReplyStays
                 heldReplyStays = false
+                let falseClaim = heldReplyFalse
+                heldReplyFalse = false
                 let reply = assistantText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if pendingCalls.isEmpty, reply.isEmpty || reply.contains(ToolTrail.keepMarker) {
+                if falseClaim, pendingCalls.isEmpty, reply.isEmpty || reply.contains(ToolTrail.keepMarker) {
+                    // On 2026-12-19 13:42 "点好了，复制按钮按过了" came with no call,
+                    // and the check round answered [[keep]], so the user read it.
+                    onRetract?(held.count)
+                    if spokenText.hasSuffix(held) { spokenText.removeLast(held.count) }
+                    assistantText = L("agent.notDone")
+                    onActivity(nil, .composing)
+                    spokenText += assistantText
+                    onText(assistantText)
+                } else if pendingCalls.isEmpty, reply.isEmpty || reply.contains(ToolTrail.keepMarker) {
                     assistantText = held
                 } else if stays {
                     // The announced work: the reply that announced it stays, and
@@ -1693,10 +1725,10 @@ struct AgentHarness {
                 // screen, to start the work or to say it waits for the user.
                 if !claimCheckDone, !truncated, !forceNoTools, iteration < maxIterations,
                    !registry.isEmpty {
-                    let intent = await Self.replyIntent(service: checkService,
-                                                        question: question,
-                                                        answer: assistantText,
-                                                        stoppedPrevious: stoppedByMessage)
+                    let (intent, judged) = await Self.replyIntent(service: checkService,
+                                                                  question: question,
+                                                                  answer: assistantText,
+                                                                  stoppedPrevious: stoppedByMessage)
                     // Also after calls in the same answer: on 2026-12-10 15:57 two
                     // shell calls measured an image, the reply ended "现在把原图遮掉、
                     // 做成能点的领券交互" and nothing ran until the user asked seven
@@ -1705,12 +1737,22 @@ struct AgentHarness {
                     // the old note said "you called no tool" after four device calls).
                     let workRunning = await hasRunningWork?() ?? false
                     if intent == .willDo, !workRunning {
+                        // With no call in this answer and no task running, the
+                        // reply cannot be true, so the model is not asked to
+                        // vouch for it. On 2026-12-19 15:54 "跑起来了：只挑 10–50
+                        // 分的短问卷" came with no call, the check round answered
+                        // [[keep]], and the user asked for results of a task that
+                        // never existed. Now the reply is replaced: by the call's
+                        // outcome, by a new reply, or by `agent.notDone`.
+                        let unbacked = ranCalls.isEmpty && onRetract != nil
                         claimCheckDone = true
                         heldReply = assistantText
-                        heldReplyStays = true
+                        heldReplyStays = !unbacked
+                        heldReplyFalse = unbacked
                         convo.append(AgentMessage(kind: .text(role: "assistant", text: assistantText)))
                         convo.append(AgentMessage(kind: .text(role: "user",
-                                                              text: Self.unstartedWorkNote(ranCalls))))
+                                                              text: Self.unstartedWorkNote(ranCalls)
+                                                                + (unbacked ? Self.unseenReplyNote : ""))))
                         onActivity(nil, .composing)
                         iteration += 1
                         continue
@@ -1735,9 +1777,11 @@ struct AgentHarness {
                     }
                     let backing = await backingCalls?() ?? []
                     if intent == .done, onRetract != nil,
-                       let note = Self.unbackedClaimNote(answer: assistantText, calls: ranCalls + backing) {
+                       let note = Self.unbackedClaimNote(answer: assistantText, calls: ranCalls + backing,
+                                                         judged: judged) {
                         claimCheckDone = true
                         heldReply = assistantText
+                        heldReplyFalse = judged && (ranCalls + backing).isEmpty
                         convo.append(AgentMessage(kind: .text(role: "assistant", text: assistantText)))
                         // The questioned reply is taken back unless the check
                         // keeps it: the user does not see it. On 2026-12-03 14:25
@@ -1825,8 +1869,10 @@ struct AgentHarness {
             // completes a full appear → settle → disappear cycle. The fade in/out
             // itself is the view's `.transition(.opacity)` (see `turnView`).
             let shownAt = Date()
-            onActivity(activityLabel(for: pendingCalls, isRepeatRound: didTool),
-                       Self.orbState(for: pendingCalls, isRepeatRound: didTool))
+            let toolLabel = activityLabel(for: pendingCalls, isRepeatRound: didTool)
+            if let toolLabel {
+                onActivity(toolLabel, Self.orbState(for: pendingCalls, isRepeatRound: didTool))
+            }
             // Under the turn's context, so each tool run's record names the
             // part of the app that asked for it.
             let completed = await NoNoRequestContext.$current.withValue(requestContext) {
@@ -1920,8 +1966,10 @@ struct AgentHarness {
             preserveFetchCue = fetchedMaterial
             if fetchedMaterial {
                 // The read-the-results gap is still the search flow — keep the globe.
+                // Keep the tool's own line ("Searching …") through the read gap;
+                // no separate "Reading the results…" cue.
                 holdingToolActivity = false
-                onActivity(L("agent.activity.composing"), .searching)
+                if let toolLabel { onActivity(toolLabel, .searching) }
             } else if isAskUser {
                 holdingToolActivity = false
                 onActivity(nil, .composing)
@@ -2208,14 +2256,16 @@ struct AgentHarness {
     /// Screenshots sind gelöscht" came back in 15 tokens with no tool call, on
     /// a request that carried the tools and the "never say … you did not call a
     /// tool for" rule. The prompt rule alone does not hold on the small models.
-    static func unbackedClaimNote(answer: String, calls: [ToolInvocation]) -> String? {
+    /// `judged`: a model read the reply and said it claims work done; then a
+    /// reply with no call at all is not kept.
+    static func unbackedClaimNote(answer: String, calls: [ToolInvocation], judged: Bool = false) -> String? {
         let keep = "If your reply did not say that anything was done, reply with exactly "
             + ToolTrail.keepMarker + " and nothing else."
         if calls.isEmpty {
             return "[System note] Your reply says something was done, but you called no "
                 + "tool in this answer, so nothing was done. If the user asked you to do "
                 + "something, do it now with a tool and then report what the result says, "
-                + "or tell them plainly that it was not done. " + keep
+                + "or tell them plainly that it was not done." + (judged ? "" : " " + keep)
         }
         let acting = calls.filter(ToolTrail.acts)
         guard let last = acting.lastIndex(where: ToolTrail.failed),
@@ -2235,8 +2285,8 @@ struct AgentHarness {
     /// model reading the reply decides, not a word list. Without a service, or
     /// when the request fails, falls back to `ToolTrail.claimsDone`.
     static func replyIntent(service: AIService?, question: String, answer: String,
-                            stoppedPrevious: Bool = false) async -> ReplyIntent {
-        let fallback: ReplyIntent = ToolTrail.claimsDone(answer) ? .done : .neither
+                            stoppedPrevious: Bool = false) async -> (intent: ReplyIntent, byModel: Bool) {
+        let fallback: (intent: ReplyIntent, byModel: Bool) = (ToolTrail.claimsDone(answer) ? .done : .neither, false)
         guard let service else { return fallback }
         let system = """
         You read the last reply an assistant sent to a user. The assistant can act with tools. \
@@ -2276,10 +2326,10 @@ struct AgentHarness {
             }
         } catch { return fallback }
         let word = out.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if word.hasPrefix("WILL") { return .willDo }
-        if word.hasPrefix("DONE") { return .done }
-        if word.hasPrefix("CANNOT") { return .cannot }
-        if word.hasPrefix("NONE") { return .neither }
+        if word.hasPrefix("WILL") { return (.willDo, true) }
+        if word.hasPrefix("DONE") { return (.done, true) }
+        if word.hasPrefix("CANNOT") { return (.cannot, true) }
+        if word.hasPrefix("NONE") { return (.neither, true) }
         return fallback
     }
 
@@ -2307,6 +2357,17 @@ struct AgentHarness {
     /// The note for a reply that ends the run saying it is doing something
     /// now: what ran in this answer, and that nothing runs after the reply.
     static func unstartedWorkNote(_ calls: [ToolInvocation]) -> String {
+        // No call ran: nothing can have done the work, so there is no [[keep]].
+        // Work that goes on after this reply needs start_task.
+        if calls.isEmpty {
+            return "[System note] Your reply says you are doing something now, but you called "
+                + "no tool in this answer and no task is running, so nothing has started and "
+                + "nothing will run after this reply. Do the work now with a tool. For work "
+                + "that should keep going after you answer (many items, a long run, a report "
+                + "later), call start_task. Then report what the result shows. If you will "
+                + "not start it, or it waits for the user to answer first, write a new reply "
+                + "that says so plainly."
+        }
         let ran = calls.isEmpty
             ? "you called no tool in this answer, so nothing has started"
             : "the calls in this answer were:\n"
@@ -2566,7 +2627,9 @@ struct AgentHarness {
 
     /// Named from what the calls actually do (tool, site, command, query), not
     /// from the model's own `activity` phrase, which described its intent.
-    private func activityLabel(for calls: [ToolInvocation], isRepeatRound: Bool) -> String {
+    /// nil when the calls cannot be named more specifically than "working":
+    /// the caller then keeps whatever line is already up.
+    private func activityLabel(for calls: [ToolInvocation], isRepeatRound: Bool) -> String? {
         // Work leaving this Mac is named whatever runs beside it, so it never
         // reads like a local command.
         let cloud = calls.filter { $0.capability == CloudMachineTool.toolName }
@@ -2577,21 +2640,28 @@ struct AgentHarness {
             }
             return L(browsing ? "agent.activity.cloudBrowser" : "agent.activity.cloudMachine")
         }
-        if let first = calls.first, calls.count == 1 {
+        // The model's own sentence about what it is doing comes first.
+        if let own = ToolActivityParam.label(in: calls) { return own }
+        // Several calls at once: the first one that has a specific line.
+        for call in calls {
+            if let label = singleActivityLabel(call, isRepeatRound: isRepeatRound) { return label }
+        }
+        return nil
+    }
+
+    private func singleActivityLabel(_ first: ToolInvocation, isRepeatRound: Bool) -> String? {
+        do {
             switch first.capability {
             case WebSearchTool.toolName:
                 // Name what it's actually looking up once the arguments have
                 // landed — the same move `read_page` makes with its host. At
                 // `toolCallStarted` they're still streaming, so the generic line
                 // stands until the assembled call re-derives this.
-                if let q = Self.searchQuery(of: first) {
-                    return L(isRepeatRound ? "agent.activity.refiningQuery"
-                                           : "agent.activity.searchQuery", q)
-                }
+                // Fallback only: the model's own sentence normally names the
+                // search. The raw keywords never go in the line.
                 return L(isRepeatRound ? "agent.activity.refining" : "agent.activity.search")
             case SocialSearchTool.toolName:
                 let platform = SocialSearchTool.displayName((first.input["platform"] as? String) ?? "")
-                if let q = Self.searchQuery(of: first) { return L("agent.activity.socialSearch", platform, q) }
                 return L("agent.activity.socialSearchPlain", platform)
             case "ask_user": return L("agent.activity.askUser")
             case "read_clipboard": return L("agent.activity.clipboard")
@@ -2622,7 +2692,15 @@ struct AgentHarness {
             case ReadPhotosTool.toolName, ReadMailTool.toolName, DraftMailTool.toolName, ToolCatalog.mail.name:
                 return L("agent.activity.readFile")
             case ToolCatalog.clipboard.name: return L("agent.activity.clipboard")
-            case LoadToolsTool.toolName: return L("agent.activity.working")
+            case LoadToolsTool.toolName:
+                // Loading tools is setup: name what the loaded tools will do.
+                let asked = (first.input["tools"] as? [String])
+                    ?? (first.input["tools"] as? String).map { [$0] } ?? []
+                for name in asked where name != LoadToolsTool.toolName {
+                    let call = ToolInvocation(id: "", name: name, input: [:])
+                    if let label = singleActivityLabel(call, isRepeatRound: isRepeatRound) { return label }
+                }
+                return nil
             case ClipboardHistoryTool.toolName: return L("agent.activity.clipboardHistory")
             case WeatherTool.toolName: return L("agent.activity.weather")
             case TelegramChannelTool.toolName: return L("agent.activity.telegramChannel")
@@ -2637,7 +2715,7 @@ struct AgentHarness {
                     let shown = line.count > 48 ? String(line.prefix(48)) : line
                     return L("agent.activity.runningTool", shown)
                 }
-                return L("agent.activity.working")
+                return nil
             case "read_page":
                 // Read the host out of the url argument so it reads as an address
                 // ("Reading tmtpost.com"); fall back to the generic line if absent.
@@ -2646,7 +2724,7 @@ struct AgentHarness {
                     if host.hasPrefix("www.") { host.removeFirst(4) }
                     return L("agent.activity.readingPage", host)
                 }
-                return L("agent.activity.working")
+                return nil
             default:
                 // An unmapped tool still gets NAMED rather than hiding behind a
                 // bare "Working…" — the weakest wait line in the app. The raw id
@@ -2661,7 +2739,7 @@ struct AgentHarness {
                 }
             }
         }
-        return L("agent.activity.working")
+        return nil
     }
 }
 

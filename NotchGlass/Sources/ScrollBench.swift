@@ -309,6 +309,7 @@ final class OffscreenScrollBench {
     private var lastTick: CFTimeInterval = 0
     private var savedTableOff = false
     private var savedNativeOff = false
+    private var savedTuckOff = false
     /// Each run-loop turn's work on the main thread, wake to sleep: what a
     /// step does later (a deferred update, an idle build) counts too.
     private var observer: CFRunLoopObserver?
@@ -329,6 +330,8 @@ final class OffscreenScrollBench {
         savedNativeOff = MenuBarChat.nativeRowsOff
         MenuBarChat.tableOff = info["table"] == "0"
         MenuBarChat.nativeRowsOff = info["native"] == "0"
+        savedTuckOff = ComposerTuck.off
+        ComposerTuck.off = info["tuck"] == "0"
         // The Notchi window's size, or its default.
         let size = WorkspaceWindowController.shared.nsWindow?.frame.size ?? WorkspaceMetrics.defaultSize
         let conversation = WorkspaceWindowController.benchConversation(model: model, size: size)
@@ -377,6 +380,8 @@ final class OffscreenScrollBench {
     private func begin() {
         guard let s = longestScroll() else { finish(error: "no-scrollable-list"); return }
         scroll = s
+        try? BenchCount.counts.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "\n")
+            .write(toFile: "/tmp/notchi-build-counts.txt", atomically: true, encoding: .utf8) // TMP
         BenchCount.counts = [:]
         if !flick {
             NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: s)
@@ -450,7 +455,7 @@ final class OffscreenScrollBench {
         if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
         let elapsed = (CACurrentMediaTime() - started) * 1000
         if let scroll { NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll) }
-        var line = "mode=\(flick ? "flick" : "steady") table=\(MenuBarChat.tableOff ? 0 : 1) native=\(MenuBarChat.nativeRowsOff ? 0 : 1)"
+        var line = "mode=\(flick ? "flick" : "steady") table=\(MenuBarChat.tableOff ? 0 : 1) native=\(MenuBarChat.nativeRowsOff ? 0 : 1) tuck=\(ComposerTuck.off ? 0 : 1)"
         if let error {
             line += " error=\(error)"
         } else if !steps.isEmpty {
@@ -482,6 +487,7 @@ final class OffscreenScrollBench {
         window = nil
         MenuBarChat.tableOff = savedTableOff
         MenuBarChat.nativeRowsOff = savedNativeOff
+        ComposerTuck.off = savedTuckOff
         try? (line + "\n").write(toFile: out, atomically: true, encoding: .utf8)
         Self.current = nil
     }

@@ -245,11 +245,17 @@ struct NotchBody: View {
     /// The composer-only body draws its bottom row (`composerOnly`). The menu
     /// bar chat shows it only while the pointer is over the composer.
     private let showsBottomRow: Bool
+    /// The composer-only body has its own ⋯ menu (the card). The Notchi
+    /// window keeps its ⋯ in its titlebar and shows the model on the
+    /// prompt line instead.
+    private let composerHasMore: Bool
 
-    init(model: NotchModel, composerOnly: Bool = false, showsBottomRow: Bool = true) {
+    init(model: NotchModel, composerOnly: Bool = false, showsBottomRow: Bool = true,
+         composerHasMore: Bool = true) {
         self.model = model
         self.composerOnly = composerOnly
         self.showsBottomRow = showsBottomRow
+        self.composerHasMore = composerHasMore
         _conversation = ObservedObject(wrappedValue: model.conversation)
         _inputHeight = State(initialValue: PromptField.lineHeight(
             for: composerOnly ? MenuBarChat.answerFont : NotchBody.idleFontSize))
@@ -333,17 +339,42 @@ struct NotchBody: View {
             }
             // On a settled answer the placeholder is the suggested next
             // question, as on the result page; Tab or Enter takes it.
-            inputRow(placeholder: model.agentComposeActive
-                        || (model.mode == .idle && model.turns.isEmpty)
-                        ? L(model.idlePlaceholderKey)
-                        : (model.threadIsAgentRun ? nil : model.followUpSuggestion)
-                            ?? L("result.followUp"),
-                     followUp: false)
-                .onChange(of: model.text) { _, _ in
-                    if model.noteError != nil { model.noteError = nil }
+            // + on the left of the prompt and ⋯ on its right, always shown.
+            HStack(alignment: .top, spacing: 6) {
+                if !license.locked,
+                   model.agentComposeActive || model.effectiveSubmitPanel == .chat {
+                    attachChip
+                        .frame(height: composerChipLine)
+                        .padding(.top, idleRowVerticalPadding / 2)
+                        .transition(.opacity)
                 }
-                .padding(.leading, 4)
-            if showsBottomRow {
+                inputRow(placeholder: model.agentComposeActive
+                            || (model.mode == .idle && model.turns.isEmpty)
+                            // The plain chat prompt reads "Continue…" here,
+                            // as it does with a thread on screen.
+                            ? L(model.idlePlaceholderKey == "input.placeholder"
+                                ? "composer.continue" : model.idlePlaceholderKey)
+                            : (model.threadIsAgentRun ? nil : model.followUpSuggestion)
+                                ?? L("composer.continue"),
+                         followUp: false)
+                    .onChange(of: model.text) { _, _ in
+                        if model.noteError != nil { model.noteError = nil }
+                    }
+                if composerHasMore {
+                    composerMoreChip
+                        .frame(height: composerChipLine)
+                        .padding(.top, idleRowVerticalPadding / 2)
+                } else if !license.locked, !model.agentComposeActive,
+                          model.effectiveSubmitPanel == .chat {
+                    askModelChip
+                        .frame(height: composerChipLine)
+                        .padding(.top, idleRowVerticalPadding / 2)
+                }
+            }
+            // The same inset on both ends, so the ⋯ sits as far from the
+            // right edge as the + from the left.
+            .padding(.horizontal, 4)
+            if showsBottomRow, composerBottomRowHasContent {
                 bucketRow
                     .transition(.opacity)
             }
@@ -680,8 +711,9 @@ struct NotchBody: View {
     /// The wire id in effect, with the sentinels resolved (an empty override, or a CLI
     /// backend's legacy "codex" / "grok" / "claude", all mean "this provider's
     /// default") — mirrors the settings chip.
-    private var selectedModelID: String {
-        let p = selectedProvider
+    private var selectedModelID: String { Self.resolvedModelID(selectedProvider) }
+
+    static func resolvedModelID(_ p: Provider) -> String {
         let id = APIKeyStore.storedModel(for: p)
         if p == .codex, id.isEmpty || id == "codex" { return p.defaultModel }
         if p == .grokCode, id.isEmpty || id == "grok" { return p.defaultModel }
@@ -1567,7 +1599,8 @@ private struct QuickReplyChoices: View {
                 // Trial ended: the mode switch and the model chips hide; only
                 // the way to a license stays on this row.
                 if !license.locked {
-                    if model.agentComposeActive || model.effectiveSubmitPanel == .chat {
+                    if !composerOnly,
+                       model.agentComposeActive || model.effectiveSubmitPanel == .chat {
                         attachChip
                             .transition(.opacity)
                         // Dictation entry, hidden for now.
@@ -1588,10 +1621,11 @@ private struct QuickReplyChoices: View {
                     if model.agentComposeActive {
                         agentComposeChips
                             .transition(.opacity)
-                    } else if model.effectiveSubmitPanel == .chat {
+                    } else if !composerOnly, model.effectiveSubmitPanel == .chat {
                         // Notes and reminders never invoke an AI model, so their
                         // compose row should not advertise or offer one. The chip
                         // belongs only to Ask; switching back brings it back.
+                        // (The card composer has it in its ⋯ menu.)
                         askModelChip
                             .transition(.opacity)
                     }
@@ -1808,25 +1842,7 @@ private struct QuickReplyChoices: View {
                          // 6pt vertical padding sat above the 22pt mode word and
                          // ⋯, so leaving Chat for Capture shortened the panel.
                          flat: model.unifiedThreadsEnabled,
-                         action: {
-            if model.isConfigured || !availableCLIProviders.isEmpty {
-                // The menu pins our own models for a subscriber, and nothing else
-                // on this surface ever asks the gateway — so ask on open. A no-op
-                // once a token exists and a snapshot has landed.
-                if NoNoAccount.shared.snapshot == nil {
-                    Task { await NoNoAccount.shared.load() }
-                }
-                // The keyed providers' live catalogs, cached for an hour. Not
-                // `loadAll`: the CLI probes it also runs list nothing here.
-                Task { await catalog.loadKeyed() }
-                model.showAskModelPicker.toggle()
-            } else {
-                model.settingsSection = "Model"
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
-                    model.openSettings()
-                }
-            }
-        }, icon: { EmptyView() })
+                         action: { openAskModelPicker() }, icon: { EmptyView() })
         .fixedSize()
         // Hung in its own clear panel, exactly like the `/` card — the chip's
         // screen rect is re-read on every layout pass, so a pick that re-titles
@@ -1834,17 +1850,117 @@ private struct QuickReplyChoices: View {
         .modifier(MenuCardWindow(
             open: model.showAskModelPicker && ownsSharedMenus,
             onDismiss: { _ in model.showAskModelPicker = false },
-            card: {
-                return AnyView(AskRecentModelPickerView(
+            card: { askModelPickerCard }))
+    }
+
+    /// The model chip's click: the model menu, or Settings when there is no
+    /// model to choose yet.
+    private func openAskModelPicker() {
+            if canPickAskModel {
+                prepareAskModels()
+                model.showAskModelPicker.toggle()
+            } else {
+                model.settingsSection = "Model"
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                    model.openSettings()
+                }
+            }
+    }
+
+    /// There is a model to choose: a key, or a signed-in CLI. Otherwise the
+    /// model's place opens Settings.
+    private var canPickAskModel: Bool {
+        model.isConfigured || !availableCLIProviders.isEmpty
+    }
+
+    /// What the model menu lists, fetched as it opens.
+    private func prepareAskModels() {
+        // The menu pins our own models for a subscriber, and nothing else
+        // on this surface ever asks the gateway — so ask on open. A no-op
+        // once a token exists and a snapshot has landed.
+        if NoNoAccount.shared.snapshot == nil {
+            Task { await NoNoAccount.shared.load() }
+        }
+        // The keyed providers' live catalogs, cached for an hour. Not
+        // `loadAll`: the CLI probes it also runs list nothing here.
+        Task { await catalog.loadKeyed() }
+    }
+
+    private var askModelPickerCard: AnyView {
+        askModelPickerCard(onDone: { model.showAskModelPicker = false })
+    }
+
+    private func askModelPickerCard(onDone: @escaping () -> Void) -> AnyView {
+                AnyView(AskRecentModelPickerView(
                     sections: askModelSections,
                     selectedProvider: selectedProvider,
                     selectedModelID: selectedModelID,
                     onSelect: { row in
                         ModelCatalogStore.select(provider: row.provider, model: row.id)
                     },
-                    onDone: { model.showAskModelPicker = false })
+                    onDone: onDone)
                     .menuCardBackground())
+    }
+
+    /// The card composer's ⋯ on the right of its line, the +'s twin: the model
+    /// first, then History, Release notes and Settings. Its menu is a card in
+    /// its own window (`MenuCardWindow`), so it grows downward out of the
+    /// button even where the card's own window ends under the composer. The
+    /// model row opens the model menu beside it on hover, as a submenu.
+    private var composerMoreChip: some View {
+        ComposerRoundChip(mark: PhosphorIcons.Mark(asset: "ph.dots-three"),
+                          flat: model.unifiedThreadsEnabled) {
+            model.isCardMoreMenuOpen.toggle()
+        }
+        .accessibilityLabel(L("recent.manage"))
+        // Pointing at it looks for a build, which then shows as the
+        // composer's update chip.
+        .onHover { if $0 { UpdaterService.shared.check(ifOlderThan: 60) } }
+        .modifier(MenuCardWindow(
+            open: model.isCardMoreMenuOpen && ownsSharedMenus,
+            lowerTrailing: true,
+            onDismiss: { _ in model.isCardMoreMenuOpen = false },
+            card: {
+                let close = { model.isCardMoreMenuOpen = false }
+                let showsModel = !license.locked && !model.agentComposeActive
+                    && model.effectiveSubmitPanel == .chat
+                return AnyView(ComposerMoreCard(
+                    modelTitle: showsModel
+                        ? (model.isConfigured
+                           ? ModelRatings.prettyName(for: selectedModelID, provider: selectedProvider)
+                           : L("model.choose"))
+                        : nil,
+                    canPickModel: canPickAskModel,
+                    entries: MenuBarChat.moreMenuEntries(model: model, opensWindow: false),
+                    prepareModels: { prepareAskModels() },
+                    modelCard: { askModelPickerCard(onDone: close) },
+                    openModelSettings: {
+                        close()
+                        DispatchQueue.main.async { openAskModelPicker() }
+                    },
+                    close: close)
+                    .manageMenuCardBackground())
             }))
+    }
+
+    /// The prompt's first line, which the + and ⋯ center on.
+    private var composerChipLine: CGFloat {
+        PromptField.lineHeight(for: MenuBarChat.answerFont)
+    }
+
+    /// The card composer's bottom row holds something besides the + and the
+    /// model, which sit on the prompt's line (+ left, ⋯ right). Shown only
+    /// then: the row never appears on hover alone.
+    private var composerBottomRowHasContent: Bool {
+        let headerShown = !model.agentComposeActive
+            && (!model.turns.isEmpty || model.mainThreadPeek != nil)
+        let running = model.agentComposeActive ? agentManager.runningTasks.count : 0
+        return model.agentComposeActive
+            || model.loopIntervalMinutes != nil
+            || nono.justGrantedUSD > 0.0000005
+            || showsLicenseCue
+            || (!model.hasText && UpdatePill.face(updater) != nil)
+            || !headerShown || running > 0
     }
 
     /// + on the left of the bottom row: attach files or photos, or a folder
@@ -8104,12 +8220,23 @@ struct TaskLinkLine: View {
         let running = model.isTaskRunning(target)
         let active = running || chatLoops.hasActiveLoop(onThread: target)
         let incomplete = !active && model.isTaskIncomplete(target)
-        SubThreadLinkLine(title: title, running: running, active: active, incomplete: incomplete,
-                          inBubble: inBubble) {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                _ = model.openSubThread(target)
+        VStack(alignment: .leading, spacing: 6) {
+            SubThreadLinkLine(title: title, running: running, active: active, incomplete: incomplete,
+                              inBubble: inBubble) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                    _ = model.openSubThread(target)
+                }
+            }
+            // A task asking the user (an app to control, a key that may
+            // send) asks here, in the main thread, not in its own thread.
+            if let question = model.taskPendingQuestion(target) {
+                UserQuestionCard(question: question) { option in
+                    model.chooseUserOption(option, questionID: question.id)
+                }
+                .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: model.taskPendingQuestion(target))
     }
 }
 
@@ -8163,17 +8290,9 @@ struct SubThreadLinkLine: View {
                             .truncationMode(.tail)
                     }
                     if running {
-                        // `LowBalanceTag`'s label face in the accent hue.
-                        Text(L("task.running"))
-                            .font(.sf(Tokens.TypeSize.badge, weight: .semibold))
-                            .foregroundStyle(Tokens.accent)
-                            .lineLimit(1)
-                            .fixedSize()
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Tokens.accent.opacity(0.12), in: LowBalanceTag.shape)
-                            .overlay(LowBalanceTag.shape.strokeBorder(Tokens.accent.opacity(0.28),
-                                                                      lineWidth: 0.6))
+                        // The mark's working pose stands in for the "Running" tag.
+                        ThinkingOrb(state: .working, size: 16)
+                            .accessibilityLabel(L("task.running"))
                     } else {
                         Text(L(active ? "subThread.status.scheduled"
                                : incomplete ? "subThread.status.stopped"
@@ -9092,9 +9211,11 @@ struct UserQuestionBubble: View {
     }
 
     /// A carried selection is context for the model only: the bubble shows the
-    /// typed line alone.
+    /// typed line alone. A sub-thread's opening brief drops the header written
+    /// for the model (`StartTaskTool.delegationHeader`).
     private var shownText: String {
-        NotchModel.selectedTextInstruction(in: text) ?? text
+        let typed = NotchModel.selectedTextInstruction(in: text) ?? text
+        return StartTaskTool.visibleBrief(typed)
     }
 
     /// What the bubble visibly lays out (the transport tags do not consume lines or
@@ -9665,6 +9786,11 @@ private struct MenuCardHost: NSViewRepresentable {
 private final class MenuCardPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+    /// This card lies to the left of what opened it (a submenu that flipped
+    /// left, or a card hung leftward from a control on the right). A submenu
+    /// opened from it goes on to the left too: a chain of menus keeps one
+    /// direction instead of turning back over itself.
+    var opensLeft = false
 }
 
 /// The probe view: measures, positions, and owns the menu's panel.
@@ -10104,6 +10230,8 @@ private final class MenuCardAnchorView: NSView {
                 x: anchor.maxX - size.width + margin,
                 y: anchor.minY - Self.gap - size.height + cardInsets.top
             )
+            // It hangs to the control's left, so its submenus go left too.
+            panel.opensLeft = true
         } else if trailing {
             // The anchor is a row inside a card; the card's edge is `cardPad`
             // further out.
@@ -10112,10 +10240,16 @@ private final class MenuCardAnchorView: NSView {
                 x: anchor.maxX + inset + Self.gap - margin,
                 y: anchor.maxY + inset - size.height + margin
             )
-            if let visible = (host.screen ?? NSScreen.main)?.visibleFrame,
-               origin.x + size.width - margin > visible.maxX - 8 {
+            // Left when the card it comes from already went left, or when the
+            // right side of the display has no room.
+            let noRoom = (host.screen ?? NSScreen.main).map {
+                origin.x + size.width - margin > $0.visibleFrame.maxX - 8
+            } ?? false
+            let left = (host as? MenuCardPanel)?.opensLeft == true || noRoom
+            if left {
                 origin.x = anchor.minX - inset - Self.gap - size.width + margin
             }
+            panel.opensLeft = left
         } else {
             origin = CGPoint(
                 x: (centered ? anchor.midX - (size.width - margin * 2) / 2
@@ -13336,5 +13470,85 @@ extension UserQuestionBubble {
                                              height: estimatedGlassHeight)
             : ChatBubbleChrome.glassPillRadius
         return NativeLook(text: shownText, font: bubbleFont, radius: radius, tint: tint)
+    }
+}
+
+
+
+
+/// The card composer's ⋯ menu: the model row, whose hover opens the model
+/// menu beside the card as a submenu (as the model picker's folded sections
+/// do, `MenuCardWindow(trailing:)`, which takes the left side when the right
+/// has no room), then the rows of `entries`.
+private struct ComposerMoreCard: View {
+    /// nil: no model row (Agent, Notes, Reminders, or a locked trial).
+    let modelTitle: String?
+    let canPickModel: Bool
+    let entries: [LGDropdownEntry]
+    let prepareModels: () -> Void
+    let modelCard: () -> AnyView
+    let openModelSettings: () -> Void
+    let close: () -> Void
+
+    @State private var modelOpen = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let ink: Color = colorScheme == .dark ? .white : Color(red: 23 / 255, green: 23 / 255, blue: 23 / 255)
+        VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
+            if let modelTitle {
+                MenuCardRow(
+                    title: modelTitle,
+                    disclosure: canPickModel ? false : nil,
+                    fontSize: MenuCard.pickerFontSize,
+                    height: MenuCard.pickerRowHeight,
+                    horizontalPadding: MenuCard.pickerRowPad,
+                    selected: modelOpen,
+                    pinned: modelOpen,
+                    haptic: false) {
+                        if canPickModel { openModels(!modelOpen) } else { openModelSettings() }
+                    }
+                    .onHover { inside in
+                        if inside, canPickModel { openModels(true) }
+                    }
+                    .modifier(MenuCardWindow(
+                        open: modelOpen,
+                        trailing: true,
+                        onDismiss: { _ in modelOpen = false },
+                        card: modelCard))
+                Rectangle()
+                    .fill(ink.opacity(0.15))
+                    .frame(height: 1)
+                    .padding(.horizontal, MenuCard.pickerRowPad)
+                    .padding(.vertical, MenuCard.pickerRuleGap)
+            }
+            ForEach(entries) { entry in
+                if case .item(_, let title, _, _, let disabled, let action) = entry {
+                    MenuCardRow(
+                        title: title,
+                        dimmed: disabled,
+                        fontSize: MenuCard.pickerFontSize,
+                        height: MenuCard.pickerRowHeight,
+                        horizontalPadding: MenuCard.pickerRowPad,
+                        selected: false) {
+                            guard !disabled else { return }
+                            close()
+                            DispatchQueue.main.async { action() }
+                        }
+                        // Pointing at another row folds the submenu, as a
+                        // native menu does.
+                        .onHover { if $0 { modelOpen = false } }
+                }
+            }
+        }
+        .environment(\.menuCardLight, colorScheme == .light)
+        .padding(MenuCard.cardPad)
+        .frame(minWidth: MenuCard.pickerCardWidth, alignment: .leading)
+        .fixedSize()
+    }
+
+    private func openModels(_ open: Bool) {
+        if open, !modelOpen { prepareModels() }
+        modelOpen = open
     }
 }

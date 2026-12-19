@@ -45,6 +45,11 @@ final class NotchScrollController {
     /// A scroll event reached the list (a mouse wheel's notch, or any event
     /// of a trackpad stroke), before it moves the list.
     var wheeled: (() -> Void)?
+    /// The reader's own scroll input, in points, + toward the end: each
+    /// scroll event's distance, momentum included. Unlike `geometryChanged`,
+    /// nothing but the reader moves it (not rows taking their real heights,
+    /// not content growing).
+    var readerScrolled: ((CGFloat) -> Void)?
 
     /// While true, the list keeps its end in view when its content grows or
     /// shrinks, as long as the end was in view before the change
@@ -240,6 +245,11 @@ struct AppKitScrollView<Content: View>: NSViewRepresentable {
         override func scrollWheel(with event: NSEvent) {
             guard enabled else { nextResponder?.scrollWheel(with: event); return }
             controller?.wheeled?()
+            if let readerScrolled = controller?.readerScrolled {
+                // A wheel's line deltas are a few units; about 10pt a line.
+                let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
+                if dy != 0 { readerScrolled(-dy) }
+            }
             super.scrollWheel(with: trackpadGain == 1 ? event : Self.amplified(event, by: trackpadGain))
         }
 

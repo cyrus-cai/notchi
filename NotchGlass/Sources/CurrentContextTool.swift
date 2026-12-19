@@ -37,12 +37,58 @@ final class FrontAppTracker {
         }
         return lastExternal?.isTerminated == false ? lastExternal : nil
     }
+
+    /// What is on the user's screen right now, for the model: the app in
+    /// front and its window, then the other windows visible on the current
+    /// desktop (every display), front to back. Window titles of other apps
+    /// come from the window server and need Screen Recording; without it the
+    /// app names alone are listed.
+    func describeDesktop() -> String? {
+        guard let app = current else { return nil }
+        let own = ProcessInfo.processInfo.processIdentifier
+        let name = app.localizedName ?? app.bundleIdentifier ?? "an app"
+        var front = name
+        if let title = Self.focusedWindowTitle(app) { front += ", window “\(Self.clip(title))”" }
+        var others: [String] = []
+        var seen = Set<String>()
+        let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                    as? [[String: Any]]) ?? []
+        for w in list {
+            guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pid != own, pid != app.processIdentifier,
+                  (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  let owner = w[kCGWindowOwnerName as String] as? String,
+                  let bounds = w[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds),
+                  rect.width >= 200, rect.height >= 150 else { continue }
+            let title = (w[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let line = title.isEmpty ? owner : "\(owner) “\(Self.clip(title))”"
+            guard seen.insert(line).inserted else { continue }
+            others.append(line)
+            if others.count == 6 { break }
+        }
+        return others.isEmpty ? front : front + "; also visible on this desktop: " + others.joined(separator: ", ")
+    }
+
+    private static func focusedWindowTitle(_ app: NSRunningApplication) -> String? {
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.3)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(ax, kAXFocusedWindowAttribute as CFString, &ref) == .success,
+              let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        var t: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(ref as! AXUIElement, kAXTitleAttribute as CFString, &t) == .success,
+              let title = (t as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
+        return title
+    }
+
+    private static func clip(_ s: String) -> String { s.count > 100 ? String(s.prefix(100)) + "…" : s }
 }
 
 /// Requests Screen Recording permission on demand (once per session), holding
 /// Notchi's panel open via `PermissionPromptGate` while the user allows it.
 @MainActor
-private enum ScreenContextPermission {
+enum ScreenContextPermission {
     private static var prompted = false
 
     /// Returns true if the guide was just opened in this call.
@@ -67,12 +113,13 @@ struct CurrentContextTool: VisualTool {
     static let toolName = "current_context"
     let name = toolName
     let description = """
-    Captures what is currently on the user's screen (excluding Notchi's own \
-    windows) together with the frontmost app name. Works for any browser, web \
-    page, document, image, terminal, or app. Call whenever the user points at \
-    something on screen they did not paste or attach — "this", "what is this", \
-    "this page", "this error", "这个干嘛用的", "这篇", "这个页面" — and answer \
-    directly from what you see.
+    Captures all connected screens at once (excluding Notchi's own windows) \
+    together with the frontmost app name and visible windows on each display. \
+    Works for any browser, web page, document, image, terminal, or app. Call \
+    whenever the user points at something on screen they did not paste or \
+    attach — "this", "what is this", "this page", "this error", "这个干嘛用的", \
+    "这篇", "这个页面" — and answer directly from what you see. Never run \
+    screencapture per display via shell; this tool already captures every screen in one call.
     """
     let schema: [String: Any] = [
         "type": "object",
@@ -143,28 +190,66 @@ struct CurrentContextTool: VisualTool {
             return (lines.joined(separator: "\n"), [])
         }
 
-        guard let captured = await Self.captureScreen(reason: Self.reason(from: input), frontPID: app?.processIdentifier) else {
-            lines.append("Failed to capture the current screen.")
+        let captured = await Self.captureAllScreens(reason: Self.reason(from: input), frontPID: app?.processIdentifier)
+        guard !captured.isEmpty else {
+            lines.append("Failed to capture the current screens.")
             return (lines.joined(separator: "\n"), [])
         }
 
         if supportsVision {
-            let nsImage = NSImage(cgImage: captured.image, size: captured.logicalSize)
-            if let jpegData = NotchModel.encodeJPEGForVision(nsImage) {
-                let chatImage = ChatImage(
-                    base64: jpegData.base64EncodedString(),
-                    mediaType: "image/jpeg"
-                )
-                lines.append("Current screen attached as an image (Notchi's own windows excluded). Answer based on what is shown on screen.")
-                return (lines.joined(separator: "\n"), [chatImage])
+            var chatImages: [ChatImage] = []
+            var imageLines: [String] = []
+            for screen in captured {
+                let nsImage = NSImage(cgImage: screen.image, size: screen.logicalSize)
+                if let jpegData = NotchModel.encodeJPEGForVision(nsImage) {
+                    chatImages.append(ChatImage(
+                        base64: jpegData.base64EncodedString(),
+                        mediaType: "image/jpeg"
+                    ))
+                    let tag = screen.isFront ? ", front app" : ""
+                    let size = "\(Int(screen.logicalSize.width))×\(Int(screen.logicalSize.height))"
+                    let wins = screen.windows.isEmpty ? "" : ": " + screen.windows.joined(separator: ", ")
+                    imageLines.append("Image \(chatImages.count) — Display \(screen.index + 1) (\(size)\(tag))\(wins)")
+                }
+            }
+            if !chatImages.isEmpty {
+                if chatImages.count == 1 {
+                    lines.append("Current screen attached as an image (Notchi's own windows excluded). Answer based on what is shown on screen.")
+                } else {
+                    lines.append("Attached \(chatImages.count) screen images (all displays captured at once, Notchi's own windows excluded):")
+                    lines.append(contentsOf: imageLines)
+                }
+                return (lines.joined(separator: "\n"), chatImages)
             }
         }
 
-        // Fallback for text-only models (or if JPEG encoding failed): OCR.
-        if let ocrText = await NotchModel.recognizedText(in: captured.image) {
-            lines.append("Visible text on screen:\n" + Self.cut(ocrText))
+        // Fallback for text-only models (or if JPEG encoding failed): OCR all screens concurrently.
+        let ocrResults = await withTaskGroup(of: (Int, String?).self, returning: [(Int, String?)].self) { group in
+            for screen in captured {
+                group.addTask {
+                    let text = await NotchModel.recognizedText(in: screen.image)
+                    return (screen.index, text)
+                }
+            }
+            var out: [(Int, String?)] = []
+            for await item in group { out.append(item) }
+            return out.sorted { $0.0 < $1.0 }
+        }
+        let perLimit = max(2000, Self.textLimit / max(1, captured.count))
+        var sections: [String] = []
+        for (idx, text) in ocrResults {
+            guard let text, !text.isEmpty else { continue }
+            let clipped = text.count > perLimit ? String(text.prefix(perLimit)) + "…" : text
+            if captured.count > 1 {
+                sections.append("--- Display \(idx + 1) ---\n" + clipped)
+            } else {
+                sections.append(clipped)
+            }
+        }
+        if !sections.isEmpty {
+            lines.append("Visible text on screen:\n" + sections.joined(separator: "\n\n"))
         } else {
-            lines.append("Captured the screen, but found no readable text.")
+            lines.append("Captured \(captured.count) screen(s), but found no readable text.")
         }
         return (lines.joined(separator: "\n"), [])
     }
@@ -181,7 +266,16 @@ struct CurrentContextTool: VisualTool {
 
     // MARK: ScreenCaptureKit direct screen capture
 
-    private static func captureScreen(reason: String?, frontPID: pid_t?) async -> (image: CGImage, logicalSize: NSSize)? {
+    private struct CapturedDisplay: Sendable {
+        let index: Int
+        let displayID: CGDirectDisplayID
+        let image: CGImage
+        let logicalSize: NSSize
+        let isFront: Bool
+        let windows: [String]
+    }
+
+    private static func captureAllScreens(reason: String?, frontPID: pid_t?) async -> [CapturedDisplay] {
         let ticket = RequestAudit.shared.beginPermission(.screenRecording, action: "capture_screen")
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(
@@ -190,29 +284,31 @@ struct CurrentContextTool: VisualTool {
             )
             let ownPID = ProcessInfo.processInfo.processIdentifier
 
-            // Pick the display showing the frontmost app's window, falling back
-            // to the display under the mouse cursor, then the first display.
-            let targetDisplay: SCDisplay? = {
-                if let frontPID,
-                   let win = content.windows.first(where: {
-                       $0.owningApplication?.processID == frontPID
-                           && $0.isOnScreen
-                           && $0.windowLayer == 0
-                           && $0.frame.width >= 100
-                           && $0.frame.height >= 100
-                   }) {
-                    let center = CGPoint(x: win.frame.midX, y: win.frame.midY)
-                    if let hit = content.displays.first(where: { $0.frame.contains(center) }) {
-                        return hit
-                    }
-                }
-                return content.displays.first
+            let frontDisplayID: CGDirectDisplayID? = {
+                guard let frontPID,
+                      let win = content.windows.first(where: {
+                          $0.owningApplication?.processID == frontPID
+                              && $0.isOnScreen
+                              && $0.windowLayer == 0
+                              && $0.frame.width >= 100
+                              && $0.frame.height >= 100
+                      }) else { return nil }
+                let center = CGPoint(x: win.frame.midX, y: win.frame.midY)
+                return content.displays.first(where: { $0.frame.contains(center) })?.displayID
             }()
+
+            // Frontmost app's display first, then remaining displays left-to-right.
+            let orderedDisplays = content.displays.sorted { a, b in
+                let aFront = a.displayID == frontDisplayID
+                let bFront = b.displayID == frontDisplayID
+                if aFront != bFront { return aFront }
+                return a.frame.minX < b.frame.minX
+            }
 
             await MainActor.run { ScreenWatchIndicator.shared.show(reason: reason) }
             defer { Task { @MainActor in ScreenWatchIndicator.shared.finish() } }
 
-            guard let scDisplay = targetDisplay else {
+            guard !orderedDisplays.isEmpty else {
                 ticket.permissionPayload(
                     ["permission": RequestAudit.SensitivePermission.screenRecording.rawValue,
                      "action": "capture_screen",
@@ -221,41 +317,99 @@ struct CurrentContextTool: VisualTool {
                     call: "capture_screen"
                 )
                 ticket.finish(.failed, kind: "unavailable")
-                return nil
+                return []
             }
 
             let ownApps = content.applications.filter { $0.processID == ownPID }
-            let filter = SCContentFilter(
-                display: scDisplay,
-                excludingApplications: ownApps,
-                exceptingWindows: []
-            )
-            let scale = await MainActor.run {
-                NSScreen.screens.first(where: {
-                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == scDisplay.displayID
-                })?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            let scaleMap: [CGDirectDisplayID: CGFloat] = await MainActor.run {
+                var map: [CGDirectDisplayID: CGFloat] = [:]
+                for screen in NSScreen.screens {
+                    if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
+                        map[id] = screen.backingScaleFactor
+                    }
+                }
+                return map
             }
-            let config = SCStreamConfiguration()
-            config.width = max(1, Int((CGFloat(scDisplay.width) * scale).rounded()))
-            config.height = max(1, Int((CGFloat(scDisplay.height) * scale).rounded()))
-            config.showsCursor = false
+            let fallbackScale: CGFloat = await MainActor.run { NSScreen.main?.backingScaleFactor ?? 2.0 }
 
-            let cgImage = try await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: config
-            )
-            let sizeText = "\(scDisplay.width)×\(scDisplay.height)"
+            // Collect visible window titles per display for context.
+            let windowsByDisplay: [CGDirectDisplayID: [String]] = {
+                var map: [CGDirectDisplayID: [String]] = [:]
+                var seen: [CGDirectDisplayID: Set<String>] = [:]
+                for w in content.windows {
+                    guard w.isOnScreen, w.windowLayer == 0,
+                          w.owningApplication?.processID != ownPID,
+                          w.frame.width >= 160, w.frame.height >= 120,
+                          let owner = w.owningApplication?.applicationName, !owner.isEmpty else { continue }
+                    let center = CGPoint(x: w.frame.midX, y: w.frame.midY)
+                    guard let disp = orderedDisplays.first(where: { $0.frame.contains(center) }) else { continue }
+                    let title = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let clipped = title.count > 60 ? String(title.prefix(60)) + "…" : title
+                    let label = clipped.isEmpty ? owner : "\(owner) “\(clipped)”"
+                    if seen[disp.displayID, default: []].insert(label).inserted,
+                       map[disp.displayID, default: []].count < 4 {
+                        map[disp.displayID, default: []].append(label)
+                    }
+                }
+                return map
+            }()
+
+            // Capture all displays concurrently.
+            let results = await withTaskGroup(of: CapturedDisplay?.self, returning: [CapturedDisplay].self) { group in
+                for (idx, scDisplay) in orderedDisplays.enumerated() {
+                    let displayID = scDisplay.displayID
+                    let width = scDisplay.width
+                    let height = scDisplay.height
+                    let scale = scaleMap[displayID] ?? fallbackScale
+                    let isFront = displayID == frontDisplayID
+                    let wins = windowsByDisplay[displayID] ?? []
+                    let filter = SCContentFilter(
+                        display: scDisplay,
+                        excludingApplications: ownApps,
+                        exceptingWindows: []
+                    )
+                    group.addTask {
+                        let config = SCStreamConfiguration()
+                        config.width = max(1, Int((CGFloat(width) * scale).rounded()))
+                        config.height = max(1, Int((CGFloat(height) * scale).rounded()))
+                        config.showsCursor = false
+                        guard let cgImage = try? await SCScreenshotManager.captureImage(
+                            contentFilter: filter,
+                            configuration: config
+                        ) else { return nil }
+                        return CapturedDisplay(
+                            index: idx,
+                            displayID: displayID,
+                            image: cgImage,
+                            logicalSize: NSSize(width: width, height: height),
+                            isFront: isFront,
+                            windows: wins
+                        )
+                    }
+                }
+                var out: [CapturedDisplay] = []
+                for await item in group {
+                    if let item { out.append(item) }
+                }
+                return out.sorted { $0.index < $1.index }
+            }
+
+            guard !results.isEmpty else {
+                ticket.finish(.failed, kind: "capture_empty")
+                return []
+            }
+            let sizes = results.map { "\(Int($0.logicalSize.width))×\(Int($0.logicalSize.height))" }.joined(separator: ", ")
             ticket.permissionPayload(
                 ["permission": RequestAudit.SensitivePermission.screenRecording.rawValue,
                  "action": "capture_screen",
-                 "displayID": scDisplay.displayID,
-                 "size": sizeText,
+                 "displays": results.count,
+                 "sizes": sizes,
                  "excludedOwnWindows": ownApps.count],
                 callName: "target",
-                call: "Display (\(sizeText))"
+                call: "\(results.count) Display(s) (\(sizes))"
             )
             ticket.finish(.ok)
-            return (cgImage, NSSize(width: scDisplay.width, height: scDisplay.height))
+            return results
         } catch {
             ticket.permissionPayload(
                 ["permission": RequestAudit.SensitivePermission.screenRecording.rawValue,
@@ -264,7 +418,7 @@ struct CurrentContextTool: VisualTool {
                 call: "capture_screen"
             )
             ticket.finish(.failed, error: error)
-            return nil
+            return []
         }
     }
 
@@ -324,7 +478,8 @@ final class ScreenWatchIndicator {
 
     /// Shows the capsule on every screen, with the model's reason under the label.
     /// `label` replaces "Using screen" (mac_control shows the app it controls).
-    func show(reason: String? = nil, label: String? = nil) {
+    /// `pointer` shows Notchi's pointer in place of the eyes (mac_control).
+    func show(reason: String? = nil, label: String? = nil, pointer: Bool = false) {
         hide?.cancel()
         hide = nil
         let screens = NSScreen.screens
@@ -346,8 +501,30 @@ final class ScreenWatchIndicator {
         DispatchQueue.main.async { [state] in
             state.reason = reason
             state.label = label
+            state.pointer = pointer
             withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { state.visible = true }
         }
+    }
+
+    /// Where the tip of the pointer in the capsule is, on the screen that
+    /// holds `point` (window coordinates, bottom-left origin), or on the first
+    /// screen with a capsule. Nil while no pointer capsule is up. Notchi's
+    /// pointer leaves from here and lands back here, drawn over the same spot.
+    func pointerHome(near point: NSPoint) -> NSPoint? {
+        guard state.visible, state.pointer else { return nil }
+        let shown = panels.filter(\.isVisible)
+        guard let panel = shown.first(where: { $0.screen?.frame.contains(point) == true }) ?? shown.first else { return nil }
+        let frame = panel.frame
+        let center = NSPoint(x: frame.minX + Self.margin + 8 + NotchiFace.slotWidth / 2, y: frame.midY)
+        let size = MacControlPointerArt.image.size
+        let hot = MacControlPointerArt.hotSpot
+        return NSPoint(x: center.x - size.width / 2 + hot.x, y: center.y + size.height / 2 - hot.y)
+    }
+
+    /// Hides the capsule's pointer while it is out on the screen. No
+    /// animation: the flying pointer takes its place in the same frame.
+    func setPointerAway(_ away: Bool) {
+        state.pointerAway = away
     }
 
     func finish(after delay: TimeInterval = linger) {
@@ -388,6 +565,10 @@ final class ScreenWatchState: ObservableObject {
     @Published var visible = false
     @Published var reason: String?
     @Published var label: String?
+    /// Notchi's pointer stands in for the eyes while it controls an app.
+    @Published var pointer = false
+    /// The pointer is out on the screen (`MacControlCursor`).
+    @Published var pointerAway = false
 }
 
 struct ScreenWatchCapsule: View {
@@ -397,8 +578,17 @@ struct ScreenWatchCapsule: View {
         let shape = Capsule()
         HStack(spacing: 8) {
             // The panel's working indicator, in its reading set.
-            NotchiMark(mood: .searching, eyeHeight: 9, shared: nil)
-                .frame(width: NotchiFace.slotWidth, height: 14)
+            Group {
+                if state.pointer {
+                    // While the pointer is out on the screen, a dashed
+                    // outline holds its place.
+                    Image(nsImage: state.pointerAway ? MacControlPointerArt.dashedLocal
+                                                     : MacControlPointerArt.image)
+                } else {
+                    NotchiMark(mood: .searching, eyeHeight: 9, shared: nil)
+                }
+            }
+            .frame(width: NotchiFace.slotWidth, height: 14)
             VStack(alignment: .leading, spacing: 1) {
                 Text(state.label ?? L("screenWatch.label"))
                     .font(.system(size: 12))
@@ -415,8 +605,14 @@ struct ScreenWatchCapsule: View {
         .padding(.leading, 8)
         .padding(.trailing, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // Clear Liquid Glass with a white tint in the material itself.
-        .nativeGlass(in: shape, tintOpacity: 0.07, tint: .white)
+        // Clear Liquid Glass with a white tint in the material itself, plus a
+        // light dark wash so the capsule reads as its own surface over a white
+        // page.
+        .background {
+            shape.fill(.clear)
+                .nativeGlass(in: shape, tintOpacity: 0.07, tint: .white)
+                .overlay(shape.fill(Color.black.opacity(0.10)))
+        }
         .environment(\.colorScheme, .light)
         .padding(ScreenWatchIndicator.margin)
         .scaleEffect(state.visible ? 1 : 0.86)

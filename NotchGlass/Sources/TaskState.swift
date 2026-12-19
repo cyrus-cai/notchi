@@ -330,14 +330,11 @@ struct TaskProposalList: View {
     @ObservedObject private var store = TaskProposals.shared
     let target: UUID
     @State private var expanded = false
-    @Environment(\.chatBubbleGlass) private var onDesktop
-    @Environment(\.colorScheme) private var colorScheme
 
     private static let visible = 5
 
-    private var ink: Color {
-        onDesktop && colorScheme == .dark ? Color(white: 0.16) : Tokens.ink
-    }
+    /// The smoked glass is dark in dark mode, so the text takes the panel's ink.
+    private var ink: Color { Tokens.ink }
 
     var body: some View {
         if let proposal = store.proposal(target), !proposal.lines.isEmpty {
@@ -374,13 +371,7 @@ struct TaskProposalList: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                if onDesktop {
-                    Color.clear.smokedGlass(radius: 12)
-                } else {
-                    AnswerBubbleBackground(shape: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-            }
+            .background { Color.clear.smokedGlass(radius: 12) }
             .padding(.horizontal, 8)   // the sub-thread head's inset
             .animation(.easeOut(duration: Tokens.hoverFade), value: proposal)
         }
@@ -460,6 +451,13 @@ enum ThreadApps {
                 return lookup[name]
             }))
         })
+    }
+
+    /// A task's thread starts with the built-in held tools (`mac_control`,
+    /// `weather`, …) the thread that started it has loaded. Connector apps
+    /// are not copied: they stay behind `load_tools` until the task needs one.
+    static func inherit(from parent: UUID, to child: UUID) {
+        record(child, servers: entries(parent).filter { $0.hasPrefix(builtinMarker) })
     }
 
     static func record(_ thread: UUID, servers new: Set<String>) {

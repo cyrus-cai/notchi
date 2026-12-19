@@ -697,6 +697,20 @@ extension ThreadTrajectory {
     /// The prefix a resumed round's question carries.
     static let resumePrefix = "[Resumed after app restart"
 
+    /// The user-facing part of a resumed round's question. Older builds saved
+    /// the restart note (and its replay digest) inside the user's own message;
+    /// strip it for display so only the question they actually asked shows.
+    /// Text without the note is returned unchanged.
+    static func strippingResumeNote(_ text: String) -> String {
+        guard text.hasPrefix(resumePrefix) else { return text }
+        guard let close = text.range(of: "]\n\n") else { return text }
+        var rest = String(text[close.upperBound...])
+        if rest.hasPrefix(digestHead), let end = rest.range(of: "\n\n") {
+            rest = String(rest[end.upperBound...])
+        }
+        return rest
+    }
+
     /// Longest tool result replayed per call; the rest is cut.
     static let replayResultLimit = 4000
     /// Most tool steps replayed in full. Older ones are listed one line per
