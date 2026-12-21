@@ -792,6 +792,7 @@ struct InlineSettingsView: View {
     @ObservedObject private var connectorAuth = MCPConnectorAuth.shared
     @ObservedObject private var telegram = TelegramBridge.shared
     @ObservedObject private var signal = SignalBridge.shared
+    @ObservedObject private var feishu = FeishuBridge.shared
     @ObservedObject private var mail = NotchiMailbox.shared
     @ObservedObject private var cloudAccount = CloudMachineAccount.shared
     @ObservedObject private var instaBox = InstaBoxAccount.shared
@@ -809,6 +810,11 @@ struct InlineSettingsView: View {
     @State private var telegramBoardCount = NSPasteboard.general.changeCount
     @State private var signalSetupOpen = false
     @State private var signalCopiedBrew = false
+    @State private var feishuSetupOpen = false
+    @State private var feishuManualOpen = false
+    @State private var feishuAppID = ""
+    @State private var feishuAppSecret = ""
+    @State private var feishuCopiedScopes = false
     @State private var mailSetupOpen = false
     @State private var mailPrefix = ""
     @State private var mailCopied = false
@@ -834,6 +840,7 @@ struct InlineSettingsView: View {
         case clipboard(ClipboardConfirm)
         case signalForget
         case telegramForget
+        case feishuForget
         /// Mirrors `model.confirmingDisconnect`, which the main window shares;
         /// never stored in `modal`.
         case disconnect
@@ -857,6 +864,10 @@ struct InlineSettingsView: View {
     private var signalConfirmForget: Bool {
         get { modal == .signalForget }
         nonmutating set { setModal(newValue ? .signalForget : nil) { $0 == .signalForget } }
+    }
+    private var feishuConfirmForget: Bool {
+        get { modal == .feishuForget }
+        nonmutating set { setModal(newValue ? .feishuForget : nil) { $0 == .feishuForget } }
     }
     private var promptTemplatePickerOpen: Bool {
         get { modal == .promptTemplatePicker }
@@ -1014,6 +1025,7 @@ struct InlineSettingsView: View {
     /// OCR backend & Google Cloud Vision key state. Under Notchi it runs
     /// Moondream 3.1 on the gateway; under "Use Your Key" it uses Google Cloud Vision.
     @State private var ocrBackend: APIKeyStore.OCRBackend = APIKeyStore.preferredOCRBackend
+    @State private var voiceBackend: APIKeyStore.VoiceBackend = APIKeyStore.preferredVoiceBackend
     @State private var googleOCRKey: String = APIKeyStore.storedGoogleOCRKey()
     @State private var editingGoogleOCRKey: Bool =
         APIKeyStore.storedGoogleOCRKey().isEmpty && !APIKeyStore.hasGoogleOCREnvOverride()
@@ -1181,7 +1193,7 @@ struct InlineSettingsView: View {
             switch self {
             case .model:
                 return ["nono.pricing.freeModels", "nono.credit", "model.chat", "model.provider", "model.label", "model.keys.section",
-                        "decision.title", "search.backend", "ocr.service"]
+                        "decision.title", "search.backend", "ocr.service", "voice.service"]
             case .chat:
                 return ["general.customInstructions", "chat.suggestFollowUp", "proactive.title",
                         "pages.title", "mail.title", "capture.sources", "general.copySense"]
@@ -1366,6 +1378,9 @@ struct InlineSettingsView: View {
             case "ocr.service":
                 return ["ocr", "google", "cloud vision", "vision", "scan", "pdf", "image text",
                         "文字识别", "图片识别", "识图", "扫描"]
+            case "voice.service":
+                return ["voice", "speech", "dictate", "dictation", "microphone", "mic", "deepgram", "asr",
+                        "语音", "听写", "麦克风", "语音识别", "语音输入"]
             case "general.customInstructions":
                 return ["system prompt", "prompt", "persona", "tone", "style", "instructions", "custom",
                         "提示词", "自定义指令", "回答偏好", "风格"]
@@ -2299,6 +2314,17 @@ struct InlineSettingsView: View {
                         .transition(.opacity)
                     }
                 }
+                settingsCard {
+                    settingRow(label: L("voice.service"), info: L("voice.hint")) {
+                        GlassMenu(title: voiceBackendLabel(voiceBackend),
+                                  items: APIKeyStore.VoiceBackend.allCases.map { backend in
+                            GlassMenuItem(title: voiceBackendLabel(backend), selected: backend == voiceBackend) {
+                                selectVoiceBackend(backend)
+                            }
+                        })
+                    }
+                    .searchTarget("voice.service", active: highlightedSearchKey)
+                }
             case .license:
                 licensePane
             case .chat:
@@ -2475,6 +2501,9 @@ struct InlineSettingsView: View {
                     cardDivider
                     signalSection
                         .searchTarget("signal.title", active: highlightedSearchKey)
+                    cardDivider
+                    feishuSection
+                        .searchTarget("feishu.title", active: highlightedSearchKey)
                 }
             case .connect:
                 // Drawn with sticky category tabs in `stickyConnectorsPane` (see `paneContent`).
@@ -4175,6 +4204,19 @@ struct InlineSettingsView: View {
         APIKeyStore.preferredOCRBackend = newValue
     }
 
+    private func voiceBackendLabel(_ backend: APIKeyStore.VoiceBackend) -> String {
+        switch backend {
+        case .notchi: return L("voice.backend.notchi")
+        case .system: return L("voice.backend.system")
+        }
+    }
+
+    private func selectVoiceBackend(_ newValue: APIKeyStore.VoiceBackend) {
+        guard newValue != voiceBackend else { return }
+        voiceBackend = newValue
+        APIKeyStore.preferredVoiceBackend = newValue
+    }
+
     /// Google Cloud Vision API key row for BYOK OCR. Same edit/mask/saved
     /// lifecycle as the Exa and Keenable search-key rows.
     private var googleOCRKeyRow: some View {
@@ -4809,6 +4851,28 @@ struct InlineSettingsView: View {
                         }
                     }
                 )
+            }
+        case .feishuForget:
+            if case .connected(let bot, _) = feishu.state {
+                ConfirmationDialogOverlay(onDismiss: { feishuConfirmForget = false }) {
+                    SettingsAlertDialog(
+                        title: L("telegram.forget"),
+                        description: L("feishu.forget.confirm", bot),
+                        confirmTitle: L("telegram.forget"),
+                        cancelTitle: L("clear.cancel"),
+                        destructive: true,
+                        onCancel: { feishuConfirmForget = false },
+                        onConfirm: {
+                            feishuConfirmForget = false
+                            withAnimation(.easeOut(duration: Tokens.hoverFade)) {
+                                feishuSetupOpen = false
+                                feishuAppID = ""
+                                feishuAppSecret = ""
+                                feishu.forget(notify: true)
+                            }
+                        }
+                    )
+                }
             }
         case .signalForget:
             if case .connected(let account) = signal.state {
@@ -7926,7 +7990,7 @@ struct InlineSettingsView: View {
 
     private func refreshProactiveUsage() {
         Task.detached(priority: .utility) {
-            let summary = RequestAudit.shared.proactiveUsageSummary(days: 7)
+            let summary = RequestAudit.shared.proactiveUsageSummary(days: 1)
             await MainActor.run {
                 proactiveUsage = summary
             }
@@ -8586,6 +8650,258 @@ struct InlineSettingsView: View {
         }
         .onChange(of: signalSettingUp, initial: true) { signal.holdsPanel = signalSettingUp }
         .onDisappear { signal.holdsPanel = false }
+    }
+
+    // MARK: - Feishu Channel
+
+    private var feishuSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                Image("ConnectorLogo-feishu")
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("feishu.title"))
+                        .font(.sf(Tokens.TypeSize.form, weight: .regular))
+                        .foregroundStyle(Tokens.text1)
+                        .lineLimit(1)
+                    if case .connected(let bot, let owner) = feishu.state {
+                        HStack(spacing: 12) {
+                            Text(bot)
+                                .font(.sf(Tokens.TypeSize.meta))
+                                .foregroundStyle(Tokens.text3)
+                                .lineLimit(1)
+                            Text(owner)
+                                .font(.sf(Tokens.TypeSize.meta))
+                                .foregroundStyle(Tokens.text3)
+                                .lineLimit(1)
+                                .textSelection(.enabled)
+                            UnderlineLink(title: L("telegram.forget")) { feishuConfirmForget = true }
+                        }
+                    }
+                }
+                Spacer(minLength: 12)
+                Toggle("", isOn: Binding(
+                    get: { feishuOn },
+                    set: { on in
+                        Haptics.levelChange()
+                        setFeishu(on)
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(NotchSwitchToggleStyle())
+                .controlSize(.mini)
+                .tint(Tokens.switchTint)
+            }
+            .frame(minHeight: 40)
+
+            if feishuSettingUp {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        SettingsTabs(
+                            items: FeishuBridge.Domain.allCases,
+                            selection: feishu.domain,
+                            title: { $0 == .feishu ? L("feishu.domain.feishu") : L("feishu.domain.lark") },
+                            onSelect: { next in
+                                guard next != feishu.domain else { return }
+                                feishu.domain = next
+                                if case .qrLinking = feishu.state {
+                                    feishu.startQRRegistration()
+                                } else if case .failed = feishu.state {
+                                    feishu.startQRRegistration()
+                                }
+                            },
+                            scrolls: false
+                        )
+                        Spacer()
+                    }
+
+                    let completed = max(0, feishuCurrentStep - 1)
+                    SettingsPlanSteps(title: L("feishu.title"), completedCount: completed, totalCount: 2) {
+                        SettingsPlanStep(title: L("feishu.step1"),
+                                         status: feishuStepStatus(1)) {
+                            switch feishu.state {
+                            case .checking:
+                                TelegramStepPill(title: L("telegram.checking"), action: nil)
+                            case .qrLinking:
+                                TelegramStepPill(title: L("feishu.refreshQR")) {
+                                    feishu.startQRRegistration()
+                                }
+                            case .failed:
+                                TelegramStepPill(title: L("feishu.retry")) {
+                                    feishu.startQRRegistration()
+                                }
+                            default:
+                                EmptyView()
+                            }
+                        } detail: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if feishuCurrentStep == 1 {
+                                    if case .failed(let reason) = feishu.state {
+                                        Text(reason)
+                                            .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                                            .foregroundStyle(Tokens.danger)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    } else {
+                                        Text(L("feishu.step1.detail"))
+                                            .font(.sf(Tokens.TypeSize.meta))
+                                            .foregroundStyle(Tokens.text3)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        let shownURI: String? = {
+                                            if case .qrLinking(let uri) = feishu.state { return uri }
+                                            return feishu.lastQRURI
+                                        }()
+                                        let loadingQR: Bool = {
+                                            if case .checking = feishu.state { return true }
+                                            return false
+                                        }()
+                                        ZStack {
+                                            RoundedRectangle.control
+                                                .fill(Color.white)
+                                            if let uri = shownURI, let qr = FeishuBridge.qrImage(for: uri) {
+                                                Image(nsImage: qr)
+                                                    .interpolation(.none)
+                                                    .resizable()
+                                                    .frame(width: 148, height: 148)
+                                                    .opacity(loadingQR ? 0.22 : 1)
+                                            }
+                                            if loadingQR {
+                                                ProgressView()
+                                                    .controlSize(.small)
+                                                    .colorScheme(.light)
+                                            }
+                                        }
+                                        .frame(width: 168, height: 168)
+                                    }
+                                }
+
+                                UnderlineLink(title: feishuManualOpen ? L("feishu.manualHide") : L("feishu.manualToggle")) {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        feishuManualOpen.toggle()
+                                    }
+                                }
+
+                                if feishuManualOpen {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        HStack(spacing: 8) {
+                                            TelegramStepPill(title: L("feishu.openConsole")) {
+                                                NSWorkspace.shared.open(feishu.domain.consoleURL)
+                                            }
+                                            TelegramStepPill(title: feishuCopiedScopes ? L("feishu.copied") : L("feishu.copyScopes")) {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(FeishuBridge.permissionsJSON, forType: .string)
+                                                feishuCopiedScopes = true
+                                                Task {
+                                                    try? await Task.sleep(nanoseconds: 1_600_000_000)
+                                                    feishuCopiedScopes = false
+                                                }
+                                            }
+                                        }
+                                        TextField(L("feishu.appID"), text: $feishuAppID)
+                                            .textFieldStyle(.plain)
+                                            .font(.sf(Tokens.TypeSize.meta))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .recessedSurface(in: RoundedRectangle.control, lit: false)
+                                        SecureField(L("feishu.appSecret"), text: $feishuAppSecret)
+                                            .textFieldStyle(.plain)
+                                            .font(.sf(Tokens.TypeSize.meta))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .recessedSurface(in: RoundedRectangle.control, lit: false)
+                                            .onSubmit { connectFeishuManual() }
+                                        HStack {
+                                            TelegramStepPill(title: L("feishu.connect")) {
+                                                connectFeishuManual()
+                                            }
+                                            .disabled(feishuAppID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                                      || feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                            Spacer()
+                                        }
+                                    }
+                                    .padding(.top, 2)
+                                }
+                            }
+                        }
+
+                        SettingsPlanStep(title: L("feishu.step2"),
+                                         status: feishuStepStatus(2),
+                                         isLast: true) {
+                            EmptyView()
+                        } detail: {
+                            if case .pairing(let bot) = feishu.state {
+                                Text(L("feishu.step2.detail", bot))
+                                    .font(.sf(Tokens.TypeSize.meta))
+                                    .foregroundStyle(Tokens.text3)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 6)
+                .transition(.opacity)
+            }
+        }
+        .onChange(of: feishuSettingUp, initial: true) { feishu.holdsPanel = feishuSettingUp }
+        .onDisappear { feishu.holdsPanel = false }
+    }
+
+    private var feishuSettingUp: Bool {
+        if case .connected = feishu.state { return false }
+        return feishuOn
+    }
+
+    private var feishuOn: Bool {
+        switch feishu.state {
+        case .connected, .pairing, .qrLinking, .checking, .failed: return true
+        case .paused: return false
+        case .off: return feishuSetupOpen
+        }
+    }
+
+    private var feishuCurrentStep: Int {
+        switch feishu.state {
+        case .off, .checking, .qrLinking, .failed: return 1
+        case .pairing: return 2
+        case .connected, .paused: return 3
+        }
+    }
+
+    private func feishuStepStatus(_ number: Int) -> SettingsPlanStepStatus {
+        let current = feishuCurrentStep
+        if number < current { return .done }
+        if number == current { return .running }
+        return .pending
+    }
+
+    private func setFeishu(_ on: Bool) {
+        withAnimation(.easeOut(duration: 0.16)) {
+            if on {
+                if case .paused = feishu.state {
+                    feishu.reconnect()
+                } else {
+                    feishuSetupOpen = true
+                    feishu.startQRRegistration()
+                }
+            } else {
+                feishuSetupOpen = false
+                if case .connected = feishu.state {
+                    feishu.disconnect()
+                } else if feishu.state != .off {
+                    feishu.forget()
+                }
+            }
+        }
+    }
+
+    private func connectFeishuManual() {
+        let id = feishuAppID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = feishuAppSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !secret.isEmpty else { return }
+        Task { await feishu.connect(appID: id, appSecret: secret) }
     }
 
     private var signalSettingUp: Bool {

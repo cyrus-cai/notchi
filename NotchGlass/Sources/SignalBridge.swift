@@ -1742,10 +1742,23 @@ final class SignalBridge: ObservableObject {
         }
         activeQuestion = nil
 
-        let turn = model.history.first(where: { $0.id == thread })?.conversation
-            .first(where: { $0.id == answerID })
+        let conversation = model.history.first(where: { $0.id == thread })?.conversation ?? []
+        let turn = conversation.first(where: { $0.id == answerID })
+        let askedQuestion = conversation.question(before: answerID)
         var whole = turn?.text ?? ""
-        if let sentLead, whole.hasPrefix(sentLead) { whole.removeFirst(sentLead.count) }
+        if let sentLead, whole.hasPrefix(sentLead) {
+            whole.removeFirst(sentLead.count)
+        } else if sentLead == nil, let lead = turn?.lead, !lead.isEmpty, whole.hasPrefix(lead) {
+            let rest = String(whole.dropFirst(lead.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.isEmpty { whole = rest }
+        }
+        whole = ChannelBubbles.stripUntrustedLinks(
+            whole,
+            sources: turn?.sources ?? [],
+            question: askedQuestion,
+            shared: turn?.sharedLinks ?? []
+        )
         let (withoutVisuals, charts) = TelegramBridge.renderVisuals(whole)
         let (shownText, photos) = TelegramBridge.localImages(withoutVisuals)
         let pictures = photos + charts
@@ -1769,7 +1782,6 @@ final class SignalBridge: ObservableObject {
 
         let head = turn.map(Self.captureHeader(of:)) ?? ""
         let sources = turn?.sources ?? []
-        let sourcesStyled = SignalFormat.sources(sources)
         var hints: [String] = []
         if let turn {
             if turn.isError {
@@ -1786,18 +1798,14 @@ final class SignalBridge: ObservableObject {
             }
         }
         var tailStyled = SignalStyledText()
-        if !sourcesStyled.isEmpty {
-            tailStyled.append(sourcesStyled)
-        }
         if !hints.isEmpty {
-            if !tailStyled.isEmpty { tailStyled.append("\n\n") }
             for (idx, hint) in hints.enumerated() {
                 if idx > 0 { tailStyled.append("  ·  ") }
                 tailStyled.append(hint, styles: ["MONOSPACE"])
             }
         }
 
-        let parts = body.isEmpty ? [] : TelegramBridge.split(body)
+        let parts = body.isEmpty ? [] : ChannelBubbles.split(body)
         if parts.isEmpty {
             var message = SignalStyledText()
             if !head.isEmpty { message.append(head, styles: ["ITALIC"]) }
@@ -1881,7 +1889,11 @@ final class SignalBridge: ObservableObject {
             if line.askedFrom == .signal { ledger.hold(line.turnID); continue }
             mirror(threadID: threadID,
                    question: line.askedFrom == .telegram ? "" : line.question,
-                   answer: line.answer, turnID: line.turnID)
+                   answer: ChannelBubbles.stripUntrustedLinks(
+                       line.answer, sources: line.sources,
+                       question: line.question, shared: line.sharedLinks
+                   ),
+                   turnID: line.turnID)
         }
     }
 
@@ -1909,7 +1921,7 @@ final class SignalBridge: ObservableObject {
                 if refs.isEmpty { self.ledger.failed(turnID) } else { self.ledger.delivered(turnID, refs: refs) }
             }
             let rewritten = body.isEmpty ? "" : await PagesService.shared.rewriteWithAccessKeys(in: body)
-            let parts = rewritten.isEmpty ? [] : TelegramBridge.split(rewritten)
+            let parts = rewritten.isEmpty ? [] : ChannelBubbles.split(rewritten)
             if parts.isEmpty {
                 var message = SignalStyledText()
                 if !asked.isEmpty { message.append("› \(asked)", styles: ["ITALIC"]) }
@@ -2282,7 +2294,7 @@ final class SignalBridge: ObservableObject {
             _ = await sendNoteToSelf(L("signal.failed"), quoteTimestamp: replyTo)
             return
         }
-        let parts = body.isEmpty ? [] : TelegramBridge.split(body)
+        let parts = body.isEmpty ? [] : ChannelBubbles.split(body)
         if parts.isEmpty {
             if let ts = await sendNoteToSelf("", attachments: pictures.map(\.path), quoteTimestamp: replyTo) {
                 agentReports[ts] = taskID
@@ -2554,25 +2566,6 @@ enum SignalFormat {
             out.append(codeLines.joined(separator: "\n"), styles: ["MONOSPACE"])
         }
 
-        return out
-    }
-
-    static func sources(_ sources: [WebSource]) -> SignalStyledText {
-        var seen = Set<String>()
-        let picked = sources.filter { seen.insert($0.host).inserted }.prefix(10)
-        guard !picked.isEmpty else { return SignalStyledText() }
-
-        var out = SignalStyledText()
-        out.append(L("telegram.sources"), styles: ["BOLD"])
-        for source in picked {
-            out.append("\n• ")
-            let title = source.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !title.isEmpty && title != source.url {
-                out.append(title)
-                out.append(" — ")
-            }
-            out.append(source.url)
-        }
         return out
     }
 

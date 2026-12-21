@@ -786,6 +786,7 @@ enum NotchiForm: CaseIterable {
 
 /// Picks which form plays when, and blends one into the next. A reference
 /// type held in `@State` so the canvas can advance it while drawing.
+@Observable
 final class NotchiDirector {
     /// The work's eyes: the panel, the resting notch's ear on every display and
     /// the menu bar icon draw from this one, so they move together.
@@ -794,7 +795,7 @@ final class NotchiDirector {
     /// What the running work is doing, set in one place (`AppDelegate`). While
     /// set it overrides the mood each caller asks for: callers asking for
     /// different moods would restart the form on every frame.
-    var workMood: NotchiMark.Mood?
+    @ObservationIgnored var workMood: NotchiMark.Mood?
 
     private struct Play {
         let form: NotchiForm
@@ -818,24 +819,25 @@ final class NotchiDirector {
     /// moment instead of making it jump to where it would have been.
     static let maxStep: Double = 1.0 / 40
 
-    private var rng: SystemRandomNumberGenerator
-    private var seedOverride: [Double]
-    private var current: Play?
-    private var previous: Play?
-    private var mood: NotchiMark.Mood?
-    private var recent: [NotchiForm] = []
+    @ObservationIgnored private var rng: SystemRandomNumberGenerator
+    @ObservationIgnored private var seedOverride: [Double]
+    @ObservationIgnored private var current: Play?
+    @ObservationIgnored private var previous: Play?
+    @ObservationIgnored private var mood: NotchiMark.Mood?
+    @ObservationIgnored private var recent: [NotchiForm] = []
     /// What was returned last. A form that starts early (the mood changed)
     /// blends from this, so it never starts from a frame nobody saw.
-    private var lastDrawn: [NotchiBlob]?
+    @ObservationIgnored private var lastDrawn: [NotchiBlob]?
     /// Set when a form started from `lastDrawn` instead of a live previous play.
-    private var snapshot: [NotchiBlob]?
+    @ObservationIgnored private var snapshot: [NotchiBlob]?
     /// The latest time asked for. Callers on different clocks (a TimelineView,
     /// a Timer) ask a few ms apart; time never runs backwards inside one play.
-    private var latest: Double = -.infinity
+    @ObservationIgnored private var latest: Double = -.infinity
     /// The animation clock: wall time with each frame's step capped at
     /// `maxStep`. Every form is played on this, not on wall time.
-    private var clock: Double = 0
-    /// How many forms have started. Lets text elsewhere change with the form.
+    @ObservationIgnored private var clock: Double = 0
+    /// How many forms have started. Observed by `ThanksRotation` so it updates
+    /// on actual form transitions instead of polling at 10 Hz.
     private(set) var formsStarted = 0
 
     init() {

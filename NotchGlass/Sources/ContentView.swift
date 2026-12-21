@@ -310,6 +310,12 @@ struct PanelKeyHandler {
             model.captureScreenshotForCurrentComposer()
             return true
         }
+        // ⌘D toggles voice dictation into the active composer.
+        if AppShortcutStore.matches(.dictate, event: event),
+           !model.showSettings, !model.showWhatsNew {
+            VoiceInput.shared.toggle(into: model)
+            return true
+        }
         // ⌘P (and ⌘D) pins/unpins the panel — the keyboard twin of the pin
         // button, which the result header, the idle prompt and the Settings
         // header all carry. Pinned → the panel stays open when the pointer

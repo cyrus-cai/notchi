@@ -1858,12 +1858,10 @@ private struct ThanksRotation: View {
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.1)) { _ in
-            CrossfadeText(text: lines[max(0, director.formsStarted - 1) % lines.count],
-                          font: Tokens.TypeSize.form, color: Tokens.text1, shimmers: false,
-                          centered: founding)
-                .frame(maxWidth: .infinity)
-        }
+        CrossfadeText(text: lines[max(0, director.formsStarted - 1) % lines.count],
+                      font: Tokens.TypeSize.form, color: Tokens.text1, shimmers: false,
+                      centered: founding)
+            .frame(maxWidth: .infinity)
     }
 }
 
@@ -1991,29 +1989,40 @@ private struct PassportGuilloche: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(paused: !moving || reduceMotion)) { timeline in
-            draw(time: moving && !reduceMotion ? timeline.date.timeIntervalSinceReferenceDate : 0)
+        ZStack {
+            // Top and bottom wave bands are static geometry: draw them once
+            // outside the animated rosette's TimelineView so every tick doesn't
+            // recompute ~4,900 sine points.
+            Canvas { context, size in
+                let shading = Self.shading(for: ink, size: size)
+                for center in [size.height * 0.1, size.height * 0.9] {
+                    context.stroke(Self.band(width: size.width, centerY: center, scale: size.height / 470),
+                                   with: shading, lineWidth: 0.5)
+                }
+            }
+            if rosette {
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !moving || reduceMotion)) { timeline in
+                    drawRosette(time: moving && !reduceMotion ? timeline.date.timeIntervalSinceReferenceDate : 0)
+                }
+            }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    private func draw(time: Double) -> some View {
+    private static func shading(for ink: Ink, size: CGSize) -> GraphicsContext.Shading {
+        ink == .white
+            ? .color(.white)
+            : .linearGradient(Gradient(colors: LicenseTeal.hues),
+                              startPoint: CGPoint(x: 0, y: size.height),
+                              endPoint: CGPoint(x: size.width, y: 0))
+    }
+
+    private func drawRosette(time: Double) -> some View {
         Canvas { context, size in
-            let shading: GraphicsContext.Shading = ink == .white
-                ? .color(.white)
-                : .linearGradient(Gradient(colors: LicenseTeal.hues),
-                                  startPoint: CGPoint(x: 0, y: size.height),
-                                  endPoint: CGPoint(x: size.width, y: 0))
-            for center in [size.height * 0.1, size.height * 0.9] {
-                context.stroke(Self.band(width: size.width, centerY: center, scale: size.height / 470),
-                               with: shading, lineWidth: 0.5)
-            }
-            if rosette {
-                let c = CGPoint(x: size.width / 2, y: size.height * 0.44)
-                context.stroke(Self.rosette(center: c, radius: min(size.width, size.height) * 0.3, time: time),
-                               with: shading, lineWidth: 0.5)
-            }
+            let c = CGPoint(x: size.width / 2, y: size.height * 0.44)
+            context.stroke(Self.rosette(center: c, radius: min(size.width, size.height) * 0.3, time: time),
+                           with: Self.shading(for: ink, size: size), lineWidth: 0.5)
         }
     }
 
@@ -2205,7 +2214,7 @@ private struct TiltingMark<Content: View>: View {
         if reduceMotion {
             content
         } else {
-            TimelineView(.animation) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 60)) { timeline in
                 let t = timeline.date.timeIntervalSince(start)
                 let idle = CGSize(width: sin(t * 0.7) * 0.4, height: sin(t * 0.45) * 0.25)
                 let lean = pointer ?? idle
@@ -2294,7 +2303,7 @@ private struct SparkleField: View {
         if reduceMotion {
             Color.clear
         } else {
-            TimelineView(.animation) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 60)) { timeline in
                 Canvas { context, size in
                     let t = timeline.date.timeIntervalSince(start)
                     let center = CGPoint(x: size.width / 2, y: size.height * 0.42)

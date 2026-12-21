@@ -77,6 +77,14 @@ struct MessageTable: NSViewRepresentable {
         /// (`PausesPointerWhileScrolling`).
         override func hitTest(_ point: NSPoint) -> NSView? {
             if coordinator?.controller?.isLiveScrolling == true { return nil }
+            let local = convert(point, from: superview)
+            for subview in subviews.reversed() {
+                if let cell = subview as? Cell,
+                   cell.overhangFrame.contains(local),
+                   let hit = cell.hitTest(local) {
+                    return hit
+                }
+            }
             let hit = super.hitTest(point)
             return hit === self ? nil : hit
         }
@@ -84,12 +92,20 @@ struct MessageTable: NSViewRepresentable {
 
     /// The cell of one message: its content inset by the side gutter.
     final class Cell: NSView {
+        /// Top overhang where a bubble's hover quick-react pill peeks above the row.
+        static let topOverhang: CGFloat = 10
+
         let content: NSView
         var inset: CGFloat = 0
         /// The content's height, without the gap under the row.
         var contentHeight: CGFloat = 0
         var generation = 0
         var isNative: Bool { content is NativeMessageRow.RowView }
+
+        var overhangFrame: CGRect {
+            CGRect(x: frame.minX, y: frame.minY - Self.topOverhang,
+                   width: frame.width, height: frame.height + Self.topOverhang)
+        }
 
         init(content: NSView) {
             self.content = content
@@ -104,6 +120,13 @@ struct MessageTable: NSViewRepresentable {
         override var isFlipped: Bool { true }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
+            let local = convert(point, from: superview)
+            let hitBounds = CGRect(x: bounds.minX, y: bounds.minY - Self.topOverhang,
+                                   width: bounds.width, height: bounds.height + Self.topOverhang)
+            guard hitBounds.contains(local) else { return nil }
+            if let hit = content.hitTest(local) {
+                return hit
+            }
             let hit = super.hitTest(point)
             return hit === self ? nil : hit
         }
@@ -496,6 +519,8 @@ struct MessageTable: NSViewRepresentable {
                 let search = config.search
                 let highlight = search.matchSet.contains(id) ? search.query : ""
                 view.menuEntries = native.menu
+                view.reactions = native.reactions
+                view.onQuickReact = native.onQuickReact
                 let open = environment.openURL
                 view.openURL = { open($0) }
                 view.inputs = NativeMessageRow.inputs(native, highlight: highlight, environment: environment)

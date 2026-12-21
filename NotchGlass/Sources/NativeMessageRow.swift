@@ -36,6 +36,8 @@ struct NativeMessageRow: NSViewRepresentable {
         /// Pulled 2 pt up under the question before it (`ChatRow.tightTop`).
         let tightTop: Bool
         let menu: () -> [LGDropdownEntry]
+        var reactions: [String] = []
+        var onQuickReact: ((String) -> Void)? = nil
     }
 
     let content: Content
@@ -82,6 +84,8 @@ struct NativeMessageRow: NSViewRepresentable {
 
     func updateNSView(_ view: RowView, context: Context) {
         view.menuEntries = content.menu
+        view.reactions = content.reactions
+        view.onQuickReact = content.onQuickReact
         let open = context.environment.openURL
         view.openURL = { open($0) }
         view.inputs = inputs
@@ -284,6 +288,13 @@ struct NativeMessageRow: NSViewRepresentable {
             }
         }
         var menuEntries: (() -> [LGDropdownEntry])?
+        var reactions: [String] = []
+        var onQuickReact: ((String) -> Void)? {
+            didSet {
+                if onQuickReact == nil { hideQuickPill(immediate: true) }
+                updateTrackingAreas()
+            }
+        }
         var openURL: ((URL) -> Void)?
 
         private var plans: [CGFloat: Plan] = [:]
@@ -291,6 +302,9 @@ struct NativeMessageRow: NSViewRepresentable {
         private let glass = StaticGlassSnapshot.LayerView(frame: .zero)
         private var textViews: [MessageLayoutTextView] = []
         private var lineLayers: [CALayer] = []
+        private var hoverTrackingArea: NSTrackingArea?
+        private var quickPillHost: NSHostingView<AnyView>?
+        private var isHovered = false
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -351,6 +365,137 @@ struct NativeMessageRow: NSViewRepresentable {
                 layer?.addSublayer(line)
                 lineLayers.append(line)
             }
+            updateTrackingAreas()
+            if isHovered, let host = quickPillHost, !host.isHidden {
+                host.frame = pillFrame(for: plan.bubble, size: host.fittingSize)
+            }
+        }
+
+        // MARK: Hover quick-react pill
+
+        private func pillFrame(for bubble: CGRect, size: CGSize) -> CGRect {
+            let trailing = inputs?.trailing ?? false
+            let rawX = trailing
+                ? bubble.maxX - size.width - 6
+                : max(bubble.minX, bubble.maxX - size.width - 6)
+            let x = max(0, min(rawX, max(0, bounds.width - size.width)))
+            return CGRect(x: x, y: bubble.minY - 6, width: size.width, height: size.height)
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = hoverTrackingArea {
+                removeTrackingArea(existing)
+                hoverTrackingArea = nil
+            }
+            guard let bubble = shown?.bubble, onQuickReact != nil else { return }
+            let pillSize = quickPillHost?.fittingSize ?? CGSize(width: 78, height: 28)
+            let trackRect = bubble.union(pillFrame(for: bubble, size: pillSize))
+            let area = NSTrackingArea(
+                rect: trackRect,
+                options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            hoverTrackingArea = area
+        }
+
+        private func isTopmost(at locationInWindow: NSPoint) -> Bool {
+            guard let content = window?.contentView else { return false }
+            let point = content.superview?.convert(locationInWindow, from: nil) ?? locationInWindow
+            guard let hit = content.hitTest(point) else { return false }
+            return hit === self || hit.isDescendant(of: self)
+        }
+
+        private func updateHover(with event: NSEvent) {
+            if isTopmost(at: event.locationInWindow) {
+                if !isHovered {
+                    isHovered = true
+                    showQuickPill()
+                }
+                if NSCursor.current == NSCursor.iBeam || NSCursor.current == NSCursor.iBeamCursorForVerticalLayout {
+                    NSCursor.arrow.set()
+                }
+            } else if isHovered {
+                isHovered = false
+                hideQuickPill()
+            }
+        }
+
+        override func resetCursorRects() {
+            if let bubble = shown?.bubble {
+                addCursorRect(bubble, cursor: .arrow)
+            }
+        }
+
+        override func cursorUpdate(with event: NSEvent) {
+            guard isTopmost(at: event.locationInWindow) else { return }
+            if NSCursor.current == NSCursor.iBeam || NSCursor.current == NSCursor.iBeamCursorForVerticalLayout {
+                NSCursor.arrow.set()
+            }
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            updateHover(with: event)
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            updateHover(with: event)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            isHovered = false
+            hideQuickPill()
+        }
+
+        private func showQuickPill() {
+            guard let onQuickReact, let bubble = shown?.bubble else { return }
+            let scheme = inputs?.scheme ?? .light
+            let root = AnyView(
+                QuickReactionPill(selected: reactions, pick: onQuickReact)
+                    .environment(\.colorScheme, scheme)
+            )
+            let host: NSHostingView<AnyView>
+            if let existing = quickPillHost {
+                existing.rootView = root
+                host = existing
+            } else {
+                let made = NSHostingView(rootView: root)
+                made.wantsLayer = true
+                made.layer?.masksToBounds = false
+                made.alphaValue = 0
+                addSubview(made)
+                quickPillHost = made
+                host = made
+            }
+            let size = host.fittingSize
+            host.frame = pillFrame(for: bubble, size: size)
+            host.isHidden = false
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                host.animator().alphaValue = 1
+            }
+        }
+
+        private func hideQuickPill(immediate: Bool = false) {
+            guard let host = quickPillHost else { return }
+            if immediate {
+                host.alphaValue = 0
+                host.isHidden = true
+                return
+            }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = Tokens.hoverFade
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                host.animator().alphaValue = 0
+            }, completionHandler: { [weak self, weak host] in
+                Task { @MainActor in
+                    guard let self, let host, !self.isHovered else { return }
+                    host.isHidden = true
+                }
+            })
         }
 
         // MARK: Growing out of the wait bubble
@@ -426,11 +571,15 @@ struct NativeMessageRow: NSViewRepresentable {
 
         // MARK: Hit testing and the menu
 
-        /// Only the bubble is the row's: the gap beside it belongs to the list
-        /// (its menu, its scroll).
+        /// Only the bubble (and its hover quick-react pill) is the row's: the
+        /// gap beside it belongs to the list (its menu, its scroll).
         override func hitTest(_ point: NSPoint) -> NSView? {
-            guard let bubble = shown?.bubble else { return nil }
             let local = convert(point, from: superview)
+            if let host = quickPillHost, !host.isHidden, host.alphaValue > 0.01,
+               host.frame.contains(local) {
+                return host.hitTest(local) ?? host
+            }
+            guard let bubble = shown?.bubble else { return nil }
             guard bubble.contains(local) else { return nil }
             return super.hitTest(point) ?? self
         }
@@ -516,6 +665,10 @@ final class MessageLayoutTextView: NSTextView, NSTextViewDelegate, MessageSelect
     }
 
     override func cursorUpdate(with event: NSEvent) {
+        updateArrowOrLinkCursor(for: event.locationInWindow)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
         updateArrowOrLinkCursor(for: event.locationInWindow)
     }
 

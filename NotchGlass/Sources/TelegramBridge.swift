@@ -888,7 +888,7 @@ final class TelegramBridge: ObservableObject {
         "🥇": "🏆", "🏅": "🏆", "👑": "🏆",
         "😪": "😴", "💤": "😴", "🛌": "😴",
         "🤒": "💊", "🤕": "💊", "😷": "💊", "🤧": "💊",
-        "🤞": "🙏", "🫂": "🤗", "👋": "🤝", "✅": "👌", "✔": "👌", "☑": "👌",
+        "🤞": "🙏", "🫂": "🤗", "👋": "🤝", "✅": "👌", "✔": "👌", "☑": "👌", "❌": "👎",
         "💡": "⚡", "🌩": "⚡", "😬": "😐", "😑": "😐", "😶": "😐", "🙄": "🥱", "🤭": "🙊",
         "💻": "👨‍💻", "🖥": "👨‍💻", "⌨": "👨‍💻", "🤑": "🤩", "😜": "🤪", "😝": "🤪", "😛": "🤪",
         "😉": "😘", "😗": "😘", "😙": "😘", "😚": "😘", "🤢": "🤮", "💀": "👻", "☠": "👻",
@@ -953,7 +953,7 @@ final class TelegramBridge: ObservableObject {
                 let opensText = answer.text.hasPrefix(lead)
                 let line = lead.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !line.isEmpty {
-                    _ = await deliver(body: line, head: Self.head(of: answer), tail: "",
+                    _ = await deliver(body: line, head: Self.head(of: answer),
                                       sentID: nil, replyTo: replyTo, chatID: chatID, thread: thread)
                 }
                 if opensText {
@@ -977,7 +977,7 @@ final class TelegramBridge: ObservableObject {
                         in: Self.withoutVisualBlocks(segment).trimmingCharacters(in: .whitespacesAndNewlines)
                     )
                     _ = await deliver(body: segmentBody,
-                                      head: head, tail: "", sentID: sentID,
+                                      head: head, sentID: sentID,
                                       replyTo: replyTo, chatID: chatID, thread: thread)
                     firstSegment = false
                 }
@@ -992,10 +992,22 @@ final class TelegramBridge: ObservableObject {
             if ticks % 4 == 0 { await call("sendChatAction", ["chat_id": chatID, "action": "typing"]) }
         }
 
-        let turn = model.history.first(where: { $0.id == thread })?.conversation
-            .first(where: { $0.id == answerID })
+        let conversation = model.history.first(where: { $0.id == thread })?.conversation ?? []
+        let turn = conversation.first(where: { $0.id == answerID })
+        let askedQuestion = conversation.question(before: answerID)
         let whole = turn?.text ?? ""
-        let final = String(whole.dropFirst(min(base, whole.count)))
+        var final = String(whole.dropFirst(min(base, whole.count)))
+        if !leadSent, base == 0, let lead = turn?.lead, !lead.isEmpty, final.hasPrefix(lead) {
+            let rest = String(final.dropFirst(lead.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.isEmpty { final = rest }
+        }
+        final = ChannelBubbles.stripUntrustedLinks(
+            final,
+            sources: turn?.sources ?? [],
+            question: askedQuestion,
+            shared: turn?.sharedLinks ?? []
+        )
         let (withoutVisuals, charts) = Self.renderVisuals(final)
         let (shownText, photos) = Self.localImages(withoutVisuals)
         let pictures = photos + charts
@@ -1018,8 +1030,7 @@ final class TelegramBridge: ObservableObject {
             return
         }
         let head = firstSegment && turn != nil ? Self.head(of: turn!) : ("", "")
-        let tail = Self.sourcesHTML(turn?.sources ?? [])
-        var lastID = await deliver(body: body, head: head, tail: tail, sentID: sentID,
+        var lastID = await deliver(body: body, head: head, sentID: sentID,
                                    replyTo: replyTo, chatID: chatID, thread: thread)
         if !pictures.isEmpty {
             if body.isEmpty {
@@ -1058,51 +1069,46 @@ final class TelegramBridge: ObservableObject {
     }
 
     /// Sends `body` formatted, editing `sentID` into its first part when there
-    /// is one. `tail` (the pages read) goes under the last part. Returns the
-    /// last message's id.
-    private func deliver(body: String, head: (String, String), tail: String, sentID: Int?,
+    /// is one. Returns the last message's id.
+    private func deliver(body: String, head: (String, String), sentID: Int?,
                          replyTo: Int, chatID: Int64, thread: UUID) async -> Int? {
-        let parts = body.isEmpty ? [] : Self.split(body)
+        let parts = body.isEmpty ? [] : ChannelBubbles.split(body, limit: Self.messageLimit)
         var lastID = sentID
-        var tailSent = tail.isEmpty
         for (index, part) in parts.enumerated() {
+            let isBareURL = ChannelBubbles.isBareURL(part)
             var html = TelegramFormat.html(part)
             var plainPart = part
             if index == 0, !head.0.isEmpty {
                 html = head.0 + "\n\n" + html
                 plainPart = head.1 + "\n\n" + plainPart
             }
-            if index == parts.count - 1, !tail.isEmpty, html.count + tail.count + 2 <= 4096 {
-                html += "\n\n" + tail
-                tailSent = true
-            }
+            let disablePreview = !(isBareURL && !(index == 0 && !head.0.isEmpty))
             if index == 0, let sentID {
                 let result = await call("editMessageText", ["chat_id": chatID, "message_id": sentID,
                                                             "text": html, "parse_mode": "HTML",
-                                                            "disable_web_page_preview": true])
+                                                            "disable_web_page_preview": disablePreview])
                 if result["ok"] as? Bool != true {
                     await call("editMessageText", ["chat_id": chatID, "message_id": sentID, "text": plainPart])
                 }
                 continue
             }
             var params: [String: Any] = ["chat_id": chatID, "text": html, "parse_mode": "HTML",
-                                         "disable_web_page_preview": true]
-            if index == 0 { params["reply_to_message_id"] = replyTo }
+                                         "disable_web_page_preview": disablePreview]
+            if index == 0 {
+                params["reply_to_message_id"] = replyTo
+            } else {
+                params["disable_notification"] = true
+            }
             var result = await call("sendMessage", params)
             if result["ok"] as? Bool != true {
-                result = await call("sendMessage", ["chat_id": chatID, "text": plainPart])
+                var fallback: [String: Any] = ["chat_id": chatID, "text": plainPart]
+                if index > 0 { fallback["disable_notification"] = true }
+                result = await call("sendMessage", fallback)
             }
             if let id = Self.messageID(result) {
                 remember(messageID: id, chatID: chatID, thread: thread)
                 lastID = id
             }
-        }
-        // Sources that did not fit under the last part go out on their own.
-        if !tailSent {
-            let result = await call("sendMessage", ["chat_id": chatID, "text": tail, "parse_mode": "HTML",
-                                                    "disable_web_page_preview": true,
-                                                    "disable_notification": true])
-            if let id = Self.messageID(result) { remember(messageID: id, chatID: chatID, thread: thread) }
         }
         return lastID
     }
@@ -1136,7 +1142,11 @@ final class TelegramBridge: ObservableObject {
             if line.askedFrom == .telegram { ledger.hold(line.turnID); continue }
             mirror(threadID: threadID,
                    question: line.askedFrom == .signal ? "" : line.question,
-                   answer: line.answer, turnID: line.turnID)
+                   answer: ChannelBubbles.stripUntrustedLinks(
+                       line.answer, sources: line.sources,
+                       question: line.question, shared: line.sharedLinks
+                   ),
+                   turnID: line.turnID)
         }
     }
 
@@ -1161,15 +1171,16 @@ final class TelegramBridge: ObservableObject {
             var refs: [String] = []
             let rewritten = body.isEmpty ? "" : await PagesService.shared.rewriteWithAccessKeys(in: body)
             let pageButtons = await self.pageWebAppButtons(in: answer)
-            let parts = rewritten.isEmpty ? [] : Self.split(rewritten)
+            let parts = rewritten.isEmpty ? [] : ChannelBubbles.split(rewritten, limit: Self.messageLimit)
             for (index, part) in parts.enumerated() {
                 let quote = index == 0 && !asked.isEmpty
                 let isLast = index == parts.count - 1
+                let disablePreview = !(ChannelBubbles.isBareURL(part) && !quote)
                 var params: [String: Any] = [
                     "chat_id": owner,
                     "text": (quote ? "<blockquote>" + TelegramFormat.escape(asked) + "</blockquote>\n" : "")
                         + TelegramFormat.html(part),
-                    "parse_mode": "HTML", "disable_web_page_preview": true,
+                    "parse_mode": "HTML", "disable_web_page_preview": disablePreview,
                     "disable_notification": true,
                 ]
                 if isLast && !pageButtons.isEmpty {
@@ -2369,12 +2380,17 @@ extension TelegramBridge {
             return
         }
         let pageButtons = await pageWebAppButtons(in: report)
-        let parts = body.isEmpty ? [] : Self.split(body)
+        let parts = body.isEmpty ? [] : ChannelBubbles.split(body, limit: Self.messageLimit)
         for (index, part) in parts.enumerated() {
             let isLast = index == parts.count - 1
+            let disablePreview = !ChannelBubbles.isBareURL(part)
             var params: [String: Any] = ["chat_id": chatID, "text": TelegramFormat.html(part),
-                                         "parse_mode": "HTML", "disable_web_page_preview": true,
-                                         "reply_to_message_id": status ?? replyTo]
+                                         "parse_mode": "HTML", "disable_web_page_preview": disablePreview]
+            if index == 0 {
+                params["reply_to_message_id"] = status ?? replyTo
+            } else {
+                params["disable_notification"] = true
+            }
             if isLast && !pageButtons.isEmpty {
                 params["reply_markup"] = ["inline_keyboard": pageButtons]
             }
@@ -2404,20 +2420,6 @@ extension TelegramBridge {
     fileprivate static func uniqued(_ lines: [String]) -> [String] {
         var seen = Set<String>()
         return lines.filter { seen.insert($0).inserted }
-    }
-
-    /// The pages an answer read, one per site as the notch's reading list
-    /// shows them, folded under a heading.
-    fileprivate static func sourcesHTML(_ sources: [WebSource]) -> String {
-        var seen = Set<String>()
-        let rows = sources.filter { seen.insert($0.host).inserted }.prefix(10).map { source -> String in
-            let title = source.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            return "<a href=\"\(TelegramFormat.escape(source.url))\">"
-                + TelegramFormat.escape(title.isEmpty ? source.host : title) + "</a>"
-        }
-        guard !rows.isEmpty else { return "" }
-        return "<blockquote expandable><b>" + TelegramFormat.escape(L("telegram.sources")) + "</b>\n"
-            + rows.joined(separator: "\n") + "</blockquote>"
     }
 
     /// Charts and cards (`VisualBlocks`) drawn as the notch draws them, as PNG

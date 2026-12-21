@@ -128,6 +128,30 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.76",
+            date: "2026-12-21",
+            headline: "Notchi can connect with Feishu.",
+            heroAssetName: "WhatsNewFeishuPromo",
+            blurb: "Connect Feishu or Lark in Settings → Channels by scanning a QR code so you can message Notchi from anywhere and keep every reply synced with your main thread.",
+            features: [
+                "Connect Feishu or Lark in Settings → Channels via QR code or app credentials to message Notchi from anywhere, synced with your main conversation.",
+                "Click the microphone button or press ⌘D for real-time multilingual voice dictation powered by Notchi for free, or switch to macOS dictation in Settings → Model.",
+                "Hover over any message bubble, link card, or image to add or remove quick emoji reactions without opening the context menu.",
+            ],
+            improvements: [
+                "Replies in Feishu, Telegram, and Signal now split into natural chat bubbles, hide unverified links, and show link previews for standalone URLs.",
+                "Reading JavaScript-heavy pages like X now loads full text automatically in the cloud browser, and in-page search covers content below the fold.",
+                "Attached images now appear inside the top of the composer, and live wait updates read more naturally like chat.",
+                "Reduced CPU usage during long-thread scrolling, animations, and display sleep, and lowered proactive check token usage with today's weighted usage shown in Settings.",
+            ],
+            fixes: [
+                "Fixed Notchi losing track of the active app after you take a screenshot with macOS Screenshot, Snipaste, or CleanShot X.",
+                "Fixed recurring loops staying marked as failed after a later silent round succeeded, and loops now see your replies to their questions in the main thread.",
+                "Fixed real URLs returned by tools occasionally being hidden when link checks timed out.",
+                "Fixed Notchi mixing previously researched options into lists of accounts or plans you actually own.",
+            ]
+        ),
+        Entry(
             version: "0.9.75",
             date: "2026-12-19",
             features: [

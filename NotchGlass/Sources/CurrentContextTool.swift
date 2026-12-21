@@ -11,31 +11,56 @@ import ScreenCaptureKit
 @MainActor
 final class FrontAppTracker {
     static let shared = FrontAppTracker()
-    private(set) var lastExternal: NSRunningApplication?
+    /// Apps other than Notchi and the screenshot tools, most recently
+    /// activated first. More than one: on 2026-12-19 the user took a
+    /// screenshot of Chrome before each "点一下这个"; the screenshot process
+    /// became the last app and quit, so seven messages reached the model with
+    /// no screen at all, and Notchi clicked in Ardia instead of Chrome.
+    private var recent: [NSRunningApplication] = []
     private var observer: NSObjectProtocol?
 
+    /// The last app other than Notchi that was frontmost and is still running.
+    var lastExternal: NSRunningApplication? { recent.first { !$0.isTerminated } }
+
+    /// Screenshot tools: in front only while the user captures what they
+    /// are looking at, which is the app before them (16:19 the same day the
+    /// screen read "in front Snipaste").
+    static let captureTools: Set<String> = [
+        "com.apple.screencaptureui", "com.apple.screenshot.launcher", "com.apple.Screenshot",
+        "cn.better365.Snipaste", "com.snipaste.mac", "pl.maketheweb.cleanshotx",
+        "cc.ffitch.shottr", "com.xnipapp.xnip",
+    ]
+
+    private static func counts(_ app: NSRunningApplication) -> Bool {
+        app.processIdentifier != ProcessInfo.processInfo.processIdentifier
+            && !captureTools.contains(app.bundleIdentifier ?? "")
+    }
+
+    private func note(_ app: NSRunningApplication) {
+        guard Self.counts(app) else { return }
+        recent.removeAll { $0.processIdentifier == app.processIdentifier || $0.isTerminated }
+        recent.insert(app, at: 0)
+        if recent.count > 8 { recent.removeLast(recent.count - 8) }
+    }
+
     private init() {
-        let own = ProcessInfo.processInfo.processIdentifier
-        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != own {
-            lastExternal = front
-        }
+        if let front = NSWorkspace.shared.frontmostApplication { note(front) }
         observer = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.processIdentifier != own else { return }
-            MainActor.assumeIsolated { FrontAppTracker.shared.lastExternal = app }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            else { return }
+            MainActor.assumeIsolated { FrontAppTracker.shared.note(app) }
         }
     }
 
-    /// The app the user is working in: the frontmost one, or the one before
-    /// Notchi when Notchi is in front.
+    /// The app the user is working in: the frontmost one, or, when Notchi or
+    /// a screenshot tool is in front, the last other app still running.
     var current: NSRunningApplication? {
-        let own = ProcessInfo.processInfo.processIdentifier
-        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != own {
+        if let front = NSWorkspace.shared.frontmostApplication, Self.counts(front) {
             return front
         }
-        return lastExternal?.isTerminated == false ? lastExternal : nil
+        return lastExternal
     }
 
     /// What is on the user's screen right now, for the model: the app in

@@ -4281,7 +4281,9 @@ struct AssistantTurnView: View {
                            chrome: true,
                            bare: leadIsTableOnly,
                            flat: flat,
-                           timestamp: streaming ? nil : sentAt) {
+                           timestamp: streaming ? nil : sentAt,
+                           quickReactions: reactions(on: "lead"),
+                           onQuickReact: streaming ? nil : onToggleReaction.map { t in { t($0, "lead", layout.lead) } }) {
                     cardContent
                 }
                     // Where the wait bubble is, for the row drawn natively once
@@ -4301,7 +4303,9 @@ struct AssistantTurnView: View {
                 switch item.segment {
                 case .link(let url, let label):
                     let title = cardTitle(url, label: label)
-                    LinkCardView(url: url, title: title, timestamp: streaming ? nil : sentAt)
+                    LinkCardView(url: url, title: title, timestamp: streaming ? nil : sentAt,
+                                 quickReactions: reactions(on: item.id),
+                                 onQuickReact: streaming ? nil : onToggleReaction.map { t in { t($0, item.id, title ?? url.absoluteString) } })
                         .environment(\.lgGrowsIn, landsLive(item.id))
                         .liquidGlassContextMenu(
                             entries: {
@@ -4320,7 +4324,9 @@ struct AssistantTurnView: View {
                     AnswerCard(idealAtLeast: FractionWidthLayout.minimumLineWidth(body, fontSize: cardFont),
                                bare: MarkdownParser.isTableOnly(body) && !attachHere,
                                flat: flat,
-                               timestamp: streaming ? nil : sentAt) {
+                               timestamp: streaming ? nil : sentAt,
+                               quickReactions: reactions(on: item.id),
+                               onQuickReact: streaming ? nil : onToggleReaction.map { t in { t($0, item.id, body) } }) {
                         if attachHere {
                             VStack(alignment: .leading, spacing: 10) {
                                 MarkdownBlocks(source: body, baseFont: cardFont, color: color,
@@ -4349,6 +4355,11 @@ struct AssistantTurnView: View {
                         MarkdownBlocks(source: body, baseFont: cardFont, color: color,
                                        hoverTimestamp: (!flat && !streaming) ? sentAt : nil)
                             .modifier(LGGrowOnAppear(active: landsLive(item.id)))
+                            .modifier(BubbleQuickReactions(
+                                selected: reactions(on: item.id),
+                                onToggle: streaming ? nil : onToggleReaction.map { t in { t($0, item.id, "[image]") } },
+                                enabled: !flat
+                            ))
                     }
                     .liquidGlassContextMenu(entries: { answerTurnEntries(segment: item.id, excerpt: "[image]",
                                                                          content: bubbleContent) },
@@ -4358,7 +4369,9 @@ struct AssistantTurnView: View {
                 }
             }
             if hasTaskLinks && allRestLanded && !lastRestIsText {
-                AnswerCard(flat: flat) {
+                AnswerCard(flat: flat,
+                           quickReactions: reactions(on: "tasks"),
+                           onQuickReact: streaming ? nil : onToggleReaction.map { t in { t($0, "tasks", renderedText) } }) {
                     taskLinksFooter
                 }
                 .environment(\.lgGrowsIn, restIDsAtAppear != nil)
@@ -5048,18 +5061,27 @@ struct ReactionChips: View {
 
     struct Item: Equatable {
         let emoji: String
-        let count: Int
         let mine: Bool
+        let byNotchi: Bool
+
+        var reactorLabel: String {
+            switch (mine, byNotchi) {
+            case (true, true): return "You and Notchi"
+            case (true, false): return "You"
+            case (false, true): return "Notchi"
+            case (false, false): return ""
+            }
+        }
     }
 
     static func merge(user: [String], notchi: [String]) -> [Item] {
         var out: [Item] = []
         for e in notchi where !out.contains(where: { $0.emoji == e }) {
             let mine = user.contains(e)
-            out.append(Item(emoji: e, count: mine ? 2 : 1, mine: mine))
+            out.append(Item(emoji: e, mine: mine, byNotchi: true))
         }
         for e in user where !out.contains(where: { $0.emoji == e }) {
-            out.append(Item(emoji: e, count: 1, mine: true))
+            out.append(Item(emoji: e, mine: true, byNotchi: false))
         }
         return out
     }
@@ -5067,7 +5089,7 @@ struct ReactionChips: View {
     var body: some View {
         HStack(spacing: 4) {
             ForEach(Self.merge(user: reactions, notchi: modelReactions), id: \.emoji) { item in
-                ReactionChip(emoji: item.emoji, count: item.count, mine: item.mine, tint: userTint) {
+                ReactionChip(emoji: item.emoji, label: item.reactorLabel, mine: item.mine, tint: userTint) {
                     toggle?(item.emoji)
                 }
                 .allowsHitTesting(toggle != nil)
@@ -5080,10 +5102,10 @@ struct ReactionChips: View {
 /// One reaction. `mine`: the user is among its reactors, on the question
 /// bubble's fill (`tint`); otherwise Notchi's alone, on the reply bubble's fill.
 /// On the desktop (`chatBubbleGlass`) both bubbles are smoked glass, so the
-/// chip is too, tinted the same way. `count` above 1 shows after the emoji.
+/// chip is too, tinted the same way. Shows who reacted ("You", "Notchi", or both).
 private struct ReactionChip: View {
     let emoji: String
-    var count: Int = 1
+    var label: String = ""
     let mine: Bool
     let tint: Color
     let action: () -> Void
@@ -5093,20 +5115,18 @@ private struct ReactionChip: View {
     var body: some View {
         let shape = Capsule(style: .continuous)
         Button(action: action) {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Text(emoji)
                     .font(.system(size: 12))
-                if count > 1 {
-                    Text("\(count)")
-                        .sfFont(Tokens.TypeSize.meta, weight: .medium)
-                        .monospacedDigit()
+                if !label.isEmpty {
+                    Text(label)
+                        .sfFont(Tokens.TypeSize.meta, weight: .regular)
                         .foregroundStyle(Tokens.text3)
-                        .contentTransition(.numericText(value: Double(count)))
-                        .transition(.asymmetric(insertion: .push(from: .bottom), removal: .push(from: .top))
-                            .combined(with: .opacity))
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 8)
             .frame(height: 22)
             // Both fills stay mounted and cross-fade, so they resize with the
             // chip instead of one swapping in at the new width.
@@ -5127,8 +5147,8 @@ private struct ReactionChip: View {
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        // The count rolls in or out and the chip's width and fill follow it.
-        .animation(ReactionChip.countChange, value: count)
+        // The label and fill follow when a second reactor joins or leaves.
+        .animation(ReactionChip.countChange, value: label)
     }
 
     static let countChange: Animation = .smooth(duration: 0.25)
@@ -5378,6 +5398,10 @@ struct AnswerCard<Content: View>: View {
     var flat: Bool = false
     /// Quiet hover timestamp shown beside the bubble's bottom-right corner.
     var timestamp: Date? = nil
+    /// Reactions currently selected by the user on this bubble.
+    var quickReactions: [String] = []
+    /// Toggle a reaction from the top-right hover quick-react pill.
+    var onQuickReact: ((String) -> Void)? = nil
     @ViewBuilder let content: Content
     @State private var cardHeight: CGFloat = 0
     @Environment(\.cardWidthFraction) private var widthFraction
@@ -5425,6 +5449,7 @@ struct AnswerCard<Content: View>: View {
                 .modifier(OptionalSmokedGlass(radius: radius, on: showsGlass))
                 .modifier(LGGrowOnAppear(active: growsIn && showsGlass))
                 .contentShape(shape)
+                .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact, enabled: visible && !flat))
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     cardHeight = $0
                 }
@@ -5453,6 +5478,7 @@ struct AnswerCard<Content: View>: View {
                 }
                 .modifier(LGGrowOnAppear(active: growsIn && pad))
                 .contentShape(shape)
+                .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact, enabled: visible && !flat))
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     cardHeight = $0
                 }
@@ -5561,6 +5587,74 @@ struct BubbleHoverTimestamp: ViewModifier {
 
     private func timestampPill(for label: String) -> some View {
         TimestampPill(label: label)
+    }
+}
+
+/// Hover-revealed Liquid Glass pill (`QuickReactionPill`) at the top-right
+/// corner of a message bubble, offering the first three reactions (`👌`, `❌`, `❓`).
+struct BubbleQuickReactions: ViewModifier {
+    let selected: [String]
+    let onToggle: ((String) -> Void)?
+    var enabled: Bool = true
+    @Environment(\.ownMessagesTrailing) private var ownTrailing
+    @State private var bubbleHovered = false
+    @State private var pillHovered = false
+    @State private var shown = false
+    @State private var hideTask: Task<Void, Never>? = nil
+
+    private func syncHover() {
+        hideTask?.cancel()
+        hideTask = nil
+        if bubbleHovered || pillHovered {
+            if !shown {
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                    shown = true
+                }
+            }
+        } else {
+            hideTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                guard !Task.isCancelled, !bubbleHovered, !pillHovered else { return }
+                withAnimation(.easeOut(duration: Tokens.hoverFade)) {
+                    shown = false
+                }
+            }
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { over in
+                guard onToggle != nil, enabled else {
+                    bubbleHovered = false
+                    if shown { shown = false }
+                    return
+                }
+                bubbleHovered = over
+                syncHover()
+            }
+            .overlay(alignment: .topTrailing) {
+                if let onToggle, shown, enabled {
+                    let pill = QuickReactionPill(selected: selected, pick: onToggle) { over in
+                        pillHovered = over
+                        syncHover()
+                    }
+                    Group {
+                        if ownTrailing {
+                            pill
+                        } else {
+                            ViewThatFits(in: .horizontal) {
+                                pill
+                                pill.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .offset(x: -6, y: -6)
+                    .transition(.opacity.combined(with: .scale(scale: 0.88, anchor: .topTrailing)))
+                }
+            }
+            .zIndex(shown ? 20 : 0)
+            .onDisappear { hideTask?.cancel() }
     }
 }
 
@@ -9307,6 +9401,10 @@ struct SavedTurnImages: View {
     let files: [String]
     /// The right-click menu for one image, given its file URL. Nil: no menu.
     var menu: ((URL) -> [LGDropdownEntry])? = nil
+    /// Reactions currently selected by the user on this turn.
+    var quickReactions: [String] = []
+    /// Toggle a reaction from the top-right hover quick-react pill.
+    var onQuickReact: ((String) -> Void)? = nil
 
     /// A task can carry up to `NotchModel.agentImageLimit` (20) images. At this
     /// size the grid shows four and counts the rest on the last tile.
@@ -9336,6 +9434,7 @@ struct SavedTurnImages: View {
                 .modifier(OptionalContextMenu(entries: menu.map { menu in
                     { menu(NotchModel.historyImageURL(file)) }
                 }))
+                .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact))
                 .overlay(alignment: .bottomTrailing) {
                     if let overflow, overflow.index == offset {
                         Text("+\(overflow.count)")

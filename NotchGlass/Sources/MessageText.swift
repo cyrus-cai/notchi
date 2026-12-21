@@ -429,6 +429,10 @@ struct MessageTextRepresentable: NSViewRepresentable {
             updateArrowOrLinkCursor(for: event.locationInWindow)
         }
 
+        override func mouseEntered(with event: NSEvent) {
+            updateArrowOrLinkCursor(for: event.locationInWindow)
+        }
+
         override func mouseMoved(with event: NSEvent) {
             updateArrowOrLinkCursor(for: event.locationInWindow)
         }

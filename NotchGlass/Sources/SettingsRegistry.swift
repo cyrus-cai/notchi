@@ -33,7 +33,7 @@ enum AppSettingsSection: String, CaseIterable, Sendable {
         case "chat", "proactive", "proactive_messages", "mail", "email": return .chat
         case "memory", "memories":               return .memory
         case "connect", "connectors":            return .connectors
-        case "channels", "telegram", "signal":   return .channels
+        case "channels", "telegram", "signal", "feishu", "lark":   return .channels
         case "general", "notes":                 return .general
         case "appearance":                       return .appearance
         case "shortcuts":                        return .shortcuts
@@ -1382,9 +1382,10 @@ enum SettingsRegistry {
         // Read-only status for non-registry entities that own dedicated setup flows.
         let telegramStatus = TelegramBridge.shared.state == .off ? "off" : "enabled"
         let signalStatus = SignalBridge.shared.state == .off ? "off" : "enabled"
+        let feishuStatus = FeishuBridge.shared.state == .off ? "off" : "enabled"
         lines.append("")
         lines.append("Read-only status (use action=open to configure):")
-        lines.append("- channels: telegram=\(telegramStatus), signal=\(signalStatus) [section=channels]")
+        lines.append("- channels: telegram=\(telegramStatus), signal=\(signalStatus), feishu=\(feishuStatus) [section=channels]")
         lines.append("- openable sections: \(AppSettingsSection.allTokens.joined(separator: ", "))")
         return lines.joined(separator: "\n")
     }

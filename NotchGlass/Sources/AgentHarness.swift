@@ -49,12 +49,26 @@ enum ReasoningPreview {
     }
 
     private static func display(_ raw: String, limit: Int) -> String? {
-        var line = stripMarkdown(raw)
+        var line = stripTrailingPunctuation(stripMarkdown(raw))
         guard !line.isEmpty else { return nil }
         if line.count > limit {
-            line = String(line.prefix(limit)).trimmingCharacters(in: .whitespaces) + "…"
+            line = stripTrailingPunctuation(String(line.prefix(limit))) + "…"
         }
         return line
+    }
+
+    private static let trailingPunctuation = CharacterSet(charactersIn: ".。．!！?？,，、;；:：…~～")
+
+    /// Thinking status pills read as quiet labels, not punctuated prose — drop
+    /// trailing sentence/clause punctuation (and whitespace beside it) while
+    /// keeping closing brackets or quotes like `(Vercel)` or `「生日」`.
+    static func stripTrailingPunctuation(_ raw: String) -> String {
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(trailingPunctuation)
+        var s = raw
+        while let last = s.unicodeScalars.last, trimSet.contains(last) {
+            s.unicodeScalars.removeLast()
+        }
+        return s
     }
 
     /// Reasoning arrives as markdown — bullets, headers, `**bold**` runs. The
@@ -669,8 +683,8 @@ extension NotchTool {
 }
 
 /// Optional `activity` parameter injected into advertised tool schemas so the
-/// model can supply a short, user-language first-person status line ("I'm checking
-/// which CLIs are installed", "我在查本机装了哪些 CLI") instead of surfacing raw commands.
+/// model can supply a short, conversational first-person line ("Let me check
+/// which CLIs are installed", "我看看本机装了哪些 CLI") instead of surfacing raw commands.
 /// Stripped before `tool.execute` whenever the tool itself didn't declare it,
 /// so strict schemas (such as MCP servers) never reject the extra key.
 enum ToolActivityParam {
@@ -688,7 +702,7 @@ enum ToolActivityParam {
         var props = (out["properties"] as? [String: Any]) ?? [:]
         props[key] = [
             "type": "string",
-            "description": "One short first-person sentence in the user's language: what you are doing right now, on what, and the work it takes (e.g. \"I'm comparing flights from Shanghai to Tokyo across airlines and dates\" or \"我在逐个对比上海到东京各家航司、各个日期的航班\"). Never make it sound quick or trivial. Shown to the user as the status line while they wait. No raw commands or paths.",
+            "description": "One short, conversational first-person sentence spoken directly to the user in their language, naming what you're checking or working on (e.g. \"Let me check flights from Shanghai to Tokyo across these airlines\" or \"我查一下上海到东京各家航司的航班\"). Talk to the user naturally like in chat (\"我查一下…\", \"我先看看…\", \"Let me check…\"), not like a stiff status log (\"我在查…\", \"正在查…\", \"Checking…\"). Shown to the user while they wait. No raw commands or paths.",
         ]
         out["properties"] = props
         // Required, so every call carries the line the wait row shows.
@@ -1278,10 +1292,13 @@ struct AgentHarness {
         // search returned — a link line naming one of those is already trusted.
         var spokenText = ""
         var allSources: [WebSource] = []
-        /// Page URLs this turn's `page` tool created or updated; only those
-        /// skip `LinkCheck.opened` (private pages return 403). Arbitrary
-        /// `*.notch.website` links from strangers still go through `LinkCheck`.
+        /// Page URLs this turn's `page` tool created or updated, plus any HTTP(S)
+        /// URLs literally returned by non-error tools this turn (e.g. telegram_channel,
+        /// mail, notes, browser, run_shell). They are grounded in tool output, not
+        /// hallucinated from memory, so they skip `LinkCheck.opened` and never get
+        /// dropped by a 5s HEAD timeout or Cloudflare block.
         var touchedPageKeys: Set<String> = []
+        var groundedURLKeys: Set<String> = []
         // Every call this run made, results included, for the claim check.
         var ranCalls: [ToolInvocation] = []
         // The claim check (`unbackedClaimNote`) runs at most once per answer.
@@ -1314,9 +1331,15 @@ struct AgentHarness {
             let unchecked = written
                 .filter { !sourceKeys.contains(LinkLine.key($0)) }
                 .prefix(LinkCheck.maxPerAnswer)
-            let notchiPages = unchecked.filter { touchedPageKeys.contains(LinkLine.key($0)) }
-            let external = unchecked.filter { !touchedPageKeys.contains(LinkLine.key($0)) }
-            var trusted = notchiPages + (await LinkCheck.opened(Array(external)))
+            let grounded = unchecked.filter {
+                let key = LinkLine.key($0)
+                return touchedPageKeys.contains(key) || groundedURLKeys.contains(key)
+            }
+            let external = unchecked.filter {
+                let key = LinkLine.key($0)
+                return !touchedPageKeys.contains(key) && !groundedURLKeys.contains(key)
+            }
+            var trusted = grounded + (await LinkCheck.opened(Array(external)))
             var appended: URL? = nil
             if written.isEmpty,
                let article = LinkCheck.wikipediaArticle(about: question, in: allSources) {
@@ -1686,6 +1709,13 @@ struct AgentHarness {
                 // the model one more turn, stripped of tools and told plainly what we
                 // saw; if that comes back empty too, fail loudly instead of quietly.
                 if assistantText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    // The model's own line before its tools is on screen and it
+                    // was told it may write nothing more: that line is the
+                    // answer. On 2026-12-20 14:17 "好，不管了，让它按系统安排自动暂停。"
+                    // came before memory_write and "明白了，这事就放着，后面不再提。"
+                    // after it; an empty turn here was sent back as "An empty
+                    // reply is not" a valid answer, which asks for a second one.
+                    if leadKept, didTool, !ack.used, heldReply == nil { return }
                     if let searchFailure, !searchWorked { throw searchFailure }
                     if searchRounds > 0, !searchWorked {
                         onText(L("search.error.noResults"))
@@ -1941,9 +1971,22 @@ struct AgentHarness {
             // Hand any structured sources this round produced to the UI so they can
             // appear as a source badge under the answer. Deduped/accumulated on the
             // caller's side across rounds.
-            for call in completed where call.name == PageTool.toolName && !call.isError {
-                for page in PagesService.pageURLs(in: call.result) {
-                    touchedPageKeys.insert(LinkLine.key(page.url))
+            for call in completed where !call.isError {
+                if call.name == PageTool.toolName {
+                    for page in PagesService.pageURLs(in: call.result) {
+                        touchedPageKeys.insert(LinkLine.key(page.url))
+                    }
+                }
+                if call.result.contains("http"),
+                   let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+                    let ns = call.result as NSString
+                    let matches = detector.matches(in: call.result, options: [], range: NSRange(location: 0, length: ns.length))
+                    for match in matches {
+                        if let url = match.url, let scheme = url.scheme?.lowercased(),
+                           scheme == "http" || scheme == "https" {
+                            groundedURLKeys.insert(LinkLine.key(url))
+                        }
+                    }
                 }
             }
             let roundSources = completed.flatMap(\.sources)
@@ -2033,9 +2076,13 @@ struct AgentHarness {
             if !resultsToSend.isEmpty,
                let shown = (leadUntold ?? ack.line)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !shown.isEmpty {
+                // Only the model's own line can be the whole answer; the quick
+                // first line (`ackService`) only says the work started.
+                let own = leadUntold != nil
                 resultsToSend[resultsToSend.count - 1].result += "\n\n[The user already sees this line from you, "
-                    + "and your next text appears right under it: \"\(shown)\". Do not say it again; add only "
-                    + "what is new, or nothing when there is nothing new.]"
+                    + "and your next text appears right under it: \"\(shown)\". Do not say it again; "
+                    + (own ? "add only what is new, or write nothing when that line already answers them.]"
+                           : "add the answer under it.]")
                 leadUntold = nil
                 ack.line = nil
             }

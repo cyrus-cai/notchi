@@ -1234,10 +1234,14 @@ struct LGMenuList: View {
                         .padding(.horizontal, MenuCard.pickerRowPad)
                         .padding(.vertical, MenuCard.pickerRuleGap)
                 case .reactions(_, let selected, let toggle):
-                    LGReactionRow(ink: ink, selected: selected) { emoji in
-                        onClose()
-                        DispatchQueue.main.async { toggle(emoji) }
-                    }
+                    Color.clear
+                        .frame(height: MenuCard.pickerRowHeight)
+                        .overlay(alignment: .leading) {
+                            LGReactionRow(ink: ink, selected: selected) { emoji in
+                                onClose()
+                                DispatchQueue.main.async { toggle(emoji) }
+                            }
+                        }
                 case .item(_, let title, _, let destructive, let disabled, let action):
                     // The menu cards' row (`MenuCardRow` at the picker's metrics), so a
                     // right-click menu reads like every other menu.
@@ -1305,11 +1309,13 @@ final class MenuHoverScope: ObservableObject {
 
 /// Message reactions offered at the top of a message's context menu.
 enum MessageReactions {
-    static let all = ["👍", "👎", "❤️", "🎉", "👀", "🚀", "🙏"]
+    static let all = ["👌", "❌", "❓", "👍", "👎", "❤️", "🎉", "👀", "🚀", "🙏"]
+    /// First three reactions surfaced in a message bubble's hover quick-react pill.
+    static let quick = Array(all.prefix(3))
 }
 
-/// The emoji row at the top of a context menu: evenly spaced round targets;
-/// a reaction the message already has sits on a faint fill.
+/// The emoji row at the top of a context menu: horizontally scrollable strip
+/// constrained to the menu's width, with leading alignment matching menu rows.
 struct LGReactionRow: View {
     let ink: Color
     let selected: [String]
@@ -1317,38 +1323,95 @@ struct LGReactionRow: View {
     @State private var hovered: String? = nil
 
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(MessageReactions.all, id: \.self) { emoji in
-                let on = selected.contains(emoji)
-                Button { pick(emoji) } label: {
-                    Text(emoji)
-                        .font(.system(size: 15))
-                        .frame(width: 26, height: 26)
-                        .background {
-                            if hovered == emoji {
-                                MenuHighlight()
-                            } else if on {
-                                Circle().fill(ink.opacity(0.08))
+        NotchScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 0) {
+                ForEach(MessageReactions.all, id: \.self) { emoji in
+                    let on = selected.contains(emoji)
+                    Button { pick(emoji) } label: {
+                        Text(emoji)
+                            .font(.system(size: (emoji == "❌" || emoji == "❓") ? 13 : 15))
+                            .frame(width: 30, height: 30)
+                            .background {
+                                if hovered == emoji {
+                                    MenuHighlight()
+                                } else if on {
+                                    Circle().fill(ink.opacity(0.08))
+                                }
                             }
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { inside in
+                        if inside {
+                            if hovered != emoji {
+                                hovered = emoji
+                                Haptics.alignment()
+                            }
+                        } else if hovered == emoji {
+                            hovered = nil
                         }
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .onHover { inside in
-                    if inside {
-                        if hovered != emoji {
-                            hovered = emoji
-                            Haptics.alignment()
-                        }
-                    } else if hovered == emoji {
-                        hovered = nil
                     }
                 }
-                .frame(maxWidth: .infinity)
             }
+            .padding(.horizontal, MenuCard.pickerRowPad - 4)
         }
-        .padding(.horizontal, 2)
-        .padding(.vertical, 2)
+    }
+}
+
+/// Compact Liquid Glass pill offering the first three reactions (`👌`, `❌`, `❓`)
+/// perched at the top-right corner of a hovered message bubble.
+struct QuickReactionPill: View {
+    let selected: [String]
+    let pick: (String) -> Void
+    var onHoverChange: ((Bool) -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovered: String? = nil
+    @State private var pillHovered = false
+
+    private var ink: Color { colorScheme == .dark ? .white : .black }
+
+    var body: some View {
+        LiquidGlassButtonGroup(orientation: .horizontal, hovered: pillHovered) {
+            HStack(spacing: 2) {
+                ForEach(MessageReactions.quick, id: \.self) { emoji in
+                    let on = selected.contains(emoji)
+                    let isHovered = hovered == emoji
+                    Button { pick(emoji) } label: {
+                        Text(emoji)
+                            .font(.system(size: (emoji == "❌" || emoji == "❓") ? 10.5 : 12))
+                            .scaleEffect(isHovered ? 1.12 : 1)
+                            .frame(width: 22, height: 22)
+                            .background {
+                                if isHovered {
+                                    Circle().fill(ink.opacity(0.12))
+                                } else if on {
+                                    Circle().fill(ink.opacity(0.08))
+                                }
+                            }
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .animation(.easeOut(duration: 0.12), value: isHovered)
+                    .onHover { inside in
+                        if inside {
+                            if hovered != emoji {
+                                hovered = emoji
+                                Haptics.alignment()
+                            }
+                        } else if hovered == emoji {
+                            hovered = nil
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 1)
+        }
+        .arrowCursor()
+        .onHover { inside in
+            pillHovered = inside
+            onHoverChange?(inside)
+        }
     }
 }
 
@@ -1397,6 +1460,7 @@ final class LiquidGlassContextMenuPanel {
         .environment(\.colorScheme, isDark ? .dark : .light)
 
         let hosting = NSHostingView(rootView: view)
+        hosting.sizingOptions = []
         let size = hosting.fittingSize
         p.contentView = hosting
 
@@ -1898,6 +1962,7 @@ final class LiquidGlassNSMenuPanel {
         self.panel = p
 
         let h = NSHostingView(rootView: AnyView(EmptyView()))
+        h.sizingOptions = []
         self.hosting = h
         p.contentView = h
         rebuildContent()

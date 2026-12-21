@@ -4838,14 +4838,6 @@ struct DetachedThreadView: View {
         // of the painted recess, so the field stays a chip over the page
         // rather than a dark pill.
         VStack(alignment: .leading, spacing: 8) {
-            if !followUpImages.isEmpty {
-                ComposeImagesAttachedLine(images: followUpImages) { index in
-                    guard followUpImages.indices.contains(index) else { return }
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                        followUpImages.remove(at: index)
-                    }
-                }
-            }
             if !followUpFiles.isEmpty {
                 HStack(spacing: 6) {
                     ForEach(Array(followUpFiles.enumerated()), id: \.offset) { index, file in
@@ -4873,13 +4865,28 @@ struct DetachedThreadView: View {
                     onSubmit: sendFollowUp,
                     onPasteImage: pasteFollowUpImage,
                     header: {
-                        if let quote = replyTarget?.quote {
-                            SelectionContextChip(selection: quote, isReply: true, embedded: true) {
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { replyTarget = nil }
+                        VStack(alignment: .leading, spacing: 0) {
+                            if let quote = replyTarget?.quote {
+                                SelectionContextChip(selection: quote, isReply: true, embedded: true) {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { replyTarget = nil }
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.top, 6)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
                             }
-                            .padding(.horizontal, 6)
-                            .padding(.top, 6)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
+                            if !followUpImages.isEmpty {
+                                ComposeImagesAttachedLine(images: followUpImages) { index in
+                                    guard followUpImages.indices.contains(index) else { return }
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                        followUpImages.remove(at: index)
+                                    }
+                                }
+                                .padding(.leading, 13)
+                                .padding(.trailing, 10)
+                                .padding(.top, replyTarget?.quote == nil ? 9 : 6)
+                                .padding(.bottom, 2)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
                         }
                     },
                     placeholder: {
@@ -5082,7 +5089,7 @@ struct DetachedThreadView: View {
     /// which is rebuilt from the run's exchanges. The thread's last message
     /// takes the window with it.
     private func reactAction(for turn: NotchModel.Turn) -> ReactionToggle? {
-        guard let model, !streaming, model.canDeleteTurns(in: store.threadID) else { return nil }
+        guard let model, !turn.streaming else { return nil }
         return { emoji, segment, excerpt in
             model.toggleUserReaction(emoji, segment: segment, excerpt: excerpt, turnID: turn.id, threadID: store.threadID)
         }
@@ -5162,7 +5169,7 @@ struct DetachedThreadView: View {
                                                  onToggleReaction: ReactionChips.whole(reactAction(for: turn), turn),
                                                  image: url, messageText: turn.displayText,
                                                  sentAt: turnSentAt)
-                    })
+                    }, quickReactions: turn.messageReactions, onQuickReact: ReactionChips.whole(reactAction(for: turn), turn))
                         .padding(.leading, 12)
                 } else if turn.usedClipboard {
                     Text(L("result.basedOnCopied"))
@@ -5172,9 +5179,10 @@ struct DetachedThreadView: View {
                         .padding(.leading, 12)
                 }
                 UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent,
-                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
+                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu,
                                    savedOnly: turn.savedOnly, flat: compactShortcut,
-                                   sentAt: turnSentAt, showsChannelChip: false)
+                                   sentAt: turnSentAt, showsChannelChip: false,
+                                   reactions: turn.messageReactions, onQuickReact: ReactionChips.whole(reactAction(for: turn), turn))
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: replyAction(for: turn),
                                                             onDelete: deleteAction(for: turn),
@@ -5183,10 +5191,10 @@ struct DetachedThreadView: View {
                                                             sentAt: turnSentAt) },
                         fallback: { EmptyView() })
                 // The channel mark and the reactions share one line.
-                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                     || !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
                     HStack(spacing: 6) {
-                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                         if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
                             ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
                                           userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(reactAction(for: turn), turn))
@@ -5445,17 +5453,7 @@ struct DetachedAgentTaskView: View {
                     }
                     .animation(.spring(response: 0.3, dampingFraction: 0.85), value: followsTail)
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    if !followUpImages.isEmpty {
-                        ComposeImagesAttachedLine(images: followUpImages) { index in
-                            guard followUpImages.indices.contains(index) else { return }
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                                followUpImages.remove(at: index)
-                            }
-                        }
-                    }
-                    followUpRow(task)
-                }
+                followUpRow(task)
             }
         }
         .padding(.horizontal, DetachedThreadView.cardHorizontalPadding)
@@ -5479,9 +5477,7 @@ struct DetachedAgentTaskView: View {
                 }
             }
             if task.isRunning {
-                TimelineView(.periodic(from: task.startedAt, by: 1)) { context in
-                    elapsedLabel(context.date.timeIntervalSince(task.startedAt))
-                }
+                elapsedLabel(0)
                 Button(action: {
                     if task.loopActive { manager.stopLoop(taskID: task.id) }
                     else { manager.cancel(taskID: task.id) }
@@ -5557,6 +5553,21 @@ struct DetachedAgentTaskView: View {
                 else { return false }
                 sendFollowUp(task, interrupting: true)
                 return true
+            },
+            header: {
+                if !followUpImages.isEmpty {
+                    ComposeImagesAttachedLine(images: followUpImages) { index in
+                        guard followUpImages.indices.contains(index) else { return }
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                            followUpImages.remove(at: index)
+                        }
+                    }
+                    .padding(.leading, 13)
+                    .padding(.trailing, 10)
+                    .padding(.top, 9)
+                    .padding(.bottom, 2)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
             },
             placeholder: {
                 if task.isRunning {

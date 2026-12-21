@@ -112,6 +112,7 @@
 		A1000DB2 /* NotchiMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000DB3 /* NotchiMark.swift */; };
 		A1000DB4 /* TelegramBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000DB5 /* TelegramBridge.swift */; };
 		A1000DB6 /* SignalBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000DB7 /* SignalBridge.swift */; };
+		A1000DB8 /* FeishuBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000DB9 /* FeishuBridge.swift */; };
 		B7E1A001 /* NotchiMailbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7E1A002 /* NotchiMailbox.swift */; };
 		A10000C4 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000C5 /* NotificationService.swift */; };
 		A1000082 /* WhatsNewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000083 /* WhatsNewView.swift */; };
@@ -213,6 +214,7 @@
 		A1000DB3 /* NotchiMark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchiMark.swift; sourceTree = "<group>"; };
 		A1000DB5 /* TelegramBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramBridge.swift; sourceTree = "<group>"; };
 		A1000DB7 /* SignalBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignalBridge.swift; sourceTree = "<group>"; };
+		A1000DB9 /* FeishuBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeishuBridge.swift; sourceTree = "<group>"; };
 		B7E1A002 /* NotchiMailbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchiMailbox.swift; sourceTree = "<group>"; };
 		A10000C5 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		A1000083 /* WhatsNewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhatsNewView.swift; sourceTree = "<group>"; };
@@ -366,6 +368,7 @@
 				A1000DB3 /* NotchiMark.swift */,
 				A1000DB5 /* TelegramBridge.swift */,
 				A1000DB7 /* SignalBridge.swift */,
+				A1000DB9 /* FeishuBridge.swift */,
 				B7E1A002 /* NotchiMailbox.swift */,
 				A10000C5 /* NotificationService.swift */,
 				A1000083 /* WhatsNewView.swift */,
@@ -582,6 +585,7 @@
 				A1000DB2 /* NotchiMark.swift in Sources */,
 				A1000DB4 /* TelegramBridge.swift in Sources */,
 				A1000DB6 /* SignalBridge.swift in Sources */,
+				A1000DB8 /* FeishuBridge.swift in Sources */,
 				B7E1A001 /* NotchiMailbox.swift in Sources */,
 				A10000C4 /* NotificationService.swift in Sources */,
 				A1000082 /* WhatsNewView.swift in Sources */,
@@ -697,7 +701,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.75;
+				MARKETING_VERSION = 0.9.76;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -720,7 +724,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.75;
+				MARKETING_VERSION = 0.9.76;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;

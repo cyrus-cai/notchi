@@ -35,6 +35,8 @@ struct NoNoRequestContext: Sendable {
     static let telegram = "telegram"
     /// A message sent to Notchi via Signal (`SignalBridge`).
     static let signal = "signal"
+    /// A message sent to Notchi via Feishu / Lark (`FeishuBridge`).
+    static let feishu = "feishu"
     /// A background task the main conversation started (`start_task`).
     static let task = "task"
     /// Background naming of a new prompt shortcut.
@@ -49,7 +51,7 @@ struct NoNoRequestContext: Sendable {
     /// Whether this request came from an external messaging channel (Telegram,
     /// Signal, …) that delivers its own notification to the user.
     var isExternalChannel: Bool {
-        surface == Self.telegram || surface == Self.signal
+        surface == Self.telegram || surface == Self.signal || surface == Self.feishu
     }
 
     @TaskLocal static var current: NoNoRequestContext?

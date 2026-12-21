@@ -33,6 +33,7 @@ enum PhosphorIcons {
     static let plus = Mark(asset: "ph.plus")
     /// The composer's dictation chip.
     static let microphone = Mark(asset: "ph.microphone")
+    static let microphoneFill = Mark(asset: "ph.microphone.fill")
     static let stopCircle = Mark(asset: "ph.stop-circle")
     static let paperclip = Mark(asset: "ph.paperclip")
     static let chevronDown = Mark(asset: "ph.caret-down")

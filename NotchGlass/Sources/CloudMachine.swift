@@ -1903,7 +1903,11 @@ struct CloudMachineTool: NotchTool {
         a picture, not publish_port. pip install works without extra flags. \
         A shell command that only fetches public pages or JSON with curl or wget and \
         filters the reply is refused here: use read_page, or run_shell on this Mac. \
-        It also has a Chromium that you drive, 1 to 3 seconds a call: action=browse opens a URL \
+        It also has a Chromium that you drive, 1 to 3 seconds a call. It is a separate browser on \
+        that machine: it has none of the tabs, open forms or sign-ins of the browsers on this Mac, \
+        so a page the user has open or is filling in on this Mac (in Ardia, Chrome, Safari) is \
+        worked with mac_control there, loaded with load_tools when it is not listed; what this \
+        browser shows says nothing about that page. action=browse opens a URL \
         and returns the page as numbered elements ([n role "name" value=…]) with its text. \
         action=fill_form fills a whole form in one call: `fields` (each {index, text}), \
         `check` (check boxes to tick) and `submit` (the button to press after), and \
@@ -1921,9 +1925,11 @@ struct CloudMachineTool: NotchTool {
         captcha image) and returns a Markdown image line for your answer, so the user \
         sees it. Every one of them returns the page as it is afterwards; an \
         element keeps its number until the page changes. On a long page, pass \
-        `find` (action=page_state find=Password) to get just the matching elements \
-        instead of reading the saved output in parts; with no match the whole page \
-        comes back, so do not open it again to see it. The browser keeps its \
+        `find` (action=page_state find=Password) to get the matching elements and every \
+        paragraph of the whole page's text that matches, below the screen included, \
+        instead of reading the saved output in parts; with no match the listed part \
+        comes back, so do not open it again to see it. To read a page's text only, \
+        read_page is enough: it reads pages that need JavaScript here too. The browser keeps its \
         cookies between calls. It closes after 20 minutes without a browser call: \
         sign-ins stay, a half-filled form does not. The first call can take a minute while the machine starts.
         """
@@ -4130,7 +4136,8 @@ enum CloudBrowserCDP {
 //
 // A job: {"op", "url"?, "index"?, "text"?, "key"?, "direction"?, "find"?,
 //         "fields"?: [{"index", "text"}], "check"?: [index], "submit"?: index}
-// op: open, state, click, fill, form, select, type, key, back, scroll, snap
+// op: open, state, click, fill, form, select, type, key, back, scroll, snap,
+//     read (the whole text of job.url from a separate tab)
 import fs from 'node:fs';
 import os from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
@@ -4456,6 +4463,7 @@ async function pickTarget() {
 // that reused those numbers would have pressed something else without a word.
 const SNAPSHOT = String.raw`((base) => {
   const W = window;
+  const TEXT_MAX = 1500;
   if (!W.__notchiNext) {
     let max = 0;
     document.querySelectorAll('[data-notchi]').forEach((e) => { max = Math.max(max, +e.dataset.notchi || 0); });
@@ -4501,6 +4509,8 @@ const SNAPSHOT = String.raw`((base) => {
     return t === 'button' || t === 'summary' ? 'button' : 'clickable';
   };
   let lastText = '';
+  // Characters of text more than two screens below, left out of the list.
+  let below = 0;
   const walk = (root, dx, dy, depth) => {
     const tw = (root.ownerDocument || root).createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     let node = tw.currentNode;
@@ -4509,11 +4519,16 @@ const SNAPSHOT = String.raw`((base) => {
       if (node.nodeType === 3) {
         const p = node.parentElement;
         if (!p || p.closest('[data-notchi-seen]') || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(p.tagName)) continue;
-        const text = clean(node.textContent, 200);
+        // A paragraph is listed whole up to TEXT_MAX characters. On 2026-12-20
+        // 12:37 every paragraph of an x.com article was cut at 200 characters
+        // mid-word, and the answer said the article had only half loaded.
+        const whole = clean(node.textContent, 100000);
+        const text = whole.length > TEXT_MAX ? whole.slice(0, TEXT_MAX) + '…' : whole;
         if (!text || text === lastText) continue;
         const r = p.getBoundingClientRect();
         if (!visible(p, r)) continue;
-        if (r.bottom + dy < -vh || r.top + dy > 2 * vh) continue;
+        if (r.top + dy > 2 * vh) { below += whole.length; continue; }
+        if (r.bottom + dy < -vh) continue;
         const inter = p.closest(INTERACTIVE);
         if (inter && seenInteractive.has(inter)) continue;
         lastText = text;
@@ -4588,12 +4603,48 @@ const SNAPSHOT = String.raw`((base) => {
   }).map((o) => o.line);
   const sy = Math.round(scrollY), total = Math.round(document.documentElement.scrollHeight);
   const head = 'Page: ' + document.title + '\nURL: ' + location.href
-    + (total > vh + 10 ? '\nScrolled ' + sy + ' of ' + Math.max(0, total - vh) + ' px' : '');
+    + (total > vh + 10 ? '\nScrolled ' + sy + ' of ' + Math.max(0, total - vh) + ' px' : '')
+    + (below > 200 ? '\nNot listed: about ' + below + ' characters of text further down. find=<words> searches '
+      + 'all of it; action=scroll lists it.' : '');
   const focus = document.activeElement && document.activeElement !== document.body
     ? '\nFocused: ' + (document.activeElement.dataset.notchi ? '[' + document.activeElement.dataset.notchi + ']' : document.activeElement.tagName.toLowerCase())
     : '';
   return head + focus + '\n' + lines.join('\n');
 })`;
+
+// The page's whole readable text, main document and same-origin frames, not
+// only the part near the screen that SNAPSHOT lists. find= searches it and a
+// read job returns it. On 2026-12-20 12:37 find=10,500 and find=reason on an
+// x.com article matched nothing because they searched only the listed part,
+// and the article was opened twice more.
+const PAGE_TEXT = String.raw`(() => {
+  const parts = [];
+  const add = (doc, depth) => {
+    try { if (doc.body) parts.push(doc.body.innerText || ''); } catch {}
+    if (depth > 2) return;
+    for (const f of doc.querySelectorAll('iframe')) {
+      try { if (f.contentDocument) add(f.contentDocument, depth + 1); } catch {}
+    }
+  };
+  add(document, 0);
+  return parts.join('\n');
+})()`;
+
+// Paragraphs of the page's whole text, whitespace collapsed, empty ones and
+// repeats dropped.
+function paragraphs(text) {
+  const seen = new Set();
+  return String(text || '').split('\n').map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l && !seen.has(l) && seen.add(l));
+}
+
+// A paragraph cut to about `max` characters around the first place `want` is.
+function around(para, want, max = 1500) {
+  if (para.length <= max) return para;
+  const at = Math.max(0, para.toLowerCase().indexOf(want));
+  const from = Math.max(0, at - Math.floor(max / 3));
+  return (from > 0 ? '…' : '') + para.slice(from, from + max) + (from + max < para.length ? '…' : '');
+}
 
 // An element by its number, searched through open shadow roots and
 // same-origin frames. Every expression that acts on one element goes through
@@ -5117,8 +5168,52 @@ function watchIdle() {
   spawn('sh', ['-c', loop], { detached: true, stdio: 'ignore' }).unref();
 }
 
+// A read job: the page's whole text from a tab of its own, for read_page on a
+// site that sends a plain fetch only a "turn on JavaScript" notice. The tab
+// Notchi works in is left as it was, and the read tab is closed afterwards.
+async function read(job) {
+  const started = Date.now();
+  watchIdle();
+  await ensureBrowser();
+  const target = await json('/json/new?about:blank').catch(() => null)
+    || await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?about:blank`, { method: 'PUT' }).then((r) => r.json());
+  const page = await connect(target.webSocketDebuggerUrl);
+  let out;
+  try {
+    await page.send('Page.enable');
+    await track(page);
+    page.on((m) => {
+      if (m.method === 'Page.javascriptDialogOpening') page.send('Page.handleJavaScriptDialog', { accept: false }).catch(() => {});
+    });
+    const b = new Browser(page);
+    const nav = await page.send('Page.navigate', { url: job.url }, 20000);
+    if (nav.errorText) throw new Error(`${job.url} did not open: ${nav.errorText}.`);
+    await b.settle(12000);
+    let wall = await interstitial(b);
+    const until = Date.now() + 25000;
+    while (wall && Date.now() < until) { await sleep(700); wall = await interstitial(b); }
+    if (wall) {
+      out = `Error: ${job.url} showed ${wall}'s browser check page in the cloud browser too, and it did not pass `
+        + 'in 25 seconds: the page was not read. Do not describe it or say it is missing.';
+    } else {
+      await b.settle(4000);
+      const title = await b.eval('document.title', 3000).catch(() => '');
+      const href = await b.eval('location.href', 3000).catch(() => job.url);
+      let text = paragraphs(await b.eval(PAGE_TEXT, 8000)).join('\n');
+      if (text.length > 30000) text = text.slice(0, 30000) + '\n[Cut at 30000 characters.]';
+      out = `Page: ${title}\nURL: ${href}\n${text}`;
+    }
+  } finally {
+    page.close();
+    await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${target.id}`).catch(() => {});
+  }
+  process.stdout.write(out + '\n' + TIMING + JSON.stringify({ op: 'read', engine: 'cdp', total: Date.now() - started }) + '\n');
+  process.exit(0);
+}
+
 async function run() {
   const job = JSON.parse(process.env.NOTCHI_CU || '{}');
+  if (job.op === 'read') return read(job);
   const started = Date.now();
   const timing = { op: job.op, engine: 'cdp' };
   let t = Date.now();
@@ -5328,13 +5423,23 @@ async function run() {
     const body = state.split('\n');
     const head = body.slice(0, 2);
     const hits = body.slice(2).filter((l) => l.toLowerCase().includes(want));
+    // The elements come from the listed part; the text comes from the whole
+    // page, below the screen included, so a word far down is found too.
+    let whole = [];
+    try { whole = paragraphs(await b.eval(PAGE_TEXT, 8000)); } catch {}
+    const listed = new Set(hits.map((l) => l.replace(/^! /, '')));
+    const textHits = whole.filter((l) => l.toLowerCase().includes(want) && !listed.has(l))
+      .slice(0, 40).map((l) => around(l, want));
     // No match keeps the whole page. On 2026-11-29 a find with no match
     // returned only the title, and the model clicked a number from an older
     // page ("No element 33") or opened the same URL again to see it.
-    state = hits.length
-      ? head.join('\n') + '\n' + `Matching "${job.find}" (${hits.length}):\n${hits.join('\n')}`
-      : `Nothing matches "${job.find}"; the whole page follows. Its words may differ from yours (another `
-        + `language, a number without a label).\n${state}`;
+    state = hits.length || textHits.length
+      ? head.join('\n') + '\n'
+        + (hits.length ? `Matching "${job.find}" (${hits.length}):\n${hits.join('\n')}\n` : '')
+        + (textHits.length ? `Text on the whole page matching "${job.find}" (${textHits.length}):\n${textHits.join('\n')}` : '')
+      : `Nothing on the whole page matches "${job.find}", below the screen included; the listed part follows. `
+        + `Its words may differ from yours (another language, a number without a label). The page is `
+        + `loaded: do not open it again to look for these words.\n${state}`;
   }
   } catch (e) {
     state = '';

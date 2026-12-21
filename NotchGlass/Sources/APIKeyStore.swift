@@ -688,6 +688,28 @@ enum APIKeyStore {
         }
     }
 
+    /// Which speech-to-text engine dictation uses.
+    /// - `.notchi`: Deepgram Nova-3 real-time streaming through Notchi's
+    ///   official gateway (`GET /v1/voice/listen`, free).
+    /// - `.system`: macOS built-in `SFSpeechRecognizer`.
+    enum VoiceBackend: String, CaseIterable, Identifiable {
+        case notchi
+        case system
+        var id: String { rawValue }
+    }
+
+    private static let voiceBackendKey = "voiceBackend"
+
+    static var preferredVoiceBackend: VoiceBackend {
+        get {
+            UserDefaults.standard.string(forKey: voiceBackendKey) // internal-state: selected voice dictation backend
+                .flatMap(VoiceBackend.init) ?? .notchi
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: voiceBackendKey) // internal-state: selected voice dictation backend
+        }
+    }
+
     // MARK: - Optional per-provider model override
 
     /// The model id the user typed in Settings for `provider` (empty when none),

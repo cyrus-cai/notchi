@@ -29,6 +29,7 @@ struct NotchBody: View {
     /// right now, which is what pins our own models into the Ask chip's quick menu. Observed
     /// so the answer landing while the menu is open fills the section in.
     @ObservedObject private var nono = NoNoAccount.shared
+    @ObservedObject private var voiceInput = VoiceInput.shared
     /// Two-step cancel for an agent status row: the ✕ arms this with its task's
     /// id, and only the armed "cancel?" chip actually terminates that run.
     /// Auto-disarms after a beat. One slot on purpose — arming a second row
@@ -127,6 +128,12 @@ struct NotchBody: View {
     /// wrapped text up to `NotchBody.promptMaxLines`, after which it scrolls inside
     /// itself. The input rows size themselves off these.
     @State private var inputHeight: CGFloat
+    /// True once the `composerOnly` prompt has wrapped past one line: the input
+    /// takes full width and the action chips move onto their own row below it.
+    @State private var composerStacked = false
+    /// Measured width of the `composerOnly` input while single-line inline,
+    /// used as a hysteresis threshold so widening on wrap never snaps right back.
+    @State private var composerInlineFieldWidth: CGFloat = 0
     /// Cursor over the bucket row's grant chip (see `giftCue`).
     @State private var giftCueHovered = false
     @State private var licenseCueHovered = false
@@ -339,36 +346,50 @@ struct NotchBody: View {
             }
             // On a settled answer the placeholder is the suggested next
             // question, as on the result page; Tab or Enter takes it.
-            // + on the left of the prompt and ⋯ on its right, always shown.
-            HStack(alignment: .top, spacing: 6) {
-                if !license.locked,
-                   model.agentComposeActive || model.effectiveSubmitPanel == .chat {
-                    attachChip
-                        .frame(height: composerChipLine)
-                        .padding(.top, idleRowVerticalPadding / 2)
-                        .transition(.opacity)
-                }
-                inputRow(placeholder: model.agentComposeActive
-                            || (model.mode == .idle && model.turns.isEmpty)
-                            // The plain chat prompt reads "Continue…" here,
-                            // as it does with a thread on screen.
-                            ? L(model.idlePlaceholderKey == "input.placeholder"
-                                ? "composer.continue" : model.idlePlaceholderKey)
-                            : (model.threadIsAgentRun ? nil : model.followUpSuggestion)
-                                ?? L("composer.continue"),
-                         followUp: false)
-                    .onChange(of: model.text) { _, _ in
-                        if model.noteError != nil { model.noteError = nil }
+            // Single line: +/mic on the left of the prompt and ⋯ on its right.
+            // Once the text wraps, the input takes full width and the buttons
+            // drop onto their own row below it. Keeping `inputRow` in the same
+            // structural slot inside `HStack` preserves focus and IME state.
+            VStack(alignment: .leading, spacing: composerStacked ? 8 : 0) {
+                HStack(alignment: .top, spacing: 6) {
+                    if !composerStacked {
+                        composerLeadingChips
                     }
-                if composerHasMore {
-                    composerMoreChip
-                        .frame(height: composerChipLine)
-                        .padding(.top, idleRowVerticalPadding / 2)
-                } else if !license.locked, !model.agentComposeActive,
-                          model.effectiveSubmitPanel == .chat {
-                    askModelChip
-                        .frame(height: composerChipLine)
-                        .padding(.top, idleRowVerticalPadding / 2)
+                    inputRow(placeholder: model.agentComposeActive
+                                || (model.mode == .idle && model.turns.isEmpty)
+                                // The plain chat prompt reads "Continue…" here,
+                                // as it does with a thread on screen.
+                                ? L(model.idlePlaceholderKey == "input.placeholder"
+                                    ? "composer.continue" : model.idlePlaceholderKey)
+                                : (model.threadIsAgentRun ? nil : model.followUpSuggestion)
+                                    ?? L("composer.continue"),
+                             followUp: false)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                            if !composerStacked, width > 0 {
+                                composerInlineFieldWidth = width
+                            }
+                        }
+                        .onChange(of: model.text) { _, _ in
+                            if model.noteError != nil { model.noteError = nil }
+                            updateComposerStacked()
+                        }
+                        .onChange(of: inputHeight) { _, _ in
+                            updateComposerStacked()
+                        }
+                        .onChange(of: caretWidth) { _, _ in
+                            if composerStacked { updateComposerStacked() }
+                        }
+                    if !composerStacked {
+                        composerTrailingChip
+                    }
+                }
+                if composerStacked {
+                    HStack(spacing: 6) {
+                        composerLeadingChips
+                        Spacer(minLength: 8)
+                        composerTrailingChip
+                    }
+                    .transition(.opacity)
                 }
             }
             // The same inset on both ends, so the ⋯ sits as far from the
@@ -1258,7 +1279,10 @@ private struct QuickReplyChoices: View {
         let shape = NotchBody.composerShape(height: rowHeight + 12)
         return HStack(alignment: .bottom, spacing: 6) {
             if !license.locked {
-                AttachPlusChip(flat: false, action: {}, chipSize: Self.splitRailChip)
+                HStack(spacing: 4) {
+                    AttachPlusChip(flat: false, action: {}, chipSize: Self.splitRailChip)
+                    ComposerRoundChip(mark: PhosphorIcons.microphone, flat: false, chipSize: Self.splitRailChip) {}
+                }
             }
             HStack(alignment: .bottom, spacing: 6) {
                 ZStack(alignment: .leading) {
@@ -1601,11 +1625,11 @@ private struct QuickReplyChoices: View {
                 if !license.locked {
                     if !composerOnly,
                        model.agentComposeActive || model.effectiveSubmitPanel == .chat {
-                        attachChip
-                            .transition(.opacity)
-                        // Dictation entry, hidden for now.
-                        // VoiceInputChip(model: model, flat: model.unifiedThreadsEnabled)
-                        //     .transition(.opacity)
+                        HStack(spacing: model.unifiedThreadsEnabled ? 0 : 4) {
+                            attachChip
+                            VoiceInputChip(model: model, flat: model.unifiedThreadsEnabled)
+                        }
+                        .transition(.opacity)
                     }
                     if composerOnly {
                         // The menu bar chat has no button into Agent. While Agent
@@ -1946,6 +1970,57 @@ private struct QuickReplyChoices: View {
     /// The prompt's first line, which the + and ⋯ center on.
     private var composerChipLine: CGFloat {
         PromptField.lineHeight(for: MenuBarChat.answerFont)
+    }
+
+    @ViewBuilder
+    private var composerLeadingChips: some View {
+        if !license.locked,
+           model.agentComposeActive || model.effectiveSubmitPanel == .chat {
+            HStack(spacing: model.unifiedThreadsEnabled ? 0 : 4) {
+                attachChip
+                    .frame(height: composerChipLine)
+                VoiceInputChip(model: model, flat: model.unifiedThreadsEnabled)
+                    .frame(height: composerChipLine)
+            }
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private var composerTrailingChip: some View {
+        if composerHasMore {
+            composerMoreChip
+                .frame(height: composerChipLine)
+        } else if !license.locked, !model.agentComposeActive,
+                  model.effectiveSubmitPanel == .chat {
+            askModelChip
+                .frame(height: composerChipLine)
+        }
+    }
+
+    private func updateComposerStacked() {
+        guard composerOnly else { return }
+        let wrapped = inputHeight > composerChipLine + 2 || model.text.contains("\n")
+        if !composerStacked {
+            if wrapped {
+                withAnimation(NotchBody.promptGrowth) { composerStacked = true }
+            }
+            return
+        }
+        if model.text.isEmpty && caretWidth == 0 {
+            withAnimation(NotchBody.promptGrowth) { composerStacked = false }
+            return
+        }
+        guard !wrapped else { return }
+        let limit = composerInlineFieldWidth
+        guard limit > 0 else { return }
+        let singleLineWidth = (model.text as NSString).size(
+            withAttributes: [.font: NSFont.systemFont(ofSize: MenuBarChat.answerFont)]
+        ).width
+        let effectiveWidth = max(singleLineWidth, caretWidth)
+        if effectiveWidth + PromptField.textInset * 2 + 12 < limit {
+            withAnimation(NotchBody.promptGrowth) { composerStacked = false }
+        }
     }
 
     /// The card composer's bottom row holds something besides the + and the
@@ -2544,10 +2619,8 @@ private struct QuickReplyChoices: View {
                 .truncationMode(.tail)
             if loopStartedThread(loop.threadID) { loopTag }
             Spacer(minLength: 8)
-            if let started = loop.roundStartedAt {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    agentElapsedLabel(context.date.timeIntervalSince(started))
-                }
+            if loop.roundStartedAt != nil {
+                agentElapsedLabel(0)
             } else if loop.active {
                 loopCountdown(loop.nextRoundAt)
             } else {
@@ -2583,11 +2656,8 @@ private struct QuickReplyChoices: View {
                 control()
                     .transition(.opacity.combined(with: .scale(scale: 0.85)))
             } else if task.isRunning {
-                // Live: re-read the clock every second while the run works.
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    agentElapsedLabel(context.date.timeIntervalSince(task.startedAt))
-                }
-                .transition(.opacity)
+                agentElapsedLabel(0)
+                    .transition(.opacity)
             } else {
                 // Settled: `elapsed` is pinned by `finishedAt`, so this is the
                 // round's final duration, not a clock that keeps running.
@@ -2911,14 +2981,6 @@ private struct QuickReplyChoices: View {
         chipSize: CGFloat = Tokens.Control.rail
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !agentDetailFollowUpImages.isEmpty {
-                ComposeImagesAttachedLine(images: agentDetailFollowUpImages) { index in
-                    guard agentDetailFollowUpImages.indices.contains(index) else { return }
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                        agentDetailFollowUpImages.remove(at: index)
-                    }
-                }
-            }
             HStack(alignment: .bottom, spacing: 6) {
                 // The box is exactly as tall as the chip beside it (the chip's
                 // diameter less the box's own 12pt of padding), so the rail reads
@@ -2997,6 +3059,21 @@ private struct QuickReplyChoices: View {
                 else { return false }
                 submitAgentDetailFollowUp(task, interrupting: true)
                 return true
+            },
+            header: {
+                if !agentDetailFollowUpImages.isEmpty {
+                    ComposeImagesAttachedLine(images: agentDetailFollowUpImages) { index in
+                        guard agentDetailFollowUpImages.indices.contains(index) else { return }
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                            agentDetailFollowUpImages.remove(at: index)
+                        }
+                    }
+                    .padding(.leading, 13)
+                    .padding(.trailing, 10)
+                    .padding(.top, 9)
+                    .padding(.bottom, 2)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
             },
             placeholder: {
                 if license.locked {
@@ -3101,9 +3178,7 @@ private struct QuickReplyChoices: View {
                 }
             }
             if task.isRunning {
-                TimelineView(.periodic(from: task.startedAt, by: 1)) { context in
-                    agentElapsedLabel(context.date.timeIntervalSince(task.startedAt))
-                }
+                agentElapsedLabel(0)
             } else if task.isLoopWaiting {
                 loopCountdown(task.loop?.nextRoundAt)
             } else {
@@ -4100,7 +4175,7 @@ private struct QuickReplyChoices: View {
                                                  reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(savedReact, turn),
                                                  image: url, messageText: turn.displayText,
                                                  sentAt: turnSentAt)
-                    })
+                    }, quickReactions: turn.messageReactions, onQuickReact: ReactionChips.whole(savedReact, turn))
                         .padding(.leading, 12)
                 } else if turn.usedClipboard {
                     Text(L("result.basedOnCopied"))
@@ -4111,8 +4186,9 @@ private struct QuickReplyChoices: View {
                 }
                 UserQuestionBubble(text: turn.displayText, baseFont: Tokens.TypeSize.reading,
                                    isAgent: turn.isAgent,
-                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, savedOnly: turn.savedOnly,
-                                   sentAt: turnSentAt, showsChannelChip: false)
+                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu, savedOnly: turn.savedOnly,
+                                   sentAt: turnSentAt, showsChannelChip: false,
+                                   reactions: turn.messageReactions, onQuickReact: ReactionChips.whole(savedReact, turn))
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: nil, onDelete: nil,
                                                             reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(savedReact, turn),
@@ -4120,10 +4196,10 @@ private struct QuickReplyChoices: View {
                         fallback: { EmptyView() }
                     )
                 // The channel mark and the reactions share one line.
-                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                     || !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
                     HStack(spacing: 6) {
-                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                         if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
                             ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
                                           userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(savedReact, turn))
@@ -4212,14 +4288,6 @@ private struct QuickReplyChoices: View {
                 .buttonStyle(SetupModelButtonStyle())
                 .disabled(!engine.isAvailable)
             }
-            if !splitFollowUpImages.isEmpty {
-                ComposeImagesAttachedLine(images: splitFollowUpImages) { index in
-                    guard splitFollowUpImages.indices.contains(index) else { return }
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                        _ = splitFollowUpImages.remove(at: index)
-                    }
-                }
-            }
             HStack(alignment: .bottom, spacing: 6) {
                 ComposerBox(
                     text: $splitFollowUp,
@@ -4228,6 +4296,21 @@ private struct QuickReplyChoices: View {
                     editable: !license.locked,
                     onSubmit: { submitSplitFollowUp(item) },
                     onPasteImage: { pasteSplitFollowUpImage(item) },
+                    header: {
+                        if !splitFollowUpImages.isEmpty {
+                            ComposeImagesAttachedLine(images: splitFollowUpImages) { index in
+                                guard splitFollowUpImages.indices.contains(index) else { return }
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                    _ = splitFollowUpImages.remove(at: index)
+                                }
+                            }
+                            .padding(.leading, 13)
+                            .padding(.trailing, 10)
+                            .padding(.top, 9)
+                            .padding(.bottom, 2)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                    },
                     placeholder: {
                         if license.locked {
                             lockedPromptCue(fontSize: NotchBody.followUpFontSize)
@@ -6481,7 +6564,7 @@ private struct QuickReplyChoices: View {
                 }
             }
         let onEdit: (() -> Void)? = thread == nil && model.canEdit(turn) ? { editTurn(turn) } : nil
-        let onReact: ReactionToggle? = targetThreadID == nil || model.isStreaming ? nil : { emoji, segment, excerpt in
+        let onReact: ReactionToggle? = targetThreadID == nil || turn.streaming ? nil : { emoji, segment, excerpt in
             guard let targetThreadID else { return }
             model.toggleUserReaction(emoji, segment: segment, excerpt: excerpt, turnID: turn.id, threadID: targetThreadID)
         }
@@ -6529,7 +6612,7 @@ private struct QuickReplyChoices: View {
                                                  reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn),
                                                  image: url, messageText: turn.displayText,
                                                  sentAt: turnTime)
-                    })
+                    }, quickReactions: turn.messageReactions, onQuickReact: ReactionChips.whole(onReact, turn))
                         .padding(.leading, 12)   // matches the bubble's horizontal inset
                 } else if turn.usedClipboard {
                     Text(L("result.basedOnCopied"))
@@ -6545,9 +6628,10 @@ private struct QuickReplyChoices: View {
                 // left-aligns with the answer below. Regenerate lives on the
                 // answer's right-click menu.
                 UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent,
-                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
+                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu,
                                    savedOnly: turn.savedOnly,
-                                   sentAt: turnTime, showsChannelChip: false)
+                                   sentAt: turnTime, showsChannelChip: false,
+                                   reactions: turn.messageReactions, onQuickReact: ReactionChips.whole(onReact, turn))
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete,
                                                             reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn),
@@ -6555,10 +6639,10 @@ private struct QuickReplyChoices: View {
                         fallback: { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete, sentAt: turnTime) }
                     )
                 // The channel mark and the reactions share one line.
-                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                     || !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
                     HStack(spacing: 6) {
-                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                         if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
                             ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
                                           userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(onReact, turn))
@@ -6919,10 +7003,12 @@ private struct QuickReplyChoices: View {
             : (followUp ? NotchBody.followUpFontSize : NotchBody.idleFontSize) * textScale
         let trailingHint = followUp ? nil : trailingModeHint
         let rowHeight: CGFloat = followUp ? 30
-            : metrics.floating && !composerOnly ? inputHeight + 14
+            : composerOnly ? inputHeight
+            : metrics.floating ? inputHeight + 14
             : max(NotchBody.idleRowHeight, inputHeight + idleRowVerticalPadding)
         let topPad: CGFloat = followUp ? 0
-            : metrics.floating && !composerOnly ? 7
+            : composerOnly ? 0
+            : metrics.floating ? 7
             : idleRowVerticalPadding / 2
         return HStack(spacing: 12) {
             // The field and its fading placeholder. Where Enter sends the line is
@@ -7121,7 +7207,7 @@ private struct QuickReplyChoices: View {
                         .transition(.opacity)
                 } else if !followUp {
                     let showsPlaceholder = model.text.isEmpty && caretWidth == 0
-                    Text(placeholder)
+                    Text(voiceInput.isRecording ? L("voice.listening") : placeholder)
                         .sfFont(fontSize)
                         .foregroundStyle(Tokens.placeholder)
                         .lineLimit(1)
@@ -7353,18 +7439,14 @@ private struct QuickReplyChoices: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if !model.askComposeImages.isEmpty {
-                ComposeImagesAttachedLine(images: model.askComposeImages) {
-                    model.removeAskComposeImage(at: $0)
-                }
-            }
             // Box and ⌘ chip share the split rail's 34pt, bottom-aligned.
             HStack(alignment: .bottom, spacing: 8) {
                 HStack(alignment: .bottom, spacing: 6) {
                     if !license.locked {
-                        attachChip(flat: false, chipSize: Self.splitRailChip)
-                        // Dictation entry, hidden for now.
-                        // VoiceInputChip(model: model, flat: false, chipSize: Self.splitRailChip)
+                        HStack(spacing: 4) {
+                            attachChip(flat: false, chipSize: Self.splitRailChip)
+                            VoiceInputChip(model: model, flat: false, chipSize: Self.splitRailChip)
+                        }
                     }
                     // Locked while a guide (unified threads, emoji reactions) runs in this thread.
                     followUpComposer
@@ -7503,13 +7585,25 @@ private struct QuickReplyChoices: View {
                 return true
             },
             header: {
-                if let quote = model.activeReplyQuote {
-                    SelectionContextChip(selection: quote, isReply: true, embedded: true) {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { model.cancelReply() }
+                VStack(alignment: .leading, spacing: 0) {
+                    if let quote = model.activeReplyQuote {
+                        SelectionContextChip(selection: quote, isReply: true, embedded: true) {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { model.cancelReply() }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.top, 6)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.top, 6)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    if !model.askComposeImages.isEmpty {
+                        ComposeImagesAttachedLine(images: model.askComposeImages) {
+                            model.removeAskComposeImage(at: $0)
+                        }
+                        .padding(.leading, 13)
+                        .padding(.trailing, 10)
+                        .padding(.top, model.activeReplyQuote == nil ? 9 : 6)
+                        .padding(.bottom, 2)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
                 }
             },
             placeholder: {
@@ -7552,7 +7646,9 @@ private struct QuickReplyChoices: View {
         // the session is gone does the question fall through to the chat model,
         // with the report as context.
         Group {
-            if let engine = model.agentThreadContinuation {
+            if voiceInput.isRecording {
+                Text(L("voice.listening"))
+            } else if let engine = model.agentThreadContinuation {
                 Text(model.agentThreadTaskRunning
                     ? L("result.followUp.agentQueue", engine.displayName)
                     : L("result.followUp.agentContinue", engine.displayName))
@@ -8897,7 +8993,7 @@ struct ComposerRoundChip: View {
             PhosphorIcon(mark: mark, size: glyphSize + 2)
                 .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
                 .frame(width: size, height: size)
-                .modifier(ClusterChipSurface(flat: flat, hovering: hovering, shape: Circle(), smoked: true))
+                .modifier(ClusterChipSurface(flat: flat, hovering: hovering, shape: Circle(), smoked: true, hoverOnly: true))
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
@@ -8913,17 +9009,19 @@ private struct ClusterChipSurface<S: InsettableShape>: ViewModifier {
     var shape: S
     /// Flat only: `SmokedChipFill` instead of the white wash.
     var smoked: Bool = false
+    /// Flat only: keep the backing clear at rest and show it only on hover.
+    var hoverOnly: Bool = false
 
     func body(content: Content) -> some View {
         if flat && smoked {
             let rect = RoundedRectangle(cornerRadius: 8, style: .continuous)
             content
-                .background(SmokedChipFill(shape: rect, hovering: hovering))
+                .background(SmokedChipFill(shape: rect, hovering: hovering, hoverOnly: hoverOnly))
                 .contentShape(rect)
         } else if flat {
             let rect = RoundedRectangle(cornerRadius: 8, style: .continuous)
             content
-                .background(rect.fill(Color.white.opacity(hovering ? 0.12 : 0.07)))
+                .background(rect.fill(Color.white.opacity(hovering ? 0.12 : (hoverOnly ? 0 : 0.07))))
                 .contentShape(rect)
         } else {
             content
@@ -8938,12 +9036,13 @@ private struct ClusterChipSurface<S: InsettableShape>: ViewModifier {
 struct SmokedChipFill<S: InsettableShape>: View {
     var shape: S
     var hovering: Bool
+    var hoverOnly: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let opacity: Double = colorScheme == .light
-            ? (hovering ? 0.065 : 0.03)
-            : (hovering ? 0.18 : 0.12)
+            ? (hovering ? 0.065 : (hoverOnly ? 0 : 0.03))
+            : (hovering ? 0.18 : (hoverOnly ? 0 : 0.12))
         shape.fill(Color.black.opacity(opacity))
             .allowsHitTesting(false)
     }
@@ -9174,6 +9273,8 @@ struct UserQuestionBubble: View {
     var fromTelegram: Bool = false
     /// The turn came in from Signal (`Turn.fromSignal`).
     var fromSignal: Bool = false
+    /// The turn came in from Feishu (`Turn.fromFeishu`).
+    var fromFeishu: Bool = false
     /// Sent with ⌘↵ (`Turn.savedOnly`): a line under the text says it got
     /// no reply and stays in the context.
     var savedOnly: Bool = false
@@ -9192,6 +9293,10 @@ struct UserQuestionBubble: View {
     /// Draws the Telegram / Signal mark under the bubble. Off where the row
     /// puts it in one line with the reactions (`MessageChannelChip`).
     var showsChannelChip: Bool = true
+    /// Reactions currently selected by the user on this bubble.
+    var reactions: [String] = []
+    /// Toggle a reaction from the top-right hover quick-react pill.
+    var onQuickReact: ((String) -> Void)? = nil
 
     /// Set one step under `baseFont`, the same step the answer card takes.
     private var bubbleFont: CGFloat { Tokens.TypeSize.stepDown(baseFont) }
@@ -9387,6 +9492,7 @@ struct UserQuestionBubble: View {
     private var framedBody: some View {
         FractionWidthLayout(fraction: cardWidthFraction, hugs: true, trailing: ownTrailing) {
             bubble
+                .modifier(BubbleQuickReactions(selected: reactions, onToggle: onQuickReact, enabled: !flat))
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { onBubbleSize?($0) }
         }
     }
@@ -9396,7 +9502,7 @@ struct UserQuestionBubble: View {
     @ViewBuilder
     private var channelChip: some View {
         if showsChannelChip {
-            MessageChannelChip(fromTelegram: fromTelegram, fromSignal: fromSignal)
+            MessageChannelChip(fromTelegram: fromTelegram, fromSignal: fromSignal, fromFeishu: fromFeishu)
         }
     }
     private var bubble: some View {
@@ -9473,20 +9579,27 @@ struct UserQuestionBubble: View {
 struct MessageChannelChip: View {
     let fromTelegram: Bool
     let fromSignal: Bool
+    let fromFeishu: Bool
 
-    static func shows(fromTelegram: Bool, fromSignal: Bool) -> Bool { fromTelegram || fromSignal }
+    static func shows(fromTelegram: Bool, fromSignal: Bool, fromFeishu: Bool) -> Bool {
+        fromTelegram || fromSignal || fromFeishu
+    }
 
     var body: some View {
-        if fromTelegram || fromSignal {
-            ProcessChip(emoji: "",
-                        tip: L(fromTelegram ? "telegram.forwarded" : "signal.forwarded"),
-                        logo: fromTelegram ? "ConnectorLogo-telegram" : "ConnectorLogo-signal") {
+        if fromTelegram || fromSignal || fromFeishu {
+            let tip = L(fromTelegram ? "telegram.forwarded" : (fromSignal ? "signal.forwarded" : "feishu.forwarded"))
+            let logo = fromTelegram ? "ConnectorLogo-telegram" : (fromSignal ? "ConnectorLogo-signal" : "ConnectorLogo-feishu")
+            ProcessChip(emoji: "", tip: tip, logo: logo) {
                 if fromTelegram {
                     if let url = TelegramBridge.shared.botChatURL { NSWorkspace.shared.open(url) }
-                } else if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "org.whispersystems.signal-desktop") {
-                    NSWorkspace.shared.openApplication(at: app, configuration: .init())
-                } else if let url = URL(string: "sgnl://") {
-                    NSWorkspace.shared.open(url)
+                } else if fromSignal {
+                    if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "org.whispersystems.signal-desktop") {
+                        NSWorkspace.shared.openApplication(at: app, configuration: .init())
+                    } else if let url = URL(string: "sgnl://") {
+                        NSWorkspace.shared.open(url)
+                    }
+                } else {
+                    FeishuBridge.shared.openFeishuApp()
                 }
             }
         }
@@ -11412,6 +11525,7 @@ struct WelcomeSettingsLinkCard: View {
     @ObservedObject private var auth = MCPConnectorAuth.shared
     @ObservedObject private var telegram = TelegramBridge.shared
     @ObservedObject private var signal = SignalBridge.shared
+    @ObservedObject private var feishu = FeishuBridge.shared
     @Environment(\.chatBubbleGlass) private var onDesktop
     @State private var hoveringMore = false
 
@@ -11451,6 +11565,14 @@ struct WelcomeSettingsLinkCard: View {
                         model.settingsSection = InlineSettingsView.Section.channels.rawValue
                         model.openSettings()
                         if case .off = signal.state { signal.start() }
+                    }
+                    channelTile(
+                        logo: "ConnectorLogo-feishu",
+                        title: L("feishu.title"),
+                        connected: { if case .connected = feishu.state { return true }; return false }()
+                    ) {
+                        model.settingsSection = InlineSettingsView.Section.channels.rawValue
+                        model.openSettings()
                     }
                 }
             }

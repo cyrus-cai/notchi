@@ -2501,7 +2501,9 @@ struct ReadPageTool: NotchTool {
     let name = "read_page"
     let description = """
     Fetches a page and returns its readable text. Use after a search when a \
-    snippet is too short. Pass the http(s) URL. If it can't be fetched, say so.
+    snippet is too short. Pass the http(s) URL. A page that needs JavaScript \
+    (x.com, single-page apps) is read in the cloud browser when the cloud \
+    machine is on, in the same call. If it can't be fetched, say so.
     """
     let schema: [String: Any] = [
         "type": "object",
@@ -2574,10 +2576,31 @@ struct ReadPageTool: NotchTool {
                 ?? String(data: data, encoding: .isoLatin1)
                 ?? ""
             let text = Self.extractText(from: html)
+            // A page that sends plain fetches nothing or only a "turn on
+            // JavaScript" notice is read in the cloud browser here, in this
+            // call. On 2026-12-20 12:37 six x.com profiles were asked for in
+            // one round, all six came back as that error, and all six were
+            // opened again with cloud_machine; at 18:14 one x.com post took
+            // read_page, web_search and cloud_machine. The plain fetch decides
+            // nothing about such a page, so the tool itself goes on.
+            if text.isEmpty || Self.scriptRequired(text) != nil, CloudMachineAccount.isAvailable {
+                return await Self.rendered(url, raw: raw)
+            }
             guard !text.isEmpty else {
                 return "The page at \(url.host ?? raw) had no readable text (it may be a "
                      + "media file or rendered entirely by JavaScript). Do not fabricate its "
                      + "contents."
+            }
+            // A page that sends plain fetches only a "turn on JavaScript"
+            // notice was returned as content. On 2026-12-19 12:32 seven x.com
+            // profiles came back as that notice; the model then opened all
+            // seven again in the cloud browser, as it did every daily round.
+            if let notice = Self.scriptRequired(text) {
+                return "Error: \(url.host ?? raw) sent only its \"\(notice)\" notice to this plain fetch, "
+                    + "not the page: it was not read here, and no other page on \(url.host ?? raw) will "
+                    + "read here either. A browser that runs scripts reads it (cloud_machine action=browse "
+                    + "when that tool is listed); open the rest of this site's pages there directly. "
+                    + "Do not fabricate its contents."
             }
             let clipped = text.count > Self.maxChars
                 ? String(text.prefix(Self.maxChars)) + "\n\n[…page truncated…]"
@@ -2589,6 +2612,54 @@ struct ReadPageTool: NotchTool {
         } catch {
             return "Error fetching \(url.host ?? raw): \(error.localizedDescription)"
         }
+    }
+
+    /// One cloud-browser read at a time: calls in one round run in parallel,
+    /// and parallel starts of the machine's Chromium stop each other.
+    private actor RenderQueue {
+        func run(_ job: [String: Any]) async throws -> String { try await CloudBrowserCDP.run(job) }
+    }
+    private static let renderQueue = RenderQueue()
+
+    /// The page's whole text from the cloud browser (op `read`: a tab of its
+    /// own, closed afterwards, so the tab a cloud_machine task works in stays).
+    static func rendered(_ url: URL, raw: String) async -> String {
+        let host = url.host ?? raw
+        do {
+            let out = try await renderQueue.run(["op": "read", "url": url.absoluteString])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if out.hasPrefix("Error:") || out.hasPrefix("[stopped") {
+                return out + " (\(host) needs a browser that runs scripts; the plain fetch got only its "
+                    + "\"enable JavaScript\" notice.) Do not fabricate its contents."
+            }
+            let body = out.split(separator: "\n", omittingEmptySubsequences: false).dropFirst(2)
+                .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else {
+                return "The page at \(host) had no readable text in the cloud browser either. "
+                    + "Do not fabricate its contents."
+            }
+            let clipped = body.count > maxChars * 2
+                ? String(body.prefix(maxChars * 2)) + "\n\n[…page truncated…]"
+                : body
+            return "Content of \(raw) (read in the cloud browser; a plain fetch gets only a JavaScript notice):\n\n"
+                + clipped
+        } catch {
+            return "Error: \(host) needs a browser that runs scripts, and the cloud browser did not read it "
+                + "(\(error.localizedDescription)). Do not fabricate its contents."
+        }
+    }
+
+    /// The phrase of a page whose whole readable text asks for JavaScript
+    /// (x.com, many single-page apps), or nil. Only short texts count: an
+    /// article that mentions JavaScript in passing is content.
+    static func scriptRequired(_ text: String) -> String? {
+        guard text.count < 1500 else { return nil }
+        let lower = text.lowercased()
+        let phrases = ["javascript is not available", "javascript is disabled", "enable javascript",
+                       "requires javascript", "turn on javascript", "javascript must be enabled",
+                       "javascript to run this app", "enable js", "启用 javascript", "启用javascript",
+                       "开启 javascript", "开启javascript"]
+        return phrases.first { lower.contains($0) }.map { _ in "enable JavaScript" }
     }
 
     /// The service whose browser-check page this body is, or nil. Same markers

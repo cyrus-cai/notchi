@@ -1119,7 +1119,8 @@ final class MCPHub: ObservableObject {
     /// meta-executors that can dispatch arbitrary write actions. When
     /// `allowedServers` is non-nil, only servers whose name is in the set are
     /// included.
-    func readOnlyAgentTools(allowedServers: Set<String>? = nil) -> [NotchTool] {
+    func readOnlyAgentTools(allowedServers: Set<String>? = nil,
+                            descriptionLimit: Int = 1000) -> [NotchTool] {
         var out: [NotchTool] = []
         var taken = Set<String>()
         for name in connections.keys.sorted() {
@@ -1131,7 +1132,8 @@ final class MCPHub: ObservableObject {
                 let wire = MCPTool.wireName(server: name, tool: info.name)
                 guard taken.insert(wire).inserted else { continue }
                 out.append(MCPTool(name: wire, server: name, info: info,
-                                   connection: connection))
+                                   connection: connection,
+                                   descriptionLimit: descriptionLimit))
             }
         }
         return out
@@ -1165,14 +1167,15 @@ struct MCPTool: NotchTool {
     let info: MCPToolInfo
     let connection: MCPConnection
 
-    init(name: String, server: String, info: MCPToolInfo, connection: MCPConnection) {
+    init(name: String, server: String, info: MCPToolInfo, connection: MCPConnection,
+         descriptionLimit: Int = 1000) {
         self.name = name
         self.server = server
         self.info = info
         self.connection = connection
         var text = info.description.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { text = info.title ?? info.name }
-        if text.count > 1000 { text = text.prefix(1000) + "…" }
+        if text.count > descriptionLimit { text = text.prefix(descriptionLimit) + "…" }
         description = text + "\n\n(A tool from the user's \(server) MCP server.)"
         schema = Self.sanitized(info.inputSchema)
     }

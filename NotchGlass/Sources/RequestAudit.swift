@@ -464,12 +464,15 @@ final class RequestAudit: @unchecked Sendable {
 
     private static func add(_ entry: Entry, to ledger: inout [String: [String: Int]]) {
         guard entry.transport == .http || entry.transport == .cli else { return }
-        let tokens = entry.tokens
-        guard tokens > 0 else { return }
+        guard entry.tokens > 0 else { return }
+        // Weight cached prompt reads at 1/10 so multi-turn cache hits reflect
+        // real token cost rather than inflating proactive share.
+        let cached = min(entry.inputTokens, max(0, entry.cachedInputTokens ?? 0))
+        let effectiveTokens = max(1, (entry.inputTokens - cached) + (cached / 10) + entry.outputTokens)
         let key = dayKey(entry.at)
-        ledger[key, default: [:]]["total", default: 0] += tokens
+        ledger[key, default: [:]]["total", default: 0] += effectiveTokens
         if entry.surface == "proactive" {
-            ledger[key, default: [:]]["proactive", default: 0] += tokens
+            ledger[key, default: [:]]["proactive", default: 0] += effectiveTokens
         }
     }
 
@@ -497,7 +500,7 @@ final class RequestAudit: @unchecked Sendable {
 
     /// Token usage breakdown for proactive runs over the last `days` calendar
     /// days, today included.
-    func proactiveUsageSummary(days: Int = 7, now: Date = Date()) -> ProactiveUsageSummary {
+    func proactiveUsageSummary(days: Int = 1, now: Date = Date()) -> ProactiveUsageSummary {
         let ledger = writes.sync { loadLedger() }
         let oldest = Self.dayKey(now.addingTimeInterval(-Double(days - 1) * 24 * 60 * 60))
         var total = 0, proactive = 0, runs = 0
@@ -512,7 +515,7 @@ final class RequestAudit: @unchecked Sendable {
     /// Share (0...1) of model tokens spent on proactive runs over the last
     /// `days` days, or `nil` when there is no proactive (or total) token data
     /// recorded in that window.
-    func proactiveUsageShare(days: Int = 7, now: Date = Date()) -> Double? {
+    func proactiveUsageShare(days: Int = 1, now: Date = Date()) -> Double? {
         proactiveUsageSummary(days: days, now: now).share
     }
 

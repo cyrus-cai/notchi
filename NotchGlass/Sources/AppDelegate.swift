@@ -15,7 +15,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// layout changes diff cleanly against `NSScreen.screens`.
     private var panels: [CGDirectDisplayID: NotchPanel] = [:]
     private let model = NotchModel(ai: AppDelegate.makeService())
-    private var openObserver: AnyCancellable?
     private var inputFocusObserver: AnyCancellable?
     private var pageRepaintObserver: AnyCancellable?
     /// Watches the Force Touch pause so it can end itself when the window lapses.
@@ -30,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Bumped per scheduled check, so a newer one retires the older follow-ups.
     private var fullScreenUpdateGeneration = 0
     private var fullScreenPoll: Timer?
+    private var displayAsleep = false
     /// Retains the explicit Dot Dock artwork. AppKit's default tile can re-read
     /// the bundle icon after an accessory app becomes regular, so Dot owns the
     /// tile content directly; Original removes the view and restores default
@@ -193,6 +193,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cardDoubleTap: DoubleTapModifierMonitor?
     /// The global "take a screenshot and ask Notchi" shortcut (`SummonHotKey.screenshot`).
     private var screenshotHotKey: HotKey?
+    /// Scoped Carbon hot key for `.dictate` (⌘D) while a non-activating panel is
+    /// open and key with `NSApp` inactive. When the user opens the menu bar card
+    /// (or notch) without activating the app, macOS can route ⌘-chords to the
+    /// frontmost app's menu bar instead of our local event monitor; claiming the
+    /// chord only while our panel holds focus lets ⌘D work immediately without
+    /// stealing focus or interfering with other apps once the panel closes.
+    private var dictateHotKey: HotKey?
     private var screenshotDoubleTap: DoubleTapModifierMonitor?
     private var screenshotBothSides: BothSidesModifierMonitor?
     private var summonDoubleTap: DoubleTapModifierMonitor?
@@ -312,6 +319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         TelegramBridge.shared.restoreLidSleep()
         SignalBridge.shared.stop()
+        FeishuBridge.shared.stop()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -539,6 +547,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Signal channel via local `signal-cli`, when linked (`SignalBridge`).
         SignalBridge.shared.model = model
         SignalBridge.shared.start()
+        // Feishu / Lark channel via WebSocket long connection (`FeishuBridge`).
+        FeishuBridge.shared.model = model
+        FeishuBridge.shared.start()
         // The account's own email address, for the `mailbox` tool.
         Task {
             await NotchiMailbox.shared.refresh()
@@ -682,93 +693,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     NSApp.activate(ignoringOtherApps: true)
                     target?.makeKeyAndOrderFront(nil)
+                self.syncDictateHotKey()
                 }
             }
-        openObserver = model.$open
-            .combineLatest(model.$activeDisplay)
-            .removeDuplicates(by: ==)
-            .sink { [weak self] isOpen, active in
-                guard let self else { return }
-                // Before SwiftUI commits the open animation's first frame, so
-                // a corner panel is on screen for it.
-                self.updateCornerVisibility(isOpen: isOpen, active: active)
-                self.syncFullScreenPoll(isOpen: isOpen)
-                if isOpen, let active { self.lastPageDisplay = active }
-                if isOpen {
-                    let takesKey = !(active == NotchModel.workspaceDisplay
-                             && WorkspaceWindowController.shared.quietReclaim)
-                    // This fires synchronously inside the hover handler ($open
-                    // publishes on willSet) — BEFORE SwiftUI commits the open
-                    // animation's first frame. The key-window dance does
-                    // window-server round trips, so running it inline taxes
-                    // that exact frame. Defer one runloop turn: the spring's
-                    // first frame renders first, the keyboard handoff lands
-                    // right after (still well ahead of NotchBody raising
-                    // focus at +0.08s).
-                    DispatchQueue.main.async {
-                        guard self.model.open, takesKey else { return }
-                        // The Notchi window takes the keyboard itself: it is an
-                        // ordinary window of an app that is active while it is up.
-                        if active == NotchModel.workspaceDisplay {
-                            self.focusWorkspaceWindow()
-                            return
-                        }
-                        // Debug paths set `open` without claiming a display; fall
-                        // back to the preferred screen's panel so they still key.
-                        let target = active.flatMap { self.panels[$0] }
-                            ?? self.preferredScreen()?.displayID.flatMap { self.panels[$0] }
-                            ?? self.panels.values.first
-                        for p in self.panels.values where p !== target && p.isKeyWindow {
-                            p.resignKey()
-                        }
-                        target?.makeKeyAndOrderFront(nil)
-                        // No app activation: the panel is a non-activating
-                        // panel, so key status alone takes the keyboard and the
-                        // front app keeps focus. Still record the front app so a
-                        // path that did activate us can hand focus back on close.
-                        if let front = NSWorkspace.shared.frontmostApplication,
-                           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                            self.appToRestoreOnClose = front
-                        }
-                        // Long-running agent: piggyback the daily update check on
-                        // panel opens so it still happens without relaunches, deferred
-                        // past the open spring so it doesn't tax the unfurl frames.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                            UpdaterService.shared.checkIfDue()
-                        }
-                    }
-                } else {
-                    for p in self.panels.values {
-                        if p.isKeyWindow { p.resignKey() }
-                        // Closing mid-composition can skip the field's end-editing
-                        // notification, which would strand the panel at its lowered
-                        // (editing) level. Force every panel back to resting on close.
-                        p.restRestingLevel()
-                    }
-                    // Hand activation back to the app the user came from (recorded
-                    // at open). Skipped when we're no longer active — the user
-                    // already switched into another app themselves, and re-activating
-                    // the recorded one would fight that choice. ALSO skipped while the
-                    // standalone History window is open: yielding activation would push
-                    // this whole `.accessory` app to the background and drag that
-                    // window down with it (it would look like it closed itself). The
-                    // History window is independent of the notch panel — folding the
-                    // notch must not disturb it.
-                    if NSApp.isActive,
-                       !HistoryArchiveWindowController.shared.isVisible,
-                       !SettingsWindowController.shared.isVisible,
-                       let prev = self.appToRestoreOnClose, !prev.isTerminated {
-                        NSApp.yieldActivation(to: prev)
-                        prev.activate()
-                    }
-                    self.appToRestoreOnClose = nil
-                    // The island or the card closed while the Notchi window is
-                    // up: the conversation goes back to the window.
-                    DispatchQueue.main.async {
-                        WorkspaceWindowController.shared.reclaimAfterClose()
-                    }
-                }
-            }
+        model.onOpenStateDidChange = { [weak self] isOpen, active in
+            self?.handleOpenStateChange(isOpen: isOpen, active: active)
+        }
+        handleOpenStateChange(isOpen: model.open, active: model.activeDisplay)
 
         // The Force Touch pause (the popup's power chip). Two jobs: keep the menu
         // bar's own handle installed while it runs, since that is the only place
@@ -1335,6 +1266,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             selector: #selector(fullScreenStateMaybeChanged(_:)),
             name: NSWorkspace.didActivateApplicationNotification,
             object: nil)
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(handleDisplaySleep(_:)),
+            name: NSWorkspace.willSleepNotification,
+            object: nil)
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(handleDisplaySleep(_:)),
+            name: NSWorkspace.screensDidSleepNotification,
+            object: nil)
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(handleDisplayWake(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil)
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(handleDisplayWake(_:)),
+            name: NSWorkspace.screensDidWakeNotification,
+            object: nil)
         // The Settings → General "Hide in full screen" toggle re-evaluates now.
         NotificationCenter.default.addObserver(
             forName: .hideNotchInFullscreenChanged,
@@ -1594,6 +1545,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.registerAskScreenHotKey()
+                self?.syncDictateHotKey()
+            }
+        }
+        for name in [NSWindow.didBecomeKeyNotification,
+                     NSWindow.didResignKeyNotification,
+                     NSApplication.didBecomeActiveNotification,
+                     NSApplication.didResignActiveNotification] {
+            NotificationCenter.default.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.syncDictateHotKey()
+                }
             }
         }
         if ForceClickFeature.isEnabled {
@@ -1725,6 +1691,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                      action: fire)
         } else {
             cardHotKey = HotKey(keyCode: config.keyCode, modifiers: config.modifiers, action: fire)
+        }
+    }
+
+    /// Keep the scoped `.dictate` Carbon hot key in sync with panel focus:
+    /// active only while a non-activating panel is open and key with `NSApp`
+    /// inactive (when `NSApp` is active, `KeyEventCatcher` owns it directly).
+    private func syncDictateHotKey() {
+        dictateHotKey = nil
+        guard model.open,
+              !model.showSettings,
+              !model.showWhatsNew,
+              !ShortcutRecording.isActive,
+              !NSApp.isActive,
+              panels.values.contains(where: \.isKeyWindow)
+        else { return }
+        let chord = AppShortcutStore.chord(for: .dictate)
+        guard !chord.isDoubleTap else { return }
+        dictateHotKey = HotKey(keyCode: chord.keyCode, modifiers: chord.modifiers) { [weak self] in
+            guard let self,
+                  self.model.open,
+                  !self.model.showSettings,
+                  !self.model.showWhatsNew,
+                  !ShortcutRecording.isActive
+            else { return }
+            VoiceInput.shared.toggle(into: self.model)
         }
     }
 
@@ -2328,6 +2319,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Corner panels
 
+    private func handleOpenStateChange(isOpen: Bool, active: CGDirectDisplayID?) {
+        // Runs from `didSet` after `open` / `activeDisplay` are stored, still
+        // before SwiftUI commits the open animation's first frame, so a corner
+        // panel is on screen for it and any synchronous `NSHostingView.layout()`
+        // inside `orderFrontRegardless()` sees the new open state.
+        updateCornerVisibility(isOpen: isOpen, active: active)
+        syncFullScreenPoll(isOpen: isOpen)
+        if isOpen, let active { lastPageDisplay = active }
+        if isOpen {
+            let takesKey = !(active == NotchModel.workspaceDisplay
+                     && WorkspaceWindowController.shared.quietReclaim)
+            // The key-window dance does window-server round trips, so running it
+            // inline taxes the open frame. Defer one runloop turn: the spring's
+            // first frame renders first, the keyboard handoff lands right after
+            // (still well ahead of NotchBody raising focus at +0.08s).
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.model.open, takesKey else { return }
+                // The Notchi window takes the keyboard itself: it is an
+                // ordinary window of an app that is active while it is up.
+                if active == NotchModel.workspaceDisplay {
+                    self.focusWorkspaceWindow()
+                    return
+                }
+                // Debug paths set `open` without claiming a display; fall
+                // back to the preferred screen's panel so they still key.
+                let target = active.flatMap { self.panels[$0] }
+                    ?? self.preferredScreen()?.displayID.flatMap { self.panels[$0] }
+                    ?? self.panels.values.first
+                for p in self.panels.values where p !== target && p.isKeyWindow {
+                    p.resignKey()
+                }
+                target?.makeKeyAndOrderFront(nil)
+                self.syncDictateHotKey()
+                // No app activation: the panel is a non-activating
+                // panel, so key status alone takes the keyboard and the
+                // front app keeps focus. Still record the front app so a
+                // path that did activate us can hand focus back on close.
+                if let front = NSWorkspace.shared.frontmostApplication,
+                   front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                    self.appToRestoreOnClose = front
+                }
+                // Long-running agent: piggyback the daily update check on
+                // panel opens so it still happens without relaunches, deferred
+                // past the open spring so it doesn't tax the unfurl frames.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    UpdaterService.shared.checkIfDue()
+                }
+            }
+        } else {
+            syncDictateHotKey()
+            for p in panels.values {
+                if p.isKeyWindow { p.resignKey() }
+                // Closing mid-composition can skip the field's end-editing
+                // notification, which would strand the panel at its lowered
+                // (editing) level. Force every panel back to resting on close.
+                p.restRestingLevel()
+            }
+            // Hand activation back to the app the user came from (recorded
+            // at open). Skipped when we're no longer active — the user
+            // already switched into another app themselves, and re-activating
+            // the recorded one would fight that choice. ALSO skipped while the
+            // standalone History window is open: yielding activation would push
+            // this whole `.accessory` app to the background and drag that
+            // window down with it (it would look like it closed itself). The
+            // History window is independent of the notch panel — folding the
+            // notch must not disturb it.
+            if NSApp.isActive,
+               !HistoryArchiveWindowController.shared.isVisible,
+               !SettingsWindowController.shared.isVisible,
+               let prev = appToRestoreOnClose, !prev.isTerminated {
+                NSApp.yieldActivation(to: prev)
+                prev.activate()
+            }
+            appToRestoreOnClose = nil
+            // The island or the card closed while the Notchi window is
+            // up: the conversation goes back to the window.
+            DispatchQueue.main.async {
+                WorkspaceWindowController.shared.reclaimAfterClose()
+            }
+        }
+    }
+
     private var cornerFadeOutGen: [CGDirectDisplayID: Int] = [:]
 
     /// Show a corner panel only while it is open; there is no resting island to
@@ -2428,15 +2501,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if panel.frame.origin != frame.origin { panel.setFrame(frame, display: false) }
             panel.alphaValue = 1
             if model.cardRetracting != out { model.cardRetracting = out }
-            // The panel was ordered out while closed. Brought back, its hosting
-            // view does not always get an update scheduled: the open state then
-            // stays uncommitted (card at opacity 0) until the next event, so the
-            // first click shows nothing and the second one plays open and close.
-            // Run the update now.
-            if !out, let host = panel.contentView {
-                host.needsLayout = true
-                host.layoutSubtreeIfNeeded()
-            }
             return
         }
         // A card the user moved away from the corner fades where it is.
@@ -2480,9 +2544,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// a top safe area but a cutout far narrower than any notch (185pt and up).
     /// Unverified on the hardware; `NOTCH_DEMO_ISLAND_SCREEN=1` forces it on the
     /// built-in display for testing.
+    private static let demoIslandScreen =
+        ProcessInfo.processInfo.environment["NOTCH_DEMO_ISLAND_SCREEN"] == "1"
+
     static func isIslandScreen(_ screen: NSScreen) -> Bool {
         guard let id = screen.displayID, CGDisplayIsBuiltin(id) != 0 else { return false }
-        if ProcessInfo.processInfo.environment["NOTCH_DEMO_ISLAND_SCREEN"] == "1" {
+        if demoIslandScreen {
             return true
         }
         guard screen.safeAreaInsets.top > 0,
@@ -2535,10 +2602,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// notch on external / non-notched screens, which would otherwise float over
     /// full-screen video like a smudge, steps aside. Idempotent — it only touches a
     /// panel whose visibility actually needs to change.
+    @objc private func handleDisplaySleep(_ note: Notification) {
+        displayAsleep = true
+        syncFullScreenPoll(isOpen: model.open)
+    }
+
+    @objc private func handleDisplayWake(_ note: Notification) {
+        displayAsleep = false
+        updateFullScreenHiding()
+        syncFullScreenPoll(isOpen: model.open)
+    }
+
     /// Run the 1.5s page-fullscreen fallback poll only when there is actual
-    /// demand: the setting is enabled, the panel is closed, and at least one
-    /// virtual-notch display exists. Stops the timer completely otherwise so
-    /// resting on a built-in notched MacBook incurs zero WindowServer IPC.
+    /// demand: the setting is enabled, the panel is closed, displays are awake,
+    /// and at least one virtual-notch display exists. Stops the timer completely
+    /// otherwise so resting on a built-in notched MacBook or while asleep
+    /// incurs zero WindowServer IPC.
     private func syncFullScreenPoll(isOpen: Bool) {
         let hasVirtualNotch = panels.keys.contains { id in
             guard !cornerDisplays.contains(id),
@@ -2546,7 +2625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else { return false }
             return screen.safeAreaInsets.top <= 0
         }
-        let needed = HideNotchInFullscreen.isEnabled && !isOpen && hasVirtualNotch
+        let needed = HideNotchInFullscreen.isEnabled && !isOpen && !displayAsleep && hasVirtualNotch
         if needed {
             guard fullScreenPoll == nil else { return }
             let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -2719,6 +2798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ))
 
         let hosting = FirstMouseHostingView(rootView: root)
+        hosting.sizingOptions = []
         hosting.appearance = panel.appearance
         hosting.frame = rect
         // Let clicks pass through the transparent canvas to apps underneath;

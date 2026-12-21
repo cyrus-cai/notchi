@@ -549,7 +549,10 @@ final class ForceClickMonitor {
             lastMovedAt = .distantPast
             pendingFireAt = nil
             pendingFirePoint = nil
-            pressOnOwnWindow = Self.pressIsOnOwnWindow()
+            // A local event already carries our own window — skip the synchronous
+            // WindowServer hit-test IPC (`windowNumber(at:)`) on every click on
+            // Notchi's status item or panel.
+            pressOnOwnWindow = event.window != nil || Self.pressIsOnOwnWindow()
             peakPressure = latestPressure
             // The raw frame normally arrives just before mouse-down. If it races
             // behind, the first pressure frame below becomes the baseline instead.
@@ -2232,6 +2235,8 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
     /// Global, unlike the others: registered as a Carbon hot key by
     /// `AppDelegate`, so it works from any app (`NotchModel.askAboutScreenArea`).
     case askScreen
+    /// In-panel dictation toggle (`VoiceInput.shared.toggle(into:)`).
+    case dictate
 
     var id: String { rawValue }
 
@@ -2250,6 +2255,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
         case .picker:      return L("shortcuts.picker")
         case .detach:      return L("shortcuts.detach")
         case .askScreen:   return L("shortcuts.askScreen")
+        case .dictate:     return L("voice.dictate")
         }
     }
 
@@ -2264,6 +2270,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
         case .picker:     return "picker"
         case .detach:     return "detach"
         case .askScreen:  return "ask_screen"
+        case .dictate:    return "dictate"
         }
     }
 
@@ -2281,6 +2288,8 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
         case "detach", "detached_window": return .detach
         case "ask_screen", "screenshot", "screen_area":
             return NotchModel.screenAreaAskEnabled ? .askScreen : nil
+        case "dictate", "voice", "voice_input", "mic":
+            return .dictate
         default: return nil
         }
     }
@@ -2300,6 +2309,8 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
         case .askScreen:
             return ShortcutChord(keyCode: UInt32(kVK_ANSI_S),
                                  modifiers: UInt32(cmdKey) | UInt32(shiftKey))
+        case .dictate:
+            return ShortcutChord(keyCode: UInt32(kVK_ANSI_D), modifiers: UInt32(cmdKey))
         }
     }
 }
@@ -2507,6 +2518,7 @@ struct AppShortcutReference {
                 Entry(L("shortcuts.recall"), ["↑", "↓"]),
                 Entry(L("shortcuts.slash"), ["/"]),
                 Entry(L("shortcuts.pasteImage"), ["⌘V"]),
+                editable(.dictate),
             ]),
             Group(title: L("shortcuts.group.answer"), entries: [
                 editable(.pin),

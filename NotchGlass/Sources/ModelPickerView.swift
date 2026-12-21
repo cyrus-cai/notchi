@@ -1364,6 +1364,7 @@ final class ModelDetailPanel {
         )
         let host = self.host ?? {
             let h = NSHostingView(rootView: card)
+            h.sizingOptions = []
             self.host = h
             return h
         }()

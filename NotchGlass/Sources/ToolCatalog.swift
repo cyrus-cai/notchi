@@ -38,10 +38,22 @@ struct GroupedTool: NotchTool {
 
     func execute(_ input: [String: Any]) async throws -> String {
         let actions = routes.map(\.action)
-        guard let action = input["action"] as? String,
-              let route = routes.first(where: { $0.action == action }) else {
-            return "Error: action must be one of \(actions.joined(separator: ", "))."
+        // A call without `action` and a call with an unknown one get different
+        // errors: on 2026-12-19 14:47–14:56 mac_control was called nine times
+        // with steps or find and no action; the one shared error read as "the
+        // action I passed is wrong", and the model kept changing the other fields.
+        let given = (input["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if given.isEmpty {
+            let sent = input.keys.filter { $0 != "action" }.sorted()
+            return "Error: this call has no `action`"
+                + (sent.isEmpty ? "" : " (it sent: \(sent.joined(separator: ", ")))")
+                + ". Call \(name) again with action set to one of \(actions.joined(separator: ", ")), "
+                + "plus the same fields."
         }
+        guard let route = routes.first(where: { $0.action == given }) else {
+            return "Error: action=\"\(given)\" is not one of \(actions.joined(separator: ", "))."
+        }
+        let action = given
         // The group's schema can only require `action`; the member's own schema
         // says what this action needs, so check it before the member runs.
         let required = (route.tool.schema["required"] as? [String] ?? []).filter { $0 != "action" }
@@ -341,7 +353,9 @@ enum ToolCatalog {
 
     static let memory = Group(
         name: "memory",
-        intro: "Your memory folder: Markdown files you keep across conversations on this Mac.",
+        intro: "Your memory folder (~/Library/Application Support/Notchi/Memory): Markdown files you "
+            + "keep across conversations on this Mac. To find a word across all of them, grep that "
+            + "folder with the files tool or run_shell.",
         parts: [
             Part(member: MemoryListTool.toolName, actions: ["list"], keepsAction: false,
                  copy: "action=list lists the files with size and last update. The prompt already shows each file's opening lines, so call it only when it says there are more; with no memory folder in the prompt, the folder is empty.",

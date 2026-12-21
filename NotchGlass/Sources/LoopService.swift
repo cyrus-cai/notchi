@@ -633,11 +633,13 @@ final class ChatLoopManager: ObservableObject {
     /// its answer carried and `loopID` the loop it belongs to — nil for a
     /// follow-up the user typed into the thread, which keeps every loop's
     /// schedule and does not count as a round. `quietly` is a round superseded
-    /// before it answered: the wait restarts, no banner. `done` is a round
-    /// whose answer carried `LoopInterval.doneMarker`: the loop pauses there.
+    /// before it answered: the wait restarts, no banner. `silent` is a round
+    /// that worked and answered `LoopInterval.silentMarker`: no banner either,
+    /// but it counts as a round that worked. `done` is a round whose answer
+    /// carried `LoopInterval.doneMarker`: the loop pauses there.
     func roundFinished(threadID: UUID, loopID: UUID?, loopRound: Int?, failed: Bool,
-                       quietly: Bool = false, done: Bool = false, answer: String = "",
-                       failure: LoopFailure? = nil) {
+                       quietly: Bool = false, silent: Bool = false, done: Bool = false,
+                       answer: String = "", failure: LoopFailure? = nil) {
         defer { runHeldRounds(onThread: threadID) }
         guard loopRound != nil else { return }
         let id = loopID ?? threadID
@@ -645,6 +647,20 @@ final class ChatLoopManager: ObservableObject {
         if let started = loops[i].roundStartedAt {
             loops[i].lastRoundDuration = Date().timeIntervalSince(started)
             loops[i].roundStartedAt = nil
+        }
+        // A silent round worked. It clears a failure like any round that
+        // worked: on 2026-12-20 the Gmail reply watch failed at 11:44 on a TLS
+        // error, every later round answered silently, and the loop stayed
+        // marked failing until the app restarted, so a second failure would
+        // not have been reported. The log named those rounds "superseded".
+        if silent {
+            LoopLog.write("round \(LoopLog.short(id)) #\(loopRound ?? 0) silent")
+            if loops[i].failingSince != nil {
+                loops[i].failingSince = nil
+                onRecovered?(loops[i])
+            }
+            schedule(id)
+            return
         }
         if quietly {
             LoopLog.write("round \(LoopLog.short(id)) #\(loopRound ?? 0) superseded")

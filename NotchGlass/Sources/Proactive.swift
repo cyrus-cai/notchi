@@ -333,7 +333,7 @@ final class ProactiveEngine: ObservableObject {
     /// Items scored for an early wake per scan; the rest wait for the scheduled check.
     private static let wakeChecksPerScan = 10
     private static let inboxLimit = 40
-    private static let notesLimit = 4000
+    private static let notesLimit = 2500
     /// A conversation counts as settled this long after the user's last message.
     private static let settleAfter: TimeInterval = 10 * 60
     /// Bounds on the agent's own `NEXT_CHECK`.
@@ -341,9 +341,12 @@ final class ProactiveEngine: ObservableObject {
     private static let maxNextCheck: TimeInterval = 24 * 3600
     /// After a run that got no answer, try again this soon.
     private static let retryAfter: TimeInterval = 15 * 60
-    /// Tool rounds in one run.
-    private static let toolRounds = 12
-    private static let digestLimit = 6000
+    /// Max tool rounds in one run, scaled by proactive role.
+    private static func toolRounds(for level: ProactiveLevel) -> Int {
+        level == .active ? 6 : 5
+    }
+    private static let digestLimit = 3000
+    private static let outcomePromptLimit = 6
 
     private var timer: Timer?
     private var ticking = false
@@ -457,16 +460,21 @@ final class ProactiveEngine: ObservableObject {
 
     private func outcomeLines(now: Date) -> String {
         let stamp = Self.stampFormatter("MM-dd HH:mm")
-        return outcomes.compactMap { o in
+        func brief(_ text: String, limit: Int) -> String {
+            let oneLine = text.split(whereSeparator: \.isNewline).joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return oneLine.count > limit ? String(oneLine.prefix(limit)) + "…" : oneLine
+        }
+        return outcomes.suffix(Self.outcomePromptLimit).compactMap { o in
             let result: String
             if let reply = o.reply {
-                result = "they replied: \"\(reply)\""
+                result = "they replied: \"\(brief(reply, limit: 120))\""
             } else if now.timeIntervalSince(o.sentAt) >= Self.replyWindow {
                 result = "no reply"
             } else {
                 result = "no reply yet"
             }
-            return "- \(stamp.string(from: o.sentAt)) you wrote: \"\(o.text)\" → \(result)"
+            return "- \(stamp.string(from: o.sentAt)) you wrote: \"\(brief(o.text, limit: 140))\" → \(result)"
         }.joined(separator: "\n")
     }
 
@@ -650,6 +658,7 @@ final class ProactiveEngine: ObservableObject {
         let reason = wakeNow ? "early wake" : settled ? "conversation settled" : "scheduled"
         let items = inbox
         let level = level
+        let previousRun = lastRun
         processing = true
         wakeNow = false
         nextCheck = nil
@@ -661,7 +670,7 @@ final class ProactiveEngine: ObservableObject {
             guard let self else { return }
             defer { self.processing = false }
             await self.runCheck(service: service, model: model, level: level, items: items,
-                                reason: reason, now: now)
+                                reason: reason, previousRun: previousRun, now: now)
         }
     }
 
@@ -687,21 +696,48 @@ final class ProactiveEngine: ObservableObject {
     /// One agent run over `items` (possibly none, when the agent asked to look
     /// again at something it watches).
     private func runCheck(service: AIService, model: NotchModel, level: ProactiveLevel,
-                          items: [ProactiveScanner.ScannedItem], reason: String, now: Date) async {
+                          items: [ProactiveScanner.ScannedItem], reason: String,
+                          previousRun: Date?, now: Date) async {
         let canWriteMemory = level.writesMemory && UserMemory.shared.enabled
         let clock = Self.stampFormatter("yyyy-MM-dd HH:mm EEEE").string(from: now)
         let idleMinutes = Int(Self.idleSeconds() / 60)
         let meeting = await inMeeting(now: now)
         let sent = sentDates
 
-        var context = "Now: \(clock) (\(TimeZone.current.identifier))\n"
-        context += "Role: \(level == .active ? "collaborator" : "secretary") (mode: \(level.rawValue))\n"
+        // Static / slowly changing context first for better prompt prefix caching.
+        var context = "Role: \(level == .active ? "collaborator" : "secretary") (mode: \(level.rawValue))\n"
         let enabledNames = availableSources()
             .filter { $0.ready && isSourceEnabled($0.id) }
             .map(\.title)
         if !enabledNames.isEmpty {
             context += "Enabled sources you may inspect: \(enabledNames.joined(separator: ", "))\n"
         }
+        context += "\n"
+
+        if UserMemory.shared.enabled {
+            let memList = UserMemory.shared.promptList
+            context += "What you know about them (their memory files: people, projects, plans, preferences"
+                + (canWriteMemory ? "; append durable facts only, never duplicate" : "") + "):\n"
+                + (memList.isEmpty ? "(empty)" : memList) + "\n\n"
+        }
+
+        let loops = ChatLoopManager.shared.loops.filter(\.active).map {
+            "- every \($0.intervalMinutes) min: \(String($0.prompt.prefix(160)))"
+        }
+        if !loops.isEmpty {
+            context += "Scheduled tasks that already run on their own (leave their topics to them):\n"
+                + loops.joined(separator: "\n") + "\n\n"
+        }
+
+        context += "Your notes from your last check:\n" + (notes.isEmpty ? "(none yet)" : notes) + "\n\n"
+
+        let history = outcomeLines(now: now)
+        if !history.isEmpty {
+            context += "Recent messages you sent on your own, and what the user did with them:\n" + history + "\n\n"
+        }
+
+        // Dynamic per-check facts & incremental updates last.
+        context += "Now: \(clock) (\(TimeZone.current.identifier))\n"
         context += reason == "conversation settled"
             ? "You are checking now because they talked with you and have since stopped.\n"
             : reason == "early wake" ? "You are checking early because a new item looked urgent.\n" : ""
@@ -710,7 +746,11 @@ final class ProactiveEngine: ObservableObject {
         context += "Messages you sent on your own in the last 24 hours: \(sent.count)\n"
         context += "Checks left in the last 24 hours: \(runsLeft) of \(level.dailyRuns)\n\n"
 
-        context += "Your notes from your last check:\n" + (notes.isEmpty ? "(none yet)" : notes) + "\n\n"
+        let running = model.runningTaskLines()
+        if !running.isEmpty {
+            context += "Tasks running for them now; each reports to them on its own, mail and pages "
+                + "about what a task is doing included:\n" + running.joined(separator: "\n") + "\n\n"
+        }
 
         if items.isEmpty {
             context += "No new items from their mail or apps since your last check.\n\n"
@@ -722,52 +762,41 @@ final class ProactiveEngine: ObservableObject {
             context += "You wrote this earlier, but they were away and it was never shown: \"\(draft)\"\n\n"
         }
 
-        if UserMemory.shared.enabled {
-            let memList = UserMemory.shared.promptList
-            context += "What you know about them (their memory files: people, projects, plans, preferences"
-                + (canWriteMemory ? "; append durable facts only, never duplicate" : "") + "):\n"
-                + (memList.isEmpty ? "(empty)" : memList) + "\n\n"
-        }
-
+        let conversationSince = previousRun
+            .map { max($0.addingTimeInterval(-10 * 60), now.addingTimeInterval(-48 * 3600)) }
+            ?? now.addingTimeInterval(-12 * 3600)
         let conversation = conversationDigest(
             model.history,
             unified: model.unifiedThreadsEnabled,
-            since: now.addingTimeInterval(-48 * 3600)
+            since: conversationSince
         )
         if !conversation.isEmpty {
-            context += "Recent conversation with the user, oldest first:\n" + conversation + "\n\n"
-        }
-
-        let history = outcomeLines(now: now)
-        if !history.isEmpty {
-            context += "Messages you sent on your own, and what the user did with them:\n" + history + "\n\n"
-        }
-
-        let loops = ChatLoopManager.shared.loops.filter(\.active).map {
-            "- every \($0.intervalMinutes) min: \(String($0.prompt.prefix(160)))"
-        }
-        if !loops.isEmpty {
-            context += "Scheduled tasks that already run on their own (leave their topics to them):\n"
-                + loops.joined(separator: "\n") + "\n\n"
-        }
-        let running = model.runningTaskLines()
-        if !running.isEmpty {
-            context += "Tasks running for them now; each reports to them on its own, mail and pages "
-                + "about what a task is doing included:\n" + running.joined(separator: "\n") + "\n\n"
-        }
-
-        let tools = agentTools(for: level)
-        let reply: String?
-        if let agent = service as? AgentCapableService, APIKeyStore.selectedProvider.supportsTools, !tools.isEmpty {
-            reply = await runAgent(agent, tools: tools,
-                                   system: proactiveCheckSystemPrompt(level: level, tools: true,
-                                                                      canWriteMemory: canWriteMemory),
-                                   context: context)
+            context += "New conversation since your last check, oldest first:\n" + conversation + "\n\n"
         } else {
-            reply = await ask(service,
+            context += "No new conversation since your last check.\n\n"
+        }
+
+        let lightweightDigest = reason == "conversation settled" && items.isEmpty && unsentDraft == nil
+        let reply: String?
+        if lightweightDigest {
+            let lightService = model.proactiveBackgroundService ?? service
+            reply = await ask(lightService,
                               system: proactiveCheckSystemPrompt(level: level, tools: false,
                                                                  canWriteMemory: canWriteMemory),
                               prompt: context)
+        } else {
+            let tools = agentTools(for: level)
+            if let agent = service as? AgentCapableService, APIKeyStore.selectedProvider.supportsTools, !tools.isEmpty {
+                reply = await runAgent(agent, level: level, tools: tools,
+                                       system: proactiveCheckSystemPrompt(level: level, tools: true,
+                                                                          canWriteMemory: canWriteMemory),
+                                       context: context)
+            } else {
+                reply = await ask(service,
+                                  system: proactiveCheckSystemPrompt(level: level, tools: false,
+                                                                     canWriteMemory: canWriteMemory),
+                                  prompt: context)
+            }
         }
         guard let reply, let parsed = Self.parse(reply) else {
             nextCheck = now.addingTimeInterval(Self.retryAfter)
@@ -864,16 +893,22 @@ final class ProactiveEngine: ObservableObject {
         if level.runsAgent {
             let allowedMCP = Set(MCPHub.shared.servers.map(\.name)).filter { isSourceEnabled($0) }
             if !allowedMCP.isEmpty {
-                tools.append(contentsOf: MCPHub.shared.readOnlyAgentTools(allowedServers: allowedMCP))
+                tools.append(contentsOf: MCPHub.shared.readOnlyAgentTools(
+                    allowedServers: allowedMCP,
+                    descriptionLimit: 240
+                ))
             }
         }
         return tools
     }
 
-    private func runAgent(_ agent: AgentCapableService, tools: [NotchTool], system: String,
-                          context: String) async -> String? {
+    private func runAgent(_ agent: AgentCapableService, level: ProactiveLevel, tools: [NotchTool],
+                          system: String, context: String) async -> String? {
         var harness = AgentHarness(service: agent, registry: ToolRegistry(tools))
-        harness.maxIterations = Self.toolRounds
+        harness.maxIterations = Self.toolRounds(for: level)
+        // Constant "low" across all turns keeps within-run prompt cache intact
+        // on every provider while cutting hidden reasoning output tokens.
+        harness.reasoningEffort = "low"
         harness.requestContext = NoNoRequestContext(surface: NoNoRequestContext.suggest)
         var out = ""
         do {
@@ -901,8 +936,10 @@ final class ProactiveEngine: ObservableObject {
                 NoNoRequestContext.$current.withValue(
                     NoNoRequestContext(surface: NoNoRequestContext.suggest)
                 ) {
-                    service.stream(system: system,
-                                   messages: [ChatMessage(role: "user", content: prompt)])
+                    ReasoningEffortHint.$current.withValue("low") {
+                        service.stream(system: system,
+                                       messages: [ChatMessage(role: "user", content: prompt)])
+                    }
                 }
             }
             for try await chunk in chunks { reply += chunk }
@@ -954,8 +991,14 @@ final class ProactiveEngine: ObservableObject {
                 if let update = parseMemoryLine(value("MEMORY:")) { parsed.memoryUpdates.append(update) }
             } else if upper.hasPrefix("NOTES:") {
                 section = .notes
-                parsed.notes = []
-                if let note = noteLine(value("NOTES:")) { parsed.notes?.append(note) }
+                let inline = value("NOTES:")
+                if inline.uppercased() == "UNCHANGED" {
+                    parsed.notes = nil
+                    section = .none
+                } else {
+                    parsed.notes = []
+                    if let note = noteLine(inline) { parsed.notes?.append(note) }
+                }
             } else if upper.hasPrefix("MESSAGE:") {
                 section = .message
                 messageLines = [value("MESSAGE:")]
@@ -966,7 +1009,13 @@ final class ProactiveEngine: ObservableObject {
             } else if section == .memory {
                 if let update = parseMemoryLine(raw) { parsed.memoryUpdates.append(update) }
             } else if section == .notes {
-                if let note = noteLine(raw) { parsed.notes?.append(note) }
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.uppercased() == "UNCHANGED", parsed.notes?.isEmpty == true {
+                    parsed.notes = nil
+                    section = .none
+                } else if let note = noteLine(raw) {
+                    parsed.notes?.append(note)
+                }
             } else if section == .message {
                 messageLines?.append(raw.trimmingCharacters(in: .whitespaces))
             }
@@ -1197,14 +1246,16 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
 
     Your notes carry over from one check to the next. Keep in them what they care about \
     now, what is in motion, whether today's morning/evening brief was sent, and what you \
-    are doing about it, in your own words. Rewrite them every check.
+    are doing about it, in your own words. If nothing in your notes needs to change, write \
+    "NOTES: UNCHANGED" instead of rewriting them; otherwise rewrite them concisely (keep \
+    only active items).
 
     You also pick when to check again. You have a fixed number of checks per day. \
     New items that look urgent wake you early.
 
     End your reply with exactly these sections and nothing after them:
     \(memorySection)NOTES:
-    <your notes, as many lines as you need>
+    <UNCHANGED if nothing changed; otherwise your updated concise notes>
 
     MESSAGE: <what to send them now, short (several lines are fine, under 600 characters), \
     in the language they write in, addressed to them as "you" ("你"), readable on its own; or NONE>

@@ -37,11 +37,13 @@ struct MenuBarChat: View {
         }
     }
 
-    /// The composer's width, and the header row's. On the card it is the
-    /// bubbles' widest, so the column has one right edge; in the window the
-    /// composer spans the column, as a message field does in a chat app.
+    /// The composer's width, and the header row's: the bubbles' widest, so the
+    /// column has one right edge in both the card and the window.
     private var composerWidth: CGFloat {
-        inWindow ? columnWidth : columnWidth * Self.bubbleWidthFraction
+        let target = columnWidth * bubbleFraction
+        return inWindow
+            ? min(columnWidth, max(NotchMetrics.chatWidth * Self.bubbleWidthFraction, target))
+            : target
     }
 
     /// The widest a bubble gets, as a share of the column.
@@ -751,12 +753,10 @@ struct MenuBarChat: View {
         BenchCount.hit("chatBody")
         #endif
         let proxy = scrollController
-        // Keyed by id alone: diffing `[Turn]` compared every message's full
-        // text on each update, which froze long threads for seconds mid-scroll.
-        let thread = self.thread
-        let byID = Dictionary(turns.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let index = Dictionary(thread.enumerated().map { ($1.id, $0) },
-                               uniquingKeysWith: { _, b in b })
+        // Box `thread`, `byID`, and `index` in a non-Equatable class so
+        // SwiftUI's AttributeGraph does not deep-compare `[UUID: Turn]` inside
+        // `MessageTable`'s closure capture boxes on every render.
+        let lookup = TurnTableLookup(thread: self.thread, turns: turns)
         let lastID = turns.last?.id
         let grouped = Self.groupTaskLinks(in: turns[...])
         let shown = grouped.ids
@@ -771,18 +771,19 @@ struct MenuBarChat: View {
         let streaming = model.isStreaming
         let askError = model.visibleAskError != nil
         let editable = !showsCopies && !model.turns.isEmpty
-        let lastThreadID = thread.last?.id
+        let lastThreadID = lookup.thread.last?.id
         // The SwiftUI row of message `id`.
         let makeRow: (UUID) -> ChatRow? = { id in
-            guard let turn = byID[id] else { return nil }
+            guard let turn = lookup.byID[id] else { return nil }
+            let rowIndex = lookup.index[id]
             return ChatRow(turn: turn, model: model,
                     isLast: id == lastThreadID,
-                    question: index[id].map { thread.question(at: $0) } ?? "",
+                    question: rowIndex.map { lookup.thread.question(at: $0) } ?? "",
                     recentCards: turn.role == "assistant"
-                        ? recentCardsCache.cards(for: turn, at: index[id], in: thread,
+                        ? recentCardsCache.cards(for: turn, at: rowIndex, in: lookup.thread,
                                                  fresh: id == lastID)
                         : [],
-                    timestamp: index[id].flatMap { thread.timestamp(at: $0) } ?? turn.sentAt,
+                    timestamp: rowIndex.flatMap { lookup.thread.timestamp(at: $0) } ?? turn.sentAt,
                     onScreen: onScreen,
                     live: turn.streaming && !showsCopies ? model.chatLiveStatus : nil,
                     streamingNow: !showsCopies && id == lastID && streaming,
@@ -912,7 +913,7 @@ struct MenuBarChat: View {
                 // viewport are built (`VirtualStack`), the others stand in at
                 // their measured height.
                 VirtualStack(ids: shown, spacing: Self.bubbleGap, startsAtEnd: true,
-                             estimate: { byID[$0].map(Self.estimatedHeight) }) { id in
+                             estimate: { lookup.byID[$0].map(Self.estimatedHeight) }) { id in
                     if let native = nativeContent(id) {
                         NativeRowSearch(search: model.threadSearch, content: native)
                     } else {
@@ -943,7 +944,7 @@ struct MenuBarChat: View {
                          minHeight: inWindow ? messagesCap + Self.composerOverlap + tuckGain : nil,
                          scrollEnabled: overflows, trackpadGain: inWindow ? 1.5 : 1,
                          search: model.threadSearch,
-                         estimate: { byID[$0].map(Self.estimatedHeight) ?? 80 },
+                         estimate: { lookup.byID[$0].map(Self.estimatedHeight) ?? 80 },
                          native: nativeContent, row: swiftUIRow,
                          rowsHeightChanged: rowsHeightChanged, scrollViewReady: scrollViewReady)
           }
@@ -1286,6 +1287,7 @@ struct MenuBarChat: View {
                                       label: (model.threadIsAgentRun ? nil : model.followUpSuggestion)
                                           ?? L("composer.continue"),
                                       reduceMotion: reduceMotion,
+                                      inWindow: inWindow,
                                       showsJump: overflows && !followsEnd && !showsCopies,
                                       jump: { jumpToLatest() }))
     }
@@ -1293,11 +1295,11 @@ struct MenuBarChat: View {
     /// Folded, how far up from the capsule's bottom the messages fade out.
     static let foldedFade: CGFloat = 64
 
-    /// The composer's corners: fully round (a capsule) at one line; a box
-    /// that has grown taller keeps the one-line box's corner, so its text
-    /// and chips are not cut by a deep curve.
+    /// The composer's corners: match the desktop chat bubbles above it — a full
+    /// capsule on one line, growing up to `ChatBubbleChrome.glassCardRadius`
+    /// (26pt) once the prompt wraps taller.
     static func composerRadius(_ height: CGFloat) -> CGFloat {
-        height > 0 ? min(height / 2, 36) : Tokens.Radius.shell
+        ChatBubbleChrome.glassRadius(forHeight: height)
     }
 
     /// The folded composer's text size: one step under the messages'.
@@ -1486,6 +1488,22 @@ struct SubThreadMessages: View {
     }
 }
 
+/// Non-Equatable reference box for the current turn lookup tables so SwiftUI's
+/// AttributeGraph compares closure captures by reference instead of running
+/// `Dictionary<UUID, Turn>.==` across every turn on each render.
+private final class TurnTableLookup {
+    let thread: [NotchModel.Turn]
+    let byID: [UUID: NotchModel.Turn]
+    let index: [UUID: Int]
+
+    init(thread: [NotchModel.Turn], turns: [NotchModel.Turn]) {
+        self.thread = thread
+        self.byID = Dictionary(turns.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        self.index = Dictionary(thread.enumerated().map { ($1.id, $0) },
+                                uniquingKeysWith: { _, b in b })
+    }
+}
+
 private struct FlyingUserBubbleOverlay: View {
     let message: MessageArrivalPacer.FlyingUserMessage
     let composerHeight: CGFloat
@@ -1671,7 +1689,7 @@ private struct ChatRow: View, Equatable {
                                                  reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn),
                                                  image: url, messageText: turn.displayText,
                                                  sentAt: timestamp)
-                    })
+                    }, quickReactions: turn.messageReactions, onQuickReact: ReactionChips.whole(onReact, turn))
                 } else if turn.usedClipboard {
                     // The notch's line over a question asked with the clipboard.
                     Text(L("result.basedOnCopied"))
@@ -1682,9 +1700,10 @@ private struct ChatRow: View, Equatable {
                 }
                 UserQuestionBubble(text: turn.displayText, baseFont: MenuBarChat.baseFont,
                                    isAgent: turn.isAgent,
-                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
+                                   fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu,
                                    savedOnly: turn.savedOnly,
-                                   sentAt: timestamp, showsChannelChip: false)
+                                   sentAt: timestamp, showsChannelChip: false,
+                                   reactions: turn.messageReactions, onQuickReact: ReactionChips.whole(onReact, turn))
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: onReply, onEdit: onEdit, onDelete: onDelete,
                                                             reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn),
@@ -1692,10 +1711,10 @@ private struct ChatRow: View, Equatable {
                         fallback: { QuestionTurnMenu(onReply: onReply, onEdit: onEdit, onDelete: onDelete, sentAt: timestamp) }
                     )
                 // The channel mark and the reactions share one line.
-                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                if MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                     || !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
                     HStack(spacing: 6) {
-                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal)
+                        MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                         if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
                             ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
                                           userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(onReact, turn))
@@ -1723,7 +1742,7 @@ private struct ChatRow: View, Equatable {
         editable && model.canEdit(turn) ? { model.beginEdit(of: turn) } : nil
     }
     private var onReact: ReactionToggle? {
-        guard let targetID = threadID, !model.isStreaming else { return nil }
+        guard let targetID = threadID, !turn.streaming else { return nil }
         return { emoji, segment, excerpt in
             model.toggleUserReaction(emoji, segment: segment, excerpt: excerpt, turnID: turn.id, threadID: targetID)
         }
@@ -1772,11 +1791,11 @@ private struct ChatRow: View, Equatable {
         else { return nil }
         if turn.role == "user" {
             guard turn.imageFiles.isEmpty, !turn.usedClipboard,
-                  !MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal),
+                  !MessageChannelChip.shows(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu),
                   turn.notchiMessageReactions.isEmpty, turn.messageReactions.isEmpty else { return nil }
             let bubble = UserQuestionBubble(text: turn.displayText, baseFont: MenuBarChat.baseFont,
                                             isAgent: turn.isAgent,
-                                            fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal,
+                                            fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu,
                                             savedOnly: turn.savedOnly,
                                             sentAt: timestamp, showsChannelChip: false)
             guard let look = bubble.nativeLook else { return nil }
@@ -1790,7 +1809,9 @@ private struct ChatRow: View, Equatable {
                                                       reactions: row.turn.messageReactions,
                                                       onToggleReaction: ReactionChips.whole(row.onReact, row.turn),
                                                       sentAt: row.timestamp)
-                         })
+                         },
+                         reactions: turn.messageReactions,
+                         onQuickReact: ReactionChips.whole(row.onReact, row.turn))
         }
         guard turn.role == "assistant" else { return nil }
         let subReportTarget = turn.threadReport ? turn.threadLink : nil
@@ -1799,13 +1820,16 @@ private struct ChatRow: View, Equatable {
                                  subReportTitle: subReportTitle, withActions: false)
         guard let blocks = view.nativeBlocks else { return nil }
         let row = self
+        let excerpt = view.nativeSource
         return .init(id: turn.id,
-                     kind: .answer(blocks: blocks, source: view.nativeSource),
+                     kind: .answer(blocks: blocks, source: excerpt),
                      font: view.nativeFont, color: view.nativeColor, sentAt: timestamp, tightTop: false,
                      menu: {
                          row.assistantTurn(row.turn.displayText, pending: nil, subReportTarget: subReportTarget,
                                            subReportTitle: subReportTitle).nativeMenuEntries()
-                     })
+                     },
+                     reactions: [],
+                     onQuickReact: row.onReact.map { react in { emoji in react(emoji, "lead", excerpt) } })
     }
 
     /// The answer view for `text`: drawn by the row, and asked by
@@ -2820,14 +2844,22 @@ private struct JumpToLatestButton: View {
         Button(action: action) {
             Image(icon: "chevron.down")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.primary.opacity(hovering ? 1 : 0.82))
+                .foregroundStyle(Color.primary.opacity(hovering ? 1 : 0.72))
                 .frame(width: 32, height: 32)
-                .glassCapsule(in: Circle(), brighter: hovering)
+                .background {
+                    GlassMaterial(bottomRadius: 16, topCornerRadius: 16,
+                                  expanded: true, cameraZone: 0,
+                                  sweepsOnOpen: false, floating: true)
+                        .clipShape(Circle())
+                        .overlay { IslandRim(shape: Circle()) }
+                        .background(LightGlassShadow(shape: Circle()))
+                }
                 .contentShape(Circle())
         }
         .buttonStyle(GlassPressStyle())
+        .scaleEffect(hovering ? 1.04 : 1)
         .onHover { hovering = $0 }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
+        .animation(.spring(response: 0.32, dampingFraction: 0.62), value: hovering)
         .help(L("result.jumpToLatest"))
         .accessibilityLabel(L("result.jumpToLatest"))
     }
@@ -3192,13 +3224,16 @@ final class ComposerTuck: ObservableObject {
     private static let unfoldTravel: CGFloat = 24
     /// It folds only with at least this much below the view.
     private static let foldBelow: CGFloat = 80
-    /// One move between the states: its length, on one ease-in-out curve.
-    private static let duration: Double = 0.26
+    /// Native `Spring` matching `ChatHeightPull.settle`: snappy arrival with a
+    /// bouncy settle (`bounce: 0.42`), preserving velocity on mid-flight reversal.
+    private static let spring = Spring(duration: 0.34, bounce: 0.42)
 
     /// Points scrolled in the current direction: + toward the end.
     private var travel: CGFloat = 0
-    private var from: CGFloat = 0
+    private var from: Double = 0
+    private var initialVelocity: Double = 0
     private var startedAt: CFTimeInterval = 0
+    private var settlingDuration: TimeInterval = 0
     private var timer: Timer?
 
     /// A reader's scroll of `delta` points (+ toward the end), with `below`
@@ -3221,11 +3256,24 @@ final class ComposerTuck: ObservableObject {
 
     private func move(to fold: Bool) {
         let fold = fold && !Self.off
-        guard fold != folded || progress != (fold ? 1 : 0) else { return }
+        let target: Double = fold ? 1 : 0
+        guard fold != folded || progress != CGFloat(target) else { return }
+        let now = CACurrentMediaTime()
+        if timer != nil {
+            let prevTo: Double = folded ? 1 : 0
+            initialVelocity = Self.spring.velocity(fromValue: from, toValue: prevTo,
+                                                   initialVelocity: initialVelocity,
+                                                   time: now - startedAt)
+        } else {
+            initialVelocity = 0
+        }
         folded = fold
         travel = 0
-        from = progress
-        startedAt = CACurrentMediaTime()
+        from = Double(progress)
+        startedAt = now
+        settlingDuration = Self.spring.settlingDuration(fromValue: from, toValue: target,
+                                                        initialVelocity: initialVelocity,
+                                                        epsilon: 0.001)
         guard timer == nil else { return }
         let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
             self?.tick()
@@ -3235,18 +3283,18 @@ final class ComposerTuck: ObservableObject {
     }
 
     private func tick() {
-        let to: CGFloat = folded ? 1 : 0
-        // A move that turns back part way covers only what is left, in the
-        // same time per fold.
-        let span = max(abs(Double(to - from)), 0.001)
-        let t = min((CACurrentMediaTime() - startedAt) / (Self.duration * span), 1)
-        // Ease in-out (smoothstep): no start jump, no long tail.
-        let e = t * t * (3 - 2 * t)
-        write(from + (to - from) * CGFloat(e))
-        if t >= 1 {
+        let to: Double = folded ? 1 : 0
+        let t = CACurrentMediaTime() - startedAt
+        if t >= settlingDuration {
             timer?.invalidate()
             timer = nil
+            initialVelocity = 0
+            write(CGFloat(to))
+            return
         }
+        let value = Self.spring.value(fromValue: from, toValue: to,
+                                      initialVelocity: initialVelocity, time: t)
+        write(CGFloat(value))
     }
 
     private func write(_ value: CGFloat) {
@@ -3270,7 +3318,7 @@ private struct TuckFadeMask: View {
     var body: some View {
         GeometryReader { geo in
             let h = max(geo.size.height, 1)
-            let p = tuck.progress
+            let p = min(max(tuck.progress, 0), 1)
             let lift = tuckLerp(open.lift, folded.lift, p)
             let fade = tuckLerp(open.fade, folded.fade, p)
             LinearGradient(
@@ -3293,6 +3341,7 @@ private struct TuckShape: InsettableShape {
     var progress: CGFloat
     var capsuleWidth: CGFloat
     var capsuleHeight: CGFloat
+    var capsuleShiftX: CGFloat = 0
     var inset: CGFloat = 0
 
     var animatableData: CGFloat {
@@ -3306,9 +3355,10 @@ private struct TuckShape: InsettableShape {
         // and shrink in lockstep when pasting an image or typing multiple lines.
         let w = tuckLerp(rect.width, capsuleWidth, progress)
         let h = tuckLerp(rect.height, capsuleHeight, progress)
+        let shiftX = tuckLerp(0, capsuleShiftX, progress)
         let openRadius = MenuBarChat.composerRadius(rect.height)
         let radius = tuckLerp(openRadius, capsuleHeight / 2, progress)
-        let r = CGRect(x: rect.midX - w / 2, y: rect.maxY - h,
+        let r = CGRect(x: rect.midX + shiftX - w / 2, y: rect.maxY - h,
                        width: w, height: h).insetBy(dx: inset, dy: inset)
         guard r.width > 0, r.height > 0 else { return Path() }
         return Path(roundedRect: r, cornerRadius: max(min(radius - inset, r.height / 2), 0),
@@ -3327,7 +3377,8 @@ private struct TuckShape: InsettableShape {
 /// first half. The placeholder comes back in the capsule a size smaller. The
 /// box keeps its frame and stays mounted, so it keeps the caret (typing
 /// unfolds it); the list already runs on behind it, and shows as it folds.
-/// The ↓ above it moves down with it, to just above the capsule.
+/// The ↓ sits 8pt right of the folded capsule (or right of the open composer
+/// in the window) on the same row.
 /// A modifier, not a container: a fold frame re-runs this body, while the
 /// composer it wraps (`content`) is not rebuilt or re-diffed.
 private struct TuckingComposer: ViewModifier {
@@ -3336,19 +3387,32 @@ private struct TuckingComposer: ViewModifier {
     let height: CGFloat
     let label: String
     let reduceMotion: Bool
+    let inWindow: Bool
     let showsJump: Bool
     let jump: () -> Void
     /// The pointer is on the folded capsule.
     @State private var capsuleHovered = false
 
     func body(content: Content) -> some View {
-        let p = tuck.progress
+        let raw = tuck.progress
+        let p = min(max(raw, 0), 1)
+        let overshoot = reduceMotion ? 0 : (raw - p)
+        let bounceScale = 1 - overshoot * 0.75
         let capsule = MenuBarChat.tuckedHeight
+        let jumpSize: CGFloat = 32
+        let jumpGap: CGFloat = 8
+        // On the card, folding shifts the capsule left by half of (gap + ↓) so
+        // the [Continue…] [↓] pair centers in `width` without ever resizing
+        // `NotchBody` or `GlassMaterial`.
+        let capsuleShiftX: CGFloat = inWindow ? 0 : -(jumpGap + jumpSize) / 2
+        let shiftX = tuckLerp(0, capsuleShiftX, p)
         let h = max(height, capsule)
         let shape = TuckShape(progress: p,
                               capsuleWidth: tuck.capsuleWidth,
-                              capsuleHeight: capsule)
+                              capsuleHeight: capsule,
+                              capsuleShiftX: capsuleShiftX)
         let folded = p >= 0.5
+        let foldedReveal = Double(max(p * 2 - 1, 0))
         content
             .opacity(Double(1 - min(p * 2, 1)))
             .clipShape(shape)
@@ -3371,7 +3435,7 @@ private struct TuckingComposer: ViewModifier {
                 Button {
                     tuck.unfold()
                 } label: {
-                    CappedLabelWidth(maxWidth: min(220, max(80, width - 64))) {
+                    CappedLabelWidth(maxWidth: min(220, max(80, width - 64 - jumpGap - jumpSize))) {
                         Text(label)
                             .sfFont(MenuBarChat.tuckedFont)
                             .foregroundStyle(Tokens.text4)
@@ -3391,29 +3455,45 @@ private struct TuckingComposer: ViewModifier {
                              anchor: .center)
                 // Held at the middle of the glass as it shrinks, both ways,
                 // instead of waiting at the bottom for the glass to arrive.
-                .offset(y: -(tuckLerp(h, capsule, p) - capsule) / 2)
-                .opacity(Double(max(p * 2 - 1, 0)))
+                .offset(x: shiftX, y: -(tuckLerp(h, capsule, p) - capsule) / 2)
+                .opacity(foldedReveal)
                 .allowsHitTesting(folded)
                 .accessibilityHidden(!folded)
                 .onHover { capsuleHovered = $0 }
             }
             // Pointing at the folded capsule swells it, glass and text, as
             // the ↓'s liquid glass does (`LiquidGlassButtonGroup.hoverScale`).
-            .scaleEffect(folded && capsuleHovered && !reduceMotion ? 1.04 : 1,
-                         anchor: UnitPoint(x: 0.5, y: 1 - capsule / 2 / max(h, 1)))
+            .scaleEffect((folded && capsuleHovered && !reduceMotion ? 1.04 : 1) * bounceScale,
+                         anchor: UnitPoint(x: 0.5 + shiftX / max(width, 1),
+                                           y: 1 - capsule / 2 / max(h, 1)))
             .animation(.spring(response: 0.32, dampingFraction: 0.62), value: capsuleHovered)
-            // The ↓ stands 8pt clear of the glass under it: above the open
-            // composer's top edge, or above the folded capsule.
+            // The ↓ stands 8pt right of the glass on the same row. On the card
+            // it rides the fold's single spring alongside the capsule (no
+            // second width-resize transition); in the window it sits in the
+            // trailing margin beside the open composer.
             .overlay(alignment: .bottom) {
-                ZStack {
-                    if showsJump {
-                        JumpToLatestButton(action: jump)
-                            .transition(.opacity.combined(with: .scale(scale: 0.8, anchor: .bottom)))
+                if inWindow {
+                    let openY = -max(min(h, 40) - jumpSize, 0) / 2
+                    ZStack {
+                        if showsJump {
+                            JumpToLatestButton(action: jump)
+                                .transition(.opacity.combined(with: .scale(scale: 0.8, anchor: .leading)))
+                        }
                     }
+                    .frame(width: jumpSize, height: jumpSize)
+                    .offset(x: width / 2 + jumpGap + jumpSize / 2, y: openY)
+                    .animation(.spring(duration: 0.28, bounce: 0), value: showsJump)
+                } else {
+                    let visibleWidth = tuckLerp(width, tuck.capsuleWidth, p)
+                    JumpToLatestButton(action: jump)
+                        .scaleEffect(reduceMotion ? 1 : tuckLerp(0.8, 1, CGFloat(foldedReveal)) * bounceScale,
+                                     anchor: .leading)
+                        .opacity(foldedReveal)
+                        .allowsHitTesting(folded)
+                        .accessibilityHidden(!folded)
+                        .frame(width: jumpSize, height: jumpSize)
+                        .offset(x: shiftX + visibleWidth / 2 + jumpGap + jumpSize / 2)
                 }
-                .frame(height: capsule)
-                .offset(y: -tuckLerp(h + 8, capsule + 8, p))
-                .animation(.spring(duration: 0.3, bounce: 0), value: showsJump)
             }
     }
 }
@@ -3443,8 +3523,9 @@ private struct CappedLabelWidth: Layout {
 private struct TuckFade: ViewModifier {
     @ObservedObject var tuck: ComposerTuck
     func body(content: Content) -> some View {
+        let p = min(max(tuck.progress, 0), 1)
         content
-            .opacity(Double(1 - min(tuck.progress * 2, 1)))
-            .allowsHitTesting(tuck.progress < 0.5)
+            .opacity(Double(1 - min(p * 2, 1)))
+            .allowsHitTesting(p < 0.5)
     }
 }
