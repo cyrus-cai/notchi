@@ -277,6 +277,7 @@ struct MessageTable: NSViewRepresentable {
                 // only at the end (the end-keeping takes care of those).
                 let appended = !old.isEmpty && new.count > old.count && Array(new.prefix(old.count)) == old
                 let anchor = appended ? nil : firstVisible()
+                let gap = removedGap(old: old, new: new)
                 ids = new
                 index = Dictionary(new.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
                 for id in Set(old).subtracting(new) {
@@ -298,6 +299,7 @@ struct MessageTable: NSViewRepresentable {
                 if let (id, offset) = anchor, let i = index[id], controller?.holdsAbove != true {
                     setClipY(rowRect(i).minY - offset)
                 }
+                if let gap { prepare(live: false); close(gap) }
             } else {
                 invalidate()
                 applyLayout()
@@ -306,6 +308,30 @@ struct MessageTable: NSViewRepresentable {
             prepare(live: false)
             reportTotal()
             scheduleIdle()
+        }
+
+        /// A deleted message's place on screen, before its row goes.
+        private struct Gap { let index: Int; let top: CGFloat; let bottom: CGFloat; let timing: MessageMotion.Timing }
+
+        private func removedGap(old: [UUID], new: [UUID]) -> Gap? {
+            guard let timing = MessageDissolve.collapse, let scroller, new.count == old.count - 1,
+                  let at = old.indices.first(where: { $0 >= new.count || new[$0] != old[$0] }) else { return nil }
+            let r = rowRect(at), y = scroller.contentView.bounds.minY
+            return Gap(index: at, top: r.minY - y, bottom: r.maxY - y, timing: timing)
+        }
+
+        /// The rows on both sides of a deleted message, already at their new
+        /// places, come from their old ones.
+        private func close(_ gap: Gap) {
+            guard let scroller else { return }
+            layoutOffsets()
+            guard gap.index < offsets.count else { return }
+            let seam = offsets[gap.index] - scroller.contentView.bounds.minY
+            for (id, cell) in cells {
+                guard let i = index[id] else { continue }
+                MessageMotion.glide(cell, from: (i < gap.index ? gap.top : gap.bottom) - seam,
+                                    timing: gap.timing, key: "deletedGap")
+            }
         }
 
         private func widthChanged(_ width: CGFloat) {
@@ -491,6 +517,7 @@ struct MessageTable: NSViewRepresentable {
                 setHeight(id, h)
                 cell.contentHeight = h
             }
+            MotionAnchors.shared.add(cell, for: .cell(id))
             #if DEBUG
             BenchCount.hit(native != nil ? "tableNativeBuilt" : "tableHostBuilt")
             #endif
@@ -557,16 +584,7 @@ struct MessageTable: NSViewRepresentable {
                 if cell.isNative != (native != nil) {
                     // The message changed kind (the newest is now an older
                     // one): a new view for its row.
-                    // A held answer that is in: its native row grows out of
-                    // the wait bubble the way a select's menu grows out of
-                    // its chip, and the wait bubble goes as the chip's label.
-                    let held = native != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-                        ? HeldAnswerFrames.take(id) : nil
-                    if let held {
-                        grows.append((id, held, cell))
-                    } else {
-                        cell.removeFromSuperview()
-                    }
+                    cell.removeFromSuperview()
                     cells[id] = nil
                     _ = self.cell(for: id)
                     changed = true
@@ -576,49 +594,9 @@ struct MessageTable: NSViewRepresentable {
                 let delta = contentHeight(id) - before
                 if abs(delta) > 0.25 { changed = true; if above { shift += delta } }
             }
-            if !grows.isEmpty {
-                let maxPace = grows.map { LGGrow.pace(forHeight: contentHeight($0.id)) }.max() ?? 1
-                LGGrow.layoutNext(pace: maxPace)
-            }
             if changed || nativeOnly {
                 applyLayout(shift: shift)
                 reportTotal()
-            }
-            playGrows()
-        }
-
-        /// Held answers turned native in this refresh: (row, wait bubble, old cell).
-        private var grows: [(id: UUID, from: CGRect, old: Cell)] = []
-
-        private func playGrows() {
-            let pending = grows
-            grows = []
-            for (id, from, old) in pending {
-                guard let cell = cells[id], let row = cell.content as? NativeMessageRow.RowView,
-                      let doc, cell.superview === doc else {
-                    old.removeFromSuperview()
-                    continue
-                }
-                cell.layoutSubtreeIfNeeded()
-                let pace = LGGrow.pace(forHeight: cell.frame.height)
-                row.playGrow(from: from, pace: pace)
-                // The wait bubble, as it was, over the new row: it goes over the
-                // grow's first 30% (`LGGrow.labelOut`).
-                old.frame.origin.y = cell.frame.minY
-                doc.addSubview(old, positioned: .above, relativeTo: cell)
-                // Starts with the row's grow, two frames on (`playGrow`).
-                LGFrameWait.after(frames: 2, on: cell) { [weak old] in
-                    guard let old, let layer = old.layer else { return }
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
-                    layer.add(LGGrow.keys("opacity", LGGrow.openFrames.map { NSNumber(value: 1 - LGGrow.labelOut($0.x)) },
-                                          holds: true, pace: pace), forKey: "lgGrowLabel")
-                    layer.opacity = 0
-                    CATransaction.commit()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + LGGrow.openDuration * pace * 0.5) { [weak old] in
-                        old?.removeFromSuperview()
-                    }
-                }
             }
         }
 
@@ -795,54 +773,12 @@ struct MessageTable: NSViewRepresentable {
     }
 }
 
-// MARK: - An answer shown out of its wait bubble
+// MARK: - Rows moving
 
 extension MessageTable {
     /// The coordinate space of one hosted row: its top-leading corner is the
     /// cell's content origin, as it is for a native row.
     static let rowSpace = "notchMessageTableRow"
-}
-
-/// Where each held answer's wait bubble is, in its row (`MessageTable.rowSpace`).
-/// When the answer is in, its row turns native and grows out of this rect
-/// (`NativeMessageRow.RowView.playGrow`).
-@MainActor
-enum HeldAnswerFrames {
-    private static var frames: [UUID: CGRect] = [:]
-    private static var waiting: Set<UUID> = []
-
-    static func set(_ id: UUID, frame: CGRect) { frames[id] = frame }
-
-    static func set(_ id: UUID, waiting on: Bool) {
-        if on { waiting.insert(id) } else { waiting.remove(id); frames[id] = nil }
-    }
-
-    /// The wait bubble's rect, if `id` is still waiting; forgets it.
-    static func take(_ id: UUID) -> CGRect? {
-        defer { frames[id] = nil; waiting.remove(id) }
-        guard waiting.contains(id), let rect = frames[id], rect.width > 1, rect.height > 1 else { return nil }
-        return rect
-    }
-}
-
-/// Reports the answer card's rect while it is the wait bubble.
-struct HeldAnswerFrame: ViewModifier {
-    let id: UUID?
-    let active: Bool
-
-    func body(content: Content) -> some View {
-        if let id {
-            content
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(MessageTable.rowSpace)) } action: { rect in
-                    HeldAnswerFrames.set(id, frame: rect)
-                }
-                .onChange(of: active, initial: true) { _, on in
-                    HeldAnswerFrames.set(id, waiting: on)
-                }
-        } else {
-            content
-        }
-    }
 }
 
 extension LGGrow {
@@ -855,11 +791,6 @@ extension LGGrow {
     @MainActor static func layoutNext(pace: Double = 1) {
         activePace = pace
         layoutUntil = Date().addingTimeInterval(0.15)
-    }
-
-    /// Whether `layer`'s sublayers have y growing down the screen.
-    static func yDown(_ view: NSView, _ layer: CALayer) -> Bool {
-        view.isFlipped == layer.isGeometryFlipped ? view.isFlipped : !view.isFlipped
     }
 
     /// Keyframes of `values` over the opening, one per 120 Hz step.
@@ -880,8 +811,9 @@ extension LGGrow {
     /// Moves `view` (already at its new place) from `dy` points above it,
     /// down the screen, on the leading curve.
     @MainActor static func glide(_ view: NSView, from dy: CGFloat, pace: Double? = nil) {
-        guard let layer = view.layer, let host = view.superview, let hostLayer = host.layer else { return }
-        let sign: CGFloat = yDown(host, hostLayer) ? -1 : 1
+        guard let layer = view.layer, let host = view.superview else { return }
+        // A subview's layer sits in its host view's own coordinates.
+        let sign: CGFloat = host.isFlipped ? -1 : 1
         let values = openFrames.map { NSNumber(value: Double(sign * dy) * (1 - ease($0.x, leads: true))) }
         layer.add(keys("position.y", values, additive: true, pace: pace ?? activePace), forKey: "lgGrowGlide")
     }

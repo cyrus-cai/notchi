@@ -1901,6 +1901,15 @@ struct CloudMachineTool: NotchTool {
         action=show_image takes an image file on the machine (a screenshot you made, a \
         chart) and returns a Markdown image line for your answer; use it to show the user \
         a picture, not publish_port. pip install works without extra flags. \
+        Draw a chart with matplotlib and the style kept on the machine: \
+        `import sys; sys.path.insert(0, "\(CloudPlotStyle.folder)"); from notchi_plot import *` \
+        sets the look, a font that has Chinese, and `plt`, and gives FOCUS, GREY, WARM, MID, panel(ax, "a", title, x=, y=), \
+        bars(ax, labels, values, focus=, fmt=), spread(ax, {name: measurements}, focus=), label_ends(ax) and \
+        save(fig, path). Give FOCUS to the series the figure is about and GREY to what it is compared with; \
+        a title says what the panel shows; axis names carry units; name lines with label_ends, not a legend; \
+        show the measurements themselves (spread), not only their mean; use panels a, b, c in one figure \
+        for one argument; do not set other colors, fonts, grids or 3D. \
+        A ranking, a trend or a share that needs no computing on this machine goes in a viz block instead. \
         A shell command that only fetches public pages or JSON with curl or wget and \
         filters the reply is refused here: use read_page, or run_shell on this Mac. \
         It also has a Chromium that you drive, 1 to 3 seconds a call. It is a separate browser on \
@@ -1929,7 +1938,8 @@ struct CloudMachineTool: NotchTool {
         paragraph of the whole page's text that matches, below the screen included, \
         instead of reading the saved output in parts; with no match the listed part \
         comes back, so do not open it again to see it. To read a page's text only, \
-        read_page is enough: it reads pages that need JavaScript here too. The browser keeps its \
+        read_page is enough: it reads pages that need JavaScript or pass a browser check here too, \
+        and a check page that stopped read_page stops this browser too. The browser keeps its \
         cookies between calls. It closes after 20 minutes without a browser call: \
         sign-ins stay, a half-filled form does not. The first call can take a minute while the machine starts.
         """
@@ -2605,6 +2615,7 @@ struct CloudMachineTool: NotchTool {
             return "Not run: this looks for keys or passwords on the cloud machine. "
                 + "Do not look for them another way; if the task needs a key, ask the user."
         }
+        await CloudPlotStyle.install(ifUsedBy: command)
         if (input["background"] as? Bool) == true || (input["background"] as? String) == "true" {
             // The command rides an env var, so it needs no quoting. A job's output
             // must go to a file: its later writes to exec's output fail once exec returns.
@@ -2797,6 +2808,7 @@ struct CloudMachineTool: NotchTool {
         guard let raw = Self.text(input, "path") else { return "Error: path is required." }
         guard let content = input["content"] as? String else { return "Error: content is required." }
         if let refusal = Self.browserScripting(content) { return refusal }
+        await CloudPlotStyle.install(ifUsedBy: content)
         let path = Self.remotePath(raw)
         try await CloudMachineAccount.activeMachine.write(Data(content.utf8), to: path)
         return "Saved \(path) on the cloud machine."
@@ -2811,6 +2823,7 @@ struct CloudMachineTool: NotchTool {
         guard let old = input["old_text"] as? String, !old.isEmpty,
               let new = input["new_text"] as? String else { return "Error: give old_text and new_text." }
         if let refusal = Self.browserScripting(new) { return refusal }
+        await CloudPlotStyle.install(ifUsedBy: new)
         let path = Self.remotePath(raw)
         let data = try await CloudMachineAccount.activeMachine.read(path)
         guard let text = String(data: data, encoding: .utf8) else {
@@ -4001,8 +4014,8 @@ enum BrowserCheckLedger {
         try? data.write(to: file, options: .atomic)
     }
 
-    /// Records one cloud-browser open of `host`. A pass is kept only for a host
-    /// that has met a check before.
+    /// Records one cloud-browser try at `host` (a browse open or a read_page
+    /// read). A pass is kept only for a host that has met a check before.
     static func record(host: String, passed: Bool, at date: Date = Date()) {
         lock.lock(); defer { lock.unlock() }
         var all = load()
@@ -4013,29 +4026,44 @@ enum BrowserCheckLedger {
             entry.lastPass = date
             entry.failures = []
         } else {
-            entry.failures = (entry.failures + [date]).filter { date.timeIntervalSince($0) < 7 * 86400 }.suffix(20)
+            entry.failures = (entry.failures + [date]).filter { date.timeIntervalSince($0) < keep }.suffix(20)
         }
         all[k] = entry
         save(all)
     }
 
-    /// The cloud browser's recent tries at `host`'s check page since it last
-    /// got through, as a fact for the model, or nil when there is none in the
-    /// last two days.
-    static func note(host: String, now: Date = Date()) -> String? {
+    /// How long failed tries count. On 2026-12-22 03:48 read_page met
+    /// linux.do's check and said a script-running browser "may get through":
+    /// the six failures of 12-16 were older than the two days `note` looked
+    /// at, so the record read as empty, and the cloud browser failed a
+    /// seventh time. A check that has stopped every try since the last pass
+    /// is still the state of that site days later.
+    private static let keep: TimeInterval = 14 * 86400
+    /// A host whose last try failed less than this long ago is not tried
+    /// again: the same check page comes back. After it, one new try is made,
+    /// so a site whose check starts letting the browser through is found.
+    static let retryAfter: TimeInterval = 86400
+
+    /// The record at `host`: nil when the cloud browser has no failed try there
+    /// since its last pass; otherwise the history as a fact for the model and
+    /// whether a new try is due.
+    static func state(host: String, now: Date = Date()) -> (note: String, retry: Bool)? {
         lock.lock(); defer { lock.unlock() }
         guard let entry = load()[key(host)] else { return nil }
-        let recent = entry.failures.filter { now.timeIntervalSince($0) < 2 * 86400 }
+        let recent = entry.failures.filter { now.timeIntervalSince($0) < keep }
         guard let first = recent.first, let last = recent.last else { return nil }
         let f = DateFormatter()
         f.dateFormat = "MM-dd HH:mm"
         let tries = recent.count == 1 ? "its last try (\(f.string(from: last)))"
-            : "its last \(recent.count) tries (\(f.string(from: first)) to \(f.string(from: last)))"
+            : "all \(recent.count) tries from \(f.string(from: first)) to \(f.string(from: last))"
         let pass = entry.lastPass.map { "It last got through on \(f.string(from: $0))." }
             ?? "It has not got through there in the record."
-        return "The cloud browser stayed on \(key(host))'s check page in \(tries); each try took about "
+        let note = "The cloud browser stayed on \(key(host))'s check page in \(tries); each try took about "
             + "30 to 50 seconds. \(pass)"
+        return (note, now.timeIntervalSince(last) >= retryAfter)
     }
+
+    static func note(host: String, now: Date = Date()) -> String? { state(host: host, now: now)?.note }
 }
 
 enum CloudBrowserCDP {
@@ -4084,6 +4112,18 @@ enum CloudBrowserCDP {
     }
 
     static func run(_ job: [String: Any]) async throws -> String {
+        // A host whose check page stopped the browser within the last day is
+        // not opened again: the try costs 30 to 50 seconds and returns the
+        // same page. Both read_page and browse reach the browser here, so the
+        // rule holds whichever tool the model picks.
+        if ["open", "read"].contains(job["op"] as? String ?? ""), let raw = job["url"] as? String,
+           let host = URL(string: raw)?.host, let known = BrowserCheckLedger.state(host: host), !known.retry {
+            return "Error: \(raw) was not opened. \(known.note) A new try is made only a day after the last "
+                + "one. Do not open it again in this browser now. Get the same text another way (a search "
+                + "for its title or words, another post or site), or give the user the link and say this "
+                + "site's browser check stops the cloud browser. Do not describe the page or say it is "
+                + "missing or private."
+        }
         let payload = String(decoding: try JSONSerialization.data(withJSONObject: job), as: UTF8.self)
         let scriptPath = path
         let wantMacProxy = CloudMachineAccount.isMacBrowserProxyEnabled
@@ -4115,10 +4155,15 @@ enum CloudBrowserCDP {
                 output += "\n[Note: Mac proxy unavailable; this request accessed the site from the cloud machine IP, so verification challenges may appear more often.]"
             }
             if result.timedOut { return "[stopped after \(Int(timeout)) seconds] " + output }
-            if job["op"] as? String == "open", let raw = job["url"] as? String, let host = URL(string: raw)?.host {
+            if ["open", "read"].contains(job["op"] as? String ?? ""), let raw = job["url"] as? String,
+               let host = URL(string: raw)?.host {
+                // `open` and `read` word the stop differently; both count.
                 let stopped = output.contains("browser check page, not the site's page")
+                    || output.contains("browser check page in the cloud browser too")
                 BrowserCheckLedger.record(host: host, passed: !stopped)
-                if stopped, let note = BrowserCheckLedger.note(host: host) { output += "\n[\(note)]" }
+                if stopped, job["op"] as? String == "open", let note = BrowserCheckLedger.note(host: host) {
+                    output += "\n[\(note)]"
+                }
             }
             return output
         }
@@ -5844,4 +5889,228 @@ private struct CloudPointer: View {
         if inUse { return reduceMotion ? 1 : 0.8 + 0.2 * (0.5 + 0.5 * sin(t * 3)) }
         return 0.85
     }
+}
+
+// MARK: - Charts drawn on the machine
+
+/// The matplotlib style that `cloud_machine`'s description tells the model to
+/// import, written to the machine the first time a script uses it. Its colours
+/// are the chart colours of the user's theme on white.
+enum CloudPlotStyle {
+    static var folder: String { "\(CloudMachineAccount.activeHomeDirectory)/.notchi/plot" }
+
+    /// What this run of the app has written, and where.
+    private actor Written {
+        private var last: String?
+        func isCurrent(_ key: String) -> Bool { last == key }
+        func set(_ key: String) { last = key }
+    }
+    private static let written = Written()
+
+    static func install(ifUsedBy text: String) async {
+        guard text.contains("notchi_plot") else { return }
+        let colors = await MainActor.run { VisualPalette.onWhite() }
+        let source = python
+            .replacingOccurrences(of: "@@FOCUS@@", with: colors.focus)
+            .replacingOccurrences(of: "@@CONTEXT@@", with: colors.context)
+            .replacingOccurrences(of: "@@MID@@", with: colors.mid)
+            .replacingOccurrences(of: "@@WARM@@", with: colors.other)
+        let path = "\(folder)/notchi_plot.py"
+        let key = "\(CloudMachineAccount.activeProvider) \(path) \(colors)"
+        guard await !written.isCurrent(key) else { return }
+        // A failure shows in the script's own import error.
+        guard (try? await CloudMachineAccount.activeMachine.write(Data(source.utf8), to: path)) != nil else { return }
+        await written.set(key)
+    }
+
+    private static let python = #"""
+"""Notchi's matplotlib style. Importing it applies the style and finds a font
+that has Chinese. The colours are the user's theme.
+
+FOCUS     the series or group the figure is about
+GREY      what it is compared with
+WARM      a second thing to point at
+MID       a third series
+SERIES    the four above, for ax.plot(color=SERIES[i])
+panel(ax, "a", "What this panel shows", y="Latency (ms)")
+bars(ax, labels, values, focus="Xcode", fmt="{:.1f} GB")      ranked, horizontal
+spread(ax, {"Before": [...], "After": [...]}, focus="After")  points, median, middle half
+label_ends(ax)                                                line names at their right end, no legend
+save(fig, "out.png")
+"""
+import os
+import random
+import statistics
+import subprocess
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+
+FOCUS, CONTEXT = "@@FOCUS@@", "@@CONTEXT@@"
+GREY, WARM, MID, INK, AXIS = "#B4B7BD", "@@WARM@@", "@@MID@@", "#1A1A1C", "#4A4C51"
+SERIES = [FOCUS, GREY, WARM, MID]
+_DIR = os.path.dirname(os.path.abspath(__file__))
+_CJK = ("Noto Sans CJK", "Noto Sans SC", "Source Han Sans", "WenQuanYi", "PingFang", "Hiragino Sans GB")
+
+
+def _chinese_font():
+    """A font with simplified Chinese, installed once when the machine has none."""
+    own = {w: os.path.join(_DIR, f"NotoSansCJKsc-{w}.otf") for w in ("Regular", "Bold")}
+
+    def use_own():
+        for path in own.values():
+            if os.path.exists(path):
+                font_manager.fontManager.addfont(path)
+        return font_manager.FontProperties(fname=own["Regular"]).get_name()
+
+    if os.path.exists(own["Regular"]):
+        return use_own()
+
+    def files():
+        try:
+            found = subprocess.run(["fc-list", ":lang=zh-cn", "file"], capture_output=True, text=True, timeout=10).stdout
+        except Exception:
+            return []
+        return [line.split(":")[0].strip() for line in found.splitlines() if line.strip()]
+
+    known = files()
+    if not known and os.path.exists("/usr/bin/apt-get"):
+        sudo = "" if os.getuid() == 0 else "sudo -n "
+        subprocess.run(f"({sudo}apt-get update -qq && {sudo}env DEBIAN_FRONTEND=noninteractive "
+                       "apt-get install -y -qq fontconfig fonts-noto-cjk) >/dev/null 2>&1", shell=True, timeout=300)
+        known = files()
+    noto = [f for f in known if "NotoSansCJK-Regular" in f or "NotoSansCJK-Bold" in f]
+    # matplotlib reads only the first face of a .ttc, which is the Japanese one.
+    try:
+        from fontTools.ttLib import TTCollection
+        for path in noto:
+            for face in TTCollection(path).fonts:
+                if face["name"].getDebugName(1) == "Noto Sans CJK SC":
+                    face.save(own["Bold" if "Bold" in path else "Regular"])
+        if os.path.exists(own["Regular"]):
+            return use_own()
+    except Exception:
+        pass
+    for path in noto + known:
+        try:
+            font_manager.fontManager.addfont(path)
+        except Exception:
+            continue
+    names = {f.name for f in font_manager.fontManager.ttflist}
+    return next((n for want in _CJK for n in sorted(names) if n.startswith(want)), None)
+
+
+def _apply():
+    latin = [n for n in ("Inter", "Helvetica Neue", "Arial", "Liberation Sans", "DejaVu Sans")
+             if n in {f.name for f in font_manager.fontManager.ttflist}]
+    chinese = _chinese_font()
+    plt.rcParams.update({
+        "font.family": latin[:1] + ([chinese] if chinese else []) + ["DejaVu Sans"],
+        "axes.unicode_minus": False, "font.size": 9, "axes.titlesize": 10, "axes.labelsize": 9,
+        "xtick.labelsize": 8.5, "ytick.labelsize": 8.5, "legend.fontsize": 8.5, "legend.frameon": False,
+        "text.color": INK, "axes.labelcolor": INK, "xtick.color": AXIS, "ytick.color": AXIS,
+        "xtick.labelcolor": INK, "ytick.labelcolor": INK,
+        "axes.edgecolor": AXIS, "axes.linewidth": 0.8, "axes.spines.top": False, "axes.spines.right": False,
+        "axes.grid": False, "axes.titlelocation": "left", "axes.titleweight": "bold", "axes.titlepad": 10,
+        "axes.prop_cycle": matplotlib.cycler(color=SERIES),
+        "xtick.direction": "out", "ytick.direction": "out", "xtick.major.size": 3.5, "ytick.major.size": 3.5,
+        "xtick.major.width": 0.8, "ytick.major.width": 0.8,
+        "lines.linewidth": 1.8, "lines.markersize": 5, "patch.linewidth": 0,
+        "figure.facecolor": "white", "axes.facecolor": "white", "figure.figsize": (6.4, 3.6),
+        "figure.dpi": 100, "savefig.dpi": 220, "savefig.facecolor": "white", "figure.constrained_layout.use": True,
+        "image.cmap": "cividis",
+    })
+
+
+def panel(ax, letter=None, title=None, x=None, y=None):
+    """Letter, a title that says what the panel shows, and the axis names with units."""
+    if title or letter:
+        ax.set_title("  ".join(t for t in (letter, title) if t))
+    if x:
+        ax.set_xlabel(x)
+    if y:
+        ax.set_ylabel(y)
+    return ax
+
+
+def _round_bar(ax, y, width, height, color):
+    """A bar whose free end is rounded and whose end on the axis is square."""
+    from matplotlib.path import Path
+    from matplotlib.patches import PathPatch
+    box = ax.get_window_extent()
+    (x0, x1), (y0, y1) = ax.get_xlim(), ax.get_ylim()
+    ry = height * 0.28
+    rx = min(ry * abs(y1 - y0) ** -1 * box.height / box.width * abs(x1 - x0), abs(width) / 2)
+    b, t = y - height / 2, y + height / 2
+    M, L, Q = Path.MOVETO, Path.LINETO, Path.CURVE3
+    path = Path([(0, b), (width - rx, b), (width, b), (width, b + ry), (width, t - ry), (width, t), (width - rx, t), (0, t), (0, b)],
+                [M, L, Q, Q, L, Q, Q, L, Path.CLOSEPOLY])
+    ax.add_patch(PathPatch(path, facecolor=color, edgecolor="none"))
+
+
+def bars(ax, labels, values, focus=None, fmt="{:g}", sort=True):
+    """Ranked horizontal bars with the value at the end of each."""
+    rows = sorted(zip(labels, values), key=lambda r: -r[1]) if sort else list(zip(labels, values))
+    focus = focus if focus is not None else rows[0][0]
+    top = max(v for _, v in rows) or 1
+    ax.set_xlim(0, top * 1.16)
+    ax.set_ylim(len(rows) - 0.4, -0.6)
+    ax.set_yticks(range(len(rows)), [r[0] for r in rows])
+    ax.set_xticks([])
+    ax.spines["bottom"].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+    ax.figure.canvas.draw()
+    for i, (name, value) in enumerate(rows):
+        bold = "bold" if name == focus else "normal"
+        _round_bar(ax, i, value, 0.62, FOCUS if name == focus else CONTEXT)
+        ax.annotate(fmt.format(value), (value, i), xytext=(5, 0), textcoords="offset points", va="center", weight=bold)
+        ax.get_yticklabels()[i].set_fontweight(bold)
+    return ax
+
+
+def spread(ax, groups, focus=None, seed=1):
+    """Every measurement as a point, the median as a line, the middle half as a bar."""
+    draw = random.Random(seed)
+    names = list(groups)
+    focus = focus if focus is not None else names[-1]
+    for i, name in enumerate(names):
+        data = list(groups[name])
+        color = FOCUS if name == focus else GREY
+        ax.scatter([i + draw.uniform(-0.17, 0.17) for _ in data], data, s=13, color=color, alpha=0.55, linewidths=0, zorder=2)
+        middle = statistics.median(data)
+        if len(data) >= 4:
+            low, _, high = statistics.quantiles(data, n=4, method="inclusive")
+            ax.plot([i, i], [low, high], color=INK, lw=1.2, zorder=3)
+        ax.plot([i - 0.24, i + 0.24], [middle, middle], color=INK, lw=1.8, zorder=3, solid_capstyle="round")
+        ax.annotate(f"{middle:.3g}", (i + 0.28, middle), va="center", weight="bold" if name == focus else "normal")
+    ax.set_xticks(range(len(names)), [f"{n}\nn = {len(groups[n])}" for n in names])
+    ax.set_xlim(-0.55, len(names) - 0.3)
+    return ax
+
+
+def label_ends(ax, gap=11):
+    """Each line's name beside its last point, in ink, moved apart when they would touch."""
+    lines = [line for line in ax.get_lines() if not line.get_label().startswith("_") and len(line.get_xdata())]
+    ax.figure.canvas.draw()
+    last = None
+    for line in sorted(lines, key=lambda l: ax.transData.transform((0, l.get_ydata()[-1]))[1]):
+        x, y = line.get_xdata()[-1], line.get_ydata()[-1]
+        at = ax.transData.transform((0, y))[1] * 72 / ax.figure.dpi
+        place = at if last is None else max(at, last + gap)
+        last = place
+        ax.plot([x], [y], "o", color=line.get_color(), label="_end", clip_on=False)
+        ax.annotate(line.get_label(), (x, y), xytext=(8, place - at), textcoords="offset points", va="center",
+                    weight="bold" if line.get_color() == FOCUS else "normal", annotation_clip=False)
+    return ax
+
+
+def save(fig, path):
+    fig.savefig(path, bbox_inches="tight", pad_inches=0.12)
+    plt.close(fig)
+
+
+_apply()
+"""#
 }

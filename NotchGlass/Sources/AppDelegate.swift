@@ -323,6 +323,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        MessageDissolve.warm()
+        // Before any window is built, so each one opens in the chosen theme.
+        AppearanceStore.shared.applyTheme()
         DoubleClickPress.install()
         NotchPanel.islandScreenRect = { [weak self] display in
             self?.model.islandScreenRect(on: display)
@@ -607,10 +610,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // An open that names no screen lands where the pointer is.
         model.summonDisplay = { [weak self] in self?.displayForSummon() }
         model.isCornerDisplay = { [weak self] in self?.cornerDisplays.contains($0) ?? false }
-        model.presentSettingsWindow = { [weak self] in
-            guard let self else { return }
-            SettingsWindowController.shared.present(model: self.model)
-        }
         // The Notchi window is an ordinary window: while it is up Notchi is in
         // the Dock and ⌘Tab, so it can be found behind other windows. After
         // it closes the Dock follows the user's setting again.
@@ -759,6 +758,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // `scripts/scroll-bench.sh`: scroll timing off screen, in this
         // running app (`OffscreenScrollBench`).
         OffscreenScrollBench.install(model: model)
+        // `scripts/settings-shot.sh`: Settings pages drawn off screen.
+        OffscreenSettingsShot.install(model: model)
+        VisualSnapshot.install()
         TMPClickProbe.install()
         if let out = env["NOTCH_SCROLLBENCH"] {
             let surface = env["NOTCH_SCROLLBENCH_SURFACE"] ?? "window"
@@ -771,8 +773,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case "history":
                     self.model.openPanel(on: island ?? self.preferredScreen()?.displayID)
                     self.model.showHistory = true
-                case "archive": HistoryArchiveWindowController.shared.present(model: self.model)
-                case "settings": self.model.presentSettingsWindow?()
+                case "archive": self.model.presentPage(.history)
+                case "settings": self.model.presentPage(.settings)
                 default: self.model.openWorkspace()
                 }
             }
@@ -1142,10 +1144,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let target = InlineSettingsView.Section(rawValue: settings)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 if let target { self.model.settingsSection = target.rawValue }
-                // NOTCH_SETTINGS_WINDOW=1 opens the standalone Settings window
+                // NOTCH_SETTINGS_WINDOW=1 opens Settings in the Notchi window
                 // instead of the panel.
                 if env["NOTCH_SETTINGS_WINDOW"] != nil {
-                    self.model.presentSettingsWindow?()
+                    self.model.presentPage(.settings)
                     return
                 }
                 NotificationCenter.default.post(name: .openSettingsRequested, object: nil)
@@ -1216,6 +1218,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor in
                     self?.applyAppIconStyle()
                     self?.menuBar?.apply()
+                }
+            }
+            // With a theme chosen in Settings the app's own appearance is fixed;
+            // the Dock icon still follows macOS.
+            DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard NSApp.appearance != nil, AppIconStyle.current.followsAppearance else { return }
+                    self?.applyAppIconStyle()
+                    NotificationCenter.default.post(name: .appIconAppearanceChanged, object: nil)
                 }
             }
             appIconAppearanceObservation = NSApp.observe(
@@ -1399,23 +1413,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // The Recent list's "See all" action opens the standalone History window
-        // showing the complete, uncapped archive (the notch keeps only the newest
-        // slice). A real top-level window, managed by its own controller.
+        // The Recent list's "See all" action opens the complete, uncapped archive
+        // (the notch keeps only the newest slice) in the Notchi window.
         NotificationCenter.default.addObserver(
             forName: .openHistoryArchiveRequested,
             object: nil,
             queue: .main
-        ) { [weak self] notification in
-            Task { @MainActor in
-                guard let self else { return }
-                let scope = (notification.userInfo?["scope"] as? String)
-                    .flatMap(HistoryArchiveScope.init(rawValue:)) ?? .all
-                HistoryArchiveWindowController.shared.present(
-                    model: self.model,
-                    scope: scope
-                )
-            }
+        ) { [weak self] _ in
+            Task { @MainActor in self?.model.presentPage(.history) }
         }
 
         // Wire the answer-ready notification service: set its delegate so taps
@@ -1514,6 +1519,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
                 NotificationCenter.default.post(name: .openSettingsRequested, object: nil)
                 return nil // swallow it so it doesn't also beep / insert a comma
+            }
+            // ⌘+ / ⌘- step the text size and ⌘0 resets it, as in a browser.
+            // ⌘= counts as ⌘+, so Shift is optional.
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if modifiers == .command || modifiers == [.command, .shift] {
+                let look = AppearanceStore.shared
+                switch event.charactersIgnoringModifiers {
+                case "+", "=": look.stepTextSize(1); return nil
+                case "-":      look.stepTextSize(-1); return nil
+                case "0":      look.stepTextSize(0); return nil
+                default:       break
+                }
             }
             return event
         }
@@ -2108,6 +2125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // The first click of the pair toggled the card; a double-click
                 // always ends open and pinned.
                 if !self.model.open { self.toggleMenuBarCard(tip: false) }
+                if WorkspaceWindowController.shared.isVisible { return }
                 guard self.model.canTogglePin, !self.model.isAnswerPinned else { return }
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
                     self.model.toggleAnswerPin()
@@ -2125,7 +2143,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             },
             openHistory: { [weak self] in
-                // The recent list inside the panel, not the standalone window.
+                // The recent list inside the panel; the archive in the Notchi
+                // window while that is up.
+                if WorkspaceWindowController.shared.isVisible {
+                    self?.model.presentPage(.history)
+                    return
+                }
                 self?.summonFromMenuBar { model, display in
                     model.mode = .idle
                     model.openPanel(on: display)
@@ -2193,6 +2216,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
                 model.fullClose()
             }
+            return
+        }
+        // One place at a time: with the Notchi window up, the icon brings it
+        // forward instead of putting the card over it.
+        if WorkspaceWindowController.shared.isVisible {
+            model.openWorkspace()
             return
         }
         openMenuBarCard { model in
@@ -2293,9 +2322,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // settings on the floor.
         if let active = model.activeDisplay, active != NotchModel.workspaceDisplay,
            panels[active] == nil {
-            if model.showSettings, let presentSettingsWindow = model.presentSettingsWindow {
-                model.fullClose()
-                presentSettingsWindow()
+            if model.showSettings {
+                model.presentPage(.settings)
             } else if let preferred = preferredScreen()?.displayID, panels[preferred] != nil {
                 model.activeDisplay = preferred
             } else {
@@ -2379,15 +2407,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Hand activation back to the app the user came from (recorded
             // at open). Skipped when we're no longer active — the user
             // already switched into another app themselves, and re-activating
-            // the recorded one would fight that choice. ALSO skipped while the
-            // standalone History window is open: yielding activation would push
-            // this whole `.accessory` app to the background and drag that
-            // window down with it (it would look like it closed itself). The
-            // History window is independent of the notch panel — folding the
-            // notch must not disturb it.
+            // the recorded one would fight that choice.
             if NSApp.isActive,
-               !HistoryArchiveWindowController.shared.isVisible,
-               !SettingsWindowController.shared.isVisible,
                let prev = appToRestoreOnClose, !prev.isTerminated {
                 NSApp.yieldActivation(to: prev)
                 prev.activate()
@@ -3327,9 +3348,7 @@ enum AppIconStyle: String, CaseIterable, Identifiable {
         self == .eyes && !Self.systemUsesDarkAppearance
     }
 
-    private static var systemUsesDarkAppearance: Bool {
-        NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-    }
+    private static var systemUsesDarkAppearance: Bool { AppearanceStore.macOSIsDark }
 
     /// The original tile inverted for dark mode: the off-white paper tile
     /// becomes `ink` (`#26262A`) and the dark mark becomes `eyeInk` (`#ECEBE6`),

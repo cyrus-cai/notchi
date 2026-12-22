@@ -557,8 +557,6 @@ struct LinkCardView: View {
 
     @Environment(\.cardWidthFraction) private var cardWidthFraction
     @Environment(\.chatBubbleGlass) private var onDesktop
-    /// Landed live: the card grows in (`LGGrowOnAppear`).
-    @Environment(\.lgGrowsIn) private var growsIn
 
     var body: some View {
         if let settings = SystemSettingsLink.parse(url) {
@@ -675,7 +673,6 @@ struct LinkCardView: View {
                 }
             }
             .buttonStyle(PlatePressStyle())
-            .modifier(LGGrowOnAppear(active: growsIn))
             .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact))
             .transition(.opacity)
         }
@@ -808,7 +805,6 @@ private struct SystemSettingsCard: View {
 
     @Environment(\.cardWidthFraction) private var cardWidthFraction
     @Environment(\.chatBubbleGlass) private var onDesktop
-    @Environment(\.lgGrowsIn) private var growsIn
     @State private var cardHeight: CGFloat = 0
     @State private var granted = false
 
@@ -859,7 +855,6 @@ private struct SystemSettingsCard: View {
                 }
             }
             .buttonStyle(PlatePressStyle()).exemptsDoubleClickPin()
-            .modifier(LGGrowOnAppear(active: growsIn))
             .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact))
             .transition(.opacity)
         }
@@ -892,7 +887,6 @@ private struct NotchiPageCard: View {
     @ObservedObject private var pages = PagesService.shared
     @Environment(\.cardWidthFraction) private var cardWidthFraction
     @Environment(\.chatBubbleGlass) private var onDesktop
-    @Environment(\.lgGrowsIn) private var growsIn
     @State private var cardHeight: CGFloat = 0
 
     private var summary: PagesService.PageSummary? {
@@ -957,7 +951,6 @@ private struct NotchiPageCard: View {
                 }
             }
             .buttonStyle(PlatePressStyle())
-            .modifier(LGGrowOnAppear(active: growsIn))
             .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact))
             .transition(.opacity)
         }
@@ -2482,14 +2475,20 @@ final class MessageArrivalPacer: ObservableObject {
         let arrivedAt: Date
     }
 
-    /// Snapshot of a user message currently flying upward out of the composer
-    /// box into its resting slot in the thread (iMessage / Telegram
-    /// `ChatMessageTransitionNode` pattern).
+    /// A sent message on its way from the composer to its row
+    /// (`MessageFlightStage`).
     struct FlyingUserMessage: Equatable, Identifiable {
         let id: UUID
         let text: String
         let isAgent: Bool
         let savedOnly: Bool
+        /// The text as it stood in the composer.
+        var source: SentText? = nil
+
+        static func == (a: FlyingUserMessage, b: FlyingUserMessage) -> Bool {
+            a.id == b.id && a.text == b.text && a.isAgent == b.isAgent
+                && a.savedOnly == b.savedOnly && a.source === b.source
+        }
     }
 
     /// Bumped whenever a held assistant turn is released so observing views
@@ -2500,10 +2499,13 @@ final class MessageArrivalPacer: ObservableObject {
     /// subtle upward launch impulse (iMessage / Telegram feel).
     @Published private(set) var sendImpulse = 0
 
-    /// Currently flying user bubble rendered in an unclipped overlay above the
-    /// composer and message list; cleared once it lands on the real row.
+    /// The message in flight. Its real row is hidden until it lands.
     @Published private(set) var flyingUserMessage: FlyingUserMessage? = nil
     private var flyingClearTask: Task<Void, Never>?
+    /// When the flight's first frame with a laid-out row was drawn.
+    private var flightStart: CFTimeInterval?
+    /// Until then the list makes room by getting taller, not by scrolling.
+    var listGrowsUntil = Date.distantPast
 
     /// Timestamp & role of the latest live arrival, set synchronously BEFORE
     /// `turns` or `revision` mutates so `NSScrollView` layout observers are
@@ -2525,58 +2527,43 @@ final class MessageArrivalPacer: ObservableObject {
     /// for over a second before anything answers it; at 0.45s the reply
     /// came up right behind it.
     static let replyBeatDelay: TimeInterval = 1.5
-    /// The flying copy hands off to the real row once the flight is over.
-    static let flightHandoffDelay: TimeInterval = LGGrow.openDuration + 0.02
 
-    // Message motion, timed as Telegram Desktop times it
-    // (`message_sending_text_flight.cpp`, `itemRevealDuration`).
-
-    /// A sent message: the flight from the composer and the list making room
-    /// for it, together, on one curve.
-    /// 0.28 s on Telegram's ease read as a jump; 0.46 s on an ease-out
-    /// that keeps decelerating to the end lands softly.
-    static let sendDuration: TimeInterval = 0.46
-    static let sendCurve = UnitBezier(0.22, 0.61, 0.36, 1)
-    /// The select menu's grow (`LGGrow`): the list makes room on the curve
-    /// the bubble's edge moves on.
-    static let userFlyInSpring: Animation = .lgGrow(.lead)
-    /// The bubble's fill forming around the sent text, in the flight's first
-    /// part.
-    static let opacityDuration: TimeInterval = 0.18
-    static let opacityCurve: Animation = .easeOut(duration: opacityDuration)
-    /// A message coming in: it fades in where it lands while the list moves
-    /// up for it, slowing into place (easeOutCubic). At
-    /// Telegram's 150 ms easeOutCirc, with no fade, most of the move fell in
-    /// the first 40 ms and the bubble showed as a flash and a jump.
-    static let receiveDuration: TimeInterval = 0.55
-    static let receiveCurve = UnitBezier(0.22, 0.61, 0.36, 1)
-    static let assistantFlyInSpring: Animation = .lgGrow(.lead)
-    static let assistantOpacityCurve: Animation = .easeOut(duration: 0.36)
-    /// The list making room: the send curve for a sent message, the receive
-    /// curve for one coming in.
-    static var pushUpSpring: Animation {
-        shared.lastArrivalRole == .user ? userFlyInSpring : assistantFlyInSpring
+    /// The list making room for the latest arrival: the send curve for a sent
+    /// message, the receive curve for one coming in.
+    static var pushUpSpring: Animation { (MessageDissolve.collapse ?? arrivalTiming).animation }
+    static var arrivalTiming: MessageMotion.Timing {
+        shared.lastArrivalRole == .user ? MessageMotion.send : MessageMotion.receive
     }
 
-    /// Launch a flying user bubble overlay from the composer box into the
-    /// thread, then hand off seamlessly to the real row once landed.
+    /// Flies the text just sent from the composer to its row. A message whose
+    /// text is not in the composer appears in its row as any other does.
     func launchFlyingUserMessage(_ message: FlyingUserMessage) {
-        flyingUserMessage = message
-        let pace = LGGrow.pace(forTextLength: message.text.count)
-        scheduleFlyingHandoff(id: message.id, delay: LGGrow.openDuration * pace + 0.05)
+        guard !MessageMotion.reduced, let source = SentText.take(for: message.text) else { return }
+        var flying = message
+        flying.source = source
+        flightStart = nil
+        flyingUserMessage = flying
+        // No row to fly to by then: the message is off this surface.
+        scheduleFlightEnd(id: message.id, after: 0.4)
     }
 
-    /// Reschedules the flying handoff once the bubble's real height (and grow
-    /// pace) is measured, so it never hands off before the list glide finishes.
-    func extendFlyingHandoff(id: UUID, delay: TimeInterval) {
-        guard flyingUserMessage?.id == id else { return }
-        scheduleFlyingHandoff(id: id, delay: delay)
+    func isFlying(_ id: UUID, in window: ObjectIdentifier?) -> Bool {
+        guard let window, let flying = flyingUserMessage, flying.id == id else { return false }
+        return flying.source?.windowID == window
     }
 
-    private func scheduleFlyingHandoff(id: UUID, delay: TimeInterval) {
+    /// The flight's start; the first frame that finds the row sets it.
+    func flightStarted(_ id: UUID, at now: CFTimeInterval) -> CFTimeInterval {
+        if let flightStart { return flightStart }
+        flightStart = now
+        scheduleFlightEnd(id: id, after: MessageMotion.send.duration)
+        return now
+    }
+
+    private func scheduleFlightEnd(id: UUID, after delay: TimeInterval) {
         flyingClearTask?.cancel()
         flyingClearTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(delay, 0.05) * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
             self?.clearFlyingUserMessage(id: id)
         }
@@ -2586,6 +2573,7 @@ final class MessageArrivalPacer: ObservableObject {
         if let id, flyingUserMessage?.id != id { return }
         flyingClearTask?.cancel()
         flyingClearTask = nil
+        flightStart = nil
         var quiet = Transaction()
         quiet.disablesAnimations = true
         withTransaction(quiet) {
@@ -2682,101 +2670,5 @@ final class MessageArrivalPacer: ObservableObject {
 
     private func pruneStale(before now: Date) {
         freshArrivals = freshArrivals.filter { now.timeIntervalSince($0.value.arrivedAt) < 3.0 }
-    }
-}
-
-/// Physical IM fly-in for a freshly arriving chat bubble: initializes off-rest
-/// on frame 0 (no flash), fades in fast so the flight itself is visible, and
-/// springs into place. When `translatesUpward` is false (e.g. an overflowing
-/// scroll list whose `NSClipView` spring is already gliding the whole column
-/// upward in lockstep), the bubble only plays a subtle scale-pop + fast fade
-/// so it never collides with the bubble above it.
-struct MessageFlyIn: ViewModifier {
-    let turnID: UUID
-    let enabled: Bool
-    var openedAt: Date = .distantPast
-    var translatesUpward: Bool = true
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var motionLanded: Bool
-    @State private var opacityLanded: Bool
-    @State private var role: MessageArrivalPacer.Role
-    @State private var pendingEntrance: Bool
-    /// A message coming in: its bubbles grow in (`lgGrowsIn`) in place of the fade.
-    @State private var growsIn: Bool
-
-    @MainActor
-    init(turnID: UUID, enabled: Bool, openedAt: Date = .distantPast, translatesUpward: Bool = true) {
-        self.turnID = turnID
-        self.enabled = enabled
-        self.openedAt = openedAt
-        self.translatesUpward = translatesUpward
-        if enabled,
-           let arrival = MessageArrivalPacer.shared.freshArrival(for: turnID),
-           arrival.arrivedAt >= openedAt,
-           arrival.role == .assistant,
-           Date().timeIntervalSince(arrival.arrivedAt) < 0.5 {
-            // Its bubbles grow in where they land (`AnswerCard`, `LGGrowOnAppear`).
-            _motionLanded = State(initialValue: true)
-            _opacityLanded = State(initialValue: true)
-            _role = State(initialValue: .assistant)
-            _pendingEntrance = State(initialValue: false)
-            _growsIn = State(initialValue: true)
-        } else if enabled,
-           let arrival = MessageArrivalPacer.shared.freshArrival(for: turnID),
-           arrival.arrivedAt >= openedAt {
-            _motionLanded = State(initialValue: false)
-            _opacityLanded = State(initialValue: false)
-            _role = State(initialValue: arrival.role)
-            _pendingEntrance = State(initialValue: true)
-            _growsIn = State(initialValue: false)
-        } else {
-            _motionLanded = State(initialValue: true)
-            _opacityLanded = State(initialValue: true)
-            _role = State(initialValue: .assistant)
-            _pendingEntrance = State(initialValue: false)
-            _growsIn = State(initialValue: false)
-        }
-    }
-
-    func body(content: Content) -> some View {
-        // A sent message rises from the composer below it. A message coming
-        // in fades in where it lands while the list moves up for it: offset
-        // from below, it opened the gap under the question by 20pt for the
-        // length of its rise.
-        let startOffset: CGFloat = (reduceMotion || !translatesUpward || role != .user) ? 0 : 32
-        let startScaleX: CGFloat = (reduceMotion || role != .user) ? 1.0 : 0.94
-        let startScaleY: CGFloat = (reduceMotion || role != .user) ? 1.0 : 0.88
-        content
-            .scaleEffect(x: motionLanded ? 1.0 : startScaleX,
-                         y: motionLanded ? 1.0 : startScaleY,
-                         anchor: .bottomLeading)
-            .offset(y: motionLanded ? 0 : startOffset)
-            .opacity(opacityLanded ? 1.0 : 0.0)
-            .environment(\.lgGrowsIn, growsIn)
-            .onAppear {
-                guard pendingEntrance else { return }
-                pendingEntrance = false
-                if reduceMotion {
-                    motionLanded = true
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        opacityLanded = true
-                    }
-                    return
-                }
-                let spring = role == .user
-                    ? MessageArrivalPacer.userFlyInSpring
-                    : MessageArrivalPacer.assistantFlyInSpring
-                let fade = role == .user
-                    ? MessageArrivalPacer.opacityCurve
-                    : MessageArrivalPacer.assistantOpacityCurve
-                DispatchQueue.main.async {
-                    withAnimation(fade) {
-                        opacityLanded = true
-                    }
-                    withAnimation(spring) {
-                        motionLanded = true
-                    }
-                }
-            }
     }
 }

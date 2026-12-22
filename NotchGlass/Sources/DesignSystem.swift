@@ -170,7 +170,8 @@ enum Tokens {
     // Connect accent — the one positive-action tint, used on the onboarding
     // "Connect OpenRouter" CTA. A soft, low-saturation blue that reads as the
     // primary path without shouting against the dark glass.
-    static let accent  = Color(red: 0.40, green: 0.62, blue: 1.00)
+    // Follows Settings → Customize → Theme, as do `askTint` / `askInk`.
+    static var accent: Color { AppearanceStore.shared.palette.accent }
     // Price teal — every mark about what a Notchi model costs: FREE and % OFF
     // tags, the picker row's discount, the detail card's sale banner.
     static let sale    = Color(red: 0.42, green: 0.80, blue: 0.76)
@@ -197,8 +198,8 @@ enum Tokens {
     // Read through `NotchModel.HistoryItem.Source.tint` / `NotchModel.Panel`'s
     // `intentTint` / `intentInk` rather than reaching for the raw values — those
     // are the mappings, this is the palette. Never hand-roll a fourth copy.
-    static let askTint      = Color.blue
-    static let askInk       = Color(red: 0.66, green: 0.80, blue: 1.00)
+    static var askTint: Color { AppearanceStore.shared.palette.tint }
+    static var askInk: Color { AppearanceStore.shared.palette.ink }
     static let noteTint     = Color.yellow
     static let noteInk      = Color(red: 1.00, green: 0.89, blue: 0.58)
     static let reminderTint = Color.orange
@@ -1966,7 +1967,7 @@ private struct TooltipLabel: View {
                                      tintOpacity: GlassMaterial.bakedTint,
                                      tint: light ? .white : .black,
                                      frosted: light)
-                        .overlay(shape.fill(light ? Color.white.opacity(0.42) : Color.black.opacity(0.30)))
+                        .overlay(shape.fill(light ? GlassMaterial.mist(0.42) : GlassMaterial.smoke(0.30)))
                     if light {
                         shape.fill(LinearGradient(colors: [.white.opacity(0.40), .clear],
                                                   startPoint: .top, endPoint: .center))

@@ -11,7 +11,7 @@ import SwiftUI
 //   ```
 //
 // The shape is deliberately small — the same trade Slack's `data_visualization`
-// block makes: a title, one of five marks, and labelled values. Every field is
+// block makes: a title, one of a few marks, and labelled values. Every field is
 // optional except the ones a mark cannot be drawn without, and anything that
 // fails validation falls back to the code block it came from (see
 // `MarkdownBlockRow`), so a malformed answer never loses its content and never
@@ -35,6 +35,20 @@ struct VisualFact: Equatable {
     var value: String
 }
 
+/// One thing measured twice.
+struct VisualPair: Equatable {
+    var label: String
+    var before: Double
+    var after: Double
+}
+
+/// What the chart says, and which row says it. `headline` is set only when
+/// `VisualClaims` found it true of the numbers.
+struct VisualFocus: Equatable {
+    var headline: String?
+    var highlight: String?
+}
+
 /// A card about one thing — a place, an event, a file — with its source mark.
 struct VisualEntity: Equatable {
     var icon: String?
@@ -54,11 +68,17 @@ enum VisualOrder: String, Equatable {
 enum VisualSpec: Equatable {
     /// Ranked bars: "what is taking the space" (largest first by default, or
     /// lowest first when `order == .asc`, e.g. prices/latency).
-    case ranked(title: String, total: String?, items: [VisualItem], footer: String?, order: VisualOrder = .desc)
+    case ranked(title: String, total: String?, items: [VisualItem], footer: String?, order: VisualOrder = .desc,
+                focus: VisualFocus = VisualFocus())
     /// A line over ordered labels (days, months, years).
-    case trend(title: String, note: String?, points: [VisualPoint])
-    /// Share of a whole, at most six slices.
-    case donut(title: String, items: [VisualItem])
+    case trend(title: String, note: String?, points: [VisualPoint], focus: VisualFocus = VisualFocus())
+    /// Upright bars over ordered labels, for amounts that add up per day or month.
+    case columns(title: String, note: String?, points: [VisualPoint], focus: VisualFocus = VisualFocus())
+    /// Share of a whole, at most six parts, drawn as one divided bar.
+    case share(title: String, items: [VisualItem], focus: VisualFocus = VisualFocus())
+    /// The same things before and after.
+    case compare(title: String, note: String?, pairs: [VisualPair], before: String, after: String,
+                 focus: VisualFocus = VisualFocus())
     /// One figure with an optional change.
     case stat(label: String, value: String, delta: String?, note: String?)
     case entity(VisualEntity)
@@ -68,9 +88,10 @@ enum VisualSpec: Equatable {
 
     var isEmpty: Bool {
         switch self {
-        case .ranked(_, _, let items, _, _): return items.isEmpty
-        case .trend(_, _, let points): return points.isEmpty
-        case .donut(_, let items): return items.isEmpty
+        case .ranked(_, _, let items, _, _, _): return items.isEmpty
+        case .trend(_, _, let points, _), .columns(_, _, let points, _): return points.isEmpty
+        case .share(_, let items, _): return items.isEmpty
+        case .compare(_, _, let pairs, _, _, _): return pairs.isEmpty
         case .stat(_, let value, _, _): return value.isEmpty
         case .entity(let e): return e.title.isEmpty
         case .connector(let id, _): return id != MessagesAccessCard.id && MCPConnector.find(id) == nil
@@ -85,6 +106,8 @@ private struct Payload: Decodable {
         var label: String?
         var value: Double?
         var note: String?
+        var before: Double?
+        var after: Double?
     }
 
     struct Action: Decodable {
@@ -94,6 +117,10 @@ private struct Payload: Decodable {
 
     var type: String?
     var title: String?
+    var headline: String?
+    var highlight: String?
+    var before: String?
+    var after: String?
     var unit: String?
     var total: String?
     var footer: String?
@@ -169,18 +196,40 @@ enum VisualSpecParser {
             }()
             guard let items = normalized(payload.items, order: order) else { return nil }
             return .ranked(title: clean(payload.title) ?? "", total: clean(payload.total),
-                           items: items, footer: clean(payload.footer), order: order)
-        case "line", "trend", "area":
+                           items: items, footer: clean(payload.footer), order: order,
+                           focus: focus(payload, rows: items.map { .init(label: $0.label, value: $0.value) },
+                                        notes: items.compactMap(\.note)))
+        case "line", "trend", "area", "column", "columns":
             let points = (payload.points ?? payload.items ?? []).compactMap { item -> VisualPoint? in
                 guard let label = clean(item.label), let value = item.value else { return nil }
                 return VisualPoint(label: label, value: value)
             }
             guard points.count >= 2 else { return nil }
-            return .trend(title: clean(payload.title) ?? "", note: clean(payload.note),
-                          points: Array(points.prefix(24)))
+            let shown = Array(points.prefix(24))
+            let marked = focus(payload, rows: shown.map { .init(label: $0.label, value: $0.value) }, ordered: true)
+            // Columns stand on zero and need room for their labels; anything
+            // else is a line.
+            if type.hasPrefix("column"), shown.count <= 14, shown.allSatisfy({ $0.value >= 0 }) {
+                return .columns(title: clean(payload.title) ?? "", note: clean(payload.note), points: shown, focus: marked)
+            }
+            return .trend(title: clean(payload.title) ?? "", note: clean(payload.note), points: shown, focus: marked)
         case "donut", "pie", "share":
             guard let items = normalized(payload.items, order: .desc) else { return nil }
-            return .donut(title: clean(payload.title) ?? "", items: items)
+            return .share(title: clean(payload.title) ?? "", items: items,
+                          focus: focus(payload, rows: items.map { .init(label: $0.label, value: $0.value) },
+                                       notes: items.compactMap(\.note)))
+        case "compare", "before_after", "dumbbell":
+            let pairs = (payload.items ?? []).compactMap { item -> VisualPair? in
+                guard let label = clean(item.label), let before = item.before, let after = item.after else { return nil }
+                return VisualPair(label: label, before: before, after: after)
+            }
+            guard !pairs.isEmpty else { return nil }
+            let shown = Array(pairs.prefix(8))
+            let words = shown.map(\.label).joined() + (payload.title ?? "")
+            return .compare(title: clean(payload.title) ?? "", note: clean(payload.note), pairs: shown,
+                            before: clean(payload.before) ?? VisualWords.text("viz.before", like: words),
+                            after: clean(payload.after) ?? VisualWords.text("viz.after", like: words),
+                            focus: focus(payload, rows: shown.map { .init(label: $0.label, value: $0.after, before: $0.before) }))
         case "stat", "number", "figure":
             guard let value = clean(payload.value) else { return nil }
             return .stat(label: clean(payload.label) ?? clean(payload.title) ?? "",
@@ -209,6 +258,22 @@ enum VisualSpecParser {
         }
     }
 
+    /// The headline, kept only when the chart's numbers bear it out, and the
+    /// highlighted label, kept only when a row has it.
+    private static func focus(_ payload: Payload, rows: [VisualClaims.Row], notes: [String] = [],
+                              ordered: Bool = false) -> VisualFocus {
+        let wanted = clean(payload.highlight)
+        let highlight = wanted.flatMap { want in
+            rows.first { $0.label == want }?.label
+                ?? rows.first { $0.label.caseInsensitiveCompare(want) == .orderedSame }?.label
+        }
+        let texts = [payload.title, payload.note, payload.total, payload.footer].compactMap { $0 } + notes
+        let headline = clean(payload.headline).flatMap {
+            VisualClaims.holds($0, rows: rows, highlight: highlight, texts: texts, ordered: ordered) ? $0 : nil
+        }
+        return VisualFocus(headline: headline, highlight: highlight)
+    }
+
     /// Ordering is the reader's, not the model's: a ranked bar chart is sorted
     /// by value (descending by default, or ascending for lower-is-better data
     /// such as prices), with an "other" bucket kept at the end where it belongs.
@@ -227,7 +292,7 @@ enum VisualSpecParser {
         return ranked + other
     }
 
-    private static func isOther(_ label: String) -> Bool {
+    static func isOther(_ label: String) -> Bool {
         ["其他", "其它", "其余", "other", "others", "rest"].contains(label.lowercased())
     }
 
@@ -248,6 +313,8 @@ struct VisualBlockView: View {
     let spec: VisualSpec
     var baseFont: CGFloat = Tokens.TypeSize.reading
     @Environment(\.colorScheme) private var colorScheme
+    /// Charts are drawn in the theme's colour.
+    @ObservedObject private var look = AppearanceStore.shared
 
     var body: some View {
         switch spec {
@@ -273,12 +340,16 @@ struct VisualBlockView: View {
         let shape = RoundedRectangle(cornerRadius: Tokens.Radius.window, style: .continuous)
         return Group {
             switch spec {
-            case .ranked(let title, let total, let items, let footer, let order):
-                RankedBarsView(title: title, total: total, items: items, footer: footer, order: order)
-            case .trend(let title, let note, let points):
-                TrendView(title: title, note: note, points: points)
-            case .donut(let title, let items):
-                DonutView(title: title, items: items)
+            case .ranked(let title, let total, let items, let footer, let order, let focus):
+                RankedBarsView(title: title, total: total, items: items, footer: footer, order: order, focus: focus)
+            case .trend(let title, let note, let points, let focus):
+                TrendView(title: title, note: note, points: points, focus: focus)
+            case .columns(let title, let note, let points, let focus):
+                ColumnsView(title: title, note: note, points: points, focus: focus)
+            case .share(let title, let items, let focus):
+                ShareView(title: title, items: items, focus: focus)
+            case .compare(let title, let note, let pairs, let before, let after, let focus):
+                CompareView(title: title, note: note, pairs: pairs, before: before, after: after, focus: focus)
             case .stat(let label, let value, let delta, let note):
                 StatView(label: label, value: value, delta: delta, note: note)
                     .padding(.vertical, 12)
@@ -297,13 +368,19 @@ struct VisualBlockView: View {
 /// Every surface, track, and series color adapts cleanly to both light and
 /// dark appearances so charts stay crisp on white glass and dark notch panels.
 private enum Viz {
-    static let title = Font.sf(12.5, weight: .semibold)
     static let axis = Font.sf(Tokens.TypeSize.caption)
     static let value = Font.sf(12.5, weight: .medium).monospacedDigit()
-    static let valueStrong = Font.sf(12.5, weight: .semibold).monospacedDigit()
     static let row = Font.sf(12.5)
-    static let rowStrong = Font.sf(12.5, weight: .medium)
-    static let bodyPadding: CGFloat = 12
+    /// Labels and values on a chart.
+    static let label: CGFloat = 12
+    /// The rounding of a bar's free end. The end on the axis is square.
+    static let barRadius: CGFloat = 5
+
+    /// The widest of `texts` at `size`, for a column every row lines up on.
+    static func width(_ texts: [String], _ size: CGFloat, weight: NSFont.Weight = .regular) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: size, weight: weight)
+        return ceil(texts.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0) + 1
+    }
 
     static func cardFill(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.024)
@@ -321,63 +398,58 @@ private enum Viz {
         scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.065)
     }
 
-    static func rowHoverFill(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)
-    }
-
     static func gridline(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
     }
 
-    static func accent(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.36, green: 0.62, blue: 1.00)
-            : Color(red: 0.14, green: 0.46, blue: 0.96)
+    /// The one mark a chart is about, in the theme's colour: its light mark
+    /// colour on dark, its text-dark one on light.
+    static func focus(_ scheme: ColorScheme) -> Color { Color(nsColor: focusNS(scheme)) }
+
+    /// Everything the focus is compared with: the same hue, sunk towards the
+    /// card. A lighter and a darker step of one hue stay apart for colour-blind
+    /// readers, which two hues of one lightness do not.
+    static func context(_ scheme: ColorScheme) -> Color { step(scheme, scheme == .dark ? 0.58 : 0.62) }
+
+    /// The parts of a whole, largest first, from the focus down to near-card.
+    static func shares(_ scheme: ColorScheme) -> [Color] {
+        [0, 0.36, 0.54, 0.68, 0.79, 0.87].map { step(scheme, $0) }
     }
 
-    static func accentGradient(_ scheme: ColorScheme) -> LinearGradient {
-        let start = scheme == .dark
-            ? Color(red: 0.30, green: 0.56, blue: 0.98)
-            : Color(red: 0.22, green: 0.52, blue: 0.99)
-        let end = scheme == .dark
-            ? Color(red: 0.44, green: 0.69, blue: 1.00)
-            : Color(red: 0.10, green: 0.42, blue: 0.94)
-        return LinearGradient(colors: [start, end], startPoint: .leading, endPoint: .trailing)
+    private static func step(_ scheme: ColorScheme, _ fraction: CGFloat) -> Color {
+        Color(nsColor: stepNS(scheme, fraction))
     }
 
-    static func secondaryBar(_ scheme: ColorScheme, hovered: Bool) -> Color {
-        if hovered {
-            return accent(scheme).opacity(scheme == .dark ? 0.85 : 0.78)
+    static func stepNS(_ scheme: ColorScheme, _ fraction: CGFloat) -> NSColor {
+        let ground = scheme == .dark ? NSColor(srgbRed: 0.14, green: 0.14, blue: 0.14, alpha: 1)
+            : NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        let focus = focusNS(scheme)
+        return focus.blended(withFraction: fraction, of: ground) ?? focus
+    }
+
+    #if DEBUG
+    /// `VisualSnapshot` draws every theme without changing the user's.
+    static var previewAccent: AccentChoice?
+    #endif
+
+    static func focusNS(_ scheme: ColorScheme) -> NSColor {
+        var palette = AppearanceStore.shared.palette
+        #if DEBUG
+        if let previewAccent { palette = AccentPalette.of(previewAccent) }
+        #endif
+        // The original look has one blue for both schemes, too pale for bars on white.
+        if palette.isOriginal, scheme == .light {
+            return palette.control.blended(withFraction: 0.36, of: .black)?.usingColorSpace(.sRGB) ?? palette.control
         }
-        return scheme == .dark
-            ? Color(red: 0.36, green: 0.62, blue: 1.00).opacity(0.42)
-            : Color(red: 0.14, green: 0.46, blue: 0.96).opacity(0.36)
-    }
-
-    static func otherBar(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.18)
-    }
-
-    static func categoricalPalette(_ scheme: ColorScheme) -> [Color] {
-        if scheme == .dark {
-            return [
-                Color(red: 0.38, green: 0.64, blue: 1.00), // blue
-                Color(red: 0.30, green: 0.79, blue: 0.76), // teal
-                Color(red: 0.62, green: 0.55, blue: 1.00), // indigo
-                Color(red: 0.98, green: 0.69, blue: 0.32), // amber
-                Color(red: 0.96, green: 0.49, blue: 0.56), // coral
-                Color.white.opacity(0.28),               // slate
-            ]
-        } else {
-            return [
-                Color(red: 0.14, green: 0.46, blue: 0.96), // blue
-                Color(red: 0.10, green: 0.64, blue: 0.62), // teal
-                Color(red: 0.46, green: 0.38, blue: 0.90), // indigo
-                Color(red: 0.90, green: 0.54, blue: 0.12), // amber
-                Color(red: 0.88, green: 0.34, blue: 0.44), // coral
-                Color.black.opacity(0.22),               // slate
-            ]
+        var resolved = palette.control
+        NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            resolved = NSColor(palette.accent).usingColorSpace(.sRGB) ?? palette.control
         }
+        return resolved
+    }
+
+    static func axis(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.42) : Color.black.opacity(0.55)
     }
 
     static func positive(_ scheme: ColorScheme) -> Color {
@@ -392,64 +464,163 @@ private enum Viz {
             : Color(red: 0.86, green: 0.24, blue: 0.26)
     }
 
-    static func shortNumber(_ value: Double) -> String {
-        let absVal = abs(value)
-        if absVal >= 1_000_000 {
-            return String(format: "%.1fM", value / 1_000_000)
+    /// A bar growing from the axis: its free end rounds, the end on the axis stays flush.
+    /// Without an axis line (`onAxis` false) both ends round.
+    static func barShape(_ length: CGFloat, onAxis: Bool = true) -> UnevenRoundedRectangle {
+        let r = min(barRadius, length / 2)
+        let base = onAxis ? 0 : r
+        return UnevenRoundedRectangle(topLeadingRadius: base, bottomLeadingRadius: base,
+                                      bottomTrailingRadius: r, topTrailingRadius: r, style: .continuous)
+    }
+
+    static func columnShape(_ height: CGFloat) -> UnevenRoundedRectangle {
+        let r = min(barRadius, height / 2)
+        return UnevenRoundedRectangle(topLeadingRadius: r, bottomLeadingRadius: 0,
+                                      bottomTrailingRadius: 0, topTrailingRadius: r, style: .continuous)
+    }
+
+    /// A value the model gave no text for. Thousands are printed whole up to
+    /// 9,999: "1.2k" cannot be told from 1,150.
+    static func number(_ value: Double) -> String { numbers([value])[0] }
+
+    /// Values printed side by side, all to the same number of decimals: "3.0"
+    /// next to "1.4", not "3".
+    static func numbers(_ values: [Double]) -> [String] {
+        let small = values.filter { abs($0) < 1_000 }
+        let top = small.map(abs).max() ?? 0
+        let most = top < 1 ? 3 : top < 10 ? 2 : top < 100 ? 1 : 0
+        let places = (0...most).first { p in
+            small.allSatisfy { v in
+                let scaled = v * pow(10, Double(p))
+                return abs(scaled - scaled.rounded()) < 1e-6
+            }
+        } ?? most
+        let thousands = values.contains { abs($0) >= 10_000 }
+        return values.map { value in
+            let size = abs(value)
+            if size >= 1_000_000 { return short(value / 1_000_000) + "M" }
+            if size >= 10_000 || (thousands && size >= 1_000) { return short(value / 1_000) + "k" }
+            if size >= 1_000 { return Int(value.rounded()).formatted(.number.locale(Locale(identifier: "en_US"))) }
+            return String(format: "%.\(places)f", value)
         }
-        if absVal >= 1000 {
-            let k = value / 1000
-            return k.rounded() == k ? "\(Int(k))k" : String(format: "%.1fk", k)
-        }
-        return value.rounded() == value ? "\(Int(value))" : String(format: "%.1f", value)
+    }
+
+    private static func short(_ value: Double) -> String {
+        let text = String(format: "%.1f", value)
+        return text.hasSuffix(".0") ? String(text.dropLast(2)) : text
+    }
+
+    /// What VoiceOver reads for a chart.
+    static func summary(_ title: String, _ focus: VisualFocus, _ rows: [String]) -> String {
+        ([focus.headline ?? "", title] + rows).filter { !$0.isEmpty }.joined(separator: ", ")
     }
 }
 
-/// The card's header row: title left, an optional summary or live hover readout
-/// right, and a subtle hairline underneath.
-private struct VizHeader: View {
+/// The few words a chart adds itself, in the language of the chart's own text:
+/// a Chinese answer in an English interface gets "更新前", not "Before".
+enum VisualWords {
+    private static let keys = ["viz.before", "viz.after", "viz.axisFrom", "viz.other"]
+    private static let lock = NSLock()
+    /// These words only: a whole catalog is not kept for them.
+    private static var known: [Localization.Locale: [String: String]] = [:]
+
+    static func text(_ key: String, like sample: String) -> String {
+        let active = Localization.shared.language.resolved
+        let wanted = locale(of: sample, active: active)
+        guard wanted != active else { return L(key) }
+        lock.lock()
+        defer { lock.unlock() }
+        if known[wanted] == nil {
+            let table = Strings.table(for: wanted)
+            known[wanted] = Dictionary(uniqueKeysWithValues: keys.compactMap { k in table[k].map { (k, $0) } })
+        }
+        return known[wanted]?[key] ?? L(key)
+    }
+
+    private static func locale(of sample: String, active: Localization.Locale) -> Localization.Locale {
+        let scalars = sample.unicodeScalars.map(\.value)
+        if scalars.contains(where: { (0x3040...0x30FF).contains($0) }) { return .ja }
+        if scalars.contains(where: { (0xAC00...0xD7A3).contains($0) }) { return .ko }
+        // Han alone may also be Japanese or traditional Chinese.
+        if scalars.contains(where: { (0x4E00...0x9FFF).contains($0) }) {
+            return [.zhHans, .zhHant, .ja].contains(active) ? active : .zhHans
+        }
+        return [.en, .fr, .es].contains(active) ? active : .en
+    }
+}
+
+/// The chart colours of the user's theme for pictures drawn outside the app.
+enum VisualPalette {
+    static func onWhite() -> (focus: String, context: String, mid: String, other: String) {
+        let focus = Viz.focusNS(.light)
+        // A second thing to point at: a warm red, or the blue of the original
+        // look where the theme itself is warm.
+        let hue = focus.usingColorSpace(.sRGB)?.hueComponent ?? 0.6
+        let isWarm = hue < 0.17 || hue > 0.9
+        return (hex(focus), hex(Viz.stepNS(.light, 0.62)), hex(Viz.stepNS(.light, 0.36)), isWarm ? "#2F6FB0" : "#C4553A")
+    }
+
+    private static func hex(_ color: NSColor) -> String {
+        let c = color.usingColorSpace(.sRGB) ?? color
+        return String(format: "#%02X%02X%02X", Int((c.redComponent * 255).rounded()),
+                      Int((c.greenComponent * 255).rounded()), Int((c.blueComponent * 255).rounded()))
+    }
+}
+
+/// The card's opening lines: what the chart shows, then what is measured. With
+/// no headline (or one the numbers contradict) the title takes its place.
+private struct VizHeading: View {
     let title: String
-    var trailing: String? = nil
-    var trailingTint: Color? = nil
-    var trailingPill: Bool = false
-    @Environment(\.colorScheme) private var colorScheme
+    let focus: VisualFocus
+    var detail: [String?] = []
+
+    private var lead: String { focus.headline ?? title }
+
+    private var measure: String {
+        let parts = ([focus.headline == nil ? nil : title] + detail).compactMap { $0 }
+            .filter { !$0.isEmpty && $0 != lead }
+        let comma = parts.joined().unicodeScalars.contains { (0x3040...0x9FFF).contains($0.value) } ? "，" : ", "
+        return parts.joined(separator: comma)
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 8) {
-                Text(title)
-                    .font(Viz.title)
-                    .foregroundStyle(Tokens.text1)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                if let trailing, !trailing.isEmpty {
-                    if trailingPill {
-                        Text(trailing)
-                            .font(.sf(Tokens.TypeSize.meta, weight: .medium).monospacedDigit())
-                            .foregroundStyle(trailingTint ?? Viz.accent(colorScheme))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill((trailingTint ?? Viz.accent(colorScheme)).opacity(colorScheme == .dark ? 0.16 : 0.10))
-                            )
-                            .lineLimit(1)
-                    } else {
-                        Text(trailing)
-                            .font(.sf(Tokens.TypeSize.meta, weight: .medium).monospacedDigit())
-                            .foregroundStyle(trailingTint ?? Tokens.text3)
-                            .lineLimit(1)
-                    }
+        if !lead.isEmpty || !measure.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                if !lead.isEmpty {
+                    Text(lead)
+                        .sfFont(13.5, weight: .semibold)
+                        .foregroundStyle(Tokens.text1)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !measure.isEmpty {
+                    Text(measure)
+                        .sfFont(11.5)
+                        .foregroundStyle(Tokens.text3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.top, 11)
-            .padding(.bottom, 9)
-            Rectangle()
-                .fill(Viz.divider(colorScheme))
-                .frame(height: 0.5)
+            .padding(.top, 13)
+        } else {
+            Color.clear.frame(height: 2)
         }
     }
+}
+
+/// Values as the rows print them. When every row carries the same unit
+/// ("48.2 GB", "31 GB"), only the first and the focused row say it.
+private func valueTexts(_ items: [VisualItem], focus: Int?) -> [String] {
+    let plain = Viz.numbers(items.map(\.value))
+    let full = items.indices.map { items[$0].note ?? plain[$0] }
+    func split(_ text: String) -> (number: String, unit: String)? {
+        guard let end = text.lastIndex(where: \.isNumber) else { return nil }
+        let number = String(text[...end])
+        let unit = text[text.index(after: end)...].trimmingCharacters(in: .whitespaces)
+        guard number.allSatisfy({ $0.isNumber || ".,$¥€£ ".contains($0) }), !unit.isEmpty, unit != "%" else { return nil }
+        return (number, unit)
+    }
+    let parts = full.map(split)
+    guard items.count > 1, let unit = parts[0]?.unit, parts.allSatisfy({ $0?.unit == unit }) else { return full }
+    return full.indices.map { $0 == 0 || $0 == focus ? full[$0] : parts[$0]!.number }
 }
 
 private struct RankedBarsView: View {
@@ -458,245 +629,296 @@ private struct RankedBarsView: View {
     let items: [VisualItem]
     let footer: String?
     var order: VisualOrder = .desc
+    var focus = VisualFocus()
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.textScale) private var scale
     @State private var hoveredIndex: Int? = nil
 
-    private var maxValue: Double { max(items.map(\.value).max() ?? 1, 0.0001) }
-
-    /// The primary row to emphasize: index 0 when sorted (largest in `.desc`,
-    /// lowest/best in `.asc`), or the largest non-"other" row in `.keep`.
-    private var leaderIndex: Int? {
+    /// The row the chart is about: the one the answer names, else the first
+    /// when sorted, else the largest that is not "other".
+    private var leader: Int? {
+        if let named = focus.highlight, let i = items.firstIndex(where: { $0.label == named }) { return i }
         if order == .keep {
-            return items.enumerated()
-                .filter { !Self.isOther($0.element.label) }
-                .max(by: { $0.element.value < $1.element.value })?.offset
+            return items.indices.filter { !VisualSpecParser.isOther(items[$0].label) }
+                .max { items[$0].value < items[$1].value }
         }
-        return items.indices.first(where: { !Self.isOther(items[$0].label) })
+        return items.indices.first { !VisualSpecParser.isOther(items[$0].label) }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if !title.isEmpty || total != nil {
-                VizHeader(title: title, trailing: total)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                    let other = Self.isOther(item.label)
-                    let isLeader = index == leaderIndex
-                    let isHovered = hoveredIndex == index
-                    let ratio = min(1, max(0.03, item.value / maxValue))
+        let lead = leader
+        let values = valueTexts(items, focus: lead)
+        let labelWidth = Viz.width(items.map(\.label), Viz.label * scale, weight: .semibold)
+        let valueWidth = Viz.width(values, Viz.label * scale, weight: .semibold)
+        let top = max(items.map(\.value).max() ?? 1, 0.0001)
+        // The card is at least 240 wide. Labels longer than this share of it
+        // go above their bars, where they are printed whole.
+        let stacked = labelWidth > 118 * scale
+        let pitch = (stacked ? 42 : 24) * scale
+        let bar = 15 * scale
 
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text(item.label)
-                                .font(isLeader ? Viz.rowStrong : Viz.row)
-                                .foregroundStyle(other ? Tokens.text3 : Tokens.text1)
+        VStack(alignment: .leading, spacing: 10) {
+            VizHeading(title: title, focus: focus, detail: [total])
+            GeometryReader { geo in
+                let axis = stacked ? 0 : labelWidth + 9
+                let room = max(20, geo.size.width - axis - valueWidth - 8)
+                ZStack(alignment: .topLeading) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { i, item in
+                        let isLead = i == lead
+                        let lit = isLead || hoveredIndex == i
+                        let y = CGFloat(i) * pitch
+                        let length = item.value > 0 ? max(3, room * item.value / top) : 0
+                        Text(item.label)
+                            .sfFont(Viz.label, weight: isLead ? .semibold : .regular)
+                            .foregroundStyle(lit ? Tokens.text1 : Tokens.text2)
+                            .lineLimit(1)
+                            .frame(width: stacked ? geo.size.width : labelWidth,
+                                   height: stacked ? 18 * scale : pitch, alignment: stacked ? .leading : .trailing)
+                            .offset(y: y)
+                        HStack(spacing: 7) {
+                            Viz.barShape(length, onAxis: !stacked)
+                                .fill(isLead ? Viz.focus(colorScheme) : Viz.context(colorScheme))
+                                .frame(width: length, height: bar)
+                            Text(values[i])
+                                .sfFont(Viz.label, weight: isLead ? .semibold : .regular)
+                                .monospacedDigit()
+                                .foregroundStyle(lit ? Tokens.text1 : Tokens.text2)
                                 .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer(minLength: 6)
-                            Text(item.note ?? format(item.value))
-                                .font(isLeader ? Viz.valueStrong : Viz.value)
-                                .foregroundStyle(isLeader || isHovered ? Tokens.text1 : Tokens.text2)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                                .fixedSize()
                         }
-
-                        GeometryReader { geo in
-                            let barWidth = max(6, geo.size.width * ratio)
-                            ZStack(alignment: .leading) {
-                                Capsule(style: .continuous)
-                                    .fill(Viz.trackFill(colorScheme))
-                                if other {
-                                    Capsule(style: .continuous)
-                                        .fill(Viz.otherBar(colorScheme))
-                                        .frame(width: barWidth)
-                                } else if isLeader {
-                                    Capsule(style: .continuous)
-                                        .fill(Viz.accentGradient(colorScheme))
-                                        .frame(width: barWidth)
-                                } else {
-                                    Capsule(style: .continuous)
-                                        .fill(Viz.secondaryBar(colorScheme, hovered: isHovered))
-                                        .frame(width: barWidth)
-                                }
-                            }
-                        }
-                        .frame(height: 7)
+                        .frame(height: stacked ? 20 * scale : pitch)
+                        .offset(x: axis, y: y + (stacked ? 17 * scale : 0))
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(isHovered ? Viz.rowHoverFill(colorScheme) : .clear)
-                    )
-                    .contentShape(Rectangle())
-                    .onHover { inside in
-                        withAnimation(.easeOut(duration: Tokens.rowFade)) {
-                            hoveredIndex = inside ? index : (hoveredIndex == index ? nil : hoveredIndex)
-                        }
+                    if !stacked {
+                        Rectangle()
+                            .fill(Viz.axis(colorScheme))
+                            .frame(width: 1, height: pitch * CGFloat(items.count))
+                            .offset(x: axis - 1)
                     }
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            var row: Int?
+                            if case .active(let p) = phase { row = min(max(Int(p.y / pitch), 0), items.count - 1) }
+                            if row != hoveredIndex { hoveredIndex = row }
+                        }
                 }
             }
-            .padding(.horizontal, -6)
-            .padding(.vertical, 8)
+            .frame(height: pitch * CGFloat(items.count))
 
             if let footer {
                 Text(footer)
-                    .font(Viz.axis)
+                    .sfFont(11)
                     .foregroundStyle(Tokens.text3)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 2)
-                    .padding(.bottom, Viz.bodyPadding)
             }
         }
+        .padding(.bottom, 13)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilitySummary)
-    }
-
-    private static func isOther(_ label: String) -> Bool {
-        ["其他", "其它", "其余", "other", "others", "rest"].contains(label.lowercased())
-    }
-
-    private func format(_ value: Double) -> String {
-        value.rounded() == value ? "\(Int(value))" : String(format: "%.1f", value)
-    }
-
-    private var accessibilitySummary: String {
-        let rows = items.map { "\($0.label) \($0.note ?? format($0.value))" }
-        return ([title] + rows).filter { !$0.isEmpty }.joined(separator: ", ")
+        .accessibilityLabel(Viz.summary(title, focus, items.map { "\($0.label) \($0.note ?? Viz.number($0.value))" }))
     }
 }
 
+/// Upright bars for amounts per day, week or month.
+private struct ColumnsView: View {
+    let title: String
+    let note: String?
+    let points: [VisualPoint]
+    var focus = VisualFocus()
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.textScale) private var scale
+    @State private var hoveredIndex: Int? = nil
+
+    var body: some View {
+        let top = max(points.map(\.value).max() ?? 1, 0.0001)
+        let lead = focus.highlight.flatMap { named in points.firstIndex { $0.label == named } }
+            ?? points.indices.max { points[$0].value < points[$1].value }
+        let values = Viz.numbers(points.map(\.value))
+        let plot = 104 * scale
+        let head = 18 * scale
+
+        VStack(alignment: .leading, spacing: 10) {
+            VizHeading(title: title, focus: focus, detail: [note])
+            GeometryReader { geo in
+                let slot = geo.size.width / CGFloat(points.count)
+                let column = min(slot * 0.66, 34 * scale)
+                let valueWidth = Viz.width(values, 11 * scale, weight: .semibold)
+                let allValues = valueWidth <= slot
+                let every = max(1, Int(ceil((Viz.width(points.map(\.label), 11 * scale, weight: .semibold) + 4) / slot)))
+                ZStack(alignment: .topLeading) {
+                    ForEach(Array(points.enumerated()), id: \.offset) { i, point in
+                        let isLead = i == lead
+                        let lit = isLead || hoveredIndex == i
+                        let height = max(point.value > 0 ? 2 : 0, plot * point.value / top)
+                        let x = slot * CGFloat(i)
+                        Viz.columnShape(height)
+                            .fill(isLead ? Viz.focus(colorScheme) : Viz.context(colorScheme))
+                            .frame(width: column, height: height)
+                            .offset(x: x + (slot - column) / 2, y: head + plot - height)
+                        if hoveredIndex.map({ allValues || $0 == i }) ?? (allValues || isLead) {
+                            Text(values[i])
+                                .sfFont(11, weight: isLead ? .semibold : .regular)
+                                .monospacedDigit()
+                                .foregroundStyle(lit ? Tokens.text1 : Tokens.text2)
+                                .fixedSize()
+                                .frame(width: max(slot, valueWidth), height: head)
+                                .offset(x: min(max(x + (slot - max(slot, valueWidth)) / 2, 0),
+                                               geo.size.width - max(slot, valueWidth)), y: plot - height - 1)
+                        }
+                        if i % every == (lead ?? 0) % every {
+                            Text(point.label)
+                                .sfFont(11, weight: isLead ? .semibold : .regular)
+                                .foregroundStyle(lit ? Tokens.text1 : Tokens.text3)
+                                .fixedSize()
+                                .frame(width: slot, height: 18 * scale)
+                                .offset(x: x, y: head + plot + 4)
+                        }
+                    }
+                    Rectangle()
+                        .fill(Viz.axis(colorScheme))
+                        .frame(height: 1)
+                        .offset(y: head + plot)
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            var at: Int?
+                            if case .active(let p) = phase { at = min(max(Int(p.x / slot), 0), points.count - 1) }
+                            if at != hoveredIndex { hoveredIndex = at }
+                        }
+                }
+            }
+            .frame(height: head + plot + 22 * scale)
+        }
+        .padding(.bottom, 10)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Viz.summary(title, focus, points.map { "\($0.label) \(Viz.number($0.value))" }))
+    }
+}
+
+/// A level over time: straight segments between the readings, both ends labelled.
 private struct TrendView: View {
     let title: String
     let note: String?
     let points: [VisualPoint]
+    var focus = VisualFocus()
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.textScale) private var scale
     @State private var hoveredIndex: Int? = nil
 
-    private var yDomain: ClosedRange<Double> {
-        let values = points.map(\.value)
-        let lo = values.min() ?? 0
-        let hi = values.max() ?? 1
-        if hi == lo {
-            let pad = max(abs(hi) * 0.15, 1)
-            return max(0, lo - pad)...(hi + pad)
-        }
+    /// Round tick values around the readings, from zero unless the readings
+    /// sit well above it.
+    private var ticks: [Double] {
+        let lo = points.map(\.value).min() ?? 0, hi = points.map(\.value).max() ?? 1
         let span = hi - lo
-        // If values sit well above zero with tight variation (e.g. prices or
-        // stock-like series), zoom into the band instead of flattening the curve.
-        if lo > 0 && (span / hi) < 0.45 {
-            let pad = span * 0.18
-            return max(0, lo - pad)...(hi + pad)
-        }
-        let lower = lo < 0 ? lo - span * 0.12 : 0
-        return lower...(hi + span * 0.12)
-    }
-
-    private var activeTrailing: String? {
-        if let idx = hoveredIndex, points.indices.contains(idx) {
-            let pt = points[idx]
-            return "\(pt.label) · \(Viz.shortNumber(pt.value))"
-        }
-        return note
+        let zoomed = lo > 0 && span / hi < 0.45
+        let from = zoomed || lo < 0 ? lo : 0
+        let raw = max((hi - from) / 3, max(abs(hi), 1) * 0.02)
+        let unit = pow(10, floor(log10(raw)))
+        let step = unit * ([1, 2, 2.5, 5, 10].first { $0 * unit >= raw * 0.999 } ?? 10)
+        var first = (from / step).rounded(.down) * step
+        if lo >= 0 { first = max(0, first) }
+        var out = [first]
+        while out[out.count - 1] < hi - step * 0.001, out.count < 8 { out.append(first + step * Double(out.count)) }
+        if out.count == 1 { out.append(first + step) }
+        return out
     }
 
     private var xTicks: [Int] {
-        guard points.count >= 2 else { return Array(points.indices) }
-        if points.count >= 5 {
-            return [0, points.count / 2, points.count - 1]
+        points.count >= 5 ? [0, points.count / 2, points.count - 1] : Array(points.indices)
+    }
+
+    /// The readings that carry a number: the ends and the highlighted one.
+    private var labelled: [Int] {
+        if let hoveredIndex { return [hoveredIndex] }
+        let named = focus.highlight.flatMap { want in points.firstIndex { $0.label == want } }
+        var out = [0, points.count - 1]
+        if let named, !out.contains(named) { out.append(named) }
+        return out
+    }
+
+    /// The names under the axis, each centred on its tick and kept inside the
+    /// card. Swift Charts starts them at the tick and drops the last one.
+    @ViewBuilder
+    private func xLabels(_ proxy: ChartProxy, _ geo: GeometryProxy) -> some View {
+        if let frame = proxy.plotFrame {
+            let plot = geo[frame]
+            ZStack(alignment: .topLeading) {
+                ForEach(xTicks, id: \.self) { i in
+                    let width = Viz.width([points[i].label], 11 * scale)
+                    let x = plot.minX + (proxy.position(forX: i) ?? 0)
+                    Text(points[i].label)
+                        .sfFont(11)
+                        .foregroundStyle(Tokens.text3)
+                        .fixedSize()
+                        .offset(x: min(max(x - width / 2, 0), geo.size.width - width), y: plot.maxY + 5)
+                }
+            }
         }
-        return [0, points.count - 1]
+    }
+
+    /// Above the point, or below it when the line passes above.
+    private func isBelow(_ i: Int, _ ticks: [Double]) -> Bool {
+        // Not where the text would run into the axis.
+        guard points[i].value - ticks[0] > (ticks[ticks.count - 1] - ticks[0]) * 0.24 else { return false }
+        let near = [i - 1, i + 1].filter(points.indices.contains).map { points[$0].value }
+        return !near.isEmpty && near.allSatisfy { $0 > points[i].value }
     }
 
     var body: some View {
-        let accent = Viz.accent(colorScheme)
-        let activeIdx = hoveredIndex ?? (points.count - 1)
+        let ticks = ticks
+        let values = Viz.numbers(points.map(\.value))
+        let tickTexts = Viz.numbers(ticks)
+        let floorValue = ticks[0], ceiling = ticks[ticks.count - 1]
+        let last = points.count - 1
 
-        VStack(alignment: .leading, spacing: 0) {
-            if !title.isEmpty || activeTrailing != nil {
-                VizHeader(
-                    title: title,
-                    trailing: activeTrailing,
-                    trailingTint: accent,
-                    trailingPill: hoveredIndex != nil || note != nil
-                )
-            }
-
+        VStack(alignment: .leading, spacing: 10) {
+            VizHeading(title: title, focus: focus,
+                       detail: [note, floorValue > 0 ? String(format: VisualWords.text("viz.axisFrom", like: title + points[0].label),
+                                                                         Viz.number(floorValue)) : nil])
             Chart {
                 ForEach(Array(points.enumerated()), id: \.offset) { index, point in
-                    AreaMark(
-                        x: .value("Index", index),
-                        yStart: .value("Base", yDomain.lowerBound),
-                        yEnd: .value("Value", point.value)
-                    )
-                    .interpolationMethod(.catmullRom)
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [
-                                accent.opacity(colorScheme == .dark ? 0.28 : 0.20),
-                                accent.opacity(0.0)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-
-                    LineMark(
-                        x: .value("Index", index),
-                        y: .value("Value", point.value)
-                    )
-                    .interpolationMethod(.catmullRom)
-                    .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                    .foregroundStyle(accent)
+                    LineMark(x: .value("Index", index), y: .value("Value", point.value))
+                        .interpolationMethod(.linear)
+                        .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                        .foregroundStyle(Viz.focus(colorScheme))
                 }
-
-                if let idx = hoveredIndex, points.indices.contains(idx) {
-                    RuleMark(x: .value("Hovered", idx))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                        .foregroundStyle(Viz.divider(colorScheme).opacity(2.2))
-                }
-
-                if points.indices.contains(activeIdx) {
-                    let active = points[activeIdx]
-                    PointMark(
-                        x: .value("Active", activeIdx),
-                        y: .value("Value", active.value)
-                    )
-                    .symbolSize(hoveredIndex != nil ? 46 : 30)
-                    .foregroundStyle(accent)
-                    .annotation(position: .overlay) {
-                        Circle()
-                            .strokeBorder(colorScheme == .dark ? Color.black.opacity(0.6) : Color.white, lineWidth: 1.5)
-                            .frame(width: hoveredIndex != nil ? 9 : 7, height: hoveredIndex != nil ? 9 : 7)
-                    }
+                ForEach(labelled, id: \.self) { i in
+                    PointMark(x: .value("Index", i), y: .value("Value", points[i].value))
+                        .symbolSize(38 * scale)
+                        .foregroundStyle(Viz.focus(colorScheme))
+                        .annotation(position: isBelow(i, ticks) ? .bottom : .top, spacing: 3,
+                                    overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) {
+                            VStack(spacing: 0) {
+                                Text(values[i])
+                                    .sfFont(Viz.label, weight: i == last || i == hoveredIndex ? .semibold : .regular)
+                                    .monospacedDigit()
+                                    .foregroundStyle(Tokens.text1)
+                                if hoveredIndex == i, !xTicks.contains(i) {
+                                    Text(points[i].label).sfFont(10).foregroundStyle(Tokens.text3)
+                                }
+                            }
+                            .fixedSize()
+                        }
                 }
             }
-            .chartYScale(domain: yDomain)
-            .chartXScale(domain: 0...max(points.count - 1, 1))
+            .chartYScale(domain: floorValue...ceiling)
+            .chartXScale(domain: 0...max(last, 1), range: .plotDimension(startPadding: 20, endPadding: 18))
             .chartLegend(.hidden)
             .chartXAxis {
                 AxisMarks(values: xTicks) { value in
-                    AxisValueLabel {
-                        if let idx = value.as(Int.self), points.indices.contains(idx) {
-                            Text(points[idx].label)
-                                .font(Viz.axis)
-                                .foregroundStyle(Tokens.text3)
-                        }
-                    }
+                    AxisTick(length: 3, stroke: StrokeStyle(lineWidth: 1)).foregroundStyle(Viz.axis(colorScheme))
                 }
             }
             .chartYAxis {
-                AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
-                        .foregroundStyle(Viz.gridline(colorScheme))
+                AxisMarks(position: .leading, values: ticks) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: value.index == 0 ? 1 : 0.5))
+                        .foregroundStyle(value.index == 0 ? Viz.axis(colorScheme) : Viz.gridline(colorScheme))
                     AxisValueLabel {
-                        if let v = value.as(Double.self) {
-                            Text(Viz.shortNumber(v))
-                                .font(Viz.axis.monospacedDigit())
-                                .foregroundStyle(Tokens.text3)
+                        if tickTexts.indices.contains(value.index) {
+                            Text(tickTexts[value.index]).sfFont(11).monospacedDigit().foregroundStyle(Tokens.text3)
                         }
                     }
                 }
@@ -706,160 +928,232 @@ private struct TrendView: View {
                     Rectangle()
                         .fill(.clear)
                         .contentShape(Rectangle())
+                        .overlay(alignment: .topLeading) { xLabels(proxy, geo) }
                         .onContinuousHover { phase in
-                            switch phase {
-                            case .active(let location):
-                                guard let plotFrame = proxy.plotFrame else { return }
-                                let origin = geo[plotFrame].origin
-                                let x = location.x - origin.x
-                                if let raw: Double = proxy.value(atX: x) {
-                                    let clamped = min(max(Int(raw.rounded()), 0), points.count - 1)
-                                    if hoveredIndex != clamped {
-                                        hoveredIndex = clamped
-                                    }
-                                }
-                            case .ended:
-                                hoveredIndex = nil
+                            var at: Int?
+                            if case .active(let location) = phase, let frame = proxy.plotFrame,
+                               let raw: Double = proxy.value(atX: location.x - geo[frame].origin.x) {
+                                at = min(max(Int(raw.rounded()), 0), last)
                             }
+                            if at != hoveredIndex { hoveredIndex = at }
                         }
                 }
             }
-            .frame(height: 118)
-            .padding(.top, Viz.bodyPadding)
-            .padding(.bottom, 10)
+            .frame(height: 122 * scale)
+            // The value over the highest point may stand above the plot, and
+            // `xLabels` stands below it.
+            .padding(.top, 12)
+            .padding(.bottom, 17 * scale)
         }
+        .padding(.bottom, 11)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilitySummary)
-    }
-
-    private var accessibilitySummary: String {
-        let rows = points.map { "\($0.label) \(Viz.shortNumber($0.value))" }
-        return ([title] + rows).filter { !$0.isEmpty }.joined(separator: ", ")
+        .accessibilityLabel(Viz.summary(title, focus, points.map { "\($0.label) \(Viz.number($0.value))" }))
     }
 }
 
-private struct DonutView: View {
+/// Parts of a whole on one divided bar. Lengths compare more exactly than the
+/// angles of a donut, and the names stand under their own parts.
+private struct ShareView: View {
     let title: String
     let items: [VisualItem]
+    var focus = VisualFocus()
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.textScale) private var scale
     @State private var hoveredIndex: Int? = nil
 
-    /// Six slices and a legend is the most the panel draws without shrinking
-    /// either; the rest folds into one bucket.
-    private var slices: [VisualItem] {
+    /// At most six parts: the smallest beyond that join "other".
+    private var parts: [VisualItem] {
         guard items.count > 6 else { return items }
-        let head = Array(items.prefix(5))
-        let rest = items.dropFirst(5).reduce(0) { $0 + $1.value }
-        return head + [VisualItem(label: "其他", value: rest, note: nil)]
-    }
-
-    private var total: Double { slices.reduce(0) { $0 + $1.value } }
-
-    private var activeIndex: Int {
-        if let hoveredIndex, slices.indices.contains(hoveredIndex) { return hoveredIndex }
-        return 0
-    }
-
-    private func sliceColor(at index: Int, label: String) -> Color {
-        let palette = Viz.categoricalPalette(colorScheme)
-        if ["其他", "其它", "其余", "other", "others", "rest"].contains(label.lowercased()) {
-            return palette.last ?? Viz.otherBar(colorScheme)
-        }
-        return palette[index % max(palette.count - 1, 1)]
+        let rest = items[5...].reduce(0) { $0 + $1.value }
+        let name = items.last { VisualSpecParser.isOther($0.label) }?.label ?? VisualWords.text("viz.other", like: title + items[0].label)
+        return Array(items.prefix(5)) + [VisualItem(label: name, value: rest, note: nil)]
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if !title.isEmpty {
-                VizHeader(title: title)
-            }
-            HStack(alignment: .center, spacing: 16) {
-                ZStack {
-                    Chart(Array(slices.enumerated()), id: \.offset) { index, slice in
-                        let dimmed = hoveredIndex != nil && hoveredIndex != index
-                        SectorMark(
-                            angle: .value("Value", slice.value),
-                            innerRadius: .ratio(0.64),
-                            angularInset: 2
-                        )
-                        .cornerRadius(3.5)
-                        .foregroundStyle(sliceColor(at: index, label: slice.label).opacity(dimmed ? 0.30 : 1.0))
-                    }
-                    .chartLegend(.hidden)
-                    .frame(width: 92, height: 92)
+        let parts = parts
+        let total = max(parts.map(\.value).reduce(0, +), 0.0001)
+        let shares = parts.map { $0.value / total }
+        let percents = shares.map { $0 > 0 && $0 < 0.01 ? "<1%" : "\(Int(($0 * 100).rounded()))%" }
+        let lead = focus.highlight.flatMap { named in parts.firstIndex { $0.label == named } } ?? 0
+        let colors = tints(count: parts.count, lead: lead)
+        // The card width at which every name fits under its part.
+        let needed = parts.indices.map {
+            (Viz.width([parts[$0].label, percents[$0]], 11.5 * scale, weight: .semibold) + 5) / max(shares[$0], 0.001)
+        }.max() ?? 0
 
-                    if slices.indices.contains(activeIndex) {
-                        let active = slices[activeIndex]
-                        VStack(spacing: 1) {
-                            Text(percent(active.value))
-                                .font(.sf(14, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(Tokens.text1)
-                            Text(active.label)
-                                .font(.sf(9.5, weight: .medium))
-                                .foregroundStyle(Tokens.text3)
-                                .lineLimit(1)
-                                .frame(maxWidth: 52)
+        VStack(alignment: .leading, spacing: 10) {
+            VizHeading(title: title, focus: focus)
+            VStack(alignment: .leading, spacing: 7) {
+                GeometryReader { geo in
+                    HStack(spacing: gap) {
+                        ForEach(Array(parts.enumerated()), id: \.offset) { i, _ in
+                            Rectangle()
+                                .fill(colors[i])
+                                .opacity(hoveredIndex == nil || hoveredIndex == i ? 1 : 0.6)
+                                .frame(width: segment(shares[i], of: geo.size.width, count: parts.count))
+                                .onHover { hoveredIndex = $0 ? i : (hoveredIndex == i ? nil : hoveredIndex) }
                         }
-                        .allowsHitTesting(false)
                     }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(slices.enumerated()), id: \.offset) { index, slice in
-                        let isHovered = hoveredIndex == index
-                        HStack(spacing: 7) {
-                            Circle()
-                                .fill(sliceColor(at: index, label: slice.label))
-                                .frame(width: 7, height: 7)
-                            Text(slice.label)
-                                .font(isHovered ? Viz.rowStrong : Viz.row)
-                                .foregroundStyle(Tokens.text1)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer(minLength: 6)
-                            if let note = slice.note, !note.isEmpty {
-                                Text(note)
-                                    .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
-                                    .foregroundStyle(Tokens.text3)
-                                    .lineLimit(1)
+                .frame(height: 26 * scale)
+                // Names go under the parts only when each fits its own.
+                ViewThatFits(in: .horizontal) {
+                    GeometryReader { geo in
+                        HStack(alignment: .top, spacing: gap) {
+                            ForEach(Array(parts.enumerated()), id: \.offset) { i, part in
+                                let trailing = i == parts.count - 1 && parts.count > 1
+                                VStack(alignment: trailing ? .trailing : .leading, spacing: 1) {
+                                    label(part.label, i, lead)
+                                    label(percents[i], i, lead)
+                                }
+                                .frame(width: segment(shares[i], of: geo.size.width, count: parts.count),
+                                       alignment: trailing ? .trailing : .leading)
                             }
-                            Text(percent(slice.value))
-                                .font(isHovered ? Viz.valueStrong : Viz.value)
-                                .foregroundStyle(isHovered ? Tokens.text1 : Tokens.text2)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(isHovered ? Viz.rowHoverFill(colorScheme) : .clear)
-                        )
-                        .contentShape(Rectangle())
-                        .onHover { inside in
-                            withAnimation(.easeOut(duration: Tokens.rowFade)) {
-                                hoveredIndex = inside ? index : (hoveredIndex == index ? nil : hoveredIndex)
+                    }
+                    .frame(minWidth: needed, idealWidth: needed, maxWidth: .infinity)
+                    .frame(height: 31 * scale)
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(Array(parts.enumerated()), id: \.offset) { i, part in
+                            HStack(spacing: 7) {
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .fill(colors[i])
+                                    .frame(width: 9 * scale, height: 9 * scale)
+                                label(part.label, i, lead)
+                                Spacer(minLength: 8)
+                                label(percents[i], i, lead)
                             }
                         }
                     }
                 }
-                .padding(.trailing, -6)
             }
-            .padding(.vertical, Viz.bodyPadding)
         }
+        .padding(.bottom, 13)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilitySummary)
+        .accessibilityLabel(Viz.summary(title, focus, parts.indices.map { "\(parts[$0].label) \(percents[$0])" }))
     }
 
-    private func percent(_ value: Double) -> String {
-        guard total > 0 else { return "0%" }
-        return "\(Int((value / total * 100).rounded()))%"
+    private let gap: CGFloat = 1.5
+
+    private func segment(_ share: Double, of width: CGFloat, count: Int) -> CGFloat {
+        max(2, (width - gap * CGFloat(count - 1)) * share)
     }
 
-    private var accessibilitySummary: String {
-        let rows = slices.map { "\($0.label) \(percent($0.value))" }
-        return ([title] + rows).filter { !$0.isEmpty }.joined(separator: ", ")
+    private func label(_ text: String, _ i: Int, _ lead: Int) -> some View {
+        Text(text)
+            .sfFont(11.5, weight: i == lead ? .semibold : .regular)
+            .monospacedDigit()
+            .foregroundStyle(i == lead || i == hoveredIndex ? Tokens.text1 : Tokens.text2)
+            .lineLimit(1)
+    }
+
+    /// The part the chart is about takes the focus colour, wherever it stands.
+    private func tints(count: Int, lead: Int) -> [Color] {
+        var steps = Viz.shares(colorScheme)
+        let first = steps.removeFirst()
+        return (0..<count).map { i in i == lead ? first : steps[min(i < lead ? i : i - 1, steps.count - 1)] }
+    }
+}
+
+/// Before and after on one line per thing: a pale dot, a full one, and the
+/// distance between them.
+private struct CompareView: View {
+    let title: String
+    let note: String?
+    let pairs: [VisualPair]
+    let before: String
+    let after: String
+    var focus = VisualFocus()
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.textScale) private var scale
+    @State private var hoveredIndex: Int? = nil
+
+    private var domain: (lo: Double, hi: Double) {
+        let all = pairs.flatMap { [$0.before, $0.after] }
+        let lo = all.min() ?? 0, hi = all.max() ?? 1
+        return hi > lo ? (lo, hi) : (lo - 1, hi + 1)
+    }
+
+    var body: some View {
+        let labelWidth = Viz.width(pairs.map(\.label), Viz.label * scale, weight: .semibold)
+        let numbers = Viz.numbers(pairs.flatMap { [$0.before, $0.after] })
+        let numberWidth = Viz.width(numbers, Viz.label * scale, weight: .semibold)
+        let stacked = labelWidth > 118 * scale
+        let pitch = (stacked ? 42 : 26) * scale
+        let dot = 10 * scale
+        let (lo, hi) = domain
+
+        VStack(alignment: .leading, spacing: 9) {
+            VizHeading(title: title, focus: focus, detail: [note])
+            HStack(spacing: 14) {
+                key(before, Viz.context(colorScheme))
+                key(after, Viz.focus(colorScheme))
+            }
+            GeometryReader { geo in
+                let left = (stacked ? 0 : labelWidth + 10) + numberWidth + 7 + dot / 2
+                let room = max(20, geo.size.width - left - numberWidth - 7 - dot / 2)
+                ZStack(alignment: .topLeading) {
+                    ForEach(Array(pairs.enumerated()), id: \.offset) { i, pair in
+                        let named = pair.label == focus.highlight
+                        let lit = named || hoveredIndex == i
+                        let y = CGFloat(i) * pitch
+                        let mid = y + (stacked ? 30 * scale : pitch / 2)
+                        let from = left + room * (pair.before - lo) / (hi - lo)
+                        let to = left + room * (pair.after - lo) / (hi - lo)
+                        Text(pair.label)
+                            .sfFont(Viz.label, weight: named ? .semibold : .regular)
+                            .foregroundStyle(lit ? Tokens.text1 : Tokens.text2)
+                            .lineLimit(1)
+                            .frame(width: stacked ? geo.size.width : labelWidth,
+                                   height: stacked ? 18 * scale : pitch, alignment: stacked ? .leading : .trailing)
+                            .offset(y: y)
+                        Capsule()
+                            .fill(Viz.context(colorScheme))
+                            .frame(width: abs(to - from), height: 2.5 * scale)
+                            .position(x: (from + to) / 2, y: mid)
+                        Circle().fill(Viz.context(colorScheme)).frame(width: dot, height: dot).position(x: from, y: mid)
+                        Circle().fill(Viz.focus(colorScheme)).frame(width: dot, height: dot).position(x: to, y: mid)
+                        number(numbers[i * 2], false, leading: from <= to, at: from, mid, numberWidth, dot)
+                        number(numbers[i * 2 + 1], true, leading: from > to, at: to, mid, numberWidth, dot)
+                    }
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            var row: Int?
+                            if case .active(let p) = phase { row = min(max(Int(p.y / pitch), 0), pairs.count - 1) }
+                            if row != hoveredIndex { hoveredIndex = row }
+                        }
+                }
+            }
+            .frame(height: pitch * CGFloat(pairs.count))
+        }
+        .padding(.bottom, 12)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Viz.summary(title, focus, pairs.map {
+            "\($0.label) \(before) \(Viz.number($0.before)) \(after) \(Viz.number($0.after))"
+        }))
+    }
+
+    private func number(_ value: String, _ strong: Bool, leading: Bool, at x: CGFloat, _ y: CGFloat,
+                        _ width: CGFloat, _ dot: CGFloat) -> some View {
+        Text(value)
+            .sfFont(Viz.label, weight: strong ? .semibold : .regular)
+            .monospacedDigit()
+            .foregroundStyle(strong ? Tokens.text1 : Tokens.text3)
+            .fixedSize()
+            .frame(width: width, alignment: leading ? .trailing : .leading)
+            .position(x: leading ? x - dot / 2 - 5 - width / 2 : x + dot / 2 + 5 + width / 2, y: y)
+    }
+
+    private func key(_ text: String, _ color: Color) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 8 * scale, height: 8 * scale)
+            Text(text).sfFont(11).foregroundStyle(Tokens.text3).lineLimit(1)
+        }
     }
 }
 
@@ -871,7 +1165,7 @@ private struct StatView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var deltaTint: Color {
-        guard let delta else { return Viz.accent(colorScheme) }
+        guard let delta else { return Viz.focus(colorScheme) }
         let trimmed = delta.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("+") || trimmed.hasPrefix("↑") {
             return Viz.positive(colorScheme)
@@ -879,7 +1173,7 @@ private struct StatView: View {
         if trimmed.hasPrefix("-") || trimmed.hasPrefix("−") || trimmed.hasPrefix("↓") {
             return Viz.negative(colorScheme)
         }
-        return Viz.accent(colorScheme)
+        return Viz.focus(colorScheme)
     }
 
     var body: some View {
@@ -887,12 +1181,12 @@ private struct StatView: View {
             VStack(alignment: .leading, spacing: 3) {
                 if !label.isEmpty {
                     Text(label)
-                        .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                        .sfFont(Tokens.TypeSize.meta, weight: .medium)
                         .foregroundStyle(Tokens.text3)
                         .lineLimit(1)
                 }
                 Text(value)
-                    .font(.sf(Tokens.TypeSize.figure, weight: .semibold))
+                    .sfFont(Tokens.TypeSize.figure, weight: .semibold)
                     .foregroundStyle(Tokens.text1)
                     .monospacedDigit()
                     .lineLimit(1)
@@ -902,7 +1196,7 @@ private struct StatView: View {
                 VStack(alignment: .trailing, spacing: 4) {
                     if let delta {
                         Text(delta)
-                            .font(.sf(Tokens.TypeSize.meta, weight: .semibold).monospacedDigit())
+                            .sfFont(Tokens.TypeSize.meta, weight: .semibold).monospacedDigit()
                             .foregroundStyle(deltaTint)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
@@ -942,7 +1236,7 @@ private struct EntityCardView: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(entity.title)
-                        .font(.sf(13, weight: .semibold))
+                        .sfFont(13, weight: .semibold)
                         .foregroundStyle(Tokens.text1)
                         .fixedSize(horizontal: false, vertical: true)
                     if let subtitle = entity.subtitle {
@@ -978,7 +1272,7 @@ private struct EntityCardView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text(label)
-                            .font(.sf(11, weight: .medium))
+                            .sfFont(11, weight: .medium)
                         Image(icon: "arrow.up.right")
                             .font(.system(size: 9, weight: .semibold))
                     }
@@ -1013,28 +1307,29 @@ struct VisualSkeletonView: View {
         VStack(alignment: .leading, spacing: 0) {
             RoundedRectangle(cornerRadius: 3)
                 .fill(Viz.trackFill(colorScheme))
-                .frame(width: 96, height: 9)
-                .padding(.top, 13)
-                .padding(.bottom, 11)
-            Rectangle()
-                .fill(Viz.divider(colorScheme))
-                .frame(height: 0.5)
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach([0.85, 0.62, 0.44], id: \.self) { ratio in
-                    VStack(alignment: .leading, spacing: 5) {
-                        RoundedRectangle(cornerRadius: 3)
+                .frame(width: 150, height: 10)
+                .padding(.top, 15)
+            RoundedRectangle(cornerRadius: 3)
+                .fill(Viz.trackFill(colorScheme))
+                .frame(width: 84, height: 8)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
+            ForEach([(44, 0.85), (30, 0.62), (52, 0.44)], id: \.0) { label, ratio in
+                HStack(spacing: 9) {
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Viz.trackFill(colorScheme))
+                        .frame(width: CGFloat(label), height: 8)
+                        .frame(width: 52, alignment: .trailing)
+                    GeometryReader { geo in
+                        Viz.barShape(geo.size.width * ratio, onAxis: false)
                             .fill(Viz.trackFill(colorScheme))
-                            .frame(width: 72, height: 8)
-                        GeometryReader { geo in
-                            Capsule(style: .continuous)
-                                .fill(Viz.trackFill(colorScheme))
-                                .frame(width: geo.size.width * ratio)
-                        }
-                        .frame(height: 7)
+                            .frame(width: geo.size.width * ratio)
                     }
+                    .frame(height: 15)
                 }
+                .frame(height: 24)
             }
-            .padding(.vertical, 12)
+            Color.clear.frame(height: 12)
         }
         .padding(.horizontal, 14)
         .frame(minWidth: 240, idealWidth: 300, maxWidth: .infinity, alignment: .leading)
@@ -1184,11 +1479,11 @@ struct MessagesAccessCard: View {
                 .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
             VStack(alignment: .leading, spacing: 2) {
                 Text(L("permissions.messages"))
-                    .font(.sf(Tokens.TypeSize.form, weight: .semibold))
+                    .sfFont(Tokens.TypeSize.form, weight: .semibold)
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                 Text(L(granted ? "connector.messages.summary" : "connector.messages.needsAccess"))
-                    .font(.sf(Tokens.TypeSize.meta))
+                    .sfFont(Tokens.TypeSize.meta)
                     .foregroundStyle(palette.muted)
                     .lineLimit(2)
             }
@@ -1198,7 +1493,7 @@ struct MessagesAccessCard: View {
                     Image(icon: "checkmark")
                         .font(.system(size: 10.5, weight: .bold))
                     Text("Connected")
-                        .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                        .sfFont(Tokens.TypeSize.meta, weight: .semibold)
                 }
                 .foregroundStyle(palette.ink)
                 .padding(.horizontal, 12)
@@ -1210,7 +1505,7 @@ struct MessagesAccessCard: View {
                     ScreenPermissionGuideController.shared.showFullDiskAccessGuide()
                 } label: {
                     Text(L("connector.messages.grant"))
-                        .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                        .sfFont(Tokens.TypeSize.meta, weight: .semibold)
                         .foregroundStyle(palette.buttonInk)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
@@ -1287,12 +1582,12 @@ struct ConnectorInviteCard: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(connector.title)
-                                .font(.sf(Tokens.TypeSize.form, weight: .semibold))
+                                .sfFont(Tokens.TypeSize.form, weight: .semibold)
                                 .foregroundStyle(palette.ink)
                                 .lineLimit(1)
                             if connector.composio {
                                 Text("Third-party")
-                                    .font(.sf(Tokens.TypeSize.caption, weight: .medium))
+                                    .sfFont(Tokens.TypeSize.caption, weight: .medium)
                                     .foregroundStyle(palette.ink.opacity(0.88))
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1.5)
@@ -1389,7 +1684,7 @@ struct ConnectorInviteCard: View {
                         .foregroundStyle(palette.muted)
                 )
                 .textFieldStyle(.plain)
-                .font(.sf(Tokens.TypeSize.meta))
+                .sfFont(Tokens.TypeSize.meta)
                 .foregroundStyle(palette.ink)
                 .tint(palette.ink)
                 .padding(.horizontal, 10)
@@ -1404,7 +1699,7 @@ struct ConnectorInviteCard: View {
                             .foregroundStyle(palette.muted)
                     )
                     .textFieldStyle(.plain)
-                    .font(.sf(Tokens.TypeSize.meta))
+                    .sfFont(Tokens.TypeSize.meta)
                     .foregroundStyle(palette.ink)
                     .tint(palette.ink)
                     .padding(.horizontal, 10)
@@ -1419,7 +1714,7 @@ struct ConnectorInviteCard: View {
                         auth.submitCredentials(connector, account: loginAccount, password: loginPassword)
                     } label: {
                         Text(L(isHA ? "connector.ha.submit" : "connector.midea.submit"))
-                            .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                            .sfFont(Tokens.TypeSize.meta, weight: .semibold)
                             .foregroundStyle(palette.buttonInk)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
@@ -1453,7 +1748,7 @@ struct ConnectorInviteCard: View {
                 Image(icon: "checkmark")
                     .font(.system(size: 10.5, weight: .bold))
                 Text("Connected")
-                    .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                    .sfFont(Tokens.TypeSize.meta, weight: .semibold)
             }
             .foregroundStyle(palette.ink)
             .padding(.horizontal, 12)
@@ -1465,7 +1760,7 @@ struct ConnectorInviteCard: View {
                 auth.cancel()
             } label: {
                 Text(L("connector.cancel"))
-                    .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                    .sfFont(Tokens.TypeSize.meta, weight: .semibold)
                     .foregroundStyle(palette.ink)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 6)
@@ -1478,7 +1773,7 @@ struct ConnectorInviteCard: View {
                 auth.requestConnect(connector, fromChat: true)
             } label: {
                 Text(L("connector.connect"))
-                    .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                    .sfFont(Tokens.TypeSize.meta, weight: .semibold)
                     .foregroundStyle(palette.buttonInk)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
@@ -1499,37 +1794,92 @@ struct ConnectorInviteCard: View {
         switch phase {
         case .code(let code):
             Text(L("connector.code", code))
-                .font(.sf(Tokens.TypeSize.meta))
+                .sfFont(Tokens.TypeSize.meta)
                 .foregroundStyle(palette.muted)
                 .lineLimit(2)
         case .qrCode:
             Text(L("connector.mijia.scan"))
-                .font(.sf(Tokens.TypeSize.meta))
+                .sfFont(Tokens.TypeSize.meta)
                 .foregroundStyle(palette.muted)
                 .lineLimit(2)
         case .credentials:
             Text(L(connector.id == "homeassistant" ? "connector.ha.signIn" : "connector.midea.signIn"))
-                .font(.sf(Tokens.TypeSize.meta))
+                .sfFont(Tokens.TypeSize.meta)
                 .foregroundStyle(palette.muted)
                 .lineLimit(2)
         case .waiting:
             Text(L(connector.qrLogin || connector.credentialsLogin ? "telegram.checking" : "connector.waiting"))
-                .font(.sf(Tokens.TypeSize.meta))
+                .sfFont(Tokens.TypeSize.meta)
                 .foregroundStyle(palette.muted)
                 .lineLimit(1)
         case .failed(let message):
             Text(message)
-                .font(.sf(Tokens.TypeSize.meta))
+                .sfFont(Tokens.TypeSize.meta)
                 .foregroundStyle(palette.ink)
                 .lineLimit(2)
         case .idle:
             let text = (reason?.isEmpty == false ? reason : nil) ?? connector.summary
             if !text.isEmpty {
                 Text(text)
-                    .font(.sf(Tokens.TypeSize.meta))
+                    .sfFont(Tokens.TypeSize.meta)
                     .foregroundStyle(palette.muted)
                     .lineLimit(2)
             }
         }
     }
 }
+
+#if DEBUG
+/// Charts drawn to PNGs by the running app, off screen: a distributed
+/// notification `com.notch.visualsnapshot` with `in` (a JSON array of viz
+/// blocks), `out` (a path prefix), `look` (light, dark) and `accent`.
+@MainActor
+enum VisualSnapshot {
+    static func install() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.notch.visualsnapshot"), object: nil, queue: .main
+        ) { note in
+            let info = (note.userInfo as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
+            MainActor.assumeIsolated { draw(info) }
+        }
+    }
+
+    private static func draw(_ info: [String: String]) {
+        guard let path = info["in"], let out = info["out"],
+              let data = FileManager.default.contents(atPath: path),
+              let blocks = try? JSONSerialization.jsonObject(with: data) as? [Any] else { return }
+        let scheme: ColorScheme = info["look"] == "light" ? .light : .dark
+        Viz.previewAccent = info["accent"].flatMap(AccentChoice.init)
+        defer { Viz.previewAccent = nil }
+        let specs = blocks.map { block -> VisualSpec? in
+            guard let json = try? JSONSerialization.data(withJSONObject: block) else { return nil }
+            return VisualSpecParser.parse(String(decoding: json, as: UTF8.self), language: "viz")
+        }
+        let columns = max(1, Int(info["columns"] ?? "") ?? 3)
+        let sheet = HStack(alignment: .top, spacing: 16) {
+            ForEach(0..<columns, id: \.self) { column in
+                VStack(spacing: 16) {
+                    ForEach(specs.indices.filter { $0 % columns == column }, id: \.self) { i in
+                        if let spec = specs[i] { VisualBlockView(spec: spec) } else { Text("block \(i) did not parse") }
+                    }
+                    if column == columns - 1 { VisualSkeletonView() }
+                }
+                .frame(width: CGFloat(Double(info["width"] ?? "") ?? 340))
+            }
+        }
+        .padding(20)
+        .background(Color(nsColor: NSColor(white: scheme == .dark ? 0.1 : 1, alpha: 1)))
+        .environment(\.colorScheme, scheme)
+        .environment(\.textScale, CGFloat(Double(info["scale"] ?? "") ?? 1))
+        let renderer = ImageRenderer(content: sheet)
+        renderer.scale = 2
+        var image: CGImage?
+        NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            image = renderer.cgImage
+        }
+        guard let image,
+              let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return }
+        try? png.write(to: URL(fileURLWithPath: out))
+    }
+}
+#endif

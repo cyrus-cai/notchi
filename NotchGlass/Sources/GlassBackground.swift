@@ -212,6 +212,8 @@ struct GlassMaterial: View {
     /// The floating card follows the system's appearance (`SystemAppearance`):
     /// in light mode its glass is white and its ink dark. The island stays dark.
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var look = AppearanceStore.shared
+    @ObservedObject private var glass = GlassStore.shared
     private var light: Bool { floating && colorScheme == .light }
 
     /// The base darkening baked into the native glass material as a tint (see
@@ -233,7 +235,8 @@ struct GlassMaterial: View {
     /// the originally tuned darkness: 1−(1−tint)(1−veil) = target.
     private func veilAlpha(_ target: Double) -> Double {
         guard tintBaked else { return target }
-        return max(0, (target - GlassMaterial.bakedTint) / (1 - GlassMaterial.bakedTint))
+        let baked = GlassMaterial.bakedTint * glass.level.tintScale
+        return max(0, (target - baked) / (1 - baked))
     }
 
     var body: some View {
@@ -249,12 +252,14 @@ struct GlassMaterial: View {
         // separate `.clipShape` on top of it would be a second offscreen pass.
         ZStack {
             if let staticGlass {
-                shape.fill(Self.staticFill(staticGlass, light: light))
+                shape.fill(Self.staticFill(staticGlass, light: light, glass: glass.level))
             } else {
                 shape.fill(.clear).nativeGlass(in: shape, tint: light ? .white : .black,
                                                frosted: light)
             }
             darkVeil
+            // Not on a bubble: its own tint carries the colour.
+            if expanded, !floating { AccentGlow() }
             // The raking diagonal gloss over the lower body — pure gradient
             // (no offscreen `.drawingGroup()` IOSurface), faded in when open.
             if expanded {
@@ -286,7 +291,7 @@ struct GlassMaterial: View {
                 ZStack {
                     // Light mode keeps the whole material: the bottom fade
                     // read as a strong change in transparency on white glass.
-                    shape.fill(.black).opacity(expanded && !light ? 0 : 1)
+                    shape.fill(.black).opacity(expanded && !light ? (glass.level.isOpaque ? 1 : 0) : 1)
                     // A rectangle of the gradient, cut to the shape. Filled
                     // into the shape's path it was a CoreGraphics shading the
                     // size of the panel, redrawn on the CPU on every frame of
@@ -459,7 +464,8 @@ struct GlassMaterial: View {
             // toward the bottom is not here: the material's mask fades glass
             // and veil together (`bottomFade`), which a veil
             // alone can't do over the baked tint.
-            let glassBody = 0.82
+            let glassBody = glass.level.lerp(0.72, 0.82)
+            let bodyScale = glass.level.lerp(0.88, 1)
 
             ZStack {
                 // The capsule's veil: one even tint, no camera zone to fuse with.
@@ -472,16 +478,16 @@ struct GlassMaterial: View {
                 if expanded, light {
                     // Light mode: white glass, denser at the top.
                     LinearGradient(
-                        colors: [.white.opacity(veilAlpha(GlassMaterial.lightTopTint)),
-                                 .white.opacity(veilAlpha(GlassMaterial.lightBottomTint))],
+                        colors: [GlassMaterial.mist(veilAlpha(GlassMaterial.lightTopTint * bodyScale)),
+                                 GlassMaterial.mist(veilAlpha(GlassMaterial.lightBottomTint * bodyScale))],
                         startPoint: .top, endPoint: .bottom
                     )
                 } else if expanded, floating {
                     // No camera zone to hold black: the body tint eases from
                     // the top toward a lighter bottom.
                     LinearGradient(
-                        colors: [.black.opacity(veilAlpha(glassBody)),
-                                 .black.opacity(veilAlpha(GlassMaterial.floatingBottomTint))],
+                        colors: [GlassMaterial.smoke(veilAlpha(glassBody)),
+                                 GlassMaterial.smoke(veilAlpha(GlassMaterial.floatingBottomTint * bodyScale))],
                         startPoint: .top, endPoint: .bottom
                     )
                 } else if expanded {
@@ -492,8 +498,8 @@ struct GlassMaterial: View {
                         stops: [
                             .init(color: .black,                                  location: 0.0),
                             .init(color: .black,                                  location: solidEnd),
-                            .init(color: .black.opacity(veilAlpha(glassBody)),    location: meltEnd),
-                            .init(color: .black.opacity(veilAlpha(glassBody)),    location: 1.0),
+                            .init(color: GlassMaterial.smoke(veilAlpha(glassBody)),    location: meltEnd),
+                            .init(color: GlassMaterial.smoke(veilAlpha(glassBody)),    location: 1.0),
                         ],
                         startPoint: .top, endPoint: .bottom
                     )
@@ -629,10 +635,30 @@ extension View {
     /// slab (the iOS Control-Center look); our own even dark veil supplies the
     /// smoked tint and keeps text legible. Reused by the quick-tools popover so it
     /// shares the panel's glass instead of an opaque slab.
-    @ViewBuilder
+    /// The glass level chosen in Settings applies here, for every surface:
+    /// lighter tint toward clear, a plain fill under Reduce Transparency.
     func nativeGlass<S: Shape>(in shape: S, tintOpacity: Double = GlassMaterial.bakedTint,
                                tint: Color = .black, frosted: Bool = false) -> some View {
-        if #available(macOS 26.0, *) {
+        modifier(NativeGlass(shape: shape, tintOpacity: tintOpacity, tint: tint, frosted: frosted))
+    }
+}
+
+private struct NativeGlass<S: Shape>: ViewModifier {
+    let shape: S
+    let tintOpacity: Double
+    let tint: Color
+    let frosted: Bool
+    @ObservedObject private var look = AppearanceStore.shared
+    @ObservedObject private var glass = GlassStore.shared
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        // Callers say black or white glass; the accent says which black or white.
+        let body = tint == .white ? GlassMaterial.mist : tint == .black ? GlassMaterial.smoke : tint
+        let fill = tint == .white ? GlassMaterial.opaqueLight : GlassMaterial.opaqueDark
+        if glass.level.isOpaque {
+            content.background(shape.fill(fill))
+        } else if #available(macOS 26.0, *) {
             // The tint bakes the panel's BASE darkening into the glass material
             // itself instead of leaving it all to the SwiftUI veil above. The
             // system renders the glass in its own backdrop layer whose geometry
@@ -645,10 +671,12 @@ extension View {
             // tint from its own stops so the settled look is unchanged.
             // `frosted`: the blurred `.regular` glass, for the light card,
             // where the `.clear` glass's refraction showed through the text.
-            self.glassEffect((frosted ? Glass.regular : Glass.clear)
-                                .tint(tint.opacity(tintOpacity)), in: shape)
+            content
+                .glassEffect((frosted ? Glass.regular : Glass.clear)
+                                    .tint(body.opacity(tintOpacity * glass.level.tintScale)), in: shape)
         } else {
-            self.background(LegacyGlassBackdrop(light: tint == .white).clipShape(shape))
+            content
+                .background(LegacyGlassBackdrop(light: tint == .white).clipShape(shape))
         }
     }
 }
@@ -700,22 +728,43 @@ extension EnvironmentValues {
 }
 
 extension GlassMaterial {
+    /// The colours the glass is made of, from the accent chosen in Settings.
+    /// Black and white in the original look.
+    /// `smoke(_:)` and `mist(_:)` are the veils over it. A coloured glass is
+    /// smoked slightly darker, so a white page behind does not grey its hue.
+    static func smoke(_ opacity: Double) -> Color { smoke.opacity(dense(opacity)) }
+    static func mist(_ opacity: Double) -> Color { mist.opacity(dense(opacity)) }
+    private static func dense(_ opacity: Double) -> Double {
+        guard opacity > 0 else { return opacity }
+        // The share of light each veil lets through, next to its own opacity.
+        // Toward Smoked it drops, but never to 0: the glass stays see-through.
+        let level = GlassStore.shared.level
+        let through = AppearanceStore.shared.palette.isOriginal ? level.lerp(1, 1, 0.55) : level.lerp(1, 0.7, 0.38)
+        return 1 - (1 - opacity) * through
+    }
+    static var smoke: Color { Color(nsColor: AppearanceStore.shared.palette.smoke) }
+    static var mist: Color { Color(nsColor: AppearanceStore.shared.palette.mist) }
+    /// The plain fills drawn in place of glass at `GlassLevel.opaque`.
+    static var opaqueDark: Color { Color(nsColor: AppearanceStore.shared.palette.solidDark) }
+    static var opaqueLight: Color { Color(nsColor: AppearanceStore.shared.palette.solidLight) }
+
     /// The fill that stands in for the system glass (`ChatGlassStatic`): the
     /// glass's own tint (`bakedTint`) over the light it lets through. On the
     /// card the desktop's blur is under it (`StaticGlassSnapshot.LayerView`),
     /// so the fill is the tint alone and the wallpaper shows through as it
     /// did through the system glass.
-    static func staticFill(_ backdrop: ChatGlassStatic, light: Bool) -> Color {
+    static func staticFill(_ backdrop: ChatGlassStatic, light: Bool, glass: GlassLevel) -> Color {
+        let palette = AppearanceStore.shared.palette
+        if glass.isOpaque { return light ? opaqueLight : opaqueDark }
+        let base: (color: NSColor, alpha: Double)
         switch (backdrop, light) {
-        case (.window, true): return Color.white.opacity(0.72)
-        case (.window, false): return Color(white: 0.20).opacity(0.55)
-        case (.card, true):
+        case (.window, true):  base = (palette.mist, 0.72)
+        case (.window, false): base = (palette.raisedDark, 0.55)
+        case (.card, _):
             if #available(macOS 26.0, *) { return .clear }
-            return Color.white.opacity(0.46)
-        case (.card, false):
-            if #available(macOS 26.0, *) { return .clear }
-            return Color.black.opacity(0.46)
+            base = (light ? palette.mist : palette.smoke, 0.46)
         }
+        return Color(nsColor: base.color).opacity(base.alpha)
     }
 }
 
@@ -773,7 +822,7 @@ struct SmokedGlassDrawing: View {
                           sweepsOnOpen: false,
                           floating: true)
             // Lighter on white glass, where 0.25 read as a deep blue.
-            if let tint { shape.fill(tint.opacity(colorScheme == .light ? 0.14 : 0.25)) }
+            if let tint { shape.fill(AppearanceStore.shared.palette.wash(tint, colorScheme == .light ? 0.14 : 0.25)) }
         }
         .clipShape(shape)
         .overlay(IslandRim(shape: shape))
@@ -802,12 +851,22 @@ struct StaticGlassSnapshot: NSViewRepresentable {
     var tint: Color?
     var backdrop: ChatGlassStatic
     var scheme: ColorScheme
+    @ObservedObject private var look = AppearanceStore.shared
+
+    init(radius: CGFloat, tint: Color?, backdrop: ChatGlassStatic, scheme: ColorScheme) {
+        self.radius = radius
+        self.tint = tint
+        self.backdrop = backdrop
+        self.scheme = scheme
+    }
 
     struct Inputs: Equatable {
         var radius: CGFloat
         var tint: Color?
         var backdrop: ChatGlassStatic
         var scheme: ColorScheme
+        /// The accent the picture was drawn with.
+        var look: AppearanceStore.Look
     }
 
     final class LayerView: NSView {
@@ -819,8 +878,11 @@ struct StaticGlassSnapshot: NSViewRepresentable {
         private var lightGlassClip: NSView?
         private var lightGlass: NSView?
         private let lightShadow = CALayer()
-        private var blurShape: (radius: CGFloat, light: Bool)?
-        private var drawn: (inputs: Inputs, size: CGSize, scale: CGFloat)?
+        private var blurShape: (radius: CGFloat, light: Bool, look: AppearanceStore.Look, level: GlassLevel)?
+        private var drawn: (inputs: Inputs, level: GlassLevel, size: CGSize, scale: CGFloat)?
+        /// Follows the glass slider once it holds still: a picture per bubble
+        /// is too slow for every step of a drag.
+        private var level = GlassStore.shared.settled
         private var lastDraw: CFTimeInterval = 0
         private var redrawQueued = false
         /// Room around the bubble for the light-mode shadow (blur 2.5, 1 pt down).
@@ -846,6 +908,14 @@ struct StaticGlassSnapshot: NSViewRepresentable {
             picture.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
                                "contentsCenter": NSNull()]
             layer?.addSublayer(picture)
+            NotificationCenter.default.addObserver(self, selector: #selector(glassLevelSettled),
+                                                   name: .glassLevelSettled, object: nil)
+        }
+
+        @objc private func glassLevelSettled() {
+            guard level != GlassStore.shared.settled else { return }
+            level = GlassStore.shared.settled
+            needsLayout = true
         }
 
         required init?(coder: NSCoder) { fatalError() }
@@ -865,11 +935,11 @@ struct StaticGlassSnapshot: NSViewRepresentable {
             guard let inputs, bounds.width > 0, bounds.height > 0 else { return }
             placeBlur(inputs)
             let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-            if let drawn, drawn.inputs == inputs, drawn.size == bounds.size, drawn.scale == scale { return }
+            if let drawn, drawn.inputs == inputs, drawn.level == level, drawn.size == bounds.size, drawn.scale == scale { return }
             let now = CACurrentMediaTime()
             // Growing: stretch what there is, keeping the corners, and draw
             // again when the size holds.
-            if let drawn, drawn.inputs == inputs, drawn.scale == scale, now - lastDraw < Self.settle {
+            if let drawn, drawn.inputs == inputs, drawn.level == level, drawn.scale == scale, now - lastDraw < Self.settle {
                 let total = CGSize(width: drawn.size.width + 2 * m, height: drawn.size.height + 2 * m)
                 let corner = min(inputs.radius + m + 2, min(total.width, total.height) / 2 - 1)
                 picture.contentsCenter = CGRect(x: corner / total.width, y: corner / total.height,
@@ -919,16 +989,18 @@ struct StaticGlassSnapshot: NSViewRepresentable {
                     lightShadow.shadowPath = CGPath(roundedRect: bounds, cornerWidth: radius,
                                                     cornerHeight: radius, transform: nil)
                 }
-                if blurShape?.radius != radius || blurShape?.light != light {
+                if blurShape?.radius != radius || blurShape?.light != light || blurShape?.look != inputs.look
+                    || blurShape?.level != level {
                     clip.layer?.cornerRadius = radius
                     if let glass = lightGlass as? NSGlassEffectView {
+                        let palette = AppearanceStore.shared.palette
                         glass.style = light ? .regular : .clear
-                        glass.tintColor = (light ? NSColor.white : NSColor.black)
-                            .withAlphaComponent(GlassMaterial.bakedTint)
+                        glass.tintColor = (light ? palette.mist : palette.smoke)
+                            .withAlphaComponent(GlassMaterial.bakedTint * level.tintScale)
                         glass.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
                         glass.cornerRadius = radius
                     }
-                    blurShape = (radius, light)
+                    blurShape = (radius, light, inputs.look, level)
                 }
                 return
             }
@@ -948,11 +1020,12 @@ struct StaticGlassSnapshot: NSViewRepresentable {
                 return v
             }()
             view.frame = bounds
-            if blurShape?.radius != radius || blurShape?.light != light {
+            if blurShape?.radius != radius || blurShape?.light != light || blurShape?.look != inputs.look
+                    || blurShape?.level != level {
                 view.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
                 view.material = light ? .popover : .hudWindow
                 view.maskImage = Self.roundedMask(radius: radius)
-                blurShape = (radius, light)
+                blurShape = (radius, light, inputs.look, level)
             }
         }
 
@@ -997,7 +1070,7 @@ struct StaticGlassSnapshot: NSViewRepresentable {
             picture.contents = renderer.cgImage
             picture.contentsScale = scale
             picture.contentsCenter = CGRect(x: 0, y: 0, width: 1, height: 1)
-            drawn = (inputs, size, scale)
+            drawn = (inputs, level, size, scale)
             lastDraw = CACurrentMediaTime()
         }
     }
@@ -1005,7 +1078,7 @@ struct StaticGlassSnapshot: NSViewRepresentable {
     func makeNSView(context: Context) -> LayerView { LayerView(frame: .zero) }
 
     func updateNSView(_ view: LayerView, context: Context) {
-        view.inputs = Inputs(radius: radius, tint: tint, backdrop: backdrop, scheme: scheme)
+        view.inputs = Inputs(radius: radius, tint: tint, backdrop: backdrop, scheme: scheme, look: look.look)
     }
 }
 

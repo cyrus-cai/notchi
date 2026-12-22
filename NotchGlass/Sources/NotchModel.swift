@@ -1989,7 +1989,7 @@ final class NotchModel: ObservableObject {
             } else if slashHighlight >= slashMatches.count {
                 slashHighlight = max(slashMatches.count - 1, 0)
             }
-            if text == "/" { refreshAgentSkills(forceReload: true) }
+            if commandQuery == "" { refreshAgentSkills(forceReload: true) }
             // Any real edit ends an ↑/↓ recall session, so the next ↑ starts fresh
             // from the newest item. `isRecallingText` shields the recall's own
             // fill from tripping this (it writes `text` too).
@@ -3165,10 +3165,9 @@ final class NotchModel: ObservableObject {
                 + "\(context.recentReports.count), the first at \(taskIndexFormatter.string(from: first.at)). "
                 + "The user quoted or reacted on \(answered.count) of them"
                 + (answered.last.map { "; the last one at \(taskIndexFormatter.string(from: $0.at))" } ?? "")
-                + ".] When the user has answered none of them for days, say so in one line in your next "
-                + "report and ask whether to change what it reports or when, unless the user already "
-                + "answered that question: here, or when this loop or another loop asked it (their replies "
-                + "listed above, such as \"keep going\", hold for every loop). Then do not ask. You keep running unless the user says otherwise.\n\n"
+                + ".] Silence from the user is not a question for you to raise: a loop keeps running "
+                + "until the user stops or changes it, and they do that by saying so. What to report and "
+                + "when to stay silent comes from your task text and the user's words; follow them.\n\n"
         }
         if !context.unseenRounds.isEmpty {
             let times = context.unseenRounds.suffix(6).map { taskIndexFormatter.string(from: $0) }
@@ -3808,94 +3807,80 @@ final class NotchModel: ObservableObject {
         }
     }
 
-    // MARK: - The `/` command menu
+    // MARK: - The command menu (`/` or `@`)
 
-    /// One row of the `/` menu. The menu's original four rows are *modes* — a
-    /// `/` on the fresh prompt pins the next line's destination, exactly what the
-    /// pill and the Tab cycle already reach. A user-defined prompt shortcut is a
-    /// second kind of row with the same shape: pin it and Enter runs the input
-    /// through that shortcut's instruction. Codex skills are the third kind: they
-    /// arm Agent and leave their explicit `$name` invocation in the input.
+    /// One row of the command menu. `/` and `@` open the same list: the built-in
+    /// commands, then the user's prompt shortcuts (pin one and Enter runs the
+    /// input through its instruction), then Codex skills, which arm Agent and
+    /// leave their explicit `$name` invocation in the input.
     enum SlashMatch: Identifiable {
-        case mode(SlashCommand)
+        case command(SlashCommand)
         case shortcut(PromptShortcut)
         case skill(CodexCLIService.Skill)
-        case mention(MentionCommand)
 
         var id: String {
             switch self {
-            case .mention(let command): return "mention." + command.rawValue
-            case .mode(let command): return "mode." + command.rawValue
+            case .command(let command): return "command." + command.rawValue
             case .shortcut(let shortcut): return "shortcut." + shortcut.id.uuidString
             case .skill(let skill): return "skill." + skill.name
             }
         }
     }
 
-    /// The four modes a `/` on the empty prompt can pin the next line to. The set
-    /// the pill (Ask ⇄ Agent) and the Tab cycle (Ask → Note → Remind) already
-    /// reach between them — this is the one surface that names all four at once,
-    /// for the people who'd rather type the destination than learn two keys.
+    /// The built-in commands, in menu order. The first five pin where the next
+    /// line goes; the last three attach something to it and are the + menu's
+    /// rows (`captureFullScreenForCurrentComposer`, `pickAttachmentFiles`,
+    /// `pickAttachmentFolder`).
     enum SlashCommand: String, CaseIterable, Identifiable {
-        case ask, capture, remind, agent
-
-        var id: String { rawValue }
-
-        /// The destination word — the SAME string the inline ghost and the bucket
-        /// pill show, so `/note` and the hint beside the caret can't disagree.
-        var title: String { L("hint." + rawValue) }
-
-        /// What the text after the slash matches on: the English command word
-        /// (stable in every UI language — `/note` works on a Chinese interface),
-        /// a couple of natural aliases, and the localized title, so `/记` finds
-        /// 记录 too.
-        var keywords: [String] {
-            let base: [String]
-            switch self {
-            case .ask:    base = ["ask", "chat"]
-            case .capture: base = ["capture", "note", "notes", "memo"]
-            case .remind: base = ["remind", "reminder", "todo"]
-            case .agent:  base = ["agent", "code", "task"]
-            }
-            return base + [title.lowercased()]
-        }
-    }
-
-    /// The rows of the `@` menu. It opens and is driven exactly like the `/`
-    /// menu (same card, keys and highlight); only the rows differ.
-    enum MentionCommand: String, CaseIterable, Identifiable {
-        /// The + menu's three rows (`captureFullScreenForCurrentComposer`,
-        /// `pickAttachmentFiles`, `pickAttachmentFolder`).
+        case ask, capture, remind, agent, issue
         case screenshot, files, folder
-        case issue
 
         var id: String { rawValue }
-        var title: String {
+
+        /// Attaching keeps the line's destination, so these also work with a
+        /// thread up.
+        var isAttachment: Bool {
             switch self {
-            case .screenshot: return L("attach.screenshot")
-            case .files: return L("attach.files")
-            case .folder: return L("attach.folder")
-            case .issue: return L("hint.issue")
+            case .screenshot, .files, .folder: return true
+            case .ask, .capture, .remind, .agent, .issue: return false
             }
         }
 
-        /// The + menu's glyphs, on the same rows here.
-        var symbol: String? {
+        /// A mode's title is the SAME string the inline ghost and the bucket
+        /// pill show; an attachment's is the + menu's.
+        var title: String { L((isAttachment ? "attach." : "hint.") + rawValue) }
+
+        var symbol: String {
             switch self {
+            case .ask: return "bubble.left"
+            case .capture: return "note"
+            case .remind: return "ph.bell"
+            case .agent: return "ph.code"
+            case .issue: return "ph.paper-plane-tilt"
             case .screenshot: return "camera.viewfinder"
             case .files: return "paperclip"
             case .folder: return "folder"
-            case .issue: return nil
             }
         }
 
+        /// What the text after `/` or `@` matches on: the English command word
+        /// (stable in every UI language, so `/note` works on a Chinese
+        /// interface), a few aliases, and the localized title.
         var keywords: [String] {
+            let base: [String]
             switch self {
-            case .screenshot: return ["screenshot", "screen", "capture", "shot", "截图", title.lowercased()]
-            case .files: return ["file", "files", "photo", "image", title.lowercased()]
-            case .folder: return ["folder", "directory", title.lowercased()]
-            case .issue: return ["issue", "bug", "feedback", title.lowercased()]
+            case .ask:     base = ["ask", "chat"]
+            // No "capture": that word means the screenshot. A language whose
+            // title for this mode is "Capture" still matches on the title.
+            case .capture: base = ["note", "notes", "memo"]
+            case .remind:  base = ["remind", "reminder", "todo"]
+            case .agent:   base = ["agent", "code", "task"]
+            case .issue:   base = ["issue", "bug", "feedback"]
+            case .screenshot: base = ["screenshot", "screen", "capture", "shot", "截图"]
+            case .files:   base = ["file", "files", "photo", "image"]
+            case .folder:  base = ["folder", "directory"]
             }
+            return base + [title.lowercased()]
         }
     }
 
@@ -3904,49 +3889,51 @@ final class NotchModel: ObservableObject {
     /// `promptShortcutMode`: it lifts when the field empties.
     @Published var issueMode = false
 
-    /// Which row of the `/` menu the keyboard is on. Kept pinned to the top
+    /// Which row of the command menu the keyboard is on. Kept pinned to the top
     /// whenever the menu is shut (`text.didSet`), so a reopened menu never
     /// inherits a stale highlight.
     @Published var slashHighlight: Int = 0
 
-    /// Is the `/` menu on screen? Only on a FRESH prompt (with a thread up, every
-    /// line is a follow-up), only while the text IS the command — a leading `/`
-    /// with no whitespace after it — and only while something still matches. That
-    /// last clause is what keeps a real line that happens to open with a path
-    /// ("/usr/local, what lives there?") from having its keys eaten: the menu
-    /// drops away the moment the query stops naming a mode.
+    /// Is the command menu on screen? Only while the text IS the command (a
+    /// leading `/` or `@` with no whitespace after it) and only while something
+    /// still matches. That last clause is what keeps a real line that happens to
+    /// open with a path ("/usr/local, what lives there?") from having its keys
+    /// eaten: the menu drops away the moment the query stops naming a row.
     var slashMenuOpen: Bool {
-        // `@` also works on a follow-up: attaching a file is not a mode switch.
-        guard text.hasPrefix("@") || (turns.isEmpty && text.hasPrefix("/")) else { return false }
-        guard !text.dropFirst().contains(where: { $0.isWhitespace || $0.isNewline })
+        guard let commandQuery,
+              !commandQuery.contains(where: { $0.isWhitespace || $0.isNewline })
         else { return false }
         return !slashMatches.isEmpty
     }
 
-    /// The rows the current query leaves standing: the four modes (in the enum's
-    /// declared order so the list never reshuffles under the highlight as you
-    /// type), then every *ready* prompt shortcut and enabled Codex skill after
-    /// them. A bare `/` matches all of them. Agent is offered only when a local
-    /// agent CLI is actually installed — the same gate the bucket pill runs on.
-    /// Prompt shortcuts match on name and prompt; skills match on invocation and
-    /// display name.
+    /// The characters that open the menu. A Chinese input method can send the
+    /// full-width form of either key.
+    private static let commandSigils: Set<Character> = ["/", "@", "\u{FF0F}", "\u{FF20}", "\u{FE6B}"]
+
+    /// What follows the leading `/` or `@`, or nil when the line is not a command.
+    var commandQuery: String? {
+        guard let first = text.first, Self.commandSigils.contains(first) else { return nil }
+        return String(text.dropFirst())
+    }
+
+    /// The rows the current query leaves standing: the built-in commands (in the
+    /// enum's declared order so the list never reshuffles under the highlight as
+    /// you type), then every *ready* prompt shortcut and enabled Codex skill. A
+    /// bare `/` or `@` matches all of them. With a thread up every line is a
+    /// follow-up, so only the attachment commands are offered. Agent is offered
+    /// only when a local agent CLI is actually installed — the same gate the
+    /// bucket pill runs on. Prompt shortcuts match on name and prompt; skills
+    /// match on invocation and display name.
     var slashMatches: [SlashMatch] {
-        if text.hasPrefix("@") {
-            let query = String(text.dropFirst()).lowercased()
-            return MentionCommand.allCases.compactMap { command in
-                guard command != .issue || turns.isEmpty else { return nil }
-                guard query.isEmpty || command.keywords.contains(where: { $0.hasPrefix(query) })
-                else { return nil }
-                return .mention(command)
-            }
-        }
-        let query = text.hasPrefix("/") ? String(text.dropFirst()).lowercased() : ""
-        let modes: [SlashMatch] = SlashCommand.allCases.compactMap { command in
+        let query = commandQuery?.lowercased() ?? ""
+        let commands: [SlashMatch] = SlashCommand.allCases.compactMap { command in
+            guard command.isAttachment || turns.isEmpty else { return nil }
             guard command != .agent || agentAvailable else { return nil }
             guard query.isEmpty || command.keywords.contains(where: { $0.hasPrefix(query) })
             else { return nil }
-            return .mode(command)
+            return .command(command)
         }
+        guard turns.isEmpty else { return commands }
         let shortcuts: [SlashMatch] = PromptShortcutStore.current.compactMap { shortcut in
             guard shortcut.isReady else { return nil }
             guard query.isEmpty
@@ -3961,10 +3948,10 @@ final class NotchModel: ObservableObject {
                     || skill.displayName.lowercased().hasPrefix(query) else { return nil }
             return .skill(skill)
         }
-        return modes + shortcuts + skills
+        return commands + shortcuts + skills
     }
 
-    /// Refresh on every fresh `/` so installing or editing a skill does not need an
+    /// Refresh on every fresh `/` or `@` so installing or editing a skill does not need an
     /// app relaunch. Repeated keystrokes share the same in-flight request.
     private func refreshAgentSkills(forceReload: Bool = false) {
         guard agentSkillsTask == nil else { return }
@@ -4031,9 +4018,30 @@ final class NotchModel: ObservableObject {
     /// on the classifier again.
     @Published var promptShortcutMode: PromptShortcut? = nil
 
-    /// Pin where the next line goes, without clearing the field. The `/` menu
-    /// and the unified-thread mode word both land here.
-    func applyComposeMode(_ command: SlashCommand) {
+    /// Run a built-in command without clearing the field: pin where the next
+    /// line goes, or attach something to it. The command menu and the
+    /// unified-thread mode word both land here.
+    func applyCommand(_ command: SlashCommand) {
+        switch command {
+        case .screenshot:
+            let screen = NSApp.keyWindow?.screen
+                ?? NSScreen.containing(NSEvent.mouseLocation)
+                ?? NSScreen.main
+            let captureDisplay = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+            captureFullScreenForCurrentComposer(
+                on: captureDisplay,
+                targetDisplay: activeDisplay ?? captureDisplay
+            )
+        case .files:
+            pickAttachmentFiles()
+        case .folder:
+            pickAttachmentFolder()
+        case .ask, .capture, .remind, .agent, .issue:
+            pinComposeMode(command)
+        }
+    }
+
+    private func pinComposeMode(_ command: SlashCommand) {
         issueMode = false
         typedNoteTriggerPrefix = nil
         typedNoteModeActive = false
@@ -4054,6 +4062,14 @@ final class NotchModel: ObservableObject {
             promptShortcutMode = nil
             manualPanelOverride = nil
             setAgentBucket(true)
+        case .issue:
+            setAgentBucket(false)
+            promptShortcutMode = nil
+            loopIntervalMinutes = nil
+            manualPanelOverride = nil
+            issueMode = true
+        case .screenshot, .files, .folder:
+            break
         }
     }
 
@@ -4072,27 +4088,8 @@ final class NotchModel: ObservableObject {
         slashHighlight = 0
         issueMode = false
         switch match {
-        case .mention(.screenshot):
-            let screen = NSApp.keyWindow?.screen
-                ?? NSScreen.containing(NSEvent.mouseLocation)
-                ?? NSScreen.main
-            let captureDisplay = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
-            captureFullScreenForCurrentComposer(
-                on: captureDisplay,
-                targetDisplay: activeDisplay ?? captureDisplay
-            )
-        case .mention(.files):
-            pickAttachmentFiles()
-        case .mention(.folder):
-            pickAttachmentFolder()
-        case .mention(.issue):
-            setAgentBucket(false)
-            promptShortcutMode = nil
-            loopIntervalMinutes = nil
-            manualPanelOverride = nil
-            issueMode = true
-        case .mode(let command):
-            applyComposeMode(command)
+        case .command(let command):
+            applyCommand(command)
         case .shortcut(let shortcut):
             setAgentBucket(false)
             manualPanelOverride = nil
@@ -7273,7 +7270,7 @@ final class NotchModel: ObservableObject {
     /// Write the note once per install. `NOTCH_DEMO_AUDIT_INTRO=1` writes it on
     /// every launch.
     /// Set on an open that showed What's New after an auto update. The card
-    /// reads it to move that page into the Settings window.
+    /// reads it to move that page into the Notchi window.
     private(set) var autoUpdateNotesThisOpen = false
 
     /// The first open after an auto update installed this version shows its
@@ -7626,7 +7623,7 @@ final class NotchModel: ObservableObject {
     }
 
     @discardableResult
-    func postProactiveMessage(_ text: String, glance: String,
+    func postProactiveMessage(_ text: String, glance: String, announce: Bool = true,
                               localizedParts: [Turn.LocalizedPart]? = nil) -> Bool {
         guard canPostProactiveMessage else { return false }
         var line = Turn(role: "assistant", text: text)
@@ -7658,7 +7655,7 @@ final class NotchModel: ObservableObject {
         mainThreadPeekRevision += 1
 
         // The panel is open: the thread, or the idle prompt's peek, shows it.
-        guard !open else { return true }
+        guard announce, !open else { return true }
         if PrimaryMode.resolvesToMenuBar {
             NotificationService.shared.postAnswerReady(
                 threadID: item.id, title: glance, question: glance, answer: text,
@@ -9370,6 +9367,25 @@ final class NotchModel: ObservableObject {
         WorkspaceWindowController.shared.present(model: self)
     }
 
+    /// Opens a page over the conversation in the Notchi window.
+    func presentPage(_ page: WorkspacePage, focusSearch: Bool = false) {
+        WorkspaceWindowController.shared.present(model: self, page: page, focusSearch: focusSearch)
+    }
+
+    /// Release notes in the Notchi window: a page of Settings.
+    func presentWhatsNewPage() {
+        settingsSection = InlineSettingsView.Section.whatsNew.rawValue
+        WhatsNewService.shared.markSeen()
+        presentPage(.settings)
+    }
+
+    /// Whether Settings asked for from `display` opens in the Notchi window:
+    /// always while that window is up, and from the card, which has no room
+    /// for it. A notch draws Settings in itself.
+    private func pagesGoToWindow(from display: CGDirectDisplayID?) -> Bool {
+        WorkspaceWindowController.shared.isVisible || display.map(isCornerDisplay) ?? false
+    }
+
     /// Moves the conversation into the Notchi window. A session open on the
     /// island or the card moves with everything on it; a closed one reopens the
     /// way a hover would (the parked page, a live round, else the idle prompt).
@@ -9581,14 +9597,8 @@ final class NotchModel: ObservableObject {
     /// (they share the same slot below the prompt) and drops any keyboard
     /// highlight; closing returns to the bare idle prompt.
     func toggleSettings() {
-        if !showSettings, holdsWorkspace, let presentSettingsWindow {
-            presentSettingsWindow()
-            return
-        }
-        if !showSettings, let active = activeDisplay, isCornerDisplay(active),
-           let presentSettingsWindow {
-            if open { fullClose() }
-            presentSettingsWindow()
+        if !showSettings, pagesGoToWindow(from: activeDisplay) {
+            presentPage(.settings)
             return
         }
         showSettings.toggle()
@@ -9604,17 +9614,8 @@ final class NotchModel: ObservableObject {
     /// `display` says which screen should host it (AppDelegate passes the screen
     /// under the mouse when ⌘, fires from anywhere); nil keeps the current one.
     func openSettings(on display: CGDirectDisplayID? = nil) {
-        // The Notchi window shows Settings in its own window, as the card does,
-        // and keeps its conversation.
-        if display == nil, holdsWorkspace, let presentSettingsWindow {
-            presentSettingsWindow()
-            return
-        }
-        // The floating card shows Settings in its own standard window.
-        if let target = display ?? activeDisplay ?? summonDisplay(),
-           isCornerDisplay(target), let presentSettingsWindow {
-            if open { fullClose() }
-            presentSettingsWindow()
+        if pagesGoToWindow(from: display ?? activeDisplay ?? summonDisplay()) {
+            presentPage(.settings)
             return
         }
         // Summoned by keyboard, not approached by mouse — a stale entry vector
@@ -9689,6 +9690,10 @@ final class NotchModel: ObservableObject {
     /// folds the recent list / settings away (they share the same body slot).
     /// Marks the running version as seen so the cue and auto-show don't re-fire.
     func openWhatsNew(on display: CGDirectDisplayID? = nil) {
+        if pagesGoToWindow(from: display ?? activeDisplay) {
+            presentWhatsNewPage()
+            return
+        }
         entryVelocity = .zero
         claimDisplay(display)
         if !open {
@@ -10085,9 +10090,6 @@ final class NotchModel: ObservableObject {
 
     /// Whether `display` draws the top-right card. Set by `AppDelegate`.
     var isCornerDisplay: (CGDirectDisplayID) -> Bool = { _ in false }
-    /// Opens Settings in its own window (AppDelegate wires it to
-    /// `SettingsWindowController`). Used instead of the in-panel page on the card.
-    var presentSettingsWindow: (() -> Void)?
     /// The open card is flying off the screen's right edge. Its page stays as it
     /// is for the flight; the close runs when the flight ends.
     /// Deliberately not `@Published`: no view reads it, and publishing it would
@@ -12043,7 +12045,7 @@ final class NotchModel: ObservableObject {
                 id: turn.id, text: turn.displayText, isAgent: turn.isAgent,
                 savedOnly: true))
         }
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+        withAnimation(MessageMotion.send.animation) {
             turns.append(turn)
         }
         var item = history.remove(at: index)
@@ -13637,14 +13639,18 @@ final class NotchModel: ObservableObject {
                     harness.hasRunningWork = { [weak self] in
                         self?.taskRuns.keys.contains { $0 != threadID } ?? false
                     }
-                    // Other rounds: the first step and a closing turn without
-                    // tools keep the model's own effort; the tool steps between
-                    // them ask for "low". In the 12-01 to 12-17 trajectories,
-                    // 80% of deepseek's output tokens on foreground tool steps
-                    // were hidden reasoning, about 14,500 s of model time.
+                    // Other rounds: every step with tools asks for "low", the
+                    // first included. DeepSeek's prompt cache does not carry
+                    // over between "low" and the default effort, so a switch
+                    // after the first step made the second one miss (29 of 41
+                    // on 12-21 to 12-22, first token 8.6 s against 3.0 s).
+                    // A closing turn without tools has a different prefix
+                    // anyway and keeps the model's own effort. In the 12-01 to
+                    // 12-17 trajectories, 80% of deepseek's output tokens on
+                    // foreground tool steps were hidden reasoning.
                     if !taskRound {
-                        harness.reasoningEffortForTurn = { iteration, forceNoTools in
-                            iteration == 0 || forceNoTools ? nil : "low"
+                        harness.reasoningEffortForTurn = { _, forceNoTools in
+                            forceNoTools ? nil : "low"
                         }
                     }
                     harness.trajectoryPrivate = [memories, customInstructions].compactMap { $0 }
@@ -14137,10 +14143,11 @@ final class NotchModel: ObservableObject {
                    !asked.hidesUserBubble {
                     // The user's message right after one Notchi sent on its
                     // own is their answer to it (`ProactiveEngine.outcomes`).
-                    if let at = thread.lastIndex(where: { $0.id == asked.id }),
-                       let before = thread[..<at].last(where: { $0.role != "user" }),
-                       before.proactive {
-                        ProactiveEngine.shared.noteReply(to: before.text, reply: asked.text)
+                    if let at = thread.lastIndex(where: { $0.id == asked.id }) {
+                        let before = thread[..<at].last(where: { $0.role != "user" })
+                        ProactiveEngine.shared.noteReply(
+                            to: before?.proactive == true ? before?.text : nil,
+                            reply: asked.text, answer: acc)
                     }
                 }
                 // A loop round's banner is the loop's own (`ChatLoopManager`).
@@ -15287,6 +15294,7 @@ final class NotchModel: ObservableObject {
         }
         touchMainThreadPeek(threadID)
         if let addedEvent {
+            ReactionMotion.shared.added(.init(turn: turnID, segment: segment, emoji: emoji))
             pendingReactionEvents[threadID, default: []].append(addedEvent)
             scheduleReactionResponse(for: threadID, baselineUserTurnID: thread.last(where: { $0.role == "user" })?.id)
         }
@@ -15551,10 +15559,9 @@ final class NotchModel: ObservableObject {
         guard !thread[i].modelReactions.contains(where: { $0.emoji == emoji && $0.segment == event.segment })
         else { return }
         thread[i].modelReactions.append(.init(emoji: emoji, segment: event.segment, excerpt: ""))
-        withAnimation(ReactionChips.spring) {
-            if onScreen { turns = thread }
-            if detachedThreadStores[threadID] != nil { detachedThreadStores[threadID]?.turns = thread }
-        }
+        if onScreen { turns = thread }
+        if detachedThreadStores[threadID] != nil { detachedThreadStores[threadID]?.turns = thread }
+        ReactionMotion.shared.received(.init(turn: event.turnID, segment: event.segment, emoji: emoji))
         if let h = history.firstIndex(where: { $0.id == threadID }) {
             history[h].turns = thread
             saveHistory()
@@ -15685,18 +15692,17 @@ final class NotchModel: ObservableObject {
             turnModelReactions[target.id, default: []].append(reaction)
         }
         reactedRounds.insert(answerID)
-        withAnimation(ReactionChips.spring) {
-            add(&turns)
-            if let round { add(&inFlightRounds[round].thread) }
-            if detachedThreadStores[threadID] != nil {
-                if let round {
-                    detachedThreadStores[threadID]?.turns = inFlightRounds[round].thread
-                } else if var detached = detachedThreadStores[threadID]?.turns {
-                    add(&detached)
-                    detachedThreadStores[threadID]?.turns = detached
-                }
+        add(&turns)
+        if let round { add(&inFlightRounds[round].thread) }
+        if detachedThreadStores[threadID] != nil {
+            if let round {
+                detachedThreadStores[threadID]?.turns = inFlightRounds[round].thread
+            } else if var detached = detachedThreadStores[threadID]?.turns {
+                add(&detached)
+                detachedThreadStores[threadID]?.turns = detached
             }
         }
+        ReactionMotion.shared.received(.init(turn: target.id, segment: segment, emoji: emoji))
         if let h = history.firstIndex(where: { $0.id == threadID }),
            var saved = history[h].turns, saved.contains(where: { $0.id == target.id }) {
             add(&saved)
@@ -19205,10 +19211,10 @@ extension NotchModel {
     your earlier report says it.
     - If you already asked the user for something and they have not answered, \
     do not ask again. Report only what changed.
-    - When the output asks the user to decide something about this sub-thread \
-    itself (what it reports, how often, whether to keep running) and you have \
-    not already asked it, that question is for the user: keep it, as the last \
-    line, even when nothing else in the output is new.
+    - A question about the sub-thread itself (what it reports, how often, \
+    whether to keep running) is not news: on its own it is SKIP. The user \
+    stops or changes a sub-thread by saying so. When the output also has a \
+    finding or a step for the user, keep that step in your message.
     - Otherwise — ONLY when there is a real new finding, a meaningful change \
     they asked to watch for, an action/decision/login they need to take, or \
     the task reached its goal — write a short, direct message to the user.

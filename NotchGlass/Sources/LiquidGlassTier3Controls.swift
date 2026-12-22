@@ -36,7 +36,7 @@ private struct LGCanvasHost3: NSViewRepresentable {
 /// rim refracts and bends every letter as it flows through. Hovering accelerates 3.5×.
 struct LiquidGlassBadge: View {
     var text: String
-    var dotColor: NSColor = lgHexColor(0x3291FF)
+    var dotColor: NSColor = AppearanceStore.shared.palette.control
     var height: Double = 20
 
     // Verbatim constants from glass-badge.tsx
@@ -271,8 +271,8 @@ struct LiquidGlassCard<Content: View>: View {
                                  frosted: colorScheme != .dark)
                     .overlay(
                         shape.fill(colorScheme == .dark
-                            ? Color.black.opacity(0.56)
-                            : Color.white.opacity(0.55))
+                            ? GlassMaterial.smoke(0.56)
+                            : GlassMaterial.mist(0.55))
                     )
                     .overlay(
                         shape.strokeBorder(

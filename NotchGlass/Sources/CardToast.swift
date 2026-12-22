@@ -724,9 +724,16 @@ final class GlassToastCenter {
     /// Where a window's toasts stand: the header row of the top-right card
     /// (`GlassToastAnchor`), in screen coordinates. A window without one
     /// (the notch) uses the screen's top end.
+    private var pageAnchor: (window: () -> NSWindow?, rect: NSRect)?
     private var anchors: [ObjectIdentifier: (window: () -> NSWindow?, rect: NSRect)] = [:]
 
-    func setAnchor(_ rect: NSRect, in window: NSWindow) {
+    /// `onPage`: the header of the page over the Notchi window, which stands
+    /// in for the window's own while it is up.
+    func setAnchor(_ rect: NSRect, in window: NSWindow, onPage: Bool = false) {
+        if onPage {
+            pageAnchor = ({ [weak window] in window }, rect)
+            return
+        }
         anchors[ObjectIdentifier(window)] = ({ [weak window] in window }, rect)
     }
 
@@ -738,7 +745,9 @@ final class GlassToastCenter {
     /// right edge on the row's and as wide as the row at most; or 16 pt in
     /// from the top end of the screen.
     private func toastFrame(height: CGFloat, page: NSWindow?) -> NSRect {
-        if let page, let anchor = anchors[ObjectIdentifier(page)], anchor.window() === page {
+        if let page,
+           let anchor = [WorkspacePages.shared.page == nil ? nil : pageAnchor, anchors[ObjectIdentifier(page)]]
+            .compactMap({ $0 }).first(where: { $0.window() === page }) {
             let row = anchor.rect
             let width = min(Spec.width, row.width)
             return NSRect(x: row.maxX - width, y: row.minY - 8 - height, width: width, height: height)
@@ -896,7 +905,7 @@ private struct GlassToastView: View {
                     .nativeGlass(in: shape, tintOpacity: 0.6,
                                  tint: colorScheme == .dark ? .black : .white,
                                  frosted: colorScheme != .dark)
-                    .overlay(shape.fill((colorScheme == .dark ? Color.black : Color.white).opacity(0.6)))
+                    .overlay(shape.fill(colorScheme == .dark ? GlassMaterial.smoke(0.6) : GlassMaterial.mist(0.6)))
                     .overlay(shape.strokeBorder(colorScheme == .dark ? Color.white.opacity(0.79) : Color.black.opacity(0.08),
                                                 lineWidth: 0.3))
                     .shadow(color: .black.opacity(0.1), radius: 15, y: 10)
@@ -985,7 +994,10 @@ private struct ToastPressStyle: ButtonStyle {
 /// Marks where the top-right card's toasts stand (`GlassToastCenter`): put
 /// on the card's header row.
 struct GlassToastAnchor: NSViewRepresentable {
+    var onPage = false
+
     final class Probe: NSView {
+        var onPage = false
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func layout() { super.layout(); report() }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); report() }
@@ -993,10 +1005,14 @@ struct GlassToastAnchor: NSViewRepresentable {
         func report() {
             guard let window else { return }
             let rect = window.convertToScreen(convert(bounds, to: nil))
-            MainActor.assumeIsolated { GlassToastCenter.shared.setAnchor(rect, in: window) }
+            MainActor.assumeIsolated { GlassToastCenter.shared.setAnchor(rect, in: window, onPage: onPage) }
         }
     }
 
-    func makeNSView(context: Context) -> Probe { Probe() }
+    func makeNSView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.onPage = onPage
+        return probe
+    }
     func updateNSView(_ probe: Probe, context: Context) { probe.report() }
 }

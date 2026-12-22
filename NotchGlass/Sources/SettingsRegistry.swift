@@ -74,6 +74,8 @@ enum AppSettingValidationError: LocalizedError {
 enum AppSettingKind: Sendable {
     case bool
     case `enum`([String])
+    /// The accepted range, as told to the agent.
+    case number(String)
     case text
     case path
     case chord
@@ -83,6 +85,7 @@ enum AppSettingKind: Sendable {
         switch self {
         case .bool:               return "true|false"
         case .enum(let tokens):   return tokens.joined(separator: "|")
+        case .number(let range):  return range
         case .text:               return "text"
         case .path:               return "absolute_path"
         case .chord:              return "shortcut"
@@ -717,6 +720,89 @@ enum SettingsRegistry {
         ),
 
         // MARK: Appearance
+        ScalarAppSetting(
+            id: "appearance",
+            section: .appearance,
+            titleKey: "appearance.theme",
+            kind: .enum(AppTheme.allCases.map(\.rawValue)),
+            defaultsKeys: ["appearanceTheme"],
+            read: { _ in AppearanceStore.shared.theme.rawValue },
+            prepare: { value, _ in
+                guard let newValue = AppTheme(rawValue: token(value)) else {
+                    throw invalidValue("appearance", AppTheme.allCases.map(\.rawValue).joined(separator: ", "))
+                }
+                return PreparedAppSetting(
+                    id: "appearance",
+                    summary: changeSentence(L("appearance.theme"), newValue.label),
+                    isNoOp: newValue == AppearanceStore.shared.theme
+                ) {
+                    AppearanceStore.shared.theme = newValue
+                }
+            }
+        ),
+        ScalarAppSetting(
+            id: "theme",
+            section: .appearance,
+            titleKey: "appearance.accent",
+            kind: .enum(AccentChoice.allCases.map(\.rawValue)),
+            defaultsKeys: ["appearanceAccent"],
+            read: { _ in AppearanceStore.shared.accent.rawValue },
+            prepare: { value, _ in
+                guard let newValue = AccentChoice(rawValue: token(value)) else {
+                    throw invalidValue("theme", AccentChoice.allCases.map(\.rawValue).joined(separator: ", "))
+                }
+                return PreparedAppSetting(
+                    id: "theme",
+                    summary: changeSentence(L("appearance.accent"), newValue.label),
+                    isNoOp: newValue == AppearanceStore.shared.accent
+                ) {
+                    AppearanceStore.shared.accent = newValue
+                }
+            }
+        ),
+        ScalarAppSetting(
+            id: "text_size",
+            section: .appearance,
+            titleKey: "appearance.textSize",
+            kind: .enum(TextSizeChoice.allCases.map(\.rawValue)),
+            defaultsKeys: ["appearanceTextSize"],
+            read: { _ in AppearanceStore.shared.textSize.rawValue },
+            prepare: { value, _ in
+                guard let newValue = TextSizeChoice(rawValue: token(value)) else {
+                    throw invalidValue("text_size", TextSizeChoice.allCases.map(\.rawValue).joined(separator: ", "))
+                }
+                return PreparedAppSetting(
+                    id: "text_size",
+                    summary: changeSentence(L("appearance.textSize"), newValue.label),
+                    isNoOp: newValue == AppearanceStore.shared.textSize
+                ) {
+                    AppearanceStore.shared.textSize = newValue
+                }
+            }
+        ),
+        ScalarAppSetting(
+            id: "glass",
+            section: .appearance,
+            titleKey: "appearance.glass",
+            kind: .number("0-100 (0 clear, 50 balance, 100 smoked)"),
+            defaultsKeys: ["appearanceGlass"],
+            read: { _ in String(GlassStore.shared.chosen.percent) },
+            prepare: { value, _ in
+                let raw = token(value).replacingOccurrences(of: "%", with: "")
+                let parsed = raw == "clear" ? GlassLevel(amount: 0) : raw == "balance" ? .balance : raw == "smoked" ? GlassLevel(amount: 1)
+                    : Double(raw).flatMap { (0...100).contains($0) ? GlassLevel(amount: $0 / 100) : nil }
+                guard let newValue = parsed else {
+                    throw invalidValue("glass", "0-100")
+                }
+                return PreparedAppSetting(
+                    id: "glass",
+                    summary: changeSentence(L("appearance.glass"), "\(newValue.percent)%"),
+                    isNoOp: newValue == GlassStore.shared.chosen
+                ) {
+                    GlassStore.shared.choose(newValue)
+                }
+            }
+        ),
         ScalarAppSetting(
             id: "notch_mode",
             section: .appearance,

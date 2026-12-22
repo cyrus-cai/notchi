@@ -539,8 +539,12 @@ struct PageTool: NotchTool {
     pages support: callouts (`> [!NOTE]`, `> [!TIP]`, `> [!WARNING]`, `> [!CAUTION]`, or \
     `:::tip Title` … `:::`), folded sections (`:::details Title` … `:::`), tabs \
     (`:::tabs` with `@tab Label` lines, closed by `:::`), and ```viz blocks: \
-    barh/bar/line/area/donut/pie with `items` [{label, value}], or bar/line with \
-    `data` rows plus `series` {key: {label}} for several series; stat {label, value, delta}; \
+    barh (ranked bars; `"order":"asc"` when lower is better), column (amounts per day, week or month), \
+    line (a level over time), share (parts of a whole) with `items` [{label, value, note}], \
+    compare (the same things measured twice) with `items` [{label, before, after}] and names in `before`/`after`, \
+    or bar/line with `data` rows plus `series` {key: {label}} for several series. On a chart, `headline` is one short \
+    sentence saying what the numbers show (it is checked against them and dropped if they contradict it), \
+    `title` names what is measured and its unit, and `highlight` is the label the headline is about; stat {label, value, delta}; \
     stats with `items` [{label, value, delta}] for a row of figures; card {title, subtitle, facts}. \
     H2/H3 headings build the page outline. Keep `body` as the current state of the topic \
     (rewrite it with update when facts change) and put each round's news in append; \

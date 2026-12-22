@@ -425,6 +425,9 @@ struct WhatsNewView: View {
                 }
             case .mail:
                 model.openMailSettings()
+            case .theme:
+                model.settingsSection = InlineSettingsView.Section.appearance.rawValue
+                model.openSettings()
             }
         } label: {
             Text(action.title)
@@ -441,7 +444,7 @@ struct WhatsNewView: View {
         switch action {
         case .forceClickPressure:
             !model.forceClickPressure.isEnabled
-        case .audit, .signal, .mail:
+        case .audit, .signal, .mail, .theme:
             true
         }
     }
@@ -471,7 +474,7 @@ struct WhatsNewView: View {
                             .strokeBorder(Tokens.hairline, lineWidth: 0.75)
                     )
                     .accessibilityHidden(true)
-            case .audit, .signal, .mail:
+            case .audit, .signal, .mail, .theme:
                 EmptyView()
             }
         }

@@ -93,6 +93,8 @@
 		A1000340 /* StatsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000341 /* StatsPane.swift */; };
 		A1000342 /* TokenMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000343 /* TokenMeter.swift */; };
 		A1000EA0 /* AuditPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000EA1 /* AuditPane.swift */; };
+		A1000EF6 /* AppearanceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000EF7 /* AppearanceStore.swift */; };
+		A1000EFA /* VisualClaims.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000EFB /* VisualClaims.swift */; };
 		A1000EA2 /* RequestAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000EA3 /* RequestAudit.swift */; };
 		A1000F52 /* ThreadTrajectory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000F53 /* ThreadTrajectory.swift */; };
 		A1000F9A /* ModelGateway.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000F9B /* ModelGateway.swift */; };
@@ -118,6 +120,10 @@
 		A1000082 /* WhatsNewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000083 /* WhatsNewView.swift */; };
 		A10003AA /* HistoryArchiveWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10003BB /* HistoryArchiveWindow.swift */; };
 		A1WS0001 /* WorkspaceWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1WS0002 /* WorkspaceWindow.swift */; };
+		A1WP0001 /* WorkspacePage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1WP0002 /* WorkspacePage.swift */; };
+		A1MM0001 /* MessageMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1MM0002 /* MessageMotion.swift */; };
+		A1RM0001 /* ReactionMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1RM0002 /* ReactionMotion.swift */; };
+		A1MD0001 /* MessageDissolve.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1MD0002 /* MessageDissolve.swift */; };
 		A1SB0001 /* ScrollBench.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1SB0002 /* ScrollBench.swift */; };
 		A1AK0001 /* AppKitScroll.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1AK0002 /* AppKitScroll.swift */; };
 		A1MT0001 /* MessageText.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1MT0002 /* MessageText.swift */; };
@@ -195,6 +201,8 @@
 		A1000341 /* StatsPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatsPane.swift; sourceTree = "<group>"; };
 		A1000343 /* TokenMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TokenMeter.swift; sourceTree = "<group>"; };
 		A1000EA1 /* AuditPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditPane.swift; sourceTree = "<group>"; };
+		A1000EF7 /* AppearanceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceStore.swift; sourceTree = "<group>"; };
+		A1000EFB /* VisualClaims.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualClaims.swift; sourceTree = "<group>"; };
 		A1000EA3 /* RequestAudit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RequestAudit.swift; sourceTree = "<group>"; };
 		A1000F53 /* ThreadTrajectory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadTrajectory.swift; sourceTree = "<group>"; };
 		A1000F9B /* ModelGateway.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelGateway.swift; sourceTree = "<group>"; };
@@ -220,6 +228,10 @@
 		A1000083 /* WhatsNewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhatsNewView.swift; sourceTree = "<group>"; };
 		A10003BB /* HistoryArchiveWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryArchiveWindow.swift; sourceTree = "<group>"; };
 		A1WS0002 /* WorkspaceWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceWindow.swift; sourceTree = "<group>"; };
+		A1WP0002 /* WorkspacePage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspacePage.swift; sourceTree = "<group>"; };
+		A1MM0002 /* MessageMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageMotion.swift; sourceTree = "<group>"; };
+		A1RM0002 /* ReactionMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReactionMotion.swift; sourceTree = "<group>"; };
+		A1MD0002 /* MessageDissolve.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageDissolve.swift; sourceTree = "<group>"; };
 		A1SB0002 /* ScrollBench.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollBench.swift; sourceTree = "<group>"; };
 		A1AK0002 /* AppKitScroll.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppKitScroll.swift; sourceTree = "<group>"; };
 		A1MT0002 /* MessageText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageText.swift; sourceTree = "<group>"; };
@@ -349,6 +361,8 @@
 				A1000341 /* StatsPane.swift */,
 				A1000343 /* TokenMeter.swift */,
 				A1000EA1 /* AuditPane.swift */,
+				A1000EF7 /* AppearanceStore.swift */,
+				A1000EFB /* VisualClaims.swift */,
 				A1000EA3 /* RequestAudit.swift */,
 				A1000F53 /* ThreadTrajectory.swift */,
 				A1000F9B /* ModelGateway.swift */,
@@ -374,6 +388,10 @@
 				A1000083 /* WhatsNewView.swift */,
 				A10003BB /* HistoryArchiveWindow.swift */,
 				A1WS0002 /* WorkspaceWindow.swift */,
+				A1WP0002 /* WorkspacePage.swift */,
+				A1MM0002 /* MessageMotion.swift */,
+				A1RM0002 /* ReactionMotion.swift */,
+				A1MD0002 /* MessageDissolve.swift */,
 				A1SB0002 /* ScrollBench.swift */,
 				A1AK0002 /* AppKitScroll.swift */,
 				A1MT0002 /* MessageText.swift */,
@@ -566,6 +584,8 @@
 				A1000340 /* StatsPane.swift in Sources */,
 				A1000342 /* TokenMeter.swift in Sources */,
 				A1000EA0 /* AuditPane.swift in Sources */,
+				A1000EF6 /* AppearanceStore.swift in Sources */,
+				A1000EFA /* VisualClaims.swift in Sources */,
 				A1000EA2 /* RequestAudit.swift in Sources */,
 				A1000F52 /* ThreadTrajectory.swift in Sources */,
 				A1000F9A /* ModelGateway.swift in Sources */,
@@ -591,6 +611,10 @@
 				A1000082 /* WhatsNewView.swift in Sources */,
 				A10003AA /* HistoryArchiveWindow.swift in Sources */,
 				A1WS0001 /* WorkspaceWindow.swift in Sources */,
+				A1WP0001 /* WorkspacePage.swift in Sources */,
+				A1MM0001 /* MessageMotion.swift in Sources */,
+				A1RM0001 /* ReactionMotion.swift in Sources */,
+				A1MD0001 /* MessageDissolve.swift in Sources */,
 				A1SB0001 /* ScrollBench.swift in Sources */,
 				A1AK0001 /* AppKitScroll.swift in Sources */,
 				A1MT0001 /* MessageText.swift in Sources */,
@@ -701,7 +725,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.76;
+				MARKETING_VERSION = 0.9.77;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -724,7 +748,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.76;
+				MARKETING_VERSION = 0.9.77;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;

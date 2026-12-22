@@ -1,142 +1,15 @@
 import AppKit
 import SwiftUI
 
-/// Which history surface opened the archive. The menu-bar History command and
-/// the unified split browser use `.all`; the legacy bucketed list keeps Chat and
-/// Agent separated.
-enum HistoryArchiveScope: String {
-    case all, chat, agent
-}
-
-/// The standalone **History** window: a genuinely self-contained top-level window
-/// showing the COMPLETE conversation/capture archive — not the newest-slice the
-/// notch list keeps (see `NotchModel.notchRecentCap`).
-///
-/// It is deliberately DECOUPLED from the notch panel. Clicking a conversation here
-/// expands its full transcript *inside this window* (a list ↔ detail split); it
-/// never summons the notch, never mutates the notch's on-screen state, and never
-/// closes itself. The only thing it shares with the rest of the app is the
-/// persisted history data itself (read-only browsing + delete) and the
-/// Notes/Reminders jump, which is an explicit "leave the app" action by nature.
-///
-/// It wears `StandaloneWindowStyle`, like Settings.
-@MainActor
-final class HistoryArchiveWindowController: NSObject, NSWindowDelegate {
-    static let shared = HistoryArchiveWindowController()
-
-    private var window: NSWindow?
-    private let search = HistoryArchiveSearch()
-
-    /// True while the History window is on screen. The notch-close path checks this
-    /// before yielding activation back to the app the user came from: with the
-    /// History window up, pushing Notch to the background would drag this window
-    /// down with the whole `.accessory` app, reading as "the window closed itself".
-    var isVisible: Bool { window?.isVisible ?? false }
-
-    private override init() {}
-
-    /// Open (or bring to front) the History window. Reuses the single instance so
-    /// repeated invocations don't stack duplicates.
-    func present(model: NotchModel, scope: HistoryArchiveScope = .all,
-                 focusSearch: Bool = false) {
-        search.wantsFocus = focusSearch
-        if let window {
-            // Re-scope even when the window is already open: moving from Agent to
-            // Chat (or back) must not retain the previous bucket's rows.
-            search.query = ""
-            window.contentView = StandaloneWindowStyle.content(
-                HistoryArchiveView(model: model, search: search, scope: scope)
-                    .notchTooltipClipBox())
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        let window = HistoryArchiveNSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 860, height: 600),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = L("history.window.title")
-        StandaloneWindowStyle.apply(to: window, toolbar: "NotchHistoryToolbar")
-        window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 680, height: 400)
-
-        search.query = ""
-        window.onEscape = { [weak self, weak window] in
-            guard let self, let window else { return }
-            // Three steps out: clear the search text, leave the search field,
-            // then close the window.
-            if !self.search.query.isEmpty {
-                self.search.query = ""
-            } else if window.firstResponder is NSText {
-                window.makeFirstResponder(nil)
-            } else {
-                window.performClose(nil)
-            }
-        }
-        window.contentView = StandaloneWindowStyle.content(
-            HistoryArchiveView(model: model, search: search, scope: scope)
-                // Same as the detached window: this window's edges are the wall
-                // its hover tooltips clamp to.
-                .notchTooltipClipBox())
-        window.delegate = self
-        window.center()
-        window.setFrameAutosaveName("NotchHistoryArchive")
-
-        self.window = window
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        // Drop the instance so the next open builds a fresh window bound to the
-        // current model, rather than reviving a torn-down one.
-        window = nil
-    }
-}
-
 /// The archive's search text, held outside the view so the window's Esc can
 /// read and clear it.
 @MainActor
-private final class HistoryArchiveSearch: ObservableObject {
+final class HistoryArchiveSearch: ObservableObject {
     @Published var query = ""
-    /// Set by `present(focusSearch:)`: the view puts the caret in the search
-    /// field when it appears, then clears it.
-    var wantsFocus = false
-}
-
-/// The archive window. It answers Esc and the image arrows itself: the panel's
-/// key catcher only acts while the panel is key.
-private final class HistoryArchiveNSWindow: NSWindow {
-    /// Runs when Esc is pressed with no image or link confirmation open.
-    var onEscape: (() -> Void)?
-
-    override func sendEvent(_ event: NSEvent) {
-        SelectableTextCopy.note(event, in: self)
-        super.sendEvent(event)
-    }
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if SelectableTextCopy.copyIfNeeded(event, in: self) { return true }
-        // Arrow keys carry `.numericPad` and `.function`; a key pressed while an
-        // input method is composing belongs to the input method.
-        let bare = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            .subtracting([.numericPad, .function]).isEmpty
-        let composing = (firstResponder as? NSTextView)?.hasMarkedText() ?? false
-        if event.type == .keyDown, bare, !composing {
-            if event.keyCode == 123, ImageLightboxCenter.shared.step(-1, in: self) { return true }
-            if event.keyCode == 124, ImageLightboxCenter.shared.step(1, in: self) { return true }
-            if event.keyCode == 53 {
-                if ImageLightboxCenter.shared.dismiss(in: self) { return true }
-                if LinkGate.shared.cancel(in: self) { return true }
-                onEscape?()
-                return true
-            }
-        }
-        return super.performKeyEquivalent(with: event)
-    }
+    /// Goes up when the caret should be in the search field (⌘F).
+    @Published var focusRequest = 0
+    /// The last request the field answered.
+    var focusTaken = 0
 }
 
 /// A soft glass hairline used in place of AppKit's `Divider()` — the same
@@ -153,15 +26,14 @@ private struct GlassHairline: View {
 
 // MARK: - Content
 
-/// The archive's content: a master list on the left (search + source filter + every
+/// The complete conversation archive, a page of the Notchi window
+/// (`WorkspacePage.history`): a master list on the left (search + source filter + every
 /// retained item) and a detail pane on the right that renders the selected
-/// conversation's full transcript. Entirely self-hosted — selecting a row only
-/// changes this window's own `selection`, nothing outside it. The panes are
-/// transparent over the window's material (`StandaloneWindowStyle`).
-private struct HistoryArchiveView: View {
+/// conversation's full transcript. Selecting a row only changes this page's own
+/// `selection`, nothing outside it.
+struct HistoryArchiveView: View {
     @ObservedObject var model: NotchModel
     @ObservedObject var search: HistoryArchiveSearch
-    let scope: HistoryArchiveScope
 
     private var query: String { search.query }
     @FocusState private var searchFocused: Bool
@@ -171,22 +43,14 @@ private struct HistoryArchiveView: View {
     @State private var askExpanded = false
     @State private var selection: UUID? = nil
 
-    init(model: NotchModel, search: HistoryArchiveSearch, scope: HistoryArchiveScope = .all) {
-        self.model = model
-        self.search = search
-        self.scope = scope
-        _sourceFilter = State(initialValue: scope == .agent ? .agent : nil)
-        _askExpanded = State(initialValue: scope == .chat)
+    private func takeFocusRequest() {
+        guard search.focusRequest != search.focusTaken else { return }
+        search.focusTaken = search.focusRequest
+        DispatchQueue.main.async { searchFocused = true }
     }
 
     private var filteredItems: [NotchModel.HistoryItem] {
-        var items = model.history.filter { item in
-            switch scope {
-            case .all:   true
-            case .chat:  item.source != .agent
-            case .agent: item.source == .agent
-            }
-        }
+        var items = model.history
         if let sourceFilter {
             items = items.filter { $0.source == sourceFilter }
         }
@@ -204,13 +68,15 @@ private struct HistoryArchiveView: View {
         // archive, and reading the computed property at each use (the empty check,
         // the rows, the header's count) would triple the per-keystroke cost.
         let items = filteredItems
-        return HSplitView {
-            master(items: items)
-                .frame(minWidth: 240, idealWidth: 300, maxWidth: 420)
-            detail
-                .frame(minWidth: 300, maxWidth: .infinity)
+        return VStack(spacing: 0) {
+            WorkspacePageHeader(title: L("history.window.title")) { EmptyView() }
+            HSplitView {
+                master(items: items)
+                    .frame(minWidth: 240, idealWidth: 300, maxWidth: 420)
+                detail
+                    .frame(minWidth: 300, maxWidth: .infinity)
+            }
         }
-        .frame(minWidth: 560, minHeight: 380)
         .imageLightboxHost()
         // Link clicks on this surface go through the pre-check, and its
         // confirmation card is drawn here, inside the clip (see `LinkGate`).
@@ -237,33 +103,21 @@ private struct HistoryArchiveView: View {
 
     private func header(count: Int) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            // The window names itself here, where Settings does, lifted into the
-            // empty strip under the traffic lights (see
-            // `StandaloneWindowStyle.titleLift`) so the search field keeps the
-            // place it had before the name existed.
-            StandaloneWindowTitle(text: L("history.window.title"))
-                .padding(.horizontal, 12)
-                .padding(.top, -StandaloneWindowStyle.titleLift)
-                .padding(.bottom, 4)
-
             HStack(spacing: 8) {
                 Image(icon: "magnifyingglass")
-                    .font(.sf(Tokens.TypeSize.label, weight: .medium))
+                    .sfFont(Tokens.TypeSize.label, weight: .medium)
                     .foregroundStyle(Tokens.text3)
                 TextField(L("history.window.search"), text: $search.query)
                     .focused($searchFocused)
-                    .onAppear {
-                        guard search.wantsFocus else { return }
-                        search.wantsFocus = false
-                        DispatchQueue.main.async { searchFocused = true }
-                    }
+                    .onAppear { takeFocusRequest() }
+                    .onChange(of: search.focusRequest) { takeFocusRequest() }
                     .textFieldStyle(.plain)
-                    .font(.sf(Tokens.TypeSize.form))
+                    .sfFont(Tokens.TypeSize.form)
                     .foregroundStyle(Tokens.text1)
                 if !query.isEmpty {
                     Button { search.query = "" } label: {
                         Image(icon: "xmark")
-                            .font(.sf(Tokens.TypeSize.caption, weight: .semibold))
+                            .sfFont(Tokens.TypeSize.caption, weight: .semibold)
                             .foregroundStyle(Tokens.text4)
                     }
                     .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -282,57 +136,37 @@ private struct HistoryArchiveView: View {
         .padding(12)
     }
 
-    /// The global archive can switch buckets. A See All launched from the notch is
-    /// locked to its originating bucket, with Chat still able to narrow to Ask,
-    /// Notes, or Reminders inside that boundary.
+    /// Ask, with Notes and Reminders inside it, and Agent.
     private func filterRow(count: Int) -> some View {
-        let chatScoped = scope == .chat
-        let askGroupActive = chatScoped
-            ? sourceFilter == nil || sourceFilter == .ask
-                || sourceFilter == .note || sourceFilter == .reminder
-            : sourceFilter == .ask || sourceFilter == .note || sourceFilter == .reminder
-        let subsShown = chatScoped || askExpanded || askGroupActive
+        let askGroupActive = sourceFilter == .ask || sourceFilter == .note || sourceFilter == .reminder
+        let subsShown = askExpanded || askGroupActive
         let spring = Animation.spring(response: 0.38, dampingFraction: 0.82)
         return HStack(spacing: 6) {
-            if scope != .agent {
-                // In Chat scope this parent means the complete Chat bucket. In the
-                // global archive it retains the existing Ask-only filter behavior.
-                filterPill(.ask, L("history.window.filter.ask"), active: askGroupActive) {
-                    withAnimation(spring) {
-                        if chatScoped {
-                            sourceFilter = nil
-                            askExpanded = true
-                        } else if sourceFilter == .ask {
-                            sourceFilter = nil
-                            askExpanded = false
-                        } else {
-                            sourceFilter = .ask
-                            askExpanded = true
-                        }
+            filterPill(.ask, L("history.window.filter.ask"), active: askGroupActive) {
+                withAnimation(spring) {
+                    if sourceFilter == .ask {
+                        sourceFilter = nil
+                        askExpanded = false
+                    } else {
+                        sourceFilter = .ask
+                        askExpanded = true
                     }
-                }
-                if subsShown {
-                    filterPill(.note, L("history.window.filter.notes"))
-                    filterPill(.reminder, L("history.window.filter.reminders"))
                 }
             }
-
-            if scope == .all {
-                // Agent — the other bucket. Folds the Ask children when picked.
-                filterPill(.agent, L("history.window.filter.agent")) {
-                    withAnimation(spring) {
-                        sourceFilter = sourceFilter == .agent ? nil : .agent
-                        askExpanded = false
-                    }
+            if subsShown {
+                filterPill(.note, L("history.window.filter.notes"))
+                filterPill(.reminder, L("history.window.filter.reminders"))
+            }
+            // Agent — the other bucket. Folds the Ask children when picked.
+            filterPill(.agent, L("history.window.filter.agent")) {
+                withAnimation(spring) {
+                    sourceFilter = sourceFilter == .agent ? nil : .agent
+                    askExpanded = false
                 }
-            } else if scope == .agent {
-                // Fixed scope marker: its action is deliberately inert because
-                // this window was opened from Agent's own See All.
-                filterPill(.agent, L("history.window.filter.agent"), active: true) {}
             }
             Spacer()
             Text(L("history.window.count", count))
-                .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                .sfFont(Tokens.TypeSize.meta, weight: .medium)
                 .foregroundStyle(Tokens.text4)
                 .monospacedDigit()
         }
@@ -379,14 +213,14 @@ private struct HistoryArchiveView: View {
     private var emptyList: some View {
         VStack(spacing: 8) {
             Image(icon: "clock.arrow.circlepath")
-                .font(.sf(Tokens.TypeSize.figure, weight: .light))
+                .sfFont(Tokens.TypeSize.figure, weight: .light)
                 .foregroundStyle(Tokens.text4)
             Text(query.isEmpty && sourceFilter == .agent
                  ? L("history.window.empty.agent")
                  : (query.isEmpty && sourceFilter == nil
                     ? L("history.window.empty")
                     : L("history.window.empty.filtered")))
-                .font(.sf(Tokens.TypeSize.form))
+                .sfFont(Tokens.TypeSize.form)
                 .foregroundStyle(Tokens.text3)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -402,10 +236,10 @@ private struct HistoryArchiveView: View {
         } else {
             VStack(spacing: 10) {
                 Image(icon: "text.bubble")
-                    .font(.sf(Tokens.TypeSize.figure, weight: .light))
+                    .sfFont(Tokens.TypeSize.figure, weight: .light)
                     .foregroundStyle(Tokens.text4)
                 Text(L("history.window.detail.empty"))
-                    .font(.sf(Tokens.TypeSize.form))
+                    .sfFont(Tokens.TypeSize.form)
                     .foregroundStyle(Tokens.text3)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -442,12 +276,12 @@ private struct HistoryArchiveRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.displayTitle)
-                        .font(.sf(Tokens.TypeSize.form))
+                        .sfFont(Tokens.TypeSize.form)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .foregroundStyle(selected ? Tokens.text1 : Tokens.text2)
                     Text(item.t, style: .date)
-                        .font(.sf(Tokens.TypeSize.meta))
+                        .sfFont(Tokens.TypeSize.meta)
                         .foregroundStyle(Tokens.text4)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -471,7 +305,7 @@ private struct HistoryArchiveRow: View {
     private var trailing: some View {
         if item.source.isThread {
             Text(relativeTime(item.t))
-                .font(.sf(Tokens.TypeSize.meta, weight: .medium).monospacedDigit())
+                .sfFont(Tokens.TypeSize.meta, weight: .medium).monospacedDigit()
                 .foregroundStyle(Tokens.text4)
         } else {
             CaptureJumpButton(
@@ -508,19 +342,19 @@ private struct HistoryDetailView: View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.displayTitle)
-                    .font(.sf(Tokens.TypeSize.prompt, weight: .medium))
+                    .sfFont(Tokens.TypeSize.prompt, weight: .medium)
                     .foregroundStyle(Tokens.text1)
                     .lineLimit(2)
                 HStack(spacing: 6) {
                     Text(item.t.formatted(date: .abbreviated, time: .shortened))
-                        .font(.sf(Tokens.TypeSize.meta))
+                        .sfFont(Tokens.TypeSize.meta)
                         .foregroundStyle(Tokens.text4)
                     // A failed run must read as failed here too — the transcript
                     // alone can look like an ordinary answer. (Cancelled was the
                     // user's own act; success is the default — neither needs a tag.)
                     if item.source == .agent, item.agentOutcome == "failure" {
                         Text(L("history.detail.agent.failed"))
-                            .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                            .sfFont(Tokens.TypeSize.meta, weight: .medium)
                             .foregroundStyle(Tokens.danger.opacity(0.9))
                     }
                 }
@@ -566,15 +400,15 @@ private struct HistoryDetailView: View {
     private var capture: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(item.q)
-                .font(.sf(Tokens.TypeSize.form))
+                .sfFont(Tokens.TypeSize.form)
                 .foregroundStyle(Tokens.text1)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button(action: jump) {
                 HStack(spacing: 5) {
                     Text(item.source == .note ? L("recent.badge.notes") : L("recent.badge.reminders"))
-                        .font(.sf(Tokens.TypeSize.label, weight: .medium))
-                    Image(icon: "arrow.up.right").font(.sf(Tokens.TypeSize.caption, weight: .semibold))
+                        .sfFont(Tokens.TypeSize.label, weight: .medium)
+                    Image(icon: "arrow.up.right").sfFont(Tokens.TypeSize.caption, weight: .semibold)
                 }
                 .foregroundStyle(Tokens.text2)
                 .padding(.horizontal, 14)
@@ -602,11 +436,11 @@ private struct TranscriptBubble: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(isUser ? L("history.detail.you") : L("history.detail.assistant"))
-                    .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                    .sfFont(Tokens.TypeSize.meta, weight: .medium)
                     .foregroundStyle(isUser ? NotchModel.Panel.chat.intentInk : Tokens.text3)
                 if let model = turn.answerModel ?? turn.regenModel, !model.isEmpty {
                     Text(prettyModel(model))
-                        .font(.sf(Tokens.TypeSize.caption))
+                        .sfFont(Tokens.TypeSize.caption)
                         .foregroundStyle(Tokens.text4)
                 }
             }
@@ -618,7 +452,7 @@ private struct TranscriptBubble: View {
                 })
             }
             Text(turn.displayText)
-                .font(.sf(Tokens.TypeSize.form))
+                .sfFont(Tokens.TypeSize.form)
                 .foregroundStyle(Tokens.text1)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -660,96 +494,9 @@ private struct TranscriptBubble: View {
     }
 }
 
-/// Settings in a standard macOS window: titlebar with traffic lights, the
-/// system window shadow, and a behind-window material. Used when the panel is
-/// the floating card (menu bar card / Dynamic Island screens), whose transparent
-/// glass is a poor surface for a long form.
-@MainActor
-final class SettingsWindowController: NSObject, NSWindowDelegate {
-    static let shared = SettingsWindowController()
-
-    private var window: NSWindow?
-
-    var isVisible: Bool { window?.isVisible ?? false }
-
-    private override init() {}
-
-    func present(model: NotchModel) {
-        if let window {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-        let window = HistoryArchiveNSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: SettingsMetrics.windowWidth, height: 700),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = L("settings.title")
-        StandaloneWindowStyle.apply(to: window, toolbar: nil)
-        window.isReleasedWhenClosed = false
-        window.hidesOnDeactivate = false
-        // Notchi has no Dock icon by default, so a click on another app's
-        // window put Settings behind it with no way back but reopening it,
-        // which read as Settings closing itself. It stays above other windows.
-        window.level = .floating
-        window.minSize = NSSize(width: 700, height: 480)
-        window.onEscape = { [weak window, weak model] in
-            guard let model else { return }
-            if let section = InlineSettingsView.Section(rawValue: model.settingsSection),
-               let parent = section.parent {
-                model.settingsSection = parent.rawValue
-            } else if window?.firstResponder is NSText {
-                window?.makeFirstResponder(nil)
-            } else {
-                window?.performClose(nil)
-            }
-        }
-
-        window.contentView = StandaloneWindowStyle.content(SettingsWindowRoot(model: model)
-            .environmentObject(Localization.shared)
-            .notchTooltipClipBox())
-        window.delegate = self
-        window.center()
-        window.setFrameAutosaveName("NotchSettingsWindow.v4")
-        self.window = window
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        // Keep the window alive (`isReleasedWhenClosed = false`) so reopening
-        // Settings skips recreating NSHostingView(InlineSettingsView) and
-        // cold-starting ThemeWidgetControlViewService (~1–2s XPC stall).
-    }
-}
-
-/// Settings sized to the window: the pane takes whatever height is left under
-/// the header, inside the panel's own 15pt gutter.
-private struct SettingsWindowRoot: View {
-    @ObservedObject var model: NotchModel
-
-    var body: some View {
-        GeometryReader { proxy in
-            let pad = NotchBody.panelPadding
-            // A pushed page carries the back row under the titlebar, so its pane
-            // gives that height back.
-            let chrome = InlineSettingsView.windowChrome(sectionRaw: model.settingsSection)
-            let pane = max(200, proxy.size.height - chrome - pad)
-            InlineSettingsView(model: model)
-                .environment(\.settingsWindowPaneHeight, pane)
-                .padding(.horizontal, pad)
-                .padding(.bottom, pad)
-                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
-        }
-        .ignoresSafeArea()
-    }
-}
-
 // MARK: - Standalone window style
 
-/// The one look every standalone page window wears (Settings, History): a
+/// The Notchi window's look: a
 /// transparent titlebar over an empty unified toolbar, the `.hudWindow` material
 /// behind the window, and a black veil over it so text stays readable on a light
 /// wallpaper.
@@ -761,12 +508,6 @@ enum StandaloneWindowStyle {
     /// footing. This keeps the blurred backdrop as a hint of what is behind while
     /// the window reads as a dark surface of its own in every lighting.
     static let veilOpacity: Double = 0.55
-
-    /// How far a window's name is pulled up out of the content flow, into the
-    /// strip the traffic lights leave empty below them. The name belongs to the
-    /// window, not to the page, so it costs no content height and leaves no
-    /// empty band above the first row.
-    static let titleLift: CGFloat = 32
 
     static func apply(to window: NSWindow, toolbar id: String?) {
         window.titlebarAppearsTransparent = true
@@ -783,10 +524,22 @@ enum StandaloneWindowStyle {
         window.appearance = nil
     }
 
-    /// The veil over the material: black in dark mode, white in light, so text
-    /// keeps its footing over any wallpaper either way.
-    static let veil = Tokens.adaptive(dark: .black.withAlphaComponent(veilOpacity),
-                                      light: .white.withAlphaComponent(0.6))
+    /// The veil over the material: dark in dark mode, light in light, in the
+    /// accent's glass colours, so text keeps its footing over any wallpaper.
+    private struct Veil: View {
+        @Environment(\.colorScheme) private var colorScheme
+        @ObservedObject private var look = AppearanceStore.shared
+        @ObservedObject private var glass = GlassStore.shared
+
+        var body: some View {
+            let light = colorScheme == .light
+            let base = look.palette.isOriginal ? (light ? 0.6 : veilOpacity) : (light ? 0.72 : 0.8)
+            // The glass slider: more or less of the material shows through.
+            let opacity = glass.level.isOpaque ? 1 : 1 - (1 - base) * glass.level.lerp(1.25, 1, 0.5)
+            Color(nsColor: light ? look.palette.mist : look.palette.smoke).opacity(opacity)
+                .overlay(AccentGlow())
+        }
+    }
 
     /// `root` hosted over the material and the veil.
     /// `sizing` limits what the content's size may impose on the window. A
@@ -798,7 +551,7 @@ enum StandaloneWindowStyle {
         material.blendingMode = .behindWindow
         material.state = .active
         let hosting = NSHostingView(rootView: root
-            .background(veil.ignoresSafeArea()))
+            .background(Veil().ignoresSafeArea()))
         if let sizing { hosting.sizingOptions = sizing }
         hosting.translatesAutoresizingMaskIntoConstraints = false
         material.addSubview(hosting)
@@ -836,9 +589,7 @@ private final class AppearanceMaterialView: NSVisualEffectView {
     }
 }
 
-/// The window's own name, drawn at the top-left of the content just under the
-/// traffic lights — the row Settings opens with, worn the same way by History so
-/// every standalone window names itself in the same place.
+/// A page's name, in the title row of its card or above a Settings pane.
 struct StandaloneWindowTitle: View {
     let text: String
 

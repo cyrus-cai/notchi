@@ -70,6 +70,8 @@ final class WhatsNewService: ObservableObject {
             case signal
             /// Settings → Chat → Email, opening Notchi's email address setup.
             case mail
+            /// Settings → Customize, which opens on the theme picker.
+            case theme
 
             var title: String {
                 switch self {
@@ -77,6 +79,7 @@ final class WhatsNewService: ObservableObject {
                 case .audit: L("whatsnew.action.audit")
                 case .signal: L("whatsnew.action.signal")
                 case .mail: L("whatsnew.action.mail")
+                case .theme: L("whatsnew.action.theme")
                 }
             }
         }
@@ -127,6 +130,33 @@ final class WhatsNewService: ObservableObject {
     /// English-only by design. Order doesn't matter — `sorted` puts the newest
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
+        Entry(
+            version: "0.9.77",
+            date: "2026-12-22",
+            headline: "Notchi now has themes inspired by perfume.",
+            heroAssetName: "WhatsNewThemesPromo",
+            blurb: "Six new themes, inspired by Sauvage, Santal 33, N°5, Baccarat Rouge 540, Black Orchid, and Philosykos. You can also choose light or dark, and set the glass anywhere from Clear to Smoked.",
+            blurbAction: .theme,
+            features: [
+                "Settings, release notes, and history open inside the Notchi window.",
+                "⌘+ and ⌘- change the text size, and ⌘0 resets it.",
+                "@ and / open the same menu.",
+                "Charts have a new design and use your theme color.",
+            ],
+            improvements: [
+                "New animations for sending, reacting to, and deleting messages.",
+                "Shorter waits between steps when Notchi uses tools.",
+                "Proactive messages cover one topic each, so you can reply to each separately.",
+                "Replies follow the language of your latest message more closely.",
+            ],
+            fixes: [
+                "Fixed stutter when opening and closing the sidebar.",
+                "Fixed Notchi asking again about something you had already corrected.",
+                "Fixed quoting selected text sometimes quoting the whole message.",
+                "Fixed the text cursor growing too tall in the menu bar card.",
+                "Fixed menu highlights being hard to see over light backgrounds.",
+            ]
+        ),
         Entry(
             version: "0.9.76",
             date: "2026-12-21",

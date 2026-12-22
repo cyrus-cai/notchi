@@ -1567,7 +1567,7 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
         // With it off, every press reaches `DetachedWindow.sendEvent`, which
         // carries the window by hand (see the note there).
         w.isMovableByWindowBackground = false
-        w.appearance = NSAppearance(named: .darkAqua)
+        // No appearance of its own: the window follows the app's theme.
         w.closesOnEscape = compactShortcut
         w.onAppShortcut = { [weak self] event in
             self?.handleAppShortcut(event) ?? false
@@ -1684,6 +1684,7 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
             // window's transparent shadow margin, so that margin is the inset:
             // clamping to the window frame would let a hint hang off the glass.
             .notchTooltipClipBox(inset: CompactShortcutMetrics.inset)
+            .followsAppLook()
         let hosting = NSHostingView(rootView: root)
         // This window's size is OURS, not SwiftUI's. Every height here is
         // computed by the controller (`resizeComposer`, `resizeCompactThread`,
@@ -2530,6 +2531,7 @@ final class DetachedWindowState: ObservableObject {
 /// Root view: the glass slab, wearing the tear-off card while riding the drag
 /// and crossfading into the full session view on landing.
 struct DetachedSessionRootView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var state: DetachedWindowState
     /// Only the composer talks to the panel model directly (its placeholder, its
     /// armed bucket, its note-save feedback all live there) — and only IT
@@ -2736,7 +2738,7 @@ struct DetachedSessionRootView: View {
                                   tooltip: L("recent.collapse"),
                                   action: onToggleForceTouchHistory) {
                 Image(icon: "chevron.left")
-                    .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                    .sfFont(Tokens.TypeSize.meta, weight: .semibold)
             })
         }
         // An unpinned answer stays quiet: the pin appears only after the keyboard
@@ -2845,7 +2847,7 @@ struct DetachedSessionRootView: View {
         return CompactComposerGlass(shape: shape, cardHeight: card)
             // The fill deepens with the press and is fully there by the time the
             // stretch begins, so the shape stops changing character mid-flight.
-            .overlay(shape.fill(Color.black.opacity(0.01 + 0.34 * (1 - depth))))
+            .overlay(shape.fill((colorScheme == .light ? GlassMaterial.mist : GlassMaterial.smoke).opacity(0.01 + 0.34 * (1 - depth))))
             // The slab's top sheen — the one thing the answer's glass carries
             // that the composer's does not. It fades in with the card rather
             // than arriving with a new surface behind it.
@@ -2867,7 +2869,7 @@ struct DetachedSessionRootView: View {
             // easing to the composer's own bare card as it opens, and coming
             // back as the window's hairline once it is a card.
             .overlay(shape.strokeBorder(
-                Color.white.opacity(pressing ? 0.16 + 0.16 * depth : 0), lineWidth: 1))
+                Tokens.ink.opacity(pressing ? 0.16 + 0.16 * depth : 0), lineWidth: 1))
             .overlay(shape.strokeBorder(Tokens.hairline, lineWidth: 1)
                         .opacity(isBareComposer ? 0 : 1))
             .frame(width: pressing ? CompactShortcutMetrics.capDiameter : nil)
@@ -3111,7 +3113,7 @@ private struct WindowTrailingCluster: View {
             },
             .init(tooltip: L("detached.close"), action: close) {
                 Image(icon: "xmark")
-                    .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                    .sfFont(Tokens.TypeSize.meta, weight: .semibold)
             },
         ], showsTooltips: false)
     }
@@ -3285,7 +3287,7 @@ private struct CompactHistoryDisclosure: View {
     var body: some View {
         Button(action: action) {
             Image(icon: "chevron.down")
-                .font(.sf(Tokens.TypeSize.meta, weight: .semibold))
+                .sfFont(Tokens.TypeSize.meta, weight: .semibold)
                 .foregroundStyle(hovering ? Tokens.text1 : Tokens.text2)
                 .rotationEffect(.degrees(expanded ? 180 : 0))
                 .frame(width: Self.size, height: Self.size)
@@ -3315,12 +3317,12 @@ private struct CompactCloseLight: View {
     /// dot does not flicker a glyph out of nothing.
     private static let fill: CGFloat = 0.13
     private static let hoverFill: CGFloat = 0.2
-    private static let rim = Color.white.opacity(0.09)
+    private static let rim = Tokens.ink.opacity(0.09)
 
     var body: some View {
         Button(action: action) {
             Circle()
-                .fill(Color.white.opacity(hovering ? Self.hoverFill : Self.fill))
+                .fill(Tokens.ink.opacity(hovering ? Self.hoverFill : Self.fill))
                 .overlay(Circle().strokeBorder(Self.rim, lineWidth: 0.5))
                 .overlay {
                     Image(icon: "xmark")
@@ -3364,6 +3366,8 @@ struct CompactComposerGlass<S: InsettableShape>: View {
     /// the surface, the gradient would stretch over the open height and then
     /// re-flow into the collapsed box in one frame — a flash.
     var cardHeight: CGFloat? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var glass = GlassStore.shared
 
     /// Smoked at the crown, letting go at the hem, and deliberately NOT a
     /// straight ramp between them: the top half gives up 0.13 of veil over its
@@ -3380,17 +3384,18 @@ struct CompactComposerGlass<S: InsettableShape>: View {
     /// a surface that IS the card. Below the hem the gradient simply carries its
     /// last colour on, and that region is under the reveal mask anyway.
     private static func veil(hem: CGFloat) -> LinearGradient { LinearGradient(stops: [
-        .init(color: .black.opacity(0.47), location: 0.00),
-        .init(color: .black.opacity(0.41), location: 0.16),
-        .init(color: .black.opacity(0.34), location: 0.40),
-        .init(color: .black.opacity(0.28), location: 0.66),
-        .init(color: .black.opacity(0.18), location: 0.86),
-        .init(color: .black.opacity(0.07), location: 1.00),
+        .init(color: GlassMaterial.smoke(0.47), location: 0.00),
+        .init(color: GlassMaterial.smoke(0.41), location: 0.16),
+        .init(color: GlassMaterial.smoke(0.34), location: 0.40),
+        .init(color: GlassMaterial.smoke(0.28), location: 0.66),
+        .init(color: GlassMaterial.smoke(0.18), location: 0.86),
+        .init(color: GlassMaterial.smoke(0.07), location: 1.00),
     ], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: hem)) }
 
     var body: some View {
         Color.clear
-            .nativeGlass(in: shape)
+            .nativeGlass(in: shape, tint: colorScheme == .light ? .white : .black,
+                         frosted: colorScheme == .light)
             // An overlay carrying a GeometryReader: it reads the size it is
             // handed and proposes nothing back, so the veil can be painted
             // against the card's height without any of it reaching layout.
@@ -3399,7 +3404,13 @@ struct CompactComposerGlass<S: InsettableShape>: View {
                     let hem = cardHeight.map {
                         min(max($0 / max(geo.size.height, 1), 0.05), 1)
                     } ?? 1
-                    shape.fill(Self.veil(hem: hem))
+                    if colorScheme == .light {
+                        // White glass needs one even veil: the dark one's
+                        // clearing hem would lose the dark text on it.
+                        shape.fill(GlassMaterial.mist(0.45 * glass.level.veilScale))
+                    } else {
+                        shape.fill(Self.veil(hem: hem)).opacity(glass.level.veilScale)
+                    }
                 }
             }
     }
@@ -3409,11 +3420,16 @@ struct CompactComposerGlass<S: InsettableShape>: View {
 /// Glass surface with a whisper of top sheen, so a detached session reads as a
 /// piece of the island that left home, not as a foreign window.
 struct DetachedWindowGlass: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var glass = GlassStore.shared
+
     var body: some View {
+        let light = colorScheme == .light
         Rectangle()
             .fill(.clear)
-            .nativeGlass(in: Rectangle())
-            .overlay(Color.black.opacity(0.30))
+            .nativeGlass(in: Rectangle(), tint: light ? .white : .black, frosted: light)
+            .overlay((light ? GlassMaterial.mist(0.45) : GlassMaterial.smoke(0.30))
+                .opacity(glass.level.veilScale))
             .overlay(
                 LinearGradient(colors: [.white.opacity(0.05), .white.opacity(0.0)],
                                startPoint: .top, endPoint: .bottom)
@@ -3489,7 +3505,7 @@ private struct CompactShortcutPromptView: View {
     private static let inputVerticalPadding: CGFloat = 4
     /// The input's type size: the notch follow-up field's size, one step over the
     /// shortcut titles right below it.
-    private static let fontSize: CGFloat = NotchBody.followUpFontSize
+    private static var fontSize: CGFloat { NotchBody.followUpFontSize * AppearanceStore.shared.textScale }
     /// The field's one-line slot: the rail height less the vertical inset.
     static let inputSlot: CGFloat = Tokens.Control.rail - inputVerticalPadding * 2
     static var restingRowHeight: CGFloat {
@@ -3813,7 +3829,7 @@ private struct CompactShortcutPromptView: View {
         Group {
             if historyItems.isEmpty {
                 Text(L("forceTouch.history.empty"))
-                    .font(.sf(Tokens.TypeSize.form))
+                    .sfFont(Tokens.TypeSize.form)
                     .foregroundStyle(Tokens.text4)
                     .frame(maxWidth: .infinity, minHeight: Self.historyRowHeight,
                            alignment: .center)
@@ -3991,6 +4007,9 @@ private struct CompactShortcutPromptView: View {
 /// that this very window then holds — the composer becomes the conversation in
 /// place (`DetachedSessionWindowController.adoptThread`).
 struct DetachedComposeView: View {
+    /// The prompt's size at the text size chosen in Settings.
+    private static var promptFont: CGFloat { NotchBody.idleFontSize * AppearanceStore.shared.textScale }
+
     @ObservedObject var state: DetachedWindowState
     @ObservedObject var model: NotchModel
     var pinned: Bool
@@ -4004,7 +4023,7 @@ struct DetachedComposeView: View {
     @State private var focused = false
     @State private var caretWidth: CGFloat = 0
     @State private var caretY: CGFloat = 0
-    @State private var inputHeight: CGFloat = PromptField.lineHeight(for: NotchBody.idleFontSize)
+    @State private var inputHeight: CGFloat = PromptField.lineHeight(for: Self.promptFont)
     /// The date read off this window's own line, which decides Notes vs
     /// Reminders for a capture.
     @State private var due: Date?
@@ -4025,7 +4044,7 @@ struct DetachedComposeView: View {
 
     private var desiredHeight: CGFloat {
         Self.restingHeight
-            + max(0, inputHeight - PromptField.lineHeight(for: NotchBody.idleFontSize))
+            + max(0, inputHeight - PromptField.lineHeight(for: Self.promptFont))
             + (feedbackText == nil ? 0 : Self.feedbackHeight)
     }
 
@@ -4065,7 +4084,7 @@ struct DetachedComposeView: View {
                 .padding(.top, 10)
             if let feedback = feedbackText {
                 Text(feedback)
-                    .font(.sf(Tokens.TypeSize.label))
+                    .sfFont(Tokens.TypeSize.label)
                     .tracking(0.2)
                     .foregroundStyle(model.noteError == nil ? Tokens.text4 : Tokens.text2)
                     .lineLimit(3)
@@ -4133,7 +4152,7 @@ struct DetachedComposeView: View {
                     // Placeholder drawn as a SwiftUI label below so it can fade
                     // (the native one hard-swaps) — the panel's own trick.
                     placeholder: "",
-                    fontSize: NotchBody.idleFontSize,
+                    fontSize: Self.promptFont,
                     focusTrigger: focused,
                     maxVisibleLines: NotchBody.promptMaxLines,
                     onSubmit: send,
@@ -4164,13 +4183,13 @@ struct DetachedComposeView: View {
                             ? 0
                             : InlineModeHint.reservedTrailingWidth(
                                 text: "You are using Note mode",
-                                fontSize: NotchBody.idleFontSize))
+                                fontSize: Self.promptFont))
                 .background {
                     if typedNoteTrigger != nil {
                         GeometryReader { geo in
                             InlineModeHint(
                                 text: "You are using Note mode",
-                                fontSize: NotchBody.idleFontSize,
+                                fontSize: Self.promptFont,
                                 caretWidth: caretWidth,
                                 caretY: caretY,
                                 availableWidth: geo.size.width,
@@ -4183,7 +4202,7 @@ struct DetachedComposeView: View {
                 .animation(.smooth(duration: 0.25), value: typedNoteTrigger != nil)
                 if draft.isEmpty && caretWidth == 0 {
                     Text(L(model.idlePlaceholderKey))
-                        .font(.sf(NotchBody.idleFontSize))
+                        .sfFont(NotchBody.idleFontSize)
                         .foregroundStyle(Tokens.placeholder)
                         .lineLimit(1)
                         .padding(.leading, PromptField.textInset)
@@ -4204,7 +4223,7 @@ struct DetachedComposeView: View {
         }
         .frame(height: max(NotchBody.idleRowHeight,
                            inputHeight + NotchBody.idleRowHeight
-                               - PromptField.lineHeight(for: NotchBody.idleFontSize)))
+                               - PromptField.lineHeight(for: Self.promptFont)))
         .animation(.spring(response: 0.3, dampingFraction: 0.7), value: trimmed.isEmpty)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: inputHeight)
     }
@@ -4413,6 +4432,7 @@ struct DetachedThreadView: View {
     /// so the row is the line alone, which is what the waiting card budgets.
     static var waitingRowHeight: CGFloat {
         AssistantTurnView.lineHeight(Tokens.TypeSize.stepDown(Tokens.TypeSize.reading))
+            * AppearanceStore.shared.textScale
     }
     /// The panel's own rhythm — `NotchBody.panelPadding`, the SAME on all four
     /// sides, so the follow-up capsule sits as far from the bottom edge as it
@@ -4568,7 +4588,8 @@ struct DetachedThreadView: View {
                             VStack(alignment: .leading, spacing: 14) {
                                 ForEach(renderedTurns) { turn in
                                     turnView(turn)
-                                        .modifier(MessageFlyIn(turnID: turn.id, enabled: true))
+                                        .modifier(MessageFlightRow(turnID: turn.id))
+                                        .transition(.identity)
                                 }
                                 Color.clear.frame(height: 1)
                             }
@@ -4794,7 +4815,7 @@ struct DetachedThreadView: View {
         // `compactInitialHeight`) — this estimate has nothing to say yet.
         guard !plain.isEmpty else { return 0 }
         // The answer card's text size (`AssistantTurnView.cardFont`).
-        let size = Tokens.TypeSize.stepDown(Tokens.TypeSize.reading)
+        let size = Tokens.TypeSize.stepDown(Tokens.TypeSize.reading) * AppearanceStore.shared.textScale
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byWordWrapping
         paragraph.lineSpacing = size * 0.45
@@ -5100,9 +5121,7 @@ struct DetachedThreadView: View {
               model.canDeleteTurns(in: store.threadID) else { return nil }
         return {
             if replyTarget?.turnID == turn.id { replyTarget = nil }
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
-                model.deleteTurn(turn.id, threadID: store.threadID)
-            }
+            MessageDissolve.remove(turn.id) { model.deleteTurn(turn.id, threadID: store.threadID) }
             if store.turns.isEmpty { onClose() }
         }
     }
@@ -5173,7 +5192,7 @@ struct DetachedThreadView: View {
                         .padding(.leading, 12)
                 } else if turn.usedClipboard {
                     Text(L("result.basedOnCopied"))
-                        .font(.sf(Tokens.TypeSize.meta))
+                        .sfFont(Tokens.TypeSize.meta)
                         .tracking(0.2)
                         .foregroundStyle(Tokens.text4)
                         .padding(.leading, 12)
@@ -5196,17 +5215,13 @@ struct DetachedThreadView: View {
                     HStack(spacing: 6) {
                         MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                         if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
-                            ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                            ReactionChips(turnID: turn.id, reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
                                           userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(reactAction(for: turn), turn))
-                                .transition(ReactionChips.appear)
                         }
                     }
                     .padding(.top, ReactionChips.gap - 5)
                 }
             }
-            .animation(ReactionChips.spring, value: turn.userReactions)
-            .animation(ReactionChips.spring, value: turn.reaction)
-            .animation(ReactionChips.spring, value: turn.modelReactions)
         } else {
             assistantTurn(turn)
         }
@@ -5232,9 +5247,9 @@ struct DetachedThreadView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(icon: compactCopied ? "checkmark" : "doc.on.doc")
-                        .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                        .sfFont(Tokens.TypeSize.meta, weight: .medium)
                     Text(compactCopied ? L("license.copied") : L("result.copyPlainText"))
-                        .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                        .sfFont(Tokens.TypeSize.meta, weight: .medium)
                 }
                 .foregroundStyle(compactCopied || compactCopyHovered ? Tokens.text1 : Tokens.text3)
                 .padding(.horizontal, 10)
@@ -5362,7 +5377,7 @@ struct DetachedAgentTaskView: View {
                     .onAppear { lastKnown = manager.tasks.first { $0.id == taskID } }
             } else {
                 Text(L("detached.task.gone"))
-                    .font(.sf(Tokens.TypeSize.form))
+                    .sfFont(Tokens.TypeSize.form)
                     .foregroundStyle(Tokens.text3)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -5465,7 +5480,7 @@ struct DetachedAgentTaskView: View {
         HStack(spacing: 10) {
             AgentStatusDot(running: task.isRunning, outcome: task.outcome)
             Text("\(task.engine.displayName) · \(task.folder.lastPathComponent)")
-                .font(.sf(Tokens.TypeSize.form, weight: .medium))
+                .sfFont(Tokens.TypeSize.form, weight: .medium)
                 .foregroundStyle(Tokens.text2)
                 .lineLimit(1)
             Color.clear
@@ -5483,7 +5498,7 @@ struct DetachedAgentTaskView: View {
                     else { manager.cancel(taskID: task.id) }
                 }) {
                     Image(icon: "stop.circle")
-                        .font(.sf(Tokens.TypeSize.form, weight: .semibold))
+                        .sfFont(Tokens.TypeSize.form, weight: .semibold)
                         .foregroundStyle(Tokens.text3)
                         .frame(width: Tokens.Control.inline, height: Tokens.Control.inline)
                         .contentShape(Rectangle())
@@ -5494,13 +5509,13 @@ struct DetachedAgentTaskView: View {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     Text(LoopInterval.countdown((task.loop?.nextRoundAt ?? context.date)
                         .timeIntervalSince(context.date)))
-                        .font(.sf(Tokens.TypeSize.meta))
+                        .sfFont(Tokens.TypeSize.meta)
                         .monospacedDigit()
                         .foregroundStyle(Tokens.text4)
                 }
                 Button(action: { manager.stopLoop(taskID: task.id) }) {
                     Image(icon: "stop.circle")
-                        .font(.sf(Tokens.TypeSize.form, weight: .semibold))
+                        .sfFont(Tokens.TypeSize.form, weight: .semibold)
                         .foregroundStyle(Tokens.text3)
                         .frame(width: Tokens.Control.inline, height: Tokens.Control.inline)
                         .contentShape(Rectangle())

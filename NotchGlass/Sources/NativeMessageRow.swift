@@ -25,7 +25,7 @@ struct NativeMessageRow: NSViewRepresentable {
     struct Content {
         enum Kind: Equatable {
             case answer(blocks: [MarkdownBlock], source: String)
-            case question(text: String, radius: CGFloat, tint: Color)
+            case question(text: String, tint: Color)
         }
         let id: UUID
         let kind: Kind
@@ -63,6 +63,7 @@ struct NativeMessageRow: NSViewRepresentable {
         var fraction: CGFloat
         var trailing: Bool
         var backdrop: ChatGlassStatic
+        var look: AppearanceStore.Look = AppearanceStore.shared.look
     }
 
     /// The inputs of `content` in `environment`, for a row outside SwiftUI
@@ -138,8 +139,8 @@ struct NativeMessageRow: NSViewRepresentable {
         switch inputs.kind {
         case .answer(let blocks, let source):
             return answerPlan(inputs, blocks: blocks, source: source, width: width)
-        case .question(let text, let radius, let tint):
-            return questionPlan(inputs, text: text, radius: radius, tint: tint, width: width)
+        case .question(let text, let tint):
+            return questionPlan(inputs, text: text, tint: tint, width: width)
         }
     }
 
@@ -253,7 +254,7 @@ struct NativeMessageRow: NSViewRepresentable {
                     barColor: NSColor(color.opacity(0.25)), dividers: dividers)
     }
 
-    private static func questionPlan(_ inputs: Inputs, text: String, radius: CGFloat, tint: Color,
+    private static func questionPlan(_ inputs: Inputs, text: String, tint: Color,
                                      width: CGFloat) -> Plan {
         let f = inputs.font
         let cache = MessageTextCache.shared
@@ -270,7 +271,7 @@ struct NativeMessageRow: NSViewRepresentable {
         let top: CGFloat = inputs.tightTop ? -2 : 0
         return Plan(rowHeight: height + top,
                     bubble: CGRect(x: x, y: top, width: bubbleWidth, height: height),
-                    radius: radius, tint: tint,
+                    radius: ChatBubbleChrome.glassRadius(forHeight: height), tint: tint,
                     texts: [Piece(raw: text, style: st,
                                   frame: CGRect(x: x + hPad, y: top + vPad, width: textWidth, height: size.height),
                                   width: textWidth, selectable: true)],
@@ -291,7 +292,7 @@ struct NativeMessageRow: NSViewRepresentable {
         var reactions: [String] = []
         var onQuickReact: ((String) -> Void)? {
             didSet {
-                if onQuickReact == nil { hideQuickPill(immediate: true) }
+                if onQuickReact == nil { pillHover.reset(); hideQuickPill(immediate: true) }
                 updateTrackingAreas()
             }
         }
@@ -304,7 +305,7 @@ struct NativeMessageRow: NSViewRepresentable {
         private var lineLayers: [CALayer] = []
         private var hoverTrackingArea: NSTrackingArea?
         private var quickPillHost: NSHostingView<AnyView>?
-        private var isHovered = false
+        private let pillHover = QuickPillHover()
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -331,7 +332,8 @@ struct NativeMessageRow: NSViewRepresentable {
             super.layout()
             guard let inputs, bounds.width > 0, let plan = plan(for: bounds.width) else { return }
             glass.frame = plan.bubble
-            glass.inputs = .init(radius: plan.radius, tint: plan.tint, backdrop: inputs.backdrop, scheme: inputs.scheme)
+            glass.inputs = .init(radius: plan.radius, tint: plan.tint, backdrop: inputs.backdrop, scheme: inputs.scheme,
+                                 look: inputs.look)
             guard plan != shown else { return }
             shown = plan
             // Text views, reused in order.
@@ -366,7 +368,7 @@ struct NativeMessageRow: NSViewRepresentable {
                 lineLayers.append(line)
             }
             updateTrackingAreas()
-            if isHovered, let host = quickPillHost, !host.isHidden {
+            if pillHover.shown, let host = quickPillHost, !host.isHidden {
                 host.frame = pillFrame(for: plan.bubble, size: host.fittingSize)
             }
         }
@@ -410,16 +412,13 @@ struct NativeMessageRow: NSViewRepresentable {
 
         private func updateHover(with event: NSEvent) {
             if isTopmost(at: event.locationInWindow) {
-                if !isHovered {
-                    isHovered = true
-                    showQuickPill()
-                }
+                trackPill()
+                pillHover.moved()
                 if NSCursor.current == NSCursor.iBeam || NSCursor.current == NSCursor.iBeamCursorForVerticalLayout {
                     NSCursor.arrow.set()
                 }
-            } else if isHovered {
-                isHovered = false
-                hideQuickPill()
+            } else {
+                pillHover.left()
             }
         }
 
@@ -445,8 +444,14 @@ struct NativeMessageRow: NSViewRepresentable {
         }
 
         override func mouseExited(with event: NSEvent) {
-            isHovered = false
-            hideQuickPill()
+            pillHover.left()
+        }
+
+        private func trackPill() {
+            guard pillHover.changed == nil else { return }
+            pillHover.changed = { [weak self] shown in
+                if shown { self?.showQuickPill() } else { self?.hideQuickPill() }
+            }
         }
 
         private func showQuickPill() {
@@ -473,11 +478,24 @@ struct NativeMessageRow: NSViewRepresentable {
             host.frame = pillFrame(for: bubble, size: size)
             host.isHidden = false
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.duration = MessageMotion.pillToggle.duration
+                ctx.timingFunction = Self.sineInOut
                 host.animator().alphaValue = 1
             }
+            // Out of half its size, around its middle. Going, it only fades.
+            let steps = 16
+            let grow = CAKeyframeAnimation(keyPath: "transform")
+            grow.values = (0...steps).map { i in
+                let k = 0.5 + 0.5 * MessageMotion.pillToggle.curve.value(Double(i) / Double(steps))
+                var m = CATransform3DMakeTranslation(size.width / 2, size.height / 2, 0)
+                m = CATransform3DScale(m, k, k, 1)
+                return CATransform3DTranslate(m, -size.width / 2, -size.height / 2, 0)
+            }
+            grow.duration = MessageMotion.pillToggle.duration
+            host.layer?.add(grow, forKey: "pillGrow")
         }
+
+        private static let sineInOut = CAMediaTimingFunction(controlPoints: 0.37, 0, 0.63, 1)
 
         private func hideQuickPill(immediate: Bool = false) {
             guard let host = quickPillHost else { return }
@@ -487,86 +505,15 @@ struct NativeMessageRow: NSViewRepresentable {
                 return
             }
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = Tokens.hoverFade
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.duration = MessageMotion.pillToggle.duration
+                ctx.timingFunction = Self.sineInOut
                 host.animator().alphaValue = 0
             }, completionHandler: { [weak self, weak host] in
                 Task { @MainActor in
-                    guard let self, let host, !self.isHovered else { return }
+                    guard let self, let host, !self.pillHover.shown else { return }
                     host.isHidden = true
                 }
             })
-        }
-
-        // MARK: Growing out of the wait bubble
-
-        /// Grows the bubble out of `start` (the wait bubble, in this view) the
-        /// way a select's menu grows out of its chip (`LGGrow`, `MenuCardWindow`):
-        /// a mask in the growing shape with an edge along it, the text coming
-        /// in from 40% to 90% of the way. Run by Core Animation.
-        func playGrow(from start: CGRect, pace: Double? = nil) {
-            guard let layer, let plan = shown else { return }
-            let frames = LGGrow.openFrames
-            let card = plan.bubble
-            let growPace = pace ?? LGGrow.pace(forHeight: card.height)
-            let flip = isFlipped != layer.isGeometryFlipped
-            let h = layer.bounds.height
-            let paths: [CGPath] = frames.map { f in
-                var (rect, r) = LGGrow.shape(p: f.x, body: start, card: card, cardRadius: plan.radius)
-                if flip { rect.origin.y = h - rect.maxY }
-                r = min(r, rect.width / 2, rect.height / 2)
-                return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
-            }
-            let content = frames.map { NSNumber(value: LGGrow.content($0.x)) }
-
-            let mask = CAShapeLayer()
-            mask.frame = layer.bounds
-            mask.fillColor = NSColor.black.cgColor
-            mask.path = paths.last
-            let edge = CAShapeLayer()
-            edge.frame = layer.bounds
-            edge.fillColor = nil
-            edge.lineWidth = 1
-            edge.zPosition = 1000
-            edge.strokeColor = NSColor.white.withAlphaComponent(inputs?.scheme == .light ? 0.9 : 0.22).cgColor
-            edge.path = paths.last
-
-            // Held at the wait bubble until the row has been drawn, then run: started
-            // at once, its first frames went to drawing the text and the grow stuck.
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            mask.path = paths.first
-            edge.path = paths.first
-            layer.mask = mask
-            layer.addSublayer(edge)
-            for view in textViews { view.layer?.opacity = 0 }
-            for line in lineLayers { line.opacity = 0 }
-            CATransaction.commit()
-            LGFrameWait.after(frames: 2, on: self) { [weak self] in
-                self?.runGrow(mask: mask, edge: edge, paths: paths, content: content, pace: growPace)
-            }
-        }
-
-        private func runGrow(mask: CAShapeLayer, edge: CAShapeLayer, paths: [CGPath], content: [NSNumber], pace: Double) {
-            guard let layer, layer.mask === mask else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            mask.path = paths.last
-            edge.path = paths.last
-            for view in textViews { view.layer?.opacity = 1 }
-            for line in lineLayers { line.opacity = 1 }
-            CATransaction.setCompletionBlock { [weak layer, weak mask, weak edge] in
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                edge?.removeFromSuperlayer()
-                if let layer, layer.mask === mask { layer.mask = nil }
-                CATransaction.commit()
-            }
-            mask.add(LGGrow.keys("path", paths, pace: pace), forKey: "lgGrow")
-            edge.add(LGGrow.keys("path", paths, pace: pace), forKey: "lgGrow")
-            for view in textViews { view.layer?.add(LGGrow.keys("opacity", content, pace: pace), forKey: "lgGrowContent") }
-            for line in lineLayers { line.add(LGGrow.keys("opacity", content, pace: pace), forKey: "lgGrowContent") }
-            CATransaction.commit()
         }
 
         // MARK: Hit testing and the menu
@@ -593,6 +540,9 @@ struct NativeMessageRow: NSViewRepresentable {
         }
 
         func showMenu() {
+            // Each paragraph is a text view of its own. Text selected in one
+            // is what Quote takes, wherever in the bubble the click landed.
+            SelectionQuote.noteSelection(in: textViews)
             guard let entries = menuEntries?() else { return }
             LiquidGlassContextMenuPanel.show(entries: entries, isDark: inputs?.scheme != .light)
         }

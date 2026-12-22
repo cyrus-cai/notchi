@@ -452,6 +452,14 @@ enum SelectionQuote {
     /// for the answer menu's own Quote item (`takeMenuSelection`).
     private static var menuSelection: String?
 
+    /// A message drawn as several text views: with nothing selected under the
+    /// press, the selection in any of them is the one the menu acts on.
+    static func noteSelection(in views: [NSTextView]) {
+        guard menuSelection == nil,
+              let view = views.first(where: { $0.selectedRange().length > 0 }) else { return }
+        menuSelection = selectedText(in: view)
+    }
+
     /// The selected text the open menu was raised over, once.
     static func takeMenuSelection() -> String? {
         defer { menuSelection = nil }

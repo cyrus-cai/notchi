@@ -60,7 +60,7 @@ struct MenuBarChat: View {
     static let windowTopInset: CGFloat = 52
 
     /// Whether this view draws the card for what the model shows now. Recent
-    /// and What's New open in their own windows from here (`openPagesInWindows`),
+    /// and What's New open in the Notchi window from here (`openPagesInWindow`),
     /// and so does Settings (`openSettings`), so none of them take the card.
     static func takesOver(_ model: NotchModel) -> Bool {
         model.agentDetailTaskID == nil
@@ -185,12 +185,9 @@ struct MenuBarChat: View {
     @State private var revealed = false
     /// The fold down out of the menu bar icon and back up into it.
     @State private var fold = CardFold()
-    /// Heights of the messages under the line in flight (Notchi's wait
-    /// bubble), by id. The line lands above them, so it rides up with the list
-    /// as they come in: one motion from the composer to its slot.
-    @State private var flightBelow: [UUID: CGFloat] = [:]
     /// Redraws the header when the cloud machine turns on or off (its ⋯).
     @ObservedObject private var cloudAccount = CloudMachineAccount.shared
+    @ObservedObject private var look = AppearanceStore.shared
     /// Coordinates staggered IM turn arrivals so the user's bubble lands before
     /// Notchi's thinking bubble rises underneath it.
     @ObservedObject private var arrivalPacer = MessageArrivalPacer.shared
@@ -315,28 +312,8 @@ struct MenuBarChat: View {
             tuck.enabled = allowed
             if !allowed { tuck.unfold() }
         }
-        // Unclipped composer-to-thread launch overlay (iMessage / Telegram
-        // `ChatMessageTransitionNode` pattern): the sent user bubble visibly
-        // flies out of the composer box across the gap into its landing slot
-        // while the scroll view's 120Hz spring glides older messages upward.
-        .overlay(alignment: .bottomLeading) {
-            if isOpen, !reduceMotion, noteFeedback == nil,
-               composerHeight > 0,
-               let flying = arrivalPacer.flyingUserMessage,
-               // Not only as the last message: Notchi's wait bubble comes in
-               // under it while it is still rising. Requiring the last
-               // message took the line off screen at that moment, while its
-               // row was still hidden, and the row then appeared at once.
-               turns.suffix(4).contains(where: { $0.id == flying.id }) {
-                FlyingUserBubbleOverlay(message: flying, composerHeight: composerHeight,
-                                        below: flightBelow.values.reduce(0) { $0 + $1 + Self.bubbleGap },
-                                        width: columnWidth,
-                                        bottomInset: inWindow ? Self.windowBottomMargin : 0,
-                                        trailing: false)
-                    .id(flying.id)
-                    .allowsHitTesting(false)
-            }
-        }
+        // The sent text on its way from the composer to its row.
+        .modifier(MessageFlightStage(baseFont: Self.baseFont, still: inWindow ? .window : .card))
         // Unified right-side translucent overlay covering BOTH messages and
         // composer underneath (without removing the composer or re-rendering
         // MenuBarChat), matching NotchBody's SidePageOverlay.
@@ -376,7 +353,6 @@ struct MenuBarChat: View {
         .environment(\.ownMessagesTrailing, false)
         .animation(!reduceMotion && !overflows ? MessageArrivalPacer.pushUpSpring : nil, value: turns.count)
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: noteFeedback)
-        .onChange(of: arrivalPacer.flyingUserMessage?.id) { _, _ in flightBelow = [:] }
         .onAppear {
             scroll.isOpen = isOpen
             if isOpen { opened() }
@@ -395,8 +371,8 @@ struct MenuBarChat: View {
             scroll.isOpen = open
             if open {
                 // What's New shown by the first open after an auto update
-                // moves to the Settings window like one asked for here.
-                openPagesInWindows(whatsNew: model.autoUpdateNotesThisOpen)
+                // moves to the Notchi window like one asked for here.
+                openPagesInWindow(whatsNew: model.autoUpdateNotesThisOpen)
                 opened()
             } else {
                 let handoffToWorkspace = !inWindow
@@ -429,9 +405,9 @@ struct MenuBarChat: View {
                 }
             }
         }
-        .onAppear { openPagesInWindows(whatsNew: false) }
-        .onChange(of: model.showHistory) { _, _ in openPagesInWindows() }
-        .onChange(of: model.showWhatsNew) { _, _ in openPagesInWindows() }
+        .onAppear { openPagesInWindow(whatsNew: false) }
+        .onChange(of: model.showHistory) { _, _ in openPagesInWindow() }
+        .onChange(of: model.showWhatsNew) { _, _ in openPagesInWindow() }
         .onChange(of: model.cardRetracting) { _, retracting in
             guard !inWindow else { return }
             if retracting {
@@ -499,23 +475,22 @@ struct MenuBarChat: View {
     }
 
     /// Recent, asked for from the card (its ⋯ menu, ↓ on the prompt, the menu bar
-    /// menu), opens in its own window; What's New is a page of the Settings
-    /// window, which is the only window that reads release notes now.
+    /// menu), opens as a page of the Notchi window; What's New is a page of
+    /// Settings there.
     /// `whatsNew` false: the card is opening. A What's New page left up in
     /// the notch stays there; only a request made from the card moves it.
-    private func openPagesInWindows(whatsNew: Bool = true) {
+    private func openPagesInWindow(whatsNew: Bool = true) {
         // The card's view stays mounted while the card is closed; the island's
         // own Recent and What's New pages are not this view's to move. The
         // window's stays mounted while the island holds the conversation.
         guard isOpen, !inWindow || model.holdsWorkspace else { return }
         if model.showHistory {
             model.showHistory = false
-            HistoryArchiveWindowController.shared.present(model: model)
+            model.presentPage(.history)
         }
         if whatsNew, model.showWhatsNew {
             model.showWhatsNew = false
-            model.settingsSection = InlineSettingsView.Section.whatsNew.rawValue
-            SettingsWindowController.shared.present(model: model)
+            model.presentWhatsNewPage()
         }
     }
 
@@ -652,15 +627,10 @@ struct MenuBarChat: View {
         }
         entries += [
             .item(title: L("history.window.title"), systemImage: "ph.clock", action: {
-                HistoryArchiveWindowController.shared.present(model: model)
+                model.presentPage(.history)
             }),
             .item(title: L("recent.menu.releaseNotes"), systemImage: "ph.calendar-star", action: {
-                if model.holdsWorkspace {
-                    model.settingsSection = InlineSettingsView.Section.whatsNew.rawValue
-                    SettingsWindowController.shared.present(model: model)
-                } else {
-                    model.showWhatsNew = true
-                }
+                model.presentWhatsNewPage()
             }),
             .item(title: L("recent.menu.settings"), systemImage: "ph.gear-six", action: {
                 model.openSettings()
@@ -760,7 +730,6 @@ struct MenuBarChat: View {
         let lastID = turns.last?.id
         let grouped = Self.groupTaskLinks(in: turns[...])
         let shown = grouped.ids
-        let flyingIndex = arrivalPacer.flyingUserMessage.flatMap { shown.firstIndex(of: $0.id) }
         // Read once for the whole list, not once a row: the list runs
         // this closure for every built row on each change, and the
         // thread ID walks the history (`mainThreadPeek`) while the
@@ -802,7 +771,7 @@ struct MenuBarChat: View {
         // keep the SwiftUI row and its motion.
         let nativeContent: (UUID) -> NativeMessageRow.Content? = { id in
             guard !Self.nativeRowsOff, id != lastID, let row = makeRow(id) else { return nil }
-            let arriving = flyingIndex != nil || arrivalPacer.flyingUserMessage?.id == id
+            let arriving = arrivalPacer.flyingUserMessage?.id == id
                 || (arrivalPacer.freshArrival(for: id).map { $0.arrivedAt >= openedAt } ?? false)
             return arriving ? nil : nativeRows.content(for: row)
         }
@@ -812,22 +781,7 @@ struct MenuBarChat: View {
                 row
                     .equatable()
                     .modifier(ThreadSearchMark(search: model.threadSearch, turnID: id))
-                    .modifier(MessageFlyIn(
-                        turnID: id,
-                        enabled: isOpen && arrivalPacer.flyingUserMessage?.id != id,
-                        openedAt: openedAt,
-                        translatesUpward: !overflows))
-                    .opacity(isOpen && !reduceMotion && noteFeedback == nil
-                             && composerHeight > 0 && arrivalPacer.flyingUserMessage?.id == id
-                             ? 0 : 1)
-                    .background {
-                        if let flyingIndex, let at = shown.firstIndex(of: id), at > flyingIndex {
-                            Color.clear
-                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
-                                    flightBelow[id] = $0
-                                }
-                        }
-                    }
+                    .modifier(MessageFlightRow(turnID: id))
             )
         }
         // The rows' height, as they lay out: keeps the end in view while it
@@ -845,6 +799,8 @@ struct MenuBarChat: View {
             }()
             let pacerPush = Date() < scroll.pendingPushUntil
             let shouldPush = isOpen && !reduceMotion && delta > 4 && (freshTurnPush || pacerPush)
+            let growth: Animation = LGGrow.laysOut ? .lgGrow(.lead, pace: LGGrow.activePace)
+                : MessageArrivalPacer.pushUpSpring
             if shouldPush, freshTurnPush {
                 scroll.lastPushedTurnID = lastID
             }
@@ -865,9 +821,8 @@ struct MenuBarChat: View {
                 return
             }
             if height > messagesCap {
-                if revealing {
-                    let pace = LGGrow.laysOut ? LGGrow.activePace : LGGrow.pace(forHeight: max(0, height - contentHeight))
-                    withAnimation(.lgGrow(.lead, pace: pace)) { overflowLatched = true }
+                if revealing || shouldPush {
+                    withAnimation(growth) { overflowLatched = true }
                 } else {
                     overflowLatched = true
                 }
@@ -875,19 +830,15 @@ struct MenuBarChat: View {
                 // end back in view.
                 if scroll.atBottom { endRequest += 1 }
             } else if height != contentHeight {
-                if revealing {
-                    // The scroll view grows with the bubble. Its
-                    // content stays pinned at the top meanwhile, so the
-                    // bubble opens downward from where the wait bubble
-                    // was; anchored at the bottom, the whole list
-                    // shifted up by the answer's height and slid back.
-                    let pace = LGGrow.laysOut ? LGGrow.activePace : LGGrow.pace(forHeight: max(0, height - contentHeight))
-                    scrollRef.pinTop(for: 0.7 * pace)
-                    withAnimation(.lgGrow(.lead, pace: pace)) { contentHeight = height }
-                } else if shouldPush {
-                    withAnimation(MessageArrivalPacer.pushUpSpring) {
-                        contentHeight = height
-                    }
+                if revealing || shouldPush {
+                    // The card grows downward: what is above the new height
+                    // stays where it is.
+                    scrollRef.pinTop(for: LGGrow.laysOut ? 0.7 * LGGrow.activePace
+                                     : MessageArrivalPacer.arrivalTiming.duration + 0.05)
+                    arrivalPacer.listGrowsUntil = Date().addingTimeInterval(MessageMotion.send.duration + 0.1)
+                    withAnimation(growth) { contentHeight = height }
+                } else if let collapse = MessageDissolve.collapse {
+                    withAnimation(collapse.animation) { contentHeight = height }
                 } else {
                     contentHeight = height
                 }
@@ -1174,11 +1125,13 @@ struct MenuBarChat: View {
     /// around it first when it stands in (`VirtualStack`), then scrolls again
     /// once they have their own heights.
     private func jump(to target: UUID, _ proxy: NotchScrollController) {
+        let from = scrollRef.view?.contentView.bounds.minY
         proxy.reveal(target)
         DispatchQueue.main.async {
             DispatchQueue.main.async {
                 proxy.scrollTo(target, anchor: .center)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                if let from, !reduceMotion { scrollRef.glideHere(from: from) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + MessageMotion.scrollNear.duration + 0.05) {
                     proxy.scrollTo(target, anchor: .center)
                 }
             }
@@ -1504,109 +1457,6 @@ private final class TurnTableLookup {
     }
 }
 
-private struct FlyingUserBubbleOverlay: View {
-    let message: MessageArrivalPacer.FlyingUserMessage
-    let composerHeight: CGFloat
-    /// The messages under its slot, with their gaps: Notchi's wait bubble,
-    /// which comes in while the line is still rising. A change moves the
-    /// landing point, and the motion carries on to it without a stop.
-    var below: CGFloat = 0
-    /// The chat column's width.
-    var width: CGFloat = NotchMetrics.chatWidth
-    /// Room under the composer, to the column's bottom edge.
-    var bottomInset: CGFloat = 0
-    /// The line lands on the trailing side (`ownMessagesTrailing`): it also
-    /// glides across from where it was typed.
-    var trailing = false
-    @State private var height: CGFloat = 0
-    @State private var bubbleWidth: CGFloat = 0
-    /// The composer's height at launch, held fixed for the start box so
-    /// clearing a multiline draft doesn't snap the origin mid-flight.
-    @State private var startComposerHeight: CGFloat? = nil
-    /// The grow's spring, 0 at the composer, 1 at the line's place.
-    @State private var p: Double = 0
-    /// The bubble itself: the row it sits in runs the column's width.
-    @State private var bubble: CGSize = .zero
-
-    /// Where the glass ends: the bubble, at its side of the row.
-    private var card: CGRect {
-        CGRect(x: trailing ? bubbleWidth - bubble.width : 0, y: 0,
-               width: bubble.width, height: bubble.height)
-    }
-
-    /// The list making room, on the grow's curve (`MessageArrivalPacer.userFlyInSpring`).
-    static let flight: Animation = MessageArrivalPacer.userFlyInSpring
-
-    /// The composer, in the bubble's own coordinates: the bubble grows out of
-    /// it the way a select's menu grows out of its chip (`LGGrow`).
-    private var composer: CGRect {
-        CGRect(x: 0, y: height + 10 + below, width: bubbleWidth, height: startComposerHeight ?? composerHeight)
-    }
-
-    var body: some View {
-        UserQuestionBubble(
-            text: message.text,
-            baseFont: MenuBarChat.baseFont,
-            isAgent: message.isAgent,
-            savedOnly: message.savedOnly,
-            glassOpacity: 0,
-            onBubbleSize: { bubble = $0 }
-        )
-        .onGeometryChange(for: CGSize.self) { $0.size } action: {
-            height = $0.height
-            bubbleWidth = $0.width
-        }
-        .modifier(GrowingGlass(p: p, start: composer, card: card,
-                               tint: message.isAgent ? Tokens.agentTint : NotchModel.Panel.chat.intentTint))
-        // Not drawn until measured: the composer's place depends on the height.
-        .opacity(height > 0 ? 1 : 0)
-        .frame(width: width, alignment: trailing ? .trailing : .leading)
-        .offset(y: -(composerHeight + 10 + below) - bottomInset)
-        .animation(Self.flight, value: below)
-        .animation(Self.flight, value: composerHeight)
-        .onChange(of: height > 0) { _, measured in
-            guard measured, p == 0 else { return }
-            startComposerHeight = composerHeight
-            let pace = LGGrow.pace(forHeight: height)
-            MessageArrivalPacer.shared.extendFlyingHandoff(id: message.id,
-                                                           delay: LGGrow.openDuration * pace + 0.05)
-            LGFrameWait.after(frames: 2) {
-                withAnimation(.lgGrow(.raw, pace: pace)) { p = 1 }
-            }
-        }
-    }
-}
-
-/// The sent line's glass growing out of the composer (`LGGrow`): the glass
-/// is the growing shape itself, from the composer's box to the bubble's; the
-/// text, already in its place, comes in from 40% to 90% of the way, as a
-/// select menu's rows do.
-private struct GrowingGlass: ViewModifier, Animatable {
-    var p: Double
-    var start: CGRect
-    var card: CGRect
-    var tint: Color
-
-    var animatableData: Double {
-        get { p }
-        set { p = newValue }
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .opacity(LGGrow.content(p))
-            .background(alignment: .topLeading) {
-                if card.width > 0 {
-                    let (r, cr) = LGGrowShape.shape(p: p, start: start, in: card)
-                    SmokedGlassDrawing(radius: cr, tint: tint)
-                        .frame(width: r.width, height: r.height)
-                        .offset(x: r.minX, y: r.minY)
-                        .allowsHitTesting(false)
-                }
-            }
-    }
-}
-
 /// One message. Equatable on what it draws, so a model update elsewhere (the
 /// pointer entering, a clipboard read) does not rebuild every answer's text,
 /// which is what stalled the first frame of a scroll. Its closures reach the
@@ -1648,6 +1498,8 @@ private struct ChatRow: View, Equatable {
     /// and Delete are off then. Part of `==` so a row drawn while an answer
     /// streamed is drawn again when it ends; `model` is not observed here.
     var threadBusy = false
+    /// The accent, glass and text size the row was drawn with.
+    var look = AppearanceStore.shared.look
     /// The user's own messages stand on the trailing side (the window).
     @Environment(\.ownMessagesTrailing) private var ownTrailing
 
@@ -1662,6 +1514,7 @@ private struct ChatRow: View, Equatable {
             && a.attachedTaskLinks == b.attachedTaskLinks
             && a.tightTop == b.tightTop
             && a.threadBusy == b.threadBusy
+            && a.look == b.look
     }
 
     var body: some View {
@@ -1716,17 +1569,13 @@ private struct ChatRow: View, Equatable {
                     HStack(spacing: 6) {
                         MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                         if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
-                            ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                            ReactionChips(turnID: turn.id, reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
                                           userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(onReact, turn))
-                                .transition(ReactionChips.appear)
                         }
                     }
                     .padding(.top, ReactionChips.gap - 5)
                 }
             }
-            .animation(ReactionChips.spring, value: turn.userReactions)
-            .animation(ReactionChips.spring, value: turn.reaction)
-            .animation(ReactionChips.spring, value: turn.modelReactions)
             .frame(maxWidth: .infinity, alignment: ownTrailing ? .trailing : .leading)
             .padding(.top, tightTop ? -2 : 0)
         } else {
@@ -1757,9 +1606,7 @@ private struct ChatRow: View, Equatable {
         // An agent run's record is rebuilt from its exchanges (`NotchBody.turnView`).
         guard !thread.contains(where: { $0.streaming || $0.isAgent }) else { return nil }
         return {
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
-                model.deleteTurn(turn.id, threadID: targetID)
-            }
+            MessageDissolve.remove(turn.id) { model.deleteTurn(turn.id, threadID: targetID) }
         }
     }
 
@@ -1769,7 +1616,7 @@ private struct ChatRow: View, Equatable {
         let pending = turn.streaming ? (turn.pendingQuestion ?? model.pendingQuestion(for: turn.id)) : nil
         // A chat answer is held back while it streams: the bubble keeps the
         // wait line until the whole answer is in, then shows it at its full
-        // height in one motion (`AssistantTurnView.reveal`). Words arriving a few at a time
+        // height, and the list moves up for it. Words arriving a few at a time
         // regrew the bubble and pushed the thread on every chunk. An agent
         // run's work trail, and an answer paused on a question to the user,
         // still show as they come.
@@ -1802,7 +1649,7 @@ private struct ChatRow: View, Equatable {
             // The menu's actions are read when it opens.
             let row = self
             return .init(id: turn.id,
-                         kind: .question(text: look.text, radius: look.radius, tint: look.tint),
+                         kind: .question(text: look.text, tint: look.tint),
                          font: look.font, color: Tokens.text2, sentAt: timestamp, tightTop: tightTop,
                          menu: {
                              QuestionTurnMenu.entries(onReply: row.onReply, onEdit: row.onEdit, onDelete: row.onDelete,
@@ -2157,51 +2004,26 @@ final class MessagesScrollRef {
     private var arrivalGeneration = 0
     private var arrivalFromY: Double = 0
     private var arrivalToY: Double = 0
-    private var arrivalVelocity: Double = 0
     private var arrivalStartTime: CFTimeInterval = 0
     private var arrivalExpectedY: Double = 0
     private var arrivalLastY: Double = 0
-    private var arrivalDuration: TimeInterval = 0
-    private var arrivalSpring = Spring(duration: 0.5, bounce: 0)
-    /// The clip view's glide to the new end. No bounce: the list stops at
-    /// its end without passing it. The same durations as the bubbles' own
-    /// springs (`MessageArrivalPacer`, `AssistantTurnView.reveal`), so the
-    /// list and the bubble move together.
-    static let revealSpring = Spring(duration: 0.55, bounce: 0)
-    /// A new message's glide: the send or receive curve and duration
-    /// (`MessageArrivalPacer`), the same the bubble moves on. Nil: the
-    /// reveal spring.
-    private var arrivalCurve: (curve: UnitBezier, duration: TimeInterval)?
-    private static func curve(for role: MessageArrivalPacer.Role) -> (curve: UnitBezier, duration: TimeInterval) {
-        role == .user
-            ? (MessageArrivalPacer.sendCurve, MessageArrivalPacer.sendDuration)
-            : (MessageArrivalPacer.receiveCurve, MessageArrivalPacer.receiveDuration)
-    }
-    /// The glide is a reveal's: the grow's leading curve (`LGGrow`), the
-    /// curve the bubble's bottom edge moves on.
+    private var arrivalTiming = MessageMotion.receive
+    /// The glide moves with a bubble opening on the select menu's grow
+    /// (`LGGrow`, a question's Show more).
     private var arrivalGrows = false
-    /// The running glide is `glideToEnd`'s: growth under it does not restart
-    /// it on an arrival curve.
+    /// Where the glide ends when that is not the end of the list
+    /// (`glideHere`).
+    private var arrivalFixedY: Double?
+    /// The running glide is a scroll the reader asked for: growth under it
+    /// does not restart it.
     private var arrivalIsJump = false
-    private var arrivalGrowPace: Double = 1
-    /// The normalized progress in `[0, 1]` at `t` seconds into a curved/grow glide.
-    private func arrivalFraction(at t: Double) -> Double? {
-        if arrivalGrows {
-            let p = min(LGGrow.progress(at: t / max(arrivalGrowPace, 0.01)) ?? 1, 1)
-            return LGGrow.ease(p, leads: true)
-        }
-        if let arrivalCurve {
-            return arrivalCurve.curve.value(at: t / arrivalCurve.duration)
-        }
-        return nil
+    private var arrivalDuration: TimeInterval {
+        arrivalGrows ? LGGrow.openDuration * LGGrow.activePace : arrivalTiming.duration
     }
-    /// The clip's position `t` seconds into the running glide.
-    private func arrivalY(at t: Double, to target: Double) -> Double {
-        if let f = arrivalFraction(at: t) {
-            return arrivalFromY + (target - arrivalFromY) * f
-        }
-        return arrivalSpring.value(fromValue: arrivalFromY, toValue: target,
-                                   initialVelocity: arrivalVelocity, time: t)
+    /// The glide's progress in `[0, 1]` at `t` seconds.
+    private func arrivalFraction(at t: Double) -> Double {
+        guard arrivalGrows else { return arrivalTiming.value(at: t) }
+        return LGGrow.ease(min(LGGrow.progress(at: t / max(LGGrow.activePace, 0.01)) ?? 1, 1), leads: true)
     }
     private var isApplyingSpringBounds = false
     /// True while the 120Hz NSClipView spring is gliding to the new bottom.
@@ -2233,22 +2055,32 @@ final class MessagesScrollRef {
         lastRestingClipY = view?.contentView.bounds.minY ?? 0
     }
 
-    /// The "Jump to latest" button: glides the clip from where the reader is
-    /// to the live end of the list, on the reveal spring, slower the farther
-    /// it goes. Rows built on the way change the end; it is read every frame.
+    /// The "Jump to latest" button: glides to the live end of the list. From
+    /// farther than a screen away it starts one screen short. Rows built on
+    /// the way change the end; it is read every frame.
     func glideToEnd() {
         guard let view, let doc = view.documentView, doc.isFlipped else {
             scrollToEnd()
             return
         }
         let clip = view.contentView
-        let from = Double(clip.bounds.minY)
-        let to = Double(max(0, doc.frame.height - clip.bounds.height))
-        guard to - from > 2 else { return }
-        let distance = to - from
-        let duration = 0.5 + min(0.35, distance / 12_000)
-        startArrivalSpring(from: from, to: to, initialVelocity: 0,
-                           spring: Spring(duration: duration, bounce: 0))
+        glide(from: Double(clip.bounds.minY), to: Double(max(0, doc.frame.height - clip.bounds.height)), fixed: false)
+    }
+
+    /// The list was just put at a message: glides there from `from`.
+    func glideHere(from: CGFloat) {
+        guard let view, view.documentView?.isFlipped == true else { return }
+        glide(from: Double(from), to: Double(view.contentView.bounds.minY), fixed: true)
+    }
+
+    private func glide(from: Double, to: Double, fixed: Bool) {
+        guard let view, abs(to - from) > 2 else { return }
+        let screen = Double(view.contentView.bounds.height)
+        let far = abs(to - from) > screen
+        let start = far ? to - (to > from ? screen : -screen) : from
+        applyClipY(CGFloat(start), in: view)
+        startArrivalGlide(from: start, to: to, timing: far ? MessageMotion.scrollFar : MessageMotion.scrollNear)
+        arrivalFixedY = fixed ? to : nil
         arrivalIsJump = true
     }
 
@@ -2258,7 +2090,7 @@ final class MessagesScrollRef {
         arrivalTicker?.invalidate()
         arrivalTicker = nil
         isAnimatingArrival = false
-        arrivalVelocity = 0
+        arrivalFixedY = nil
         if let clip = view?.contentView {
             lastRestingClipY = clip.bounds.minY
         }
@@ -2285,32 +2117,13 @@ final class MessagesScrollRef {
         let targetY = max(0, newHeight - clip.bounds.height)
         let pacer = MessageArrivalPacer.shared
 
-        // If an arrival spring is already running and another bubble arrives
-        // (or the bubble finishes laying out), smoothly retarget from the live
-        // position and velocity without restarting or jumping.
+        // A glide under way reads the live end every frame. Another message
+        // coming in starts it again from where it is.
         if isAnimatingArrival {
+            let another = pacer.lastArrivalToken != lastConsumedArrivalToken
             lastConsumedArrivalToken = pacer.lastArrivalToken
-            // A reveal's or grow's glide reads the live end every frame and
-            // re-anchors continuously in the ticker: do not overwrite
-            // `arrivalToY` here so the ticker detects the shift and avoids a jump.
-            if arrivalGrows || arrivalIsJump {
-                return
-            }
-            let now = CACurrentMediaTime()
-            let elapsed = now - arrivalStartTime
-            let currentY = arrivalY(at: elapsed, to: arrivalToY)
-            let currentV = arrivalCurve == nil && !arrivalGrows
-                ? arrivalSpring.velocity(fromValue: arrivalFromY, toValue: arrivalToY,
-                                         initialVelocity: arrivalVelocity, time: elapsed)
-                : 0
-            if isRevealing() {
-                // Retargeted mid-glide: carries on from here on the reveal's spring.
-                startArrivalSpring(from: currentY, to: Double(targetY),
-                                   initialVelocity: currentV, spring: Self.revealSpring)
-            } else {
-                startArrivalSpring(from: currentY, to: Double(targetY), initialVelocity: 0,
-                                   spring: Self.revealSpring,
-                                   curve: Self.curve(for: pacer.lastArrivalRole))
+            if another, !arrivalIsJump {
+                startArrivalGlide(from: arrivalLastY, to: Double(targetY), timing: MessageArrivalPacer.arrivalTiming)
             }
             return
         }
@@ -2333,76 +2146,60 @@ final class MessagesScrollRef {
         // `defaultScrollAnchor` never flashes the new bottom for a frame.
         arrivalExpectedY = startY
         applyClipY(CGFloat(startY), in: view)
-        startArrivalSpring(from: startY, to: Double(targetY), initialVelocity: 0,
-                           spring: Self.revealSpring,
-                           curve: revealing ? nil : Self.curve(for: pacer.lastArrivalRole),
-                           // Every message moves the list on the select menu's grow.
-                           grows: true)
+        startArrivalGlide(from: startY, to: Double(targetY), timing: MessageArrivalPacer.arrivalTiming,
+                          grows: LGGrow.laysOut)
     }
 
-    private func startArrivalSpring(from: Double, to: Double, initialVelocity: Double, spring: Spring,
-                                    curve: (curve: UnitBezier, duration: TimeInterval)? = nil,
-                                    grows: Bool = false) {
+    private func startArrivalGlide(from: Double, to: Double, timing: MessageMotion.Timing, grows: Bool = false) {
         arrivalGeneration += 1
         let gen = arrivalGeneration
         arrivalTicker?.invalidate()
         arrivalFromY = from
         arrivalToY = to
-        arrivalVelocity = initialVelocity
         arrivalExpectedY = from
         arrivalLastY = from
-        arrivalSpring = spring
-        arrivalCurve = curve
+        arrivalTiming = timing
         arrivalGrows = grows
-        let pace = grows
-            ? (LGGrow.laysOut ? LGGrow.activePace : LGGrow.pace(forHeight: CGFloat(abs(to - from))))
-            : 1
-        arrivalGrowPace = pace
+        arrivalFixedY = nil
+        arrivalIsJump = false
         arrivalStartTime = CACurrentMediaTime()
         isAnimatingArrival = true
-
-        arrivalDuration = grows ? LGGrow.openDuration * pace : curve?.duration
-            ?? spring.settlingDuration(fromValue: from, toValue: to,
-                                       initialVelocity: initialVelocity, epsilon: 0.25)
         // On the display's own frame clock. A free-running 120 Hz `Timer`
         // drifted against the refresh: some frames got two clip moves and some
-        // none, so the list stepped while the bubble above it, animated by
-        // SwiftUI on the display clock, moved smoothly.
+        // none, so the list stepped.
         arrivalTicker = ThreadPullDisplayLink(screen: view?.window?.screen ?? NSScreen.main) { [weak self] now in
                 guard let self, self.arrivalGeneration == gen,
                       let view = self.view, let doc = view.documentView else {
                     return false
                 }
                 let clip = view.contentView
-                let t = now - self.arrivalStartTime
-                let liveTarget = Double(max(0, doc.frame.height - clip.bounds.height))
+                let t = max(0, now - self.arrivalStartTime)
+                let liveTarget = self.arrivalFixedY ?? Double(max(0, doc.frame.height - clip.bounds.height))
                 // If `liveTarget` shifts mid-flight (e.g. a multiline composer
                 // shrinks after clearing, or a newly measured row refines its
                 // height), re-anchor `arrivalFromY` so the clip stays
                 // continuous at `arrivalLastY` instead of jumping.
                 if abs(liveTarget - self.arrivalToY) > 0.25 {
-                    if let f = self.arrivalFraction(at: t) {
-                        if f < 0.92 {
-                            self.arrivalFromY = (self.arrivalLastY - liveTarget * f) / (1 - f)
-                        } else if abs(liveTarget - self.arrivalLastY) > 1 {
-                            self.arrivalFromY = self.arrivalLastY
-                            self.arrivalStartTime = now
-                            self.arrivalGrowPace = 0.45
-                            self.arrivalDuration = LGGrow.openDuration * 0.45
-                        }
+                    let f = self.arrivalFraction(at: t)
+                    if f < 0.92 {
+                        self.arrivalFromY = (self.arrivalLastY - liveTarget * f) / (1 - f)
+                    } else if abs(liveTarget - self.arrivalLastY) > 1 {
+                        self.arrivalFromY = self.arrivalLastY
+                        self.arrivalStartTime = now
+                        self.arrivalTiming = MessageMotion.receive
+                        self.arrivalGrows = false
                     }
                     self.arrivalToY = liveTarget
                 }
-                let effectiveT = now - self.arrivalStartTime
-                let y = self.arrivalY(at: effectiveT, to: liveTarget)
+                let effectiveT = max(0, now - self.arrivalStartTime)
+                let y = self.arrivalFromY + (liveTarget - self.arrivalFromY) * self.arrivalFraction(at: effectiveT)
                 self.arrivalLastY = y
                 self.arrivalExpectedY = y
-                if effectiveT >= self.arrivalDuration || (self.arrivalCurve == nil && !self.arrivalGrows
-                                     && abs(y - liveTarget) < 0.35 && effectiveT > 0.24) {
+                if effectiveT >= self.arrivalDuration {
                     self.arrivalTicker = nil
                     self.isAnimatingArrival = false
                     self.arrivalIsJump = false
-                    self.arrivalVelocity = 0
+                    self.arrivalFixedY = nil
                     self.isApplyingSpringBounds = true
                     clip.scroll(to: NSPoint(x: clip.bounds.minX, y: CGFloat(liveTarget)))
                     view.reflectScrolledClipView(clip)
@@ -3477,12 +3274,14 @@ private struct TuckingComposer: ViewModifier {
                     ZStack {
                         if showsJump {
                             JumpToLatestButton(action: jump)
-                                .transition(.opacity.combined(with: .scale(scale: 0.8, anchor: .leading)))
+                                .transition(.offset(y: jumpSize + 12))
                         }
                     }
                     .frame(width: jumpSize, height: jumpSize)
+                    // It comes up from behind the edge under it.
+                    .mask { Rectangle().padding([.top, .horizontal], -16).padding(.bottom, -8) }
                     .offset(x: width / 2 + jumpGap + jumpSize / 2, y: openY)
-                    .animation(.spring(duration: 0.28, bounce: 0), value: showsJump)
+                    .animation(MessageMotion.jumpButton.animation, value: showsJump)
                 } else {
                     let visibleWidth = tuckLerp(width, tuck.capsuleWidth, p)
                     JumpToLatestButton(action: jump)

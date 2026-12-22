@@ -2502,8 +2502,9 @@ struct ReadPageTool: NotchTool {
     let description = """
     Fetches a page and returns its readable text. Use after a search when a \
     snippet is too short. Pass the http(s) URL. A page that needs JavaScript \
-    (x.com, single-page apps) is read in the cloud browser when the cloud \
-    machine is on, in the same call. If it can't be fetched, say so.
+    (x.com, single-page apps) or answers with a browser check (Cloudflare) is \
+    read in the cloud browser when the cloud machine is on, in the same call: \
+    do not open it again with cloud_machine. If it can't be fetched, say so.
     """
     let schema: [String: Any] = [
         "type": "object",
@@ -2553,17 +2554,21 @@ struct ReadPageTool: NotchTool {
                 // gone or private. On 2026-12-08 linux.do answered this way and
                 // the reply told the user the post "returned 403".
                 if let wall = Self.browserCheck(data) {
-                    // The cloud browser's own record at this host decides what
-                    // is said next: on 2026-12-16 this line sent six hourly
-                    // rounds to a cloud browser that had failed every round.
-                    let next = url.host.flatMap { BrowserCheckLedger.note(host: $0) }
-                        .map { " \($0) Find the same facts another way (a search for the title or its words, "
-                            + "another post or site), or give the user the link." }
-                        ?? " A browser that runs scripts may get through (cloud_machine action=browse when "
-                            + "that tool is listed)."
+                    // read_page owns the whole read: the cloud browser is
+                    // tried here, in this call, as for pages that need
+                    // JavaScript. On 2026-12-22 03:48 this branch returned an
+                    // error that pointed to cloud_machine; the model opened
+                    // linux.do there, waited out the check, and still had to
+                    // find the facts elsewhere. `CloudBrowserCDP.run` skips a
+                    // host whose check stopped it in the last day and returns
+                    // that record instead.
+                    if CloudMachineAccount.isAvailable {
+                        return await Self.rendered(url, raw: raw, wall: wall)
+                    }
                     return "Error: \(url.host ?? raw) answered with \(wall)'s browser check page "
-                        + "(HTTP \(http.statusCode)), not the page: it was not read here. The page is "
-                        + "not known to be missing or private." + next
+                        + "(HTTP \(http.statusCode)), not the page: it was not read. The page is not known "
+                        + "to be missing or private. Find the same facts another way (a search for the title "
+                        + "or its words, another post or site), or give the user the link."
                 }
                 return "Error: \(url.host ?? raw) returned HTTP \(http.statusCode)."
             }
@@ -2623,14 +2628,20 @@ struct ReadPageTool: NotchTool {
 
     /// The page's whole text from the cloud browser (op `read`: a tab of its
     /// own, closed afterwards, so the tab a cloud_machine task works in stays).
-    static func rendered(_ url: URL, raw: String) async -> String {
+    static func rendered(_ url: URL, raw: String, wall: String? = nil) async -> String {
         let host = url.host ?? raw
+        let why = wall.map { "the plain fetch got \($0)'s browser check page" }
+            ?? "the plain fetch got only its \"enable JavaScript\" notice"
         do {
             let out = try await renderQueue.run(["op": "read", "url": url.absoluteString])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if out.hasPrefix("Error:") || out.hasPrefix("[stopped") {
-                return out + " (\(host) needs a browser that runs scripts; the plain fetch got only its "
-                    + "\"enable JavaScript\" notice.) Do not fabricate its contents."
+                // The ledger's history goes with a check-page stop, so the
+                // next round and other threads see the same facts.
+                let history = out.contains("The cloud browser stayed on") ? "" : BrowserCheckLedger.note(host: host).map { " \($0)" } ?? ""
+                return out + " (\(why).)\(history) Do not open it with cloud_machine either: that is the same "
+                    + "browser. Find the same facts another way (a search for the title or its words, another "
+                    + "post or site), or give the user the link. Do not fabricate its contents."
             }
             let body = out.split(separator: "\n", omittingEmptySubsequences: false).dropFirst(2)
                 .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2641,10 +2652,9 @@ struct ReadPageTool: NotchTool {
             let clipped = body.count > maxChars * 2
                 ? String(body.prefix(maxChars * 2)) + "\n\n[…page truncated…]"
                 : body
-            return "Content of \(raw) (read in the cloud browser; a plain fetch gets only a JavaScript notice):\n\n"
-                + clipped
+            return "Content of \(raw) (read in the cloud browser; \(why)):\n\n" + clipped
         } catch {
-            return "Error: \(host) needs a browser that runs scripts, and the cloud browser did not read it "
+            return "Error: \(host) was not read: \(why), and the cloud browser did not read it "
                 + "(\(error.localizedDescription)). Do not fabricate its contents."
         }
     }

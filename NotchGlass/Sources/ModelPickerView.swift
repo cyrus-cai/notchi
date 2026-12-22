@@ -3225,19 +3225,96 @@ struct ModelSearchRow: View {
         .padding(.horizontal, 2)
     }
 
-    /// The text cursor: a 1pt bar blinking at the system field's rate. Its own
-    /// view, so only the bar re-renders on each blink.
+    /// The text cursor: a 1pt bar blinking at the system field's rate.
+    /// Driven by Core Animation on a CALayer so the blink runs in the render
+    /// server with zero SwiftUI view-body ticks.
     private struct Caret: View {
         let height: CGFloat
-        @State private var on = true
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         var body: some View {
-            Rectangle()
-                .fill(Tokens.text1)
+            CaretLayerView(height: height, reduceMotion: reduceMotion)
                 .frame(width: 1, height: height)
-                .opacity(on ? 1 : 0)
-                .animation(.easeInOut(duration: 0.5).repeatForever(autoreverses: true), value: on)
-                .onAppear { on = false }
+        }
+    }
+
+    private struct CaretLayerView: NSViewRepresentable {
+        let height: CGFloat
+        let reduceMotion: Bool
+
+        func makeNSView(context: Context) -> CaretView {
+            CaretView(height: height)
+        }
+
+        func updateNSView(_ view: CaretView, context: Context) {
+            view.configure(height: height, reduceMotion: reduceMotion)
+        }
+
+        final class CaretView: NSView {
+            private static let animKey = "modelSearchCaret.blink"
+            private let barLayer = CALayer()
+            private var caretHeight: CGFloat
+            private var reduceMotion = false
+
+            init(height: CGFloat) {
+                self.caretHeight = height
+                super.init(frame: NSRect(x: 0, y: 0, width: 1, height: height))
+                wantsLayer = true
+                barLayer.frame = CGRect(x: 0, y: 0, width: 1, height: height)
+                layer?.addSublayer(barLayer)
+                updateColor()
+            }
+
+            required init?(coder: NSCoder) { fatalError() }
+
+            override func layout() {
+                super.layout()
+                barLayer.frame = CGRect(x: 0, y: 0, width: 1, height: caretHeight)
+            }
+
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                updateColor()
+                syncAnimation()
+            }
+
+            override func viewDidChangeEffectiveAppearance() {
+                super.viewDidChangeEffectiveAppearance()
+                updateColor()
+            }
+
+            func configure(height: CGFloat, reduceMotion: Bool) {
+                if caretHeight != height {
+                    caretHeight = height
+                    needsLayout = true
+                }
+                updateColor()
+                if self.reduceMotion != reduceMotion {
+                    self.reduceMotion = reduceMotion
+                    syncAnimation()
+                }
+            }
+
+            private func updateColor() {
+                effectiveAppearance.performAsCurrentDrawingAppearance {
+                    barLayer.backgroundColor = NSColor(Tokens.text1).cgColor
+                }
+            }
+
+            private func syncAnimation() {
+                barLayer.removeAnimation(forKey: Self.animKey)
+                barLayer.opacity = 1
+                guard window != nil, !reduceMotion else { return }
+                let anim = CABasicAnimation(keyPath: "opacity")
+                anim.fromValue = 1.0
+                anim.toValue = 0.0
+                anim.duration = 0.5
+                anim.autoreverses = true
+                anim.repeatCount = .infinity
+                anim.isRemovedOnCompletion = false
+                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                barLayer.add(anim, forKey: Self.animKey)
+            }
         }
     }
 

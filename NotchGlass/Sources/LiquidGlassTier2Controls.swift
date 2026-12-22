@@ -202,7 +202,7 @@ struct LiquidGlassButton<Label: View>: View {
                                 u.sh_soft_off_flush = SIMD4<Float>(isDark ? 0.03 : 0.055, 8 * f, 3 * f, isDark ? 1 : 0)
                                 u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0.0)
                                 let rgb: SIMD3<Float> = isDark
-                                    ? (s.hovered ? SIMD3<Float>(0.19, 0.19, 0.20) : SIMD3<Float>(0.16, 0.16, 0.17))
+                                    ? AppearanceStore.shared.palette.dark(s.hovered ? SIMD3<Float>(0.19, 0.19, 0.20) : SIMD3<Float>(0.16, 0.16, 0.17))
                                     : (s.hovered ? SIMD3<Float>(0.975, 0.975, 0.98) : SIMD3<Float>(1.0, 1.0, 1.0))
                                 u.color_textured = SIMD4<Float>(rgb.x, rgb.y, rgb.z, 0)
                                 let brgb = bCol.map(lgColorRGB) ?? SIMD3<Float>(1, 1, 1)
@@ -288,6 +288,10 @@ struct LiquidGlassButtonGroup<Content: View>: View {
     var hovered: Bool = false
     var cornerRadius: Double? = nil
     var horizontalPadding: CGFloat = 14
+    /// The body's grey in dark mode. A menu's highlight sits on a card that shows
+    /// the page behind it: over a white page that card is as light as the default,
+    /// and the highlight was only an outline, so it asks for a lighter one.
+    var darkFill: Float = 0.16
     @ViewBuilder var content: () -> Content
 
     // Verbatim glass-layer.tsx swell constants
@@ -385,7 +389,7 @@ struct LiquidGlassButtonGroup<Content: View>: View {
                             optics.shadowOffset = 0.35
                             optics.shadowSoftness = 0.35
                         }
-                        let fill: SIMD3<Float> = isDark ? SIMD3<Float>(0.16, 0.16, 0.17) : SIMD3<Float>(1, 1, 1)
+                        let fill: SIMD3<Float> = isDark ? AppearanceStore.shared.palette.dark(SIMD3<Float>(darkFill, darkFill, darkFill + 0.01)) : SIMD3<Float>(1, 1, 1)
                         var u = lgLayerUniforms(
                             layer, w: w, h: h, padX: Self.pad, padTop: Self.pad,
                             corner: orientation == .vertical ? (cornerRadius ?? 20) : cornerRadius,
@@ -463,6 +467,7 @@ struct LGSurfaceCardBackground<S: InsettableShape>: View {
     /// How much of the card's shadow shows (0 while it grows out of its control).
     var shadowAmount: Double = 1
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var glass = GlassStore.shared
 
     /// Cyrus's popup glass (baked tint, a top sheen, a top-lit edge, a short shadow), kept
     /// over SURFACE_CARD's look; only the motion is the kit's.
@@ -474,7 +479,7 @@ struct LGSurfaceCardBackground<S: InsettableShape>: View {
                          tintOpacity: GlassMaterial.bakedTint,
                          tint: dark ? .black : .white,
                          frosted: !dark)
-            .overlay(shape.fill(dark ? Color.black.opacity(0.56) : Color.white.opacity(0.55)))
+            .overlay(shape.fill((dark ? GlassMaterial.smoke(0.56) : GlassMaterial.mist(0.55)).opacity(glass.level.veilScale)))
             .overlay(
                 shape.fill(
                     LinearGradient(
@@ -896,7 +901,7 @@ private struct LGGrowCardGlass: View {
             // The shadow is the veil path's, not the whole group's, so there is no offscreen
             // pass every frame. A shadow takes its source's alpha: divided back out here.
             let veil = dark ? 0.56 : 0.55
-            shape.fill(dark ? Color.black.opacity(veil) : Color.white.opacity(veil))
+            shape.fill(dark ? GlassMaterial.smoke(veil) : GlassMaterial.mist(veil))
                 .shadow(color: .black.opacity(min(0.18 * shadowAmount / veil, 1)), radius: 12, y: 5)
             shape.fill(LinearGradient(colors: [Color.white.opacity(dark ? 0.08 : 0.35), .clear],
                                       startPoint: top, endPoint: mid))
@@ -1155,7 +1160,7 @@ struct LiquidGlassToastCard<Content: View>: View {
                                  tintOpacity: GlassMaterial.bakedTint,
                                  tint: colorScheme == .dark ? .black : .white,
                                  frosted: colorScheme != .dark)
-                    .overlay(toastShape.fill(colorScheme == .dark ? Color.black.opacity(0.56) : Color.white.opacity(0.55)))
+                    .overlay(toastShape.fill(colorScheme == .dark ? GlassMaterial.smoke(0.56) : GlassMaterial.mist(0.55)))
                     .overlay(toastShape.strokeBorder(colorScheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.10), lineWidth: 1))
                     .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.08), radius: 16, y: 6)
             }
@@ -1280,7 +1285,7 @@ struct MenuHighlight: View {
     var body: some View {
         GeometryReader { geo in
             let inset = min(geo.size.width, geo.size.height) * LGLayer.hoverGrow * 1.35 + 1
-            LiquidGlassButtonGroup(orientation: .horizontal, hovered: true) { Color.clear }
+            LiquidGlassButtonGroup(orientation: .horizontal, hovered: true, darkFill: 0.44) { Color.clear }
                 .padding(inset)
         }
         .allowsHitTesting(false)
@@ -1321,20 +1326,25 @@ struct LGReactionRow: View {
     let selected: [String]
     let pick: (String) -> Void
     @State private var hovered: String? = nil
+    @State private var id = UUID()
 
     var body: some View {
         NotchScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 0) {
                 ForEach(MessageReactions.all, id: \.self) { emoji in
                     let on = selected.contains(emoji)
-                    Button { pick(emoji) } label: {
+                    Button {
+                        ReactionPickSource.picked(emoji, in: id)
+                        pick(emoji)
+                    } label: {
                         Text(emoji)
                             .font(.system(size: (emoji == "❌" || emoji == "❓") ? 13 : 15))
+                            .scaleEffect(hovered == emoji ? MessageMotion.emojiHoverScale : 1)
+                            .animation(MessageMotion.emojiHover.animation, value: hovered == emoji)
+                            .modifier(ReactionPickSource(picker: id, emoji: emoji))
                             .frame(width: 30, height: 30)
                             .background {
-                                if hovered == emoji {
-                                    MenuHighlight()
-                                } else if on {
+                                if on {
                                     Circle().fill(ink.opacity(0.08))
                                 }
                             }
@@ -1368,6 +1378,7 @@ struct QuickReactionPill: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovered: String? = nil
     @State private var pillHovered = false
+    @State private var id = UUID()
 
     private var ink: Color { colorScheme == .dark ? .white : .black }
 
@@ -1377,22 +1388,24 @@ struct QuickReactionPill: View {
                 ForEach(MessageReactions.quick, id: \.self) { emoji in
                     let on = selected.contains(emoji)
                     let isHovered = hovered == emoji
-                    Button { pick(emoji) } label: {
+                    Button {
+                        ReactionPickSource.picked(emoji, in: id)
+                        pick(emoji)
+                    } label: {
                         Text(emoji)
                             .font(.system(size: (emoji == "❌" || emoji == "❓") ? 10.5 : 12))
-                            .scaleEffect(isHovered ? 1.12 : 1)
+                            .scaleEffect(isHovered ? MessageMotion.emojiHoverScale : 1)
+                            .animation(MessageMotion.emojiHover.animation, value: isHovered)
+                            .modifier(ReactionPickSource(picker: id, emoji: emoji))
                             .frame(width: 22, height: 22)
                             .background {
-                                if isHovered {
-                                    Circle().fill(ink.opacity(0.12))
-                                } else if on {
+                                if on {
                                     Circle().fill(ink.opacity(0.08))
                                 }
                             }
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .animation(.easeOut(duration: 0.12), value: isHovered)
                     .onHover { inside in
                         if inside {
                             if hovered != emoji {
@@ -1680,7 +1693,7 @@ struct LiquidGlassSelectionPill: View {
                     u.sh_soft_off_flush = SIMD4<Float>(isDark ? (isSubtle ? 0.02 : 0.04) : (isSubtle ? 0.02 : 0.055), 8, 3, 0)
                     u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0.08)
                     let rgb: SIMD3<Float> = isDark
-                        ? (isSubtle ? SIMD3<Float>(0.13, 0.13, 0.14) : SIMD3<Float>(0.17, 0.17, 0.19))
+                        ? AppearanceStore.shared.palette.dark(isSubtle ? SIMD3<Float>(0.13, 0.13, 0.14) : SIMD3<Float>(0.17, 0.17, 0.19))
                         : (isSubtle ? SIMD3<Float>(0.94, 0.945, 0.95) : SIMD3<Float>(1.0, 1.0, 1.0))
                     u.color_textured = SIMD4<Float>(rgb.x, rgb.y, rgb.z, 0)
                     u.border_alpha = SIMD4<Float>(1, 1, 1, isDark ? (isSubtle ? 0.12 : 0.18) : 0.0)
@@ -2164,9 +2177,8 @@ final class LiquidGlassNSMenuPanel {
 // MARK: - The grow, shared (glass-popup.tsx `opening: 'grow'`)
 
 /// The GlassMenu grow as plain functions, for everything that opens the way a
-/// select's menu does: the menu card (`MenuCardWindow`), an answer shown out of
-/// its wait bubble (`NativeMessageRow.RowView.playGrow`, `AssistantTurnView.reveal`)
-/// and a question bubble's Show more.
+/// select's menu does: the menu card (`MenuCardWindow`) and a question bubble's
+/// Show more.
 ///
 /// One spring, `open`, from 0 (the shape that opened it) to 1 (the full shape),
 /// stepped at 120 Hz. The side the shape grows towards leads (`MENU.lead`), the
@@ -2323,86 +2335,5 @@ struct LGGrowShape: Shape {
         if p == 1 { return Path(rect.insetBy(dx: -400, dy: -400)) }
         let (r, cr) = Self.shape(p: p, start: start, in: rect)
         return Path(roundedRect: r, cornerRadius: cr, style: .continuous)
-    }
-}
-
-/// A bubble growing the way a select's menu grows out of its chip (`LGGrow`):
-/// cut to the growing shape, with an edge along it until it is whole.
-struct LGGrowEffect: ViewModifier, Animatable {
-    var p: Double
-    var start: CGRect? = nil
-    @Environment(\.colorScheme) private var scheme
-
-    var animatableData: Double {
-        get { p }
-        set { p = newValue }
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .mask { LGGrowShape(p: p, start: start) }
-            .overlay {
-                GeometryReader { geo in
-                    let (r, cr) = LGGrowShape.shape(p: p, start: start,
-                                                    in: CGRect(origin: .zero, size: geo.size))
-                    RoundedRectangle(cornerRadius: cr, style: .continuous)
-                        .strokeBorder(Color.white.opacity(scheme == .light ? 0.9 : 0.22), lineWidth: 1)
-                        .frame(width: r.width, height: r.height)
-                        .offset(x: r.minX, y: r.minY)
-                        .opacity(p == 1 ? 0 : 1)
-                }
-                .allowsHitTesting(false)
-            }
-    }
-}
-
-/// Inserting a bubble: it grows out of a one-line pill at its top-leading corner.
-struct LGGrowTransition: Transition {
-    func body(content: Content, phase: TransitionPhase) -> some View {
-        content.modifier(LGGrowEffect(p: phase == .willAppear ? 0 : 1))
-    }
-}
-
-extension AnyTransition {
-    /// A bubble coming in, grown the select menu's way.
-    static var lgGrow: AnyTransition { AnyTransition(LGGrowTransition()).animation(.lgGrow(.raw)) }
-}
-
-/// A view that arrives grown (`lgGrowsIn` in its environment): it grows once,
-/// as it first appears.
-struct LGGrowOnAppear: ViewModifier {
-    @State private var p: Double
-    @State private var pending: Bool
-    @State private var bubbleHeight: CGFloat = 0
-
-    init(active: Bool) {
-        let on = active && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        _p = State(initialValue: on ? 0 : 1)
-        _pending = State(initialValue: on)
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bubbleHeight = $0 }
-            .modifier(LGGrowEffect(p: p))
-            .onAppear {
-                guard pending else { return }
-                pending = false
-                // After the bubble's first frames are drawn, as the menu card
-                // waits (`MenuCardAnchorView.openMenu`): started at once, its
-                // first frames went to building the bubble and the grow stuck.
-                LGFrameWait.after(frames: 2) {
-                    withAnimation(.lgGrow(.raw, pace: LGGrow.pace(forHeight: bubbleHeight))) { p = 1 }
-                }
-            }
-    }
-}
-
-private struct LGGrowsInKey: EnvironmentKey { static let defaultValue = false }
-extension EnvironmentValues {
-    /// The message this view is in has just arrived: its bubbles grow in.
-    var lgGrowsIn: Bool {
-        get { self[LGGrowsInKey.self] }
-        set { self[LGGrowsInKey.self] = newValue }
     }
 }

@@ -148,11 +148,11 @@ struct PanelKeyHandler {
             withAnimation(.easeOut(duration: Tokens.hoverFade)) { model.openThreadSearch() }
             return true
         }
-        // ⌘F in the menu bar card opens Recent's window with the caret in
+        // ⌘F in the menu bar card opens the history page with the caret in
         // its search field. A search bar inside the card was too cramped.
         if metrics.floating, !inWindow, MenuBarChat.takesOver(model),
            AppShortcutStore.matches(.filter, event: event) {
-            HistoryArchiveWindowController.shared.present(model: model, focusSearch: true)
+            model.presentPage(.history, focusSearch: true)
             return true
         }
         // In Agent, ⌘↵ starts this task and opens its live detail page.
@@ -226,7 +226,7 @@ struct PanelKeyHandler {
             model.toggleAgentBucket()
             return true
         }
-        // ⌘F opens the standalone History window with its search field
+        // ⌘F opens the history page of the Notchi window with its search field
         // focused (same as the menu bar card). The legacy in-notch
         // immersive Recent list has no filter field, so opening `showHistory`
         // here only stranded the user in the old list view. The debug
@@ -247,7 +247,7 @@ struct PanelKeyHandler {
                         _ = model.collapseHistory()
                     }
                 }
-                HistoryArchiveWindowController.shared.present(model: model, focusSearch: true)
+                model.presentPage(.history, focusSearch: true)
                 return true
             }
         }
@@ -777,6 +777,7 @@ struct NotchIsland: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The floating card follows the system into light mode; the island stays dark.
     @ObservedObject private var systemAppearance = SystemAppearance.shared
+    @ObservedObject private var look = AppearanceStore.shared
 
     /// How far the black bleeds above the screen's top edge, guaranteeing no gap.
     /// None on the floating card, which does not touch the edge.
@@ -1183,6 +1184,7 @@ struct NotchIsland: View {
         MenuBarChat(model: model, isOpen: isOpen)
             .environment(\.colorScheme, systemAppearance.colorScheme)
             .environment(\.menuCardLight, !systemAppearance.isDark)
+            .environment(\.textScale, look.textScale)
             .linkGateHost(active: isOpen, floating: true)
             .thirdPartyConsentHost(active: isOpen, floating: true, trailingInset: MenuBarChat.trailingSlack)
             .imageLightboxHost(floating: true)

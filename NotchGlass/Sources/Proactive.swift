@@ -293,6 +293,8 @@ final class ProactiveEngine: ObservableObject {
         var sentAt: Date
         /// The user's next message in that thread, when written within `replyWindow`.
         var reply: String?
+        /// What Notchi answered to that reply.
+        var answer: String?
     }
 
     private(set) var outcomes: [Outcome] = [] {
@@ -315,6 +317,7 @@ final class ProactiveEngine: ObservableObject {
     private static let nextCheckKey = "proactive.nextCheck"
     private static let notesKey = "proactive.notes"
     private static let lastRunKey = "proactive.lastRun"
+    private static let conversationReadKey = "proactive.conversationRead"
 
     private static let tickInterval: TimeInterval = 60
     /// Deterministic local calendar & reminder windows.
@@ -345,8 +348,8 @@ final class ProactiveEngine: ObservableObject {
     private static func toolRounds(for level: ProactiveLevel) -> Int {
         level == .active ? 6 : 5
     }
-    private static let digestLimit = 3000
-    private static let outcomePromptLimit = 6
+    private static let digestLimit = 6000
+    private static let outcomePromptLimit = 8
 
     private var timer: Timer?
     private var ticking = false
@@ -406,6 +409,10 @@ final class ProactiveEngine: ObservableObject {
         let expires: Date
         /// Written by the agent (waits while the user is away).
         var fromAgent = false
+        /// The run's other messages, one matter each, posted right after
+        /// `text` as messages of their own.
+        var more: [String] = []
+        var texts: [String] { [text] + more }
     }
 
     private func tick() {
@@ -434,13 +441,21 @@ final class ProactiveEngine: ObservableObject {
                 guard self.level != .off else { return }
                 if candidate.fromAgent, Self.idleSeconds() >= Self.awayAfter { continue }
                 guard self.model?.canPostProactiveMessage == true else { return }
-                guard self.model?.postProactiveMessage(candidate.text, glance: candidate.glance) == true
-                else { return }
+                // Only the last post announces itself, with the first
+                // message's line: one banner for the whole set.
+                var sent: [String] = []
+                for (i, text) in candidate.texts.enumerated() {
+                    guard self.model?.postProactiveMessage(
+                        text, glance: candidate.glance,
+                        announce: i == candidate.texts.count - 1) == true else { break }
+                    sent.append(text)
+                }
+                guard !sent.isEmpty else { return }
                 seen[candidate.key] = now
                 if candidate.fromAgent {
-                    Self.trace("message sent")
-                    self.sentDates = self.sentDates + [now]
-                    self.outcomes = Array((self.outcomes + [Outcome(text: candidate.text, sentAt: now)])
+                    Self.trace("message sent (\(sent.count))")
+                    self.sentDates = self.sentDates + sent.map { _ in now }
+                    self.outcomes = Array((self.outcomes + sent.map { Outcome(text: $0, sentAt: now) })
                         .suffix(Self.outcomeLimit))
                     self.pending = nil
                 }
@@ -451,11 +466,27 @@ final class ProactiveEngine: ObservableObject {
     }
 
     /// The user wrote `reply` right after Notchi's own message `to`: keep it as
-    /// that message's outcome. Called from `NotchModel` after the round.
-    func noteReply(to text: String, reply: String) {
-        guard let i = outcomes.lastIndex(where: { $0.text == text }), outcomes[i].reply == nil,
-              Date().timeIntervalSince(outcomes[i].sentAt) < Self.replyWindow else { return }
-        outcomes[i].reply = String(reply.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
+    /// that message's outcome, with what Notchi `answer`ed. A reply that quotes
+    /// one of Notchi's messages belongs to the quoted one, however long ago it
+    /// was sent. Called from `NotchModel` after the round.
+    func noteReply(to text: String?, reply: String, answer: String) {
+        func flat(_ text: String) -> String { text.filter { !$0.isWhitespace } }
+        let index: Int?
+        var line = reply
+        if let quote = NotchModel.quoteEnvelope(in: reply), reply.contains("<quoted_message>") {
+            line = quote.instruction
+            let quoted = flat(quote.selection.hasSuffix("…") ? String(quote.selection.dropLast()) : quote.selection)
+            index = quoted.isEmpty ? nil : outcomes.lastIndex {
+                flat(MarkdownParser.plainText($0.text)).contains(quoted) || flat($0.text).contains(quoted)
+            }
+        } else {
+            index = outcomes.lastIndex {
+                $0.text == text && Date().timeIntervalSince($0.sentAt) < Self.replyWindow
+            }
+        }
+        guard let index, outcomes[index].reply == nil else { return }
+        outcomes[index].reply = String(line.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
+        outcomes[index].answer = String(answer.trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
     }
 
     private func outcomeLines(now: Date) -> String {
@@ -468,13 +499,19 @@ final class ProactiveEngine: ObservableObject {
         return outcomes.suffix(Self.outcomePromptLimit).compactMap { o in
             let result: String
             if let reply = o.reply {
-                result = "they replied: \"\(brief(reply, limit: 120))\""
+                result = "they replied: \"\(brief(reply, limit: 300))\""
+                    + (o.answer.map { $0.isEmpty ? "" : "; you answered: \"\(brief($0, limit: 400))\"" } ?? "")
             } else if now.timeIntervalSince(o.sentAt) >= Self.replyWindow {
                 result = "no reply"
             } else {
                 result = "no reply yet"
             }
-            return "- \(stamp.string(from: o.sentAt)) you wrote: \"\(brief(o.text, limit: 140))\" → \(result)"
+            // A reply can be about any line of the message, so a replied one
+            // is given whole. On 2026-12-22 "那不是去年的吗 1,5的那个" came with
+            // the message cut before its flight line, and the check asked
+            // about the same flight again.
+            let text = brief(o.text, limit: o.reply == nil ? 300 : 1200)
+            return "- \(stamp.string(from: o.sentAt)) you wrote: \"\(text)\" → \(result)"
         }.joined(separator: "\n")
     }
 
@@ -545,6 +582,16 @@ final class ProactiveEngine: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: Self.lastRunKey) } // internal-state: proactive engine state
     }
 
+    /// How far the agent has read the conversation: the start of the last run
+    /// that finished. `lastRun` moves when a run starts, so a run cut off by a
+    /// quit or a failed request would skip what it was about to read. On
+    /// 2026-12-22 two runs in a row died in a reinstall, and no check ever saw
+    /// the user's 09:39 correction.
+    private var conversationRead: Date? {
+        get { UserDefaults.standard.object(forKey: Self.conversationReadKey) as? Date } // internal-state: proactive engine state
+        set { UserDefaults.standard.set(newValue, forKey: Self.conversationReadKey) } // internal-state: proactive engine state
+    }
+
     /// Seconds since the last keyboard, mouse or trackpad event.
     static func idleSeconds() -> TimeInterval {
         guard let any = CGEventType(rawValue: ~0) else { return 0 }
@@ -561,7 +608,7 @@ final class ProactiveEngine: ObservableObject {
             isAwayForScan = false
             scanOnReturn = true
             if let pending {
-                unsentDraft = pending.text
+                unsentDraft = pending.texts.joined(separator: "\n\n")
                 self.pending = nil
                 wakeNow = true
                 Self.trace("back at the Mac: unsent message returned to the agent")
@@ -658,10 +705,11 @@ final class ProactiveEngine: ObservableObject {
         let reason = wakeNow ? "early wake" : settled ? "conversation settled" : "scheduled"
         let items = inbox
         let level = level
-        let previousRun = lastRun
+        let previousRun = conversationRead ?? lastRun
         processing = true
         wakeNow = false
-        nextCheck = nil
+        // Replaced when the run finishes; a run that never does is retried.
+        nextCheck = now.addingTimeInterval(Self.retryAfter)
         lastRun = now
         runDates = runDates + [now]
         RequestAudit.shared.noteProactiveRun(at: now)
@@ -804,6 +852,7 @@ final class ProactiveEngine: ObservableObject {
             return
         }
 
+        conversationRead = now
         let reviewed = Set(items.map(\.id))
         inbox = inbox.filter { !reviewed.contains($0.id) }
         unsentDraft = nil
@@ -820,15 +869,16 @@ final class ProactiveEngine: ObservableObject {
             nextCheck = now.addingTimeInterval(level.defaultCheck)
         }
         let next = nextCheck.map { Self.stampFormatter("HH:mm").string(from: $0) } ?? "when items arrive"
-        guard let text = parsed.message else {
+        guard let text = parsed.messages.first else {
             Self.trace("run: no message, \(parsed.memoryUpdates.count) memory facts, "
                 + "notes \(parsed.notes?.count ?? -1) lines, next \(next)")
             return
         }
         guard self.level != .off else { return }
-        Self.trace("run: message written, next \(next)")
+        Self.trace("run: \(parsed.messages.count) message(s) written, next \(next)")
         pending = Candidate(key: "agent:\(Int(now.timeIntervalSince1970))", text: text, glance: text,
-                            due: now, expires: .distantFuture, fromAgent: true)
+                            due: now, expires: .distantFuture, fromAgent: true,
+                            more: Array(parsed.messages.dropFirst()))
     }
 
     /// Append distilled durable facts into `UserMemory`, skipping secrets and duplicate lines.
@@ -887,6 +937,11 @@ final class ProactiveEngine: ObservableObject {
         if isSourceEnabled("clipboard"), ClipboardHistory.available {
             tools.append(ClipboardHistoryTool())
         }
+        // The prompt shows only each file's opening lines.
+        if UserMemory.shared.enabled {
+            tools.append(MemoryReadTool())
+            tools.append(MemoryListTool())
+        }
         tools.append(SearchHistoryTool { [weak self] query in
             await MainActor.run { self?.model?.searchArchive(query) ?? .empty }
         })
@@ -899,7 +954,8 @@ final class ProactiveEngine: ObservableObject {
                 ))
             }
         }
-        return tools
+        // The same names the chat uses, which the memory list refers to.
+        return ToolCatalog.assemble(tools)
     }
 
     private func runAgent(_ agent: AgentCapableService, level: ProactiveLevel, tools: [NotchTool],
@@ -957,7 +1013,8 @@ final class ProactiveEngine: ObservableObject {
 
     struct Parsed: Equatable {
         var memoryUpdates: [MemoryUpdate] = []
-        var message: String?
+        /// One per `MESSAGE:` section, each about one matter.
+        var messages: [String] = []
         /// The agent's new notes; nil when the reply has no `NOTES:` section.
         var notes: [String]?
         var nextCheckMinutes: Int?
@@ -980,6 +1037,12 @@ final class ProactiveEngine: ObservableObject {
         // 2026-12-14 a two-mail message kept only its first line, "你 Outlook
         // 刚到两封，我核完了：", because only that line was read.
         var messageLines: [String]?
+        func endMessage() {
+            guard let lines = messageLines else { return }
+            messageLines = nil
+            let text = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, text.uppercased() != "NONE", messageLength(text) <= 600 { parsed.messages.append(text) }
+        }
         for raw in lines[start...] {
             let line = NotchModel.keyedLine(raw)
             let upper = line.uppercased()
@@ -1001,6 +1064,7 @@ final class ProactiveEngine: ObservableObject {
                 }
             } else if upper.hasPrefix("MESSAGE:") {
                 section = .message
+                endMessage()
                 messageLines = [value("MESSAGE:")]
             } else if upper.hasPrefix("NEXT_CHECK:") {
                 section = .none
@@ -1020,10 +1084,7 @@ final class ProactiveEngine: ObservableObject {
                 messageLines?.append(raw.trimmingCharacters(in: .whitespaces))
             }
         }
-        if let messageLines {
-            let text = messageLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty, text.uppercased() != "NONE", text.count <= 600 { parsed.message = text }
-        }
+        endMessage()
         return parsed
     }
 
@@ -1081,12 +1142,53 @@ final class ProactiveEngine: ObservableObject {
             let who = turn.role == "user" ? "User" : turn.proactive ? "You (on your own)" : "You"
             let note = turn.isError ? " (failed)" : turn.interrupted ? " (cut off)" : ""
             let line = "[\(stamp.string(from: entry.date))] \(who)\(note): "
-                + String(body.prefix(turn.role == "user" ? 600 : 400))
+                + (turn.role == "user" ? String(body.prefix(600)) : Self.digestReply(body))
             guard size + line.count <= Self.digestLimit else { break }
             lines.append(line)
             size += line.count + 1
         }
         return lines.reversed().joined(separator: "\n")
+    }
+
+    /// An assistant reply as the check reads it: its first 400 characters
+    /// and, when it runs longer, what the rest covers (its headings and
+    /// links). On 2026-12-21 a 19:40 reply answered "VPS, performance and
+    /// growth articles" in full; the check saw only its VPS opening, ran the
+    /// same searches again and sent "三样都找到了" at 19:48 without links.
+    static func digestReply(_ body: String) -> String {
+        guard body.count > 400 else { return body }
+        let rest = body.dropFirst(400)
+        var headings: [String] = []
+        var links: [String] = []
+        for raw in rest.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#") || (line.hasPrefix("**") && line.dropFirst(2).contains("**")) {
+                let title = line.trimmingCharacters(in: CharacterSet(charactersIn: "#* "))
+                    .components(separatedBy: "**").first ?? ""
+                if !title.isEmpty { headings.append(String(title.prefix(40))) }
+            }
+        }
+        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+            let text = String(rest)
+            for match in detector.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                if let url = match.url?.absoluteString, !links.contains(url) { links.append(url) }
+            }
+        }
+        var out = String(body.prefix(400)) + " … [the reply goes on for \(rest.count) more characters"
+        if !headings.isEmpty { out += "; its later sections: " + headings.prefix(6).joined(separator: " / ") }
+        if !links.isEmpty { out += "; it gave \(links.count) link(s), such as " + links.prefix(3).joined(separator: " ") }
+        return out + "]"
+    }
+
+    /// A message's length as the 600-character limit counts it: links are
+    /// left out, so a message can carry the links it needs.
+    static func messageLength(_ text: String) -> Int {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+        else { return text.count }
+        let ns = text as NSString
+        let linked = detector.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            .reduce(0) { $0 + $1.range.length }
+        return ns.length - linked
     }
 
     // MARK: Meetings & Deterministic Local Reminders
@@ -1175,7 +1277,9 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
         checking = """
         You have read-only tools for the sources the user enabled (time, web, past \
         conversations, and any enabled calendar, reminders, mail, clipboard, or connected \
-        apps). Use them to do the work, not only to look.
+        apps). Use them to do the work, not only to look. Before you write about a matter \
+        your memory has a file on, read that file (memory action=read): below you see only its \
+        opening lines, and where the matter stands now is further down.
         """
     } else {
         checking = "You have no tools this time; work from what is below."
@@ -1248,7 +1352,9 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
     now, what is in motion, whether today's morning/evening brief was sent, and what you \
     are doing about it, in your own words. If nothing in your notes needs to change, write \
     "NOTES: UNCHANGED" instead of rewriting them; otherwise rewrite them concisely (keep \
-    only active items).
+    only active items), one line per matter. Your notes can be older than the conversation: \
+    where the user has since answered, corrected or settled something, the user's word \
+    stands. Take that matter out of your notes and do not raise it again.
 
     You also pick when to check again. You have a fixed number of checks per day. \
     New items that look urgent wake you early.
@@ -1257,8 +1363,13 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
     \(memorySection)NOTES:
     <UNCHANGED if nothing changed; otherwise your updated concise notes>
 
-    MESSAGE: <what to send them now, short (several lines are fine, under 600 characters), \
-    in the language they write in, addressed to them as "you" ("你"), readable on its own; or NONE>
+    MESSAGE: <one matter to write to them about now, short (several lines are fine, under 600 characters not \
+    counting links), in the language they write in, addressed to them as "you" ("你"), readable \
+    on its own, with the link for anything it tells them to open, buy or sign up for; or NONE. \
+    What you already answered in the conversation above is answered: do not send it again. \
+    Each matter gets a MESSAGE: section of its own and reaches them as a separate message they \
+    can reply to, a brief included: never put two unrelated matters in one, and send only the \
+    ones that need them now, the most important first>
     NEXT_CHECK: <minutes until your next check, a whole number>
     """
 }

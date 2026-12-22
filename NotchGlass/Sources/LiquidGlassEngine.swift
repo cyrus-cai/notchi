@@ -251,7 +251,8 @@ struct LGSweepUniforms {
 struct LGGlassTokens {
     let surface: SIMD3<Float>
     let track: NSColor
-    let accent: NSColor
+    /// The chosen accent (`AppearanceStore`), read at each draw.
+    var accent: NSColor { AppearanceStore.shared.palette.control }
     let accentDeep: NSColor
     let frostCenter: SIMD3<Float>
     let frostEdge: SIMD3<Float>
@@ -262,7 +263,6 @@ struct LGGlassTokens {
     static let light = LGGlassTokens(
         surface: lgHexRGB(0xdedfe2),
         track: lgHexColor(0xc6c5c9),
-        accent: lgHexColor(0x3291FF),
         accentDeep: lgHexColor(0x02458f),
         frostCenter: lgHexRGB(0xf9fafc),
         frostEdge: lgHexRGB(0xe2e4e9),
@@ -274,7 +274,6 @@ struct LGGlassTokens {
     static let dark = LGGlassTokens(
         surface: lgHexRGB(0x17181c),
         track: lgHexColor(0x34353b),
-        accent: lgHexColor(0x3291FF),
         accentDeep: lgHexColor(0x02458f),
         frostCenter: lgHexRGB(0x2a2c31),
         frostEdge: lgHexRGB(0x1c1d21),
@@ -283,7 +282,10 @@ struct LGGlassTokens {
         well: NSColor(white: 1, alpha: 0.06)
     )
 
-    static func forDark(_ isDark: Bool) -> LGGlassTokens { isDark ? .dark : .light }
+    static func forDark(_ isDark: Bool) -> LGGlassTokens {
+        let palette = AppearanceStore.shared.palette
+        return isDark ? palette.kitDark : palette.kitLight
+    }
 }
 
 @inline(__always)
@@ -1388,7 +1390,11 @@ final class LiquidGlassSurfaceView: NSView {
             "drawableSize": NSNull(),
         ]
         layer = metalLayer
+        NotificationCenter.default.addObserver(self, selector: #selector(accentChanged),
+                                               name: .accentPaletteChanged, object: nil)
     }
+
+    @objc private func accentChanged() { invalidate() }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }

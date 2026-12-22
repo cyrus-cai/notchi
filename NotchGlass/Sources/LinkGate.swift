@@ -23,7 +23,8 @@ final class LinkGate: ObservableObject {
     @Published private(set) var pending: Pending?
 
     /// Windows that mount `linkGateHost` and can show the card themselves.
-    private var hosts: Set<ObjectIdentifier> = []
+    /// Counted: the Notchi window's conversation and the page over it both do.
+    private var hosts: [ObjectIdentifier: Int] = [:]
     /// Verdicts from this run, keyed by the address sent. True means `warn`.
     private var verdicts: [String: Bool] = [:]
 
@@ -49,7 +50,7 @@ final class LinkGate: ObservableObject {
                 NSWorkspace.shared.open(url)
                 return
             }
-            if let window, hosts.contains(window) {
+            if let window, hosts[window] != nil {
                 pending = Pending(url: url, window: window)
             } else {
                 confirmWithAlert(url)
@@ -100,9 +101,10 @@ final class LinkGate: ObservableObject {
         confirmWithAlert(pending.url)
     }
 
-    fileprivate func register(_ window: ObjectIdentifier) { hosts.insert(window) }
+    fileprivate func register(_ window: ObjectIdentifier) { hosts[window, default: 0] += 1 }
     fileprivate func unregister(_ window: ObjectIdentifier) {
-        hosts.remove(window)
+        let left = (hosts[window] ?? 1) - 1
+        hosts[window] = left > 0 ? left : nil
         if pending?.window == window { moveToAlert() }
     }
 
@@ -147,14 +149,17 @@ extension View {
     /// Route this surface's link clicks through `LinkGate` and show its
     /// confirmation card here. `active` is false while the surface is not on
     /// screen (a closed island); a flagged link then asks in an alert.
-    func linkGateHost(active: Bool = true, floating: Bool = false) -> some View {
-        modifier(LinkGateHost(active: active, floating: floating))
+    /// `covered`: another host in the same window is over this one and shows
+    /// the card.
+    func linkGateHost(active: Bool = true, floating: Bool = false, covered: Bool = false) -> some View {
+        modifier(LinkGateHost(active: active, floating: floating, covered: covered))
     }
 }
 
 private struct LinkGateHost: ViewModifier {
     var active: Bool
     var floating: Bool
+    var covered: Bool
     @ObservedObject private var gate = LinkGate.shared
     @State private var window: ObjectIdentifier?
 
@@ -175,7 +180,7 @@ private struct LinkGateHost: ViewModifier {
                 if let found { gate.register(found) }
             })
             .overlay {
-                if let pending = mine, active {
+                if let pending = mine, active, !covered {
                     LinkWarningConfirm(
                         host: pending.url.host ?? pending.url.absoluteString,
                         floating: floating,

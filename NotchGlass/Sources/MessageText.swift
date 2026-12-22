@@ -128,10 +128,19 @@ final class MessageTextCache: @unchecked Sendable {
         return ideal.width <= width
     }
 
+    /// Caps single-paragraph layout cost for pathological blobs/URLs and
+    /// line-limited previews so TextKit never stalls laying out huge offscreen runs.
+    static func layoutText(for raw: String, maxLines: Int) -> String {
+        let limit = maxLines > 0 ? max(2_000, maxLines * 500) : 24_000
+        guard raw.count > limit else { return raw }
+        return String(raw.prefix(limit)) + "…"
+    }
+
     /// The size of `raw` laid out at `width`, building the layout if no size
     /// is known (and keeping it for a view to take).
     func size(_ raw: String, _ style: MessageTextStyle, width: CGFloat) -> CGSize {
-        let key = style.key(raw)
+        let display = Self.layoutText(for: raw, maxLines: style.maxLines)
+        let key = style.key(display)
         if fitsUnconstrained(key, width) {
             return sizes.object(forKey: Self.entry(key, Self.unconstrained))!.sizeValue
         }
@@ -141,7 +150,7 @@ final class MessageTextCache: @unchecked Sendable {
         BenchCount.hit(width >= Self.unconstrained ? "textIdealOnMain" : "textLayoutOnMain")
         countMiss(key)
         #endif
-        let layout = MessageTextLayout(MessageTextAttributes.make(raw, style), width: width, maxLines: style.maxLines)
+        let layout = MessageTextLayout(MessageTextAttributes.make(display, style), width: width, maxLines: style.maxLines)
         sizes.setObject(NSValue(size: layout.size), forKey: entry)
         spare.setObject(layout, forKey: entry)
         return layout.size
@@ -150,7 +159,8 @@ final class MessageTextCache: @unchecked Sendable {
     /// A layout of `raw` at `width` that no view holds: a prefetched one, or
     /// one built now.
     func take(_ raw: String, _ style: MessageTextStyle, width: CGFloat) -> MessageTextLayout {
-        let key = style.key(raw)
+        let display = Self.layoutText(for: raw, maxLines: style.maxLines)
+        let key = style.key(display)
         let entry = Self.entry(key, fitsUnconstrained(key, width) ? Self.unconstrained : width)
         if let hit = spare.object(forKey: entry) {
             spare.removeObject(forKey: entry)
@@ -163,7 +173,7 @@ final class MessageTextCache: @unchecked Sendable {
         BenchCount.hit("textLayoutOnMain")
         countMiss(key)
         #endif
-        let layout = MessageTextLayout(MessageTextAttributes.make(raw, style), width: width, maxLines: style.maxLines)
+        let layout = MessageTextLayout(MessageTextAttributes.make(display, style), width: width, maxLines: style.maxLines)
         sizes.setObject(NSValue(size: layout.size), forKey: entry)
         return layout
     }
@@ -191,7 +201,7 @@ final class MessageTextCache: @unchecked Sendable {
         // would push the newest out of the cache before they are drawn.
         let jobs = paragraphs.prefix(Self.prefetchLimit).enumerated()
             .compactMap { i, job in
-                widths[job.1.size].map { (job.0, job.1, $0.width - (i < insets.count ? insets[i] : 0)) }
+                widths[job.1.size].map { (Self.layoutText(for: job.0, maxLines: job.1.maxLines), job.1, $0.width - (i < insets.count ? insets[i] : 0)) }
             }
         guard !jobs.isEmpty else { return }
         queue.async { [self] in

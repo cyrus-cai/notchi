@@ -74,6 +74,7 @@ struct SettingsButton: View {
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var look = AppearanceStore.shared
     @State private var hovering = false
 
     private var shape: Capsule { Capsule(style: .continuous) }
@@ -82,7 +83,7 @@ struct SettingsButton: View {
         if variant == .primary && !fullWidth {
             LiquidGlassButton(
                 height: Double(size.height),
-                tintColor: lgHexColor(0x3291FF),
+                tintColor: look.palette.control,
                 borderColor: NSColor.white,
                 borderAlpha: 0.24,
                 action: action
@@ -227,6 +228,7 @@ struct SettingsBadge: View {
     var text: String
     var variant: Variant = .secondary
     var height: CGFloat = 20
+    @ObservedObject private var look = AppearanceStore.shared
 
     private var shape: Capsule { Capsule(style: .continuous) }
 
@@ -586,18 +588,21 @@ struct SettingsCollapsible<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     @State private var hovering = false
+    @Environment(\.settingsWindowPaneHeight) private var windowPane
 
     var body: some View {
         LiquidGlassAccordion(variant: .pills, borderless: true, isOpen: $isOpen, onToggle: onToggle) {
+            // In the window the chevron follows the title, so the title starts
+            // where every other row's label does.
             HStack(spacing: 8) {
-                Image(icon: "chevron.right")
-                    .font(.sf(11, weight: .semibold))
-                    .foregroundStyle(hovering || isOpen ? Tokens.text1 : Tokens.text3)
-                    .rotationEffect(.degrees(isOpen ? 90 : 0))
+                if windowPane == nil { chevron }
+                // In the window, the same text as every other row's label.
                 Text(title)
-                    .font(.sf(Tokens.TypeSize.label, weight: .medium))
+                    .font(windowPane != nil ? .sf(Tokens.TypeSize.form)
+                                            : .sf(Tokens.TypeSize.label, weight: .medium))
                     .foregroundStyle(Tokens.text1)
                     .lineLimit(1)
+                if windowPane != nil { chevron }
                 Spacer(minLength: 8)
                 if let summary, !summary.isEmpty {
                     Text(summary)
@@ -606,6 +611,7 @@ struct SettingsCollapsible<Content: View>: View {
                         .lineLimit(1)
                 }
             }
+            .frame(minHeight: windowPane != nil ? SettingsMetrics.window.rowMinHeight : nil)
             .onHover { hovering = $0 }
         } content: {
             VStack(alignment: .leading, spacing: 12) {
@@ -613,6 +619,13 @@ struct SettingsCollapsible<Content: View>: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var chevron: some View {
+        Image(icon: "chevron.right")
+            .font(.sf(11, weight: .semibold))
+            .foregroundStyle(hovering || isOpen ? Tokens.text1 : Tokens.text3)
+            .rotationEffect(.degrees(isOpen ? 90 : 0))
     }
 }
 

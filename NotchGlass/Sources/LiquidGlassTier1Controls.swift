@@ -260,6 +260,8 @@ struct LiquidGlassRangeSlider: View {
     var range: ClosedRange<Double> = 0...100
     var step: Double = 1
     var size: Size = .sm
+    /// A click (not a drag) that lands within `within` of `value` goes to `value`.
+    var clickSnap: (value: Double, within: Double)? = nil
     var color: NSColor? = nil
     var restFrost: Double = 1
     var refraction: Double = 37
@@ -293,6 +295,8 @@ struct LiquidGlassRangeSlider: View {
         var initialized = false
 
         var dragging = false
+        /// The pointer has left the spot it pressed, so this is not a click.
+        var moved = false
         var startX: Double = 0
         var startFraction: Double = 0
         var areaW: Double = 120
@@ -323,6 +327,17 @@ struct LiquidGlassRangeSlider: View {
         let inset = lens.hx * (1 - 0.44 * pc)
         let x = min(length - inset, max(inset, s.value.x * length - Self.pressLead * pc))
         return (lens, x)
+    }
+
+    /// Pointer travel, in points, that still counts as a click.
+    private static let clickSlop: Double = 3
+
+    /// Where a click at fraction `f` of the track puts the thumb, if it snaps.
+    private func clickTarget(_ f: Double) -> Double? {
+        let span = range.upperBound - range.lowerBound
+        guard let clickSnap, span > 0,
+              abs(range.lowerBound + f * span - clickSnap.value) <= clickSnap.within else { return nil }
+        return (clickSnap.value - range.lowerBound) / span
     }
 
     private func setFraction(_ f: Double) {
@@ -414,12 +429,14 @@ struct LiquidGlassRangeSlider: View {
                             if !sim.dragging {
                                 NotchPanel.exemptNextDoubleClick()
                                 sim.dragging = true
+                                sim.moved = false
                                 sim.pressed = true
                                 let (lens, gx) = glassCenter(s: sim, length: length)
                                 var start = fraction
                                 if abs(lx / u - gx) > lens.hx + 8 {
+                                    // A drag from here still starts under the pointer.
                                     start = lgSaturate(lx / areaW)
-                                    setFraction(start)
+                                    setFraction(clickTarget(start) ?? start)
                                 }
                                 sim.startX = lx
                                 sim.startFraction = start
@@ -431,11 +448,17 @@ struct LiquidGlassRangeSlider: View {
                                 sim.surface?.wake()
                             } else {
                                 let dx = lx - sim.startX
+                                if abs(dx) > Self.clickSlop { sim.moved = true }
+                                guard sim.moved || clickSnap == nil else { return }
                                 setFraction(sim.startFraction + dx / areaW)
                                 sim.surface?.wake()
                             }
                         }
                         .onEnded { _ in
+                            // Also covers a click on the thumb itself.
+                            if !sim.moved, let target = clickTarget(lgSaturate(sim.startX / areaW)) {
+                                setFraction(target)
+                            }
                             sim.dragging = false
                             sim.pressed = false
                             sim.surface?.isPointerPressed = false
@@ -786,7 +809,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
     /// neutral-700 (#404040).
     private static var darkHighlightWhite: Float { 0.251 }
     private static func highlightColor(dark: Bool) -> Color {
-        dark ? Color(white: Double(darkHighlightWhite)) : .white
+        dark ? AppearanceStore.shared.palette.dark(0.251, 0.251, 0.251) : .white
     }
 
     /// Track padding (`p-1` in glass-tabs.tsx; 3 here, as the horizontal tabs).
@@ -1210,7 +1233,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                         u.sh_soft_off_flush = SIMD4<Float>(Float(shOp), Float(shSoft), Float(shOff), 0)
                         u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0)
                         // The lens is the highlight's own colour.
-                        let pillRgb: SIMD3<Float> = isDark ? SIMD3<Float>(repeating: Self.darkHighlightWhite) : SIMD3<Float>(1, 1, 1)
+                        let pillRgb: SIMD3<Float> = isDark ? AppearanceStore.shared.palette.dark(SIMD3<Float>(repeating: Self.darkHighlightWhite)) : SIMD3<Float>(1, 1, 1)
                         u.color_textured = SIMD4<Float>(pillRgb.x, pillRgb.y, pillRgb.z, 1)
                         let refr = lgLerp(6, 37, pc) * Self.opticsScale * lgLerp(0.06, 1, pc)
                         u.borderW_outW_ref_mag = SIMD4<Float>(0, 0, Float(refr), Float(0.12 * pc))
@@ -1850,7 +1873,7 @@ struct LiquidGlassActionButton: View {
     var loading: Bool = false
     var systemImage: String? = nil
     var height: Double = 30
-    var tintColor: NSColor = lgHexColor(0x3291FF)
+    var tintColor: NSColor = AppearanceStore.shared.palette.control
     var action: () -> Void
 
     // Verbatim constants from glass-action-button.tsx & glass-layer.tsx
@@ -2085,7 +2108,7 @@ struct LiquidGlassFieldChrome: View, Equatable {
                                 u.sh_soft_off_flush = SIMD4<Float>(isDark ? 0.04 : 0.045, 8 * f, 3 * f, 0)
                                 u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0.08)
                                 let fill: SIMD3<Float> = isDark
-                                    ? (isFocused ? SIMD3<Float>(0.20, 0.20, 0.21) : SIMD3<Float>(0.16, 0.16, 0.17))
+                                    ? AppearanceStore.shared.palette.dark(isFocused ? SIMD3<Float>(0.20, 0.20, 0.21) : SIMD3<Float>(0.16, 0.16, 0.17))
                                     : SIMD3<Float>(1.0, 1.0, 1.0)
                                 u.color_textured = SIMD4<Float>(fill.x, fill.y, fill.z, 0)
                                 let borderCol: SIMD3<Float> = invalid ? SIMD3<Float>(0.9, 0.28, 0.30) : SIMD3<Float>(1, 1, 1)

@@ -484,6 +484,7 @@ final class ClientPerfMonitor: NSObject {
     private var lastFlushAt: CFTimeInterval = 0
     private var periodicFlushTimer: Timer?
     private var dirty = false
+    private var isAsleep = false
 
     private lazy var fileURL: URL? = {
         guard let dir = FileManager.default.urls(for: .applicationSupportDirectory,
@@ -565,15 +566,51 @@ final class ClientPerfMonitor: NSObject {
         // 3. Lightweight main-thread RunLoop stall observer.
         installRunLoopObserver()
 
-        // 4. Periodic flush (every 60s) so idle snapshots still refresh displayHz & stalls.
-        periodicFlushTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        // 4. Pause sampling and periodic flushes while Mac or displays sleep.
+        let ws = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
+            let tok = ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleSleep() }
+            }
+            notificationTokens.append(tok)
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            let tok = ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleWake() }
+            }
+            notificationTokens.append(tok)
+        }
+
+        // 5. Periodic flush (every 60s) so idle snapshots still refresh displayHz & stalls.
+        startPeriodicFlushTimer()
+
+        // Seed an initial snapshot on launch.
+        flush(force: true)
+    }
+
+    private func startPeriodicFlushTimer() {
+        guard periodicFlushTimer == nil, !isAsleep else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.flush(force: true)
             }
         }
-        periodicFlushTimer?.tolerance = 10
+        timer.tolerance = 10
+        periodicFlushTimer = timer
+    }
 
-        // Seed an initial snapshot on launch.
+    private func handleSleep() {
+        guard !isAsleep else { return }
+        isAsleep = true
+        stopDisplayLink()
+        periodicFlushTimer?.invalidate()
+        periodicFlushTimer = nil
+    }
+
+    private func handleWake() {
+        guard isAsleep else { return }
+        isAsleep = false
+        startPeriodicFlushTimer()
         flush(force: true)
     }
 
@@ -616,6 +653,7 @@ final class ClientPerfMonitor: NSObject {
 
     /// Arm or extend a 1.8s CADisplayLink sampling burst.
     func triggerBurst() {
+        guard !isAsleep else { return }
         let now = CACurrentMediaTime()
         burstEndAt = max(burstEndAt, now + Self.burstDuration)
 

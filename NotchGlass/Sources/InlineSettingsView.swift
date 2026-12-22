@@ -377,6 +377,7 @@ private struct MacSourceTableRow: View {
     let permission: SystemPermission
     @ObservedObject var center: SystemPermissionCenter
     @State private var hovering = false
+    @Environment(\.settingsWindowPaneHeight) private var windowPane
 
     var body: some View {
         let status = center.status[permission] ?? .checking
@@ -408,11 +409,13 @@ private struct MacSourceTableRow: View {
                         SettingsButton(title: L("permissions.action.settings"), variant: .ghost, size: .sm) {
                             center.openSettings(for: permission)
                         }
+                            .transition(.asymmetric(insertion: .opacity, removal: .identity))
                     } else {
                         Image(icon: "checkmark")
                             .font(.sf(Tokens.TypeSize.form, weight: .regular))
                             .foregroundStyle(Tokens.text2)
-                            .padding(.trailing, 10)
+                            .padding(.trailing, windowPane != nil ? 0 : 10)
+                            .transition(.asymmetric(insertion: .opacity, removal: .identity))
                     }
                 } else if status == .checking {
                     SettingsBadge(text: status.label, variant: .secondary, height: SettingsUI.heightSM)
@@ -543,6 +546,8 @@ private struct ConnectorTableRow: View {
     @State private var loginAccount = ""
     @State private var loginPassword = ""
 
+    @Environment(\.settingsWindowPaneHeight) private var windowPane
+
     var body: some View {
         let phase = auth.phase(connector.id)
         let connected = auth.connected.contains(connector.id)
@@ -585,11 +590,13 @@ private struct ConnectorTableRow: View {
                             SettingsButton(title: L("connector.disconnect"), variant: .ghost, size: .sm) {
                                 auth.disconnect(connector)
                             }
+                            .transition(.asymmetric(insertion: .opacity, removal: .identity))
                         } else {
                             Image(icon: "checkmark")
                                 .font(.sf(Tokens.TypeSize.form, weight: .regular))
                                 .foregroundStyle(Tokens.text2)
-                                .padding(.trailing, 10)
+                                .padding(.trailing, windowPane != nil ? 0 : 10)
+                            .transition(.asymmetric(insertion: .opacity, removal: .identity))
                         }
                     } else if auth.isWaiting(connector.id) {
                         SettingsButton(title: L("connector.cancel"), variant: .outline, size: .sm) {
@@ -693,8 +700,8 @@ struct InlineSettingsView: View {
     /// colour — the balance block's stepper unfolding, chiefly.
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    /// The pane height when Settings is hosted in its own window
-    /// (`SettingsWindowController`); nil inside the panel.
+    /// The pane height when Settings is a page of the Notchi window
+    /// (`WorkspacePage.settings`); nil inside the panel.
     @Environment(\.settingsWindowPaneHeight) private var windowPaneHeight
     private var inWindow: Bool { windowPaneHeight != nil }
     /// Spacing, widths and line limits for the frame Settings is drawn in.
@@ -1204,7 +1211,8 @@ struct InlineSettingsView: View {
                 return ["general.appLanguage", "general.launchAtLogin", "general.autoUpdate", "telegram.lid",
                         "general.outputFolder", "general.noteDestination", "permissions.title", "general.advanced", "network.proxy"]
             case .appearance:
-                return ["appearance.primaryMode",
+                return ["appearance.theme", "appearance.accent", "appearance.glass",
+                        "appearance.primaryMode",
                         "appearance.notchMode", "appearance.showOn",
                         "general.hoverSensitivity",
                         "general.menuBarIcon", "menuBarCard.position", "general.jevAutoPin",
@@ -1433,6 +1441,12 @@ struct InlineSettingsView: View {
                 return ["network", "proxy", "debug", "高级"]
             case "network.proxy":
                 return ["http", "https", "socks", "socks5", "vpn", "clash", "surge", "代理", "翻墙", "网络"]
+            case "appearance.theme":
+                return ["light", "dark", "mode", "appearance", "浅色", "深色", "外观", "暗色"]
+            case "appearance.accent":
+                return ["theme", "accent", "color", "colour", "tint", "bubble", "主题", "主题色", "强调色", "颜色", "气泡", "香水", "perfume", "fragrance"]
+            case "appearance.glass":
+                return ["glass", "transparency", "opacity", "blur", "opaque", "玻璃", "透明度", "不透明"]
             case "appearance.primaryMode":
                 return ["default", "primary", "mode", "target", "screenshot", "notification", "summon",
                         "主模式", "默认模式", "截图", "通知", "唤起"]
@@ -1570,6 +1584,7 @@ struct InlineSettingsView: View {
     /// original icon remains the persisted fallback; changing cards applies the
     /// running app image immediately.
     @State private var appIconStyle: AppIconStyle = .current
+    @ObservedObject private var look = AppearanceStore.shared
     /// Forces the Dot preview to resolve its other asset when macOS switches
     /// between light and dark while Settings is open.
     @State private var appIconAppearanceRevision = 0
@@ -1736,27 +1751,19 @@ struct InlineSettingsView: View {
                 // A pushed sub-page (the Shortcuts reference under About): the
                 // category column steps aside and the page takes the whole panel,
                 // so it reads as one level deeper rather than another tab. The
-                // way back walks out of it: the panel's back pill, or the
-                // window's own circle under the traffic lights (`windowBackRow`).
+                // way back walks out of it: the panel's back pill.
                 // No `.fixedSize(vertical:)` needed here: alone in the column, the
                 // pane's own exact height (content, capped at Recent's) is the
                 // whole page height.
-                if inWindow && section == .whatsNew {
-                    StandaloneWindowTitle(text: section.title)
-                        .padding(.horizontal, 8)
-                        .padding(.top, 8)
-                }
-                windowBackRow()
                 paneContent
                     // Exact width in the panel, for the same reason as the
                     // category pane's below.
-                    .frame(width: inWindow ? nil : SettingsMetrics.panelBodyWidth - 16,
+                    .frame(width: SettingsMetrics.panelBodyWidth - 16,
                            alignment: .topLeading)
                     // The header's own 8pt side inset, so the page starts
                     // under the back pill's left edge and ends under the pin.
                     .padding(.horizontal, 8)
-                    // The window's back row carries its own air below it.
-                    .padding(.top, showsWindowBackRow ? 0 : 12)
+                    .padding(.top, 12)
             } else {
                 HStack(alignment: .top, spacing: 0) {
                     // The sidebar drops by the pane's runway too, so the first
@@ -1771,9 +1778,7 @@ struct InlineSettingsView: View {
                         .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 0) {
-                        // The window keeps its sidebar on a sub-page, so the
-                        // title and back circle sit at the top of the pane.
-                        windowBackRow(leading: 18)
+                                        if inWindow { windowTitleRow.zIndex(1) }
                         paneContent
                     }
                         // The panel's pane gets an exact width. Left flexible, a
@@ -1785,33 +1790,21 @@ struct InlineSettingsView: View {
                         .frame(width: inWindow ? nil : SettingsMetrics.panelPaneWidth,
                                alignment: .topLeading)
                         .padding(.leading, 14)
-                        .background {
-                            // Settings window only: the right pane is a darker
-                            // panel with a rounded leading corner, flush with
-                            // the window's top edge.
+                        .overlay(alignment: .leading) {
+                            // The rule between the columns, header to foot.
                             if inWindow {
-                                GeometryReader { g in
-                                    let top = g.frame(in: .global).minY
-                                    UnevenRoundedRectangle(topLeadingRadius: 20,
-                                                           style: .continuous)
-                                        .fill(Tokens.adaptive(dark: .black.withAlphaComponent(0.3), light: .white.withAlphaComponent(0.55)))
-                                        .overlay {
-                                            UnevenRoundedRectangle(topLeadingRadius: 20,
-                                                                   style: .continuous)
-                                                .strokeBorder(Tokens.ink.opacity(0.07), lineWidth: 1)
-                                        }
-                                        .padding(.top, -top)
-                                        .padding(.trailing, -(NotchBody.panelPadding + 1))
-                                        .padding(.bottom, -(NotchBody.panelPadding + 1))
-                                        .padding(.leading, -4)
-                                }
-                                .allowsHitTesting(false)
+                                Rectangle()
+                                    .fill(Tokens.hairline)
+                                    .frame(width: 1)
+                                    .padding(.top, -Self.windowColumnsTop)
+                                    .allowsHitTesting(false)
                             }
                         }
                 }
                 .overlay(alignment: .topLeading) {
                     sidebar()
                         .padding(.top, metrics.paneTopRunway)
+                        .padding(.bottom, inWindow ? NotchBody.panelPadding : 0)
                 }
                 // Take the columns' own height, nothing more: the pane already
                 // carries an exact height (content, capped at Recent's), so this
@@ -1820,7 +1813,7 @@ struct InlineSettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 // Columns sit on the panel's own gutter, so the selected
                 // category capsule shares its left edge with the back pill.
-                .padding(.top, inWindow ? 12 : 0)
+                .padding(.top, inWindow ? Self.windowColumnsTop : 0)
                 // Pushing a sub-page drops the columns at once instead of
                 // fading them: while they faded, the panel re-laid out under
                 // them and the category column visibly lurched right for a
@@ -1968,31 +1961,14 @@ struct InlineSettingsView: View {
         inWindow ? settingsPaneHeight : settingsPaneHeight + metrics.paneTopRunway
     }
 
-    /// The window's titlebar is a unified toolbar row; the header sits in it,
-    /// right of the traffic lights.
-    static let windowHeaderTop: CGFloat = 13
-    static let windowHeaderLeading: CGFloat = 78
-    /// Height of everything above the pane in the window: header row and the
-    /// 12pt gap the panel uses.
-    static let windowChrome: CGFloat = windowHeaderTop + Tokens.Control.header + 4 + 12
-
-    /// The window's back circle — visibly bigger than the panel's 26pt pill so
-    /// it reads as a button standing on its own line.
-    static let windowBackCircle: CGFloat = 36
-    static let windowBackRowTop: CGFloat = -18
-    static let windowBackRowBottom: CGFloat = 8
-    /// What the back row adds above the pane on a pushed page, over the 12pt gap
-    /// `windowChrome` already counts, so the window shrinks the pane by exactly
-    /// this much and nothing spills past the bottom.
-    static let windowBackRowChrome: CGFloat =
-        windowBackRowTop + windowBackCircle + windowBackRowBottom
-
-    /// `windowChrome` for the section about to be drawn.
-    static func windowChrome(sectionRaw: String) -> CGFloat {
-        let page = Section(rawValue: sectionRaw == "Gifts"
-                           ? Section.balances.rawValue : sectionRaw) ?? .model
-        return windowChrome + (page.parent == nil ? 0 : windowBackRowChrome)
-    }
+    /// Room between the page's header row and the two columns.
+    static let windowColumnsTop: CGFloat = 14
+    /// The row that names the open category, and the gap under it.
+    static let windowTitleHeight: CGFloat = 28
+    static let windowTitleGap: CGFloat = 8
+    /// Height of everything above the pane in the Notchi window.
+    static let windowChrome: CGFloat = WorkspacePageMetrics.headerHeight + windowColumnsTop
+        + windowTitleHeight + windowTitleGap
 
     /// Carries the open pane's measured content height out of the scroll view.
     private struct PaneContentHeightKey: PreferenceKey {
@@ -2124,6 +2100,7 @@ struct InlineSettingsView: View {
                         }
                     }
                     .animation(.easeOut(duration: 0.18), value: activeConnectorCategory)
+                    .padding(.horizontal, inWindow ? SettingsMetrics.cardInset : 0)
                     .frame(width: columnWidth, alignment: .topLeading)
                     .frame(width: innerWidth, alignment: inWindow ? .top : .topLeading)
                     .background(
@@ -2157,6 +2134,98 @@ struct InlineSettingsView: View {
         .onAppear {
             paneScrolledOffTop = false
         }
+    }
+
+    /// Erased: with this pane's type spelled out inside `scrollingPaneContent`, the
+    /// optimized build could not resolve that property's own type (Release only).
+    private var appearancePane: AnyView {
+        AnyView(VStack(alignment: .leading, spacing: metrics.rowSpacing) {
+            settingsCard {
+                themeRow
+                    .searchTarget("appearance.theme", active: highlightedSearchKey)
+                cardDivider
+                accentRow
+                    .searchTarget("appearance.accent", active: highlightedSearchKey)
+                cardDivider
+                glassRow
+                    .searchTarget("appearance.glass", active: highlightedSearchKey)
+            }
+            // Three independent modes — Notch, Menu bar, and Hover — each
+            // on its own card with its toggle and mode-specific controls,
+            // then the app's icons and the sound effects.
+            if notchModeEnabled && menuBarIconVisibility == .shown {
+                settingsCard {
+                    primaryModeRow
+                        .searchTarget("appearance.primaryMode", active: highlightedSearchKey)
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+            settingsCard {
+                notchModeRow
+                    .searchTarget("appearance.notchMode", active: highlightedSearchKey)
+                if notchModeEnabled {
+                    cardDivider
+                    childRows {
+                        placementRow
+                            .searchTarget("appearance.showOn", active: highlightedSearchKey)
+                        cardDivider
+                        notchlessStyleRow
+                            .searchTarget("appearance.notchlessStyle", active: highlightedSearchKey)
+                        cardDivider
+                        hoverSensitivityRow
+                            .searchTarget("general.hoverSensitivity", active: highlightedSearchKey)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            settingsCard {
+                menuBarIconRow
+                    .searchTarget("general.menuBarIcon", active: highlightedSearchKey)
+                if menuBarIconVisibility == .shown {
+                    cardDivider
+                    childRows {
+                        menuBarCardPlacementRow
+                            .searchTarget("menuBarCard.position", active: highlightedSearchKey)
+                        cardDivider
+                        jevAutoPinRow
+                            .searchTarget("general.jevAutoPin", active: highlightedSearchKey)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            if ForceClickFeature.isEnabled {
+                settingsCard {
+                    hoverModeRow
+                        .searchTarget("appearance.hoverMode", active: highlightedSearchKey)
+                    if model.forceClickPressure.isEnabled {
+                        cardDivider
+                        childRows {
+                            forceClickPressureRow
+                                .searchTarget("general.forceClickPressure", active: highlightedSearchKey)
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                    if model.isForceTouchDisabled {
+                        forceClickPausedNotice
+                    }
+                }
+            }
+            // How the app itself shows: its icon, and whether it sits
+            // in the Dock.
+            settingsSection(L("general.appPresence"), searchKey: "general.appPresence") {
+                if AppIconStyleFeature.isEnabled {
+                    appIconStyleRow
+                        .searchTarget("appearance.appIcon", active: highlightedSearchKey)
+                    cardDivider
+                }
+                dockIconRow
+                    .searchTarget("general.dockIcon.toggle", active: highlightedSearchKey)
+            }
+            settingsSection(L("chat.group.effects")) {
+                messageSoundsRow
+                    .searchTarget("messageSounds", active: highlightedSearchKey)
+            }
+        })
     }
 
     @ViewBuilder
@@ -2364,7 +2433,7 @@ struct InlineSettingsView: View {
             case .memories:
                 // One card: what Notchi writes about you, then the text you
                 // copied, as it was.
-                settingsSection(L("memory.title")) {
+                settingsCard {
                     memoryEnableRow
                         .searchTarget("memory.toggle", active: highlightedSearchKey)
                     if ClipboardHistory.available {
@@ -2419,81 +2488,7 @@ struct InlineSettingsView: View {
             case .shortcuts:
                 shortcutsSection
             case .appearance:
-                // Three independent modes — Notch, Menu bar, and Hover — each
-                // on its own card with its toggle and mode-specific controls,
-                // then the app's icons and the sound effects.
-                if notchModeEnabled && menuBarIconVisibility == .shown {
-                    settingsCard {
-                        primaryModeRow
-                            .searchTarget("appearance.primaryMode", active: highlightedSearchKey)
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-                settingsCard {
-                    notchModeRow
-                        .searchTarget("appearance.notchMode", active: highlightedSearchKey)
-                    if notchModeEnabled {
-                        cardDivider
-                        childRows {
-                            placementRow
-                                .searchTarget("appearance.showOn", active: highlightedSearchKey)
-                            cardDivider
-                            notchlessStyleRow
-                                .searchTarget("appearance.notchlessStyle", active: highlightedSearchKey)
-                            cardDivider
-                            hoverSensitivityRow
-                                .searchTarget("general.hoverSensitivity", active: highlightedSearchKey)
-                        }
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-                }
-                settingsCard {
-                    menuBarIconRow
-                        .searchTarget("general.menuBarIcon", active: highlightedSearchKey)
-                    if menuBarIconVisibility == .shown {
-                        cardDivider
-                        childRows {
-                            menuBarCardPlacementRow
-                                .searchTarget("menuBarCard.position", active: highlightedSearchKey)
-                            cardDivider
-                            jevAutoPinRow
-                                .searchTarget("general.jevAutoPin", active: highlightedSearchKey)
-                        }
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-                }
-                if ForceClickFeature.isEnabled {
-                    settingsCard {
-                        hoverModeRow
-                            .searchTarget("appearance.hoverMode", active: highlightedSearchKey)
-                        if model.forceClickPressure.isEnabled {
-                            cardDivider
-                            childRows {
-                                forceClickPressureRow
-                                    .searchTarget("general.forceClickPressure", active: highlightedSearchKey)
-                            }
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
-                        if model.isForceTouchDisabled {
-                            forceClickPausedNotice
-                        }
-                    }
-                }
-                // How the app itself shows: its icon, and whether it sits
-                // in the Dock.
-                settingsSection(L("general.appPresence"), searchKey: "general.appPresence") {
-                    if AppIconStyleFeature.isEnabled {
-                        appIconStyleRow
-                            .searchTarget("appearance.appIcon", active: highlightedSearchKey)
-                        cardDivider
-                    }
-                    dockIconRow
-                        .searchTarget("general.dockIcon.toggle", active: highlightedSearchKey)
-                }
-                settingsSection(L("chat.group.effects")) {
-                    messageSoundsRow
-                        .searchTarget("messageSounds", active: highlightedSearchKey)
-                }
+                appearancePane
             case .channels:
                 settingsCard {
                     telegramSection
@@ -2721,16 +2716,10 @@ struct InlineSettingsView: View {
 
     private func sidebarList(measuring: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            // The window has no back pill on a category, so the sidebar names
-            // the window.
             if inWindow {
-                // Lifted to the same strip the other windows' names sit in: it
-                // would otherwise open 24pt lower, on the sidebar's own runway.
-                StandaloneWindowTitle(text: L("settings.title"))
-                    .padding(.horizontal, 10)
-                    .padding(.top, 8 - StandaloneWindowStyle.titleLift)
-                    .padding(.bottom, 14)
+                // As wide as the selection capsule under it.
                 settingsSearchField(measuring: measuring)
+                    .padding(.horizontal, 3)
                     .padding(.bottom, 10)
                     .zIndex(1)
             }
@@ -3551,12 +3540,20 @@ struct InlineSettingsView: View {
     /// page's own name and steps back one level to the section that owns it,
     /// so the pill never skips a floor.
     ///
-    /// The panel's alone. The window keeps its titlebar row for the traffic
-    /// lights and draws its way out of a page under them — see
-    /// `windowBackRow`.
+    /// The panel's. In the Notchi window it is the page's own title row.
+    @ViewBuilder
     private var header: some View {
+        if inWindow {
+            WorkspacePageHeader(title: L("settings.title")) { statsReadout }
+                .padding(.horizontal, -NotchBody.panelPadding)
+                .animation(.easeOut(duration: Tokens.rowFade), value: statsHover)
+        } else {
+            panelHeader
+        }
+    }
+
+    private var panelHeader: some View {
         HStack(spacing: 10) {
-            if !inWindow {
                 HStack(spacing: 6) {
                     PanelBackPill(
                         title: section.isDetail ? section.title : L("settings.title"),
@@ -3575,7 +3572,6 @@ struct InlineSettingsView: View {
                     }
 
                 }
-            }
 
             Spacer()
 
@@ -3595,7 +3591,6 @@ struct InlineSettingsView: View {
                 // offering the click that releases it. Recent isn't reachable from
                 // Settings, so the cluster carries the pin alone. 26pt to sit at the
                 // back pill's height — the header's row height feeds `headerChrome`.
-                if !inWindow {
                 IdleTrailingCluster(
                     pinned: model.isAnswerPinned,
                     recentOpen: false,
@@ -3608,60 +3603,41 @@ struct InlineSettingsView: View {
                     },
                     toggleRecent: {}
                 )
-                }
             }
         }
         .frame(height: Tokens.Control.header)
-        .padding(.leading, inWindow ? Self.windowHeaderLeading - NotchBody.panelPadding : 0)
-        .padding(.trailing, inWindow ? 8 : 0)
-        .padding(.top, inWindow ? Self.windowHeaderTop : 12)
+        .padding(.top, 12)
         .padding(.bottom, 4)
         .animation(.easeOut(duration: Tokens.rowFade), value: statsHover)
         .animation(.spring(response: 0.34, dampingFraction: 0.82), value: model.isAnswerPinned)
     }
 
-    /// Whether this page is a pushed sub-page in the window — the one case with
-    /// somewhere to go back to.
-    private var showsWindowBackRow: Bool { inWindow && section.parent != nil }
-
-    /// The back button of a pushed page: a single left chevron in a capsule.
-    private func windowNavPill(parent: Section) -> some View {
-        HStack(spacing: 0) {
-            Button {
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { section = parent }
-            } label: {
-                Image(icon: "chevron.left")
-                    .sfFont(Tokens.TypeSize.form, weight: .semibold)
-                    .foregroundStyle(Tokens.text1)
-                    .frame(width: 36, height: Self.windowBackCircle)
-                    .contentShape(Rectangle())
+    /// The open category's name, lined up with the rows' labels; on a pushed
+    /// page, behind its back button.
+    private var windowTitleRow: some View {
+        HStack(spacing: 10) {
+            if let parent = section.parent {
+                Button {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { section = parent }
+                } label: {
+                    Image(icon: "chevron.left")
+                        .sfFont(Tokens.TypeSize.label, weight: .semibold)
+                        .foregroundStyle(Tokens.text1)
+                        .frame(width: Self.windowTitleHeight, height: Self.windowTitleHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(L("navigation.backTo", parent.title)))
+                .glassCapsule(in: Capsule(style: .continuous), brighter: false)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text(L("navigation.backTo", parent.title)))
+            StandaloneWindowTitle(text: section.title)
         }
-        .glassCapsule(in: Capsule(style: .continuous), brighter: false)
-    }
-
-    /// The window's way out of a pushed page, on a line of its own: one plain
-    /// circle under the traffic lights. The pill that used to sit beside them
-    /// crowded the lights, and the titlebar row is the window's chrome, not the
-    /// page's — so the button drops below it and carries the chevron alone.
-    @ViewBuilder
-    private func windowBackRow(leading: CGFloat = 18 + 8) -> some View {
-        if inWindow, let parent = section.parent {
-            HStack(spacing: 0) {
-                windowNavPill(parent: parent)
-                StandaloneWindowTitle(text: section.title)
-                    .padding(.leading, 14)
-                Spacer(minLength: 0)
-            }
-            // The pane's own gutter — 18 inside the window plus the page's 8 —
-            // so the circle sits on the first row's leading edge rather than
-            // the header's inset.
-            .padding(.leading, leading)
-            .padding(.top, Self.windowBackRowTop)
-            .padding(.bottom, Self.windowBackRowBottom)
-        }
+        .padding(.leading, section.parent == nil ? SettingsMetrics.cardInset : 0)
+        .frame(height: Self.windowTitleHeight)
+        .frame(maxWidth: section.fillsWindowWidth ? .infinity : metrics.contentMaxWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, metrics.paneSideInset)
+        .padding(.bottom, Self.windowTitleGap)
     }
 
     /// "Aug 5 · 21 chats · 2 agent runs" — the date, and what actually went
@@ -3726,7 +3702,7 @@ struct InlineSettingsView: View {
             if keyScope == .nono {
                 EmptyView()
             } else {
-                VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) {
+                VStack(alignment: .leading, spacing: metrics.cardRowGap) {
                     keySectionBody
                 }
                 // The scroller's anchor (see `paneContent`): a required setup
@@ -6035,7 +6011,7 @@ struct InlineSettingsView: View {
             }
 
             cardDivider
-                .padding(.vertical, SettingsMetrics.cardRowGap - 8)
+                .padding(.vertical, metrics.cardRowGap - 8)
             settingRow(label: L("commandcode.zdr")) {
                 Toggle("", isOn: $commandCodeZeroDataRetention)
                     .labelsHidden()
@@ -6738,8 +6714,16 @@ struct InlineSettingsView: View {
                                 isOn: Binding<Bool>) -> some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: metrics.labelNoteSpacing) {
-                Text(title)
-                    .settingsHeading()
+                // In the window it is a row like any other: the card already sets
+                // the mode apart, and headings sit outside cards.
+                if inWindow {
+                    Text(title)
+                        .modifier(SettingsTypeFont(size: SettingsType.label))
+                        .foregroundStyle(Tokens.text1)
+                } else {
+                    Text(title)
+                        .settingsHeading()
+                }
                 if let info {
                     Text(info)
                         .settingsDescription()
@@ -6753,6 +6737,7 @@ struct InlineSettingsView: View {
                 .controlSize(.mini)
                 .tint(Tokens.switchTint)
         }
+        .frame(minHeight: metrics.rowMinHeight)
     }
 
     private func selectNotchMode(_ enabled: Bool) {
@@ -6821,6 +6806,53 @@ struct InlineSettingsView: View {
         notchlessStyle = newValue
         NotchlessStyle.current = newValue
         NotificationCenter.default.post(name: .notchlessStyleChanged, object: nil)
+    }
+
+    /// Light or dark for the card and the windows; the island is always dark.
+    private var themeRow: some View {
+        // Not in the shared label column: with it, three cards overflow the notch.
+        settingRow(label: L("appearance.theme"), verticalAlignment: .top) {
+            HStack(alignment: .top, spacing: 8) {
+                ForEach(AppTheme.allCases) { theme in
+                    PickerCard(selected: look.theme == theme, label: theme.label) {
+                        selectTheme(theme)
+                    } content: {
+                        ThemeThumbnail(theme: theme, palette: look.palette)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func selectTheme(_ theme: AppTheme) {
+        guard theme != look.theme else { return }
+        Haptics.levelChange()
+        look.theme = theme
+    }
+
+    private var accentRow: some View {
+        settingRow(label: L("appearance.accent")) {
+            HStack(spacing: 8) {
+                ForEach(AccentChoice.allCases) { choice in
+                    AccentSwatch(choice: choice, selected: look.accent == choice) {
+                        guard choice != look.accent else { return }
+                        Haptics.levelChange()
+                        look.accent = choice
+                    }
+                }
+            }
+        }
+    }
+
+    /// Continuous, from clear through the balanced look to smoked.
+    private var glassRow: some View {
+        settingRow(label: L("appearance.glass"),
+                   aligned: true,
+                   verticalAlignment: .sliderTrack) {
+            GlassLevelSlider(width: SettingsMetrics.sliderWidth, height: Self.sliderHeight)
+                .alignmentGuide(.sliderTrack) { _ in Self.sliderHeight / 2 }
+        }
     }
 
     /// Pick between the shipping icon and the adaptive Dot counterpart. The artwork
@@ -7044,7 +7076,11 @@ struct InlineSettingsView: View {
                     .foregroundStyle(Tokens.text3)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                SettingActionButton(title: L("general.noteFolder.choose")) { chooseOutputFolder() }
+                if inWindow {
+                    SettingsButton(title: L("general.noteFolder.choose"), variant: .secondary, size: .sm) { chooseOutputFolder() }
+                } else {
+                    SettingActionButton(title: L("general.noteFolder.choose")) { chooseOutputFolder() }
+                }
             }
         }
     }
@@ -7170,7 +7206,7 @@ struct InlineSettingsView: View {
 
     private var memoryImportFromOtherAIRow: some View {
         let canSavePaste = !pasteMemoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) {
+        return VStack(alignment: .leading, spacing: metrics.cardRowGap) {
             settingRow(
                 label: L("memory.import.paste.title"),
                 info: pasteMemoryFeedback ?? L("memory.import.paste.info"),
@@ -7261,7 +7297,7 @@ struct InlineSettingsView: View {
         let alreadyImported = memory.importedFileCount(for: source) > 0
         let isExpanded = externalMemoryExpandedSource == source && candidates.count > 1
 
-        VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) {
+        VStack(alignment: .leading, spacing: metrics.cardRowGap) {
             settingRow(label: source.displayName, info: memoryImportInfo(for: source, candidates: candidates, alreadyImported: alreadyImported), aligned: true) {
                 if candidates.isEmpty {
                     SettingsButton(title: L("memory.import.locate"), variant: .outline, size: .sm) {
@@ -7528,12 +7564,12 @@ struct InlineSettingsView: View {
     /// faint fill and no rim, rows inset from its edges, and `cardDivider`
     /// between rows. The card is what sets a group apart from the next.
     private func settingsCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) { content() }
+        VStack(alignment: .leading, spacing: metrics.cardRowGap) { content() }
             .padding(.horizontal, SettingsMetrics.cardInset)
-            .padding(.vertical, SettingsMetrics.cardRowGap)
+            .padding(.vertical, metrics.cardRowGap)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                SettingsCardSurface(shape: RoundedRectangle(cornerRadius: SettingsMetrics.cardRadius, style: .continuous))
+                SettingsCardSurface(shape: RoundedRectangle(cornerRadius: metrics.cardRadius, style: .continuous))
             }
     }
 
@@ -7552,6 +7588,24 @@ struct InlineSettingsView: View {
         .padding(.top, SettingsMetrics.cardHeadingGap)
     }
 
+    /// A list of links on one card. In the window it is the same card as every
+    /// other group; the panel keeps the glass group.
+    @ViewBuilder
+    private func settingsListCard<Content: View>(@ViewBuilder _ content: @escaping () -> Content) -> some View {
+        if inWindow {
+            VStack(alignment: .leading, spacing: 0) { content() }
+                .padding(.horizontal, SettingsMetrics.cardInset)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    SettingsCardSurface(shape: RoundedRectangle(cornerRadius: metrics.cardRadius, style: .continuous))
+                }
+        } else {
+            LiquidGlassButtonGroup(orientation: .vertical, cornerRadius: 20,
+                                   horizontalPadding: SettingsMetrics.cardInset, content: content)
+        }
+    }
+
     /// The rule between two rows on a card.
     private var cardDivider: some View {
         Rectangle()
@@ -7563,7 +7617,7 @@ struct InlineSettingsView: View {
     /// same card with no indent: the card already says they belong together.
     /// One block, so they come and go with one transition.
     private func childRows<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: SettingsMetrics.cardRowGap) { content() }
+        VStack(alignment: .leading, spacing: metrics.cardRowGap) { content() }
     }
 
     /// The fixed value a row shows when there is nothing to pick.
@@ -7790,9 +7844,14 @@ struct InlineSettingsView: View {
     /// Standalone Proactive section in Agent, parallel with Answers and Tools:
     /// role/level, decoupled connectors with low-connector notice, and usage.
     private var proactiveSection: some View {
+        settingsSection(L("sidebar.proactive")) { proactiveRows }
+    }
+
+    @ViewBuilder
+    private var proactiveRows: some View {
         let sources = proactive.availableSources()
         let richCount = proactive.enabledRichSourceCount
-        return settingsSection(L("sidebar.proactive")) {
+        Group {
             proactiveRow
                 .searchTarget("proactive.title", active: highlightedSearchKey)
 
@@ -7800,10 +7859,10 @@ struct InlineSettingsView: View {
                 cardDivider
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .center, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: metrics.labelNoteSpacing) {
                             HStack(spacing: 6) {
                                 Text(L("proactive.sources.title"))
-                                    .font(.sf(Tokens.TypeSize.form, weight: .medium))
+                                    .modifier(SettingsTypeFont(size: SettingsType.label))
                                     .foregroundStyle(Tokens.text1)
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 10.5, weight: .semibold))
@@ -7811,9 +7870,7 @@ struct InlineSettingsView: View {
                                     .rotationEffect(.degrees(proactiveSourcesOpen ? 90 : 0))
                             }
                             Text(L("proactive.sources.hint"))
-                                .font(.sf(Tokens.TypeSize.meta))
-                                .foregroundStyle(Tokens.text3)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .settingsDescription()
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
@@ -7839,7 +7896,6 @@ struct InlineSettingsView: View {
                         }
                     }
                 }
-                .padding(.vertical, 4)
                 .searchTarget("proactive.sources.title", active: highlightedSearchKey)
 
                 cardDivider
@@ -7855,7 +7911,7 @@ struct InlineSettingsView: View {
 
     /// Dedicated Proactive sub-page (kept for deep-link compatibility).
     private var proactivePane: some View {
-        proactiveSection
+        settingsCard { proactiveRows }
     }
 
     /// How far Notchi extends its proactive initiative (`ProactiveLevel`).
@@ -8000,8 +8056,7 @@ struct InlineSettingsView: View {
     /// Pages published at `*.notch.website`; opens the manager sub-page.
     private var pagesRow: some View {
         settingRow(label: L("pages.title"), info: L("pages.hint"), aligned: true) {
-            // `.md`: the height of the pickers in the rows under it.
-            SettingsButton(title: L("pages.manage"), variant: .secondary, size: .md) { open(.pages) }
+            SettingsButton(title: L("pages.manage"), variant: .secondary, size: .sm) { open(.pages) }
         }
     }
 
@@ -9480,6 +9535,7 @@ struct InlineSettingsView: View {
             Spacer(minLength: 0)
             GlassMenu(title: copySenseModeLabel, items: copySenseMenuItems)
         }
+        .frame(minHeight: metrics.rowMinHeight)
     }
 
     /// The three states as menu rows.
@@ -9752,6 +9808,9 @@ struct InlineSettingsView: View {
             // scroll view's edge and clip the chip's upper arc.
             Text(L("shortcuts.promptAction"))
                 .settingsHeading()
+                .padding(.leading, inWindow ? SettingsMetrics.cardInset : 0)
+                // As far below the title as a `settingsSection` heading.
+                .padding(.top, inWindow ? SettingsMetrics.cardHeadingGap : 0)
                 .frame(maxWidth: .infinity, minHeight: Self.promptAddChipSize,
                        alignment: .topLeading)
                 .overlay(alignment: .trailing) {
@@ -11066,6 +11125,7 @@ struct InlineSettingsView: View {
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                 }
+                .frame(minHeight: metrics.rowMinHeight)
                 .searchTarget(anchorKey, active: highlightedSearchKey)
                 .contentShape(Rectangle())
                 .onHover { hovering in
@@ -11511,8 +11571,11 @@ struct InlineSettingsView: View {
                     SettingActionButton(title: L("audit.viewRawData")) {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
+                    // Its text ends where the card's content does.
+                    .padding(.trailing, inWindow ? SettingsMetrics.cardInset - 11 : 0)
                 }
             }
+            .frame(height: inWindow ? 16 : nil)
             .padding(.leading, SettingsMetrics.cardInset)
             settingsCard {
                 Text(L("stats.privacy.info"))
@@ -11534,7 +11597,7 @@ struct InlineSettingsView: View {
                 .searchTarget("privacy.section.data", active: highlightedSearchKey)
             VStack(alignment: .leading, spacing: 8) {
                 NonoPrivacyNote()
-                LiquidGlassButtonGroup(orientation: .vertical, cornerRadius: 20, horizontalPadding: SettingsMetrics.cardInset) {
+                settingsListCard {
                     PrivacyLinkRow(title: L("memory.manage")) {
                         try? FileManager.default.createDirectory(at: UserMemory.folder,
                                                                  withIntermediateDirectories: true)
@@ -11543,7 +11606,7 @@ struct InlineSettingsView: View {
                     .padding(.vertical, 6)
                     .searchTarget("memory.manage", active: highlightedSearchKey)
                     if ClipboardHistory.available {
-                        Rectangle().fill(Tokens.ink.opacity(0.12)).frame(height: 0.5)
+                        cardDivider
                         PrivacyLinkRow(title: L("clipboardHistory.title")) {
                             let url = ClipboardHistory.fileURL
                             if FileManager.default.fileExists(atPath: url.path) {
@@ -11566,17 +11629,17 @@ struct InlineSettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, SettingsMetrics.cardInset)
                 .searchTarget("privacy.section.policies", active: highlightedSearchKey)
-            LiquidGlassButtonGroup(orientation: .vertical, cornerRadius: 20, horizontalPadding: SettingsMetrics.cardInset) {
+            settingsListCard {
                 privacyLinkRow(L("audit.privacyPolicy"),
                                url: URL(string: "https://www.notch.website/privacy")!)
                     .padding(.vertical, 6)
                     .searchTarget("audit.privacyPolicy", active: highlightedSearchKey)
-                Rectangle().fill(Tokens.ink.opacity(0.12)).frame(height: 0.5)
+                cardDivider
                 privacyLinkRow(L("privacy.terms"),
                                url: URL(string: "https://www.notch.website/terms")!)
                     .padding(.vertical, 6)
                     .searchTarget("privacy.terms", active: highlightedSearchKey)
-                Rectangle().fill(Tokens.ink.opacity(0.12)).frame(height: 0.5)
+                cardDivider
                 privacyLinkRow(L("privacy.permissionsGuide"),
                                url: URL(string: "https://www.notch.website/permissions")!)
                     .padding(.vertical, 6)
@@ -11781,7 +11844,7 @@ struct InlineSettingsView: View {
                     .padding(.top, 14)
             }
 
-            LiquidGlassButtonGroup(orientation: .vertical, cornerRadius: 20, horizontalPadding: SettingsMetrics.cardInset) {
+            settingsListCard {
                 AboutUtilityButton(title: L("about.whatsNew"), leaves: false) {
                     if inWindow {
                         open(.whatsNew)
@@ -11794,14 +11857,14 @@ struct InlineSettingsView: View {
                 .padding(.vertical, 6)
                 .searchTarget("whatsnew.title", active: highlightedSearchKey)
 
-                Rectangle().fill(Tokens.ink.opacity(0.12)).frame(height: 0.5)
+                cardDivider
 
                 AboutUtilityButton(title: L("about.replayIntro"), leaves: false) {
                     replayIntro()
                 }
                 .padding(.vertical, 6)
 
-                Rectangle().fill(Tokens.ink.opacity(0.12)).frame(height: 0.5)
+                cardDivider
 
                 AboutUtilityButton(title: L("about.licenses"), leaves: false) {
                     withAnimation(.easeOut(duration: 0.16)) {
@@ -12795,7 +12858,8 @@ struct InlineSettingsView: View {
         // line rather than the middle of label and note, as System Settings
         // does.
         let hasNote = info != nil || richInfo != nil
-        let alignment = hasNote && verticalAlignment == .center ? .top : verticalAlignment
+        // In the window every row centres its control: its rows share one height.
+        let alignment = hasNote && !inWindow && verticalAlignment == .center ? .top : verticalAlignment
         return HStack(alignment: alignment, spacing: 12) {
             // The label goes first for width: without the priority its note
             // and the spacer split what the control leaves, and the note
@@ -12805,6 +12869,7 @@ struct InlineSettingsView: View {
             Spacer(minLength: 0)
             content()
         }
+        .frame(minHeight: metrics.rowMinHeight)
     }
 
     /// The label half of a setting line, extracted so the rows that don't use
@@ -13066,7 +13131,7 @@ struct GlassPopoverBackground: ViewModifier {
         // reads as the caught light on the rim of a real glass slab.
         let slab = ZStack {
             shape.fill(.clear).nativeGlass(in: shape, tintOpacity: glassTint)
-                .overlay(shape.fill(Color.black.opacity(veilOpacity)))
+                .overlay(shape.fill(GlassMaterial.smoke(veilOpacity)))
             shape
                 .fill(LinearGradient(colors: [.white.opacity(0.12), .clear],
                                      startPoint: .top, endPoint: .center))
@@ -13235,16 +13300,17 @@ private struct SettingsHeadingStyle: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .modifier(SettingsTypeFont(size: SettingsType.heading, windowWeight: .semibold))
-            .foregroundStyle(windowPane != nil ? Tokens.text1 : Tokens.text2)
+            .modifier(SettingsTypeFont(size: windowPane != nil ? SettingsType.label : SettingsType.heading,
+                                       windowWeight: .semibold))
+            .foregroundStyle(Tokens.text2)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
 
 private extension View {
     /// A group heading, always sentence case — the app's copy is written that
-    /// way. In the window it is the darkest, heaviest text on the pane, so it
-    /// reads above the rows it leads; the panel keeps its dimmer heading.
+    /// way. In the window it is the rows' size, heavier and dimmer, under the
+    /// page's own title.
     func settingsHeading() -> some View {
         modifier(SettingsHeadingStyle())
     }
@@ -13914,6 +13980,122 @@ struct NativeDetentSlider: View {
     }
 }
 
+/// A window with a reply and a question bubble in the theme's colours. System
+/// shows both halves.
+private struct ThemeThumbnail: View {
+    let theme: AppTheme
+    let palette: AccentPalette
+
+    var body: some View {
+        ZStack {
+            switch theme {
+            case .light: face(dark: false)
+            case .dark:  face(dark: true)
+            case .system:
+                face(dark: false)
+                face(dark: true).mask(alignment: .trailing) { Rectangle().frame(width: 28) }
+            }
+        }
+        .frame(width: 56, height: 34)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .strokeBorder(Tokens.hairline, lineWidth: 0.5))
+    }
+
+    private func face(dark: Bool) -> some View {
+        Color(nsColor: dark ? palette.solidDark : palette.solidLight)
+            .overlay(alignment: .topLeading) {
+                Capsule().fill(Color(white: dark ? 0.36 : 0.78))
+                    .frame(width: 30, height: 7).padding(7)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                Capsule().fill(palette.tint).frame(width: 24, height: 7).padding(7)
+            }
+    }
+}
+
+/// The glass slider with its three labels. A view of its own that holds the
+/// thumb's position, so a drag redraws this and the glass, not the page.
+private struct GlassLevelSlider: View {
+    let width: CGFloat
+    let height: CGFloat
+    @ObservedObject private var glass = GlassStore.shared
+    @State private var position = GlassStore.shared.chosen.amount
+    /// A click this close to the middle, on the track or the label, picks Balance:
+    /// the width of the label and a little on each side.
+    private static let balanceReach = 0.22
+
+    var body: some View {
+        VStack(spacing: 1) {
+            LiquidGlassRangeSlider(
+                value: Binding(get: { position }, set: { newValue in
+                    position = newValue
+                    glass.choose(GlassLevel(amount: newValue))
+                }),
+                range: 0...1,
+                step: 0,
+                size: .sm,
+                clickSnap: (value: GlassLevel.balance.amount, within: Self.balanceReach)
+            )
+            .frame(width: width, height: height)
+            .accessibilityLabel(L("appearance.glass"))
+
+            ZStack {
+                mark(L("glass.clear"), on: glass.chosen.amount == 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                mark(L("glass.balance"), on: glass.chosen == .balance)
+                    .frame(width: width * Self.balanceReach * 2, height: 14)
+                    .contentShape(Rectangle())
+                    .onTapGesture { glass.choose(.balance) }
+                mark(L("glass.smoked"), on: glass.chosen.amount == 1)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .frame(width: width, height: 14)
+        }
+        // Changed from elsewhere (Notchi's settings tool).
+        .onChange(of: glass.chosen) { _, chosen in
+            if GlassLevel(amount: position) != chosen { position = chosen.amount }
+        }
+    }
+
+    private func mark(_ text: String, on: Bool) -> some View {
+        Text(text)
+            .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+            .foregroundStyle(on ? Tokens.text1 : Tokens.text3)
+            .lineLimit(1)
+    }
+}
+
+/// One accent's dot: its colour over the glass it makes, like the liquid in a
+/// bottle.
+private struct AccentSwatch: View {
+    let choice: AccentChoice
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let palette = AccentPalette.of(choice)
+        Button(action: action) {
+            Circle()
+                .fill(LinearGradient(
+                    stops: [.init(color: palette.accent, location: 0),
+                            .init(color: Color(nsColor: palette.control), location: 0.45),
+                            .init(color: Color(nsColor: palette.solidDark), location: 1)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing))
+                .environment(\.colorScheme, .dark)
+                .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
+                .frame(width: 20, height: 20)
+                .padding(3)
+                .overlay(Circle().strokeBorder(Tokens.ink.opacity(selected ? 0.75 : 0), lineWidth: 1.5))
+                .contentShape(Circle())
+        }
+        .buttonStyle(PlatePressStyle())
+        .notchTooltip(choice.label)
+        .accessibilityLabel(choice.label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
 /// A Phosphor glyph on a picker card; a dimmed one is the thing the choice
 /// leaves out.
 private struct PickerGlyph: View {
@@ -14236,8 +14418,8 @@ private struct SettingsWindowPaneHeightKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// Set by `SettingsWindowController`: the pane height Settings uses in its
-    /// own window. nil inside the notch panel.
+    /// Set by `SettingsPageRoot`: the pane height Settings uses in the Notchi
+    /// window. nil inside the notch panel.
     var settingsWindowPaneHeight: CGFloat? {
         get { self[SettingsWindowPaneHeightKey.self] }
         set { self[SettingsWindowPaneHeightKey.self] = newValue }
@@ -14271,18 +14453,27 @@ struct SettingsMetrics {
     let notesUnclamped: Bool
     /// Opacity of the dim behind a confirmation card.
     let scrimOpacity: Double
+    /// A settings card's corner radius.
+    let cardRadius: CGFloat
+    /// The space above and below each row on a card, and around its dividers.
+    let cardRowGap: CGFloat
+    /// Shortest a row gets, so rows with a menu, a switch or plain text on the
+    /// right all take the same height. nil keeps a row at its content's height.
+    let rowMinHeight: CGFloat?
 
     static let panel = SettingsMetrics(
         contentMaxWidth: nil, rowSpacing: 18, groupHeadingGap: 24,
         labelNoteSpacing: 2, paneTopRunway: 14, paneTopFade: 34,
         paneSideInset: 0, sidebarWidth: 128, typeBump: 0,
-        notesUnclamped: false, scrimOpacity: 0.45)
+        notesUnclamped: false, scrimOpacity: 0.45,
+        cardRadius: 32, cardRowGap: 16, rowMinHeight: nil)
 
     static let window = SettingsMetrics(
-        contentMaxWidth: 600, rowSpacing: 18, groupHeadingGap: 44,
-        labelNoteSpacing: 7, paneTopRunway: 6, paneTopFade: 20,
+        contentMaxWidth: 600, rowSpacing: 16, groupHeadingGap: 44,
+        labelNoteSpacing: 3, paneTopRunway: 6, paneTopFade: 20,
         paneSideInset: 18, sidebarWidth: 164, typeBump: 1,
-        notesUnclamped: true, scrimOpacity: 0.25)
+        notesUnclamped: true, scrimOpacity: 0.25,
+        cardRadius: 20, cardRowGap: 10, rowMinHeight: 30)
 
     /// `panel` for a note that the panel clamps to `lines`; nil in the window.
     func noteLines(_ lines: Int) -> Int? { notesUnclamped ? nil : lines }
@@ -14295,17 +14486,13 @@ struct SettingsMetrics {
     static let cardInset: CGFloat = 20
     /// The width every settings slider takes.
     static let sliderWidth: CGFloat = 160
-    /// A settings card's corner radius.
-    static let cardRadius: CGFloat = 32
-    /// The space above and below each row on a card, and around its dividers.
-    static let cardRowGap: CGFloat = 16
     /// The gap between a heading and its card, and the extra room above it.
     static let cardHeadingGap: CGFloat = 10
     /// Label column of the search-key rows, and the indent of their notes.
     static let searchKeyLabelWidth: CGFloat = 100
     static let searchKeyIndent: CGFloat = 88
 
-    /// The Settings window's opening width: exactly the sidebar and a full
+    /// The width of a page's card in the Notchi window: exactly the sidebar and a full
     /// `contentMaxWidth` column, so the pane has no empty strip on the right.
     /// Window gutters 15 + 15, sidebar and its 12pt gap, the pane's 14pt
     /// leading inset, and the pane's side insets.
@@ -14489,12 +14676,19 @@ private struct ThirdPartyConsentHostModifier: ViewModifier {
 struct SettingsCardSurface<S: InsettableShape>: View {
     let shape: S
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var look = AppearanceStore.shared
+
+    /// Neutral in the original look, else the accent's glass colour.
+    private var fill: Color {
+        let original = look.accent == .original
+        return colorScheme == .dark
+            ? look.palette.dark(0.115, 0.115, 0.122).opacity(original ? 0.36 : 0.5)
+            : (original ? Color(white: 0.985) : Color(nsColor: look.palette.solidLight)).opacity(0.58)
+    }
 
     var body: some View {
         shape
-            .fill(colorScheme == .dark
-                ? Color(red: 0.115, green: 0.115, blue: 0.122).opacity(0.36)
-                : Color(white: 0.985).opacity(0.58))
+            .fill(fill)
             .overlay(
                 shape.fill(
                     LinearGradient(

@@ -570,7 +570,7 @@ struct MailboxCompactCard: View {
                     .overlay(
                         shape.fill(
                             isDark
-                                ? Color(red: 0.125, green: 0.125, blue: 0.132).opacity(isHovered ? 0.56 : 0.42)
+                                ? AppearanceStore.shared.palette.dark(0.125, 0.125, 0.132).opacity(isHovered ? 0.56 : 0.42)
                                 : Color.white.opacity(isHovered ? 0.72 : 0.56)
                         )
                     )

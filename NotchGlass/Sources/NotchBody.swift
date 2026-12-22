@@ -21,6 +21,7 @@ struct NotchBody: View {
     /// Past the trial with no license the prompt takes no input and the bucket
     /// row carries a License chip (`licenseCue`).
     @ObservedObject private var license = NotchiLicense.shared
+    @ObservedObject private var look = AppearanceStore.shared
     @ObservedObject private var chatLoops = ChatLoopManager.shared
     /// The model catalog behind the ⌘⇧I picker — the same store Settings' chip reads,
     /// so a list fetched on one surface is already warm on the other.
@@ -265,7 +266,8 @@ struct NotchBody: View {
         self.composerHasMore = composerHasMore
         _conversation = ObservedObject(wrappedValue: model.conversation)
         _inputHeight = State(initialValue: PromptField.lineHeight(
-            for: composerOnly ? MenuBarChat.answerFont : NotchBody.idleFontSize))
+            for: (composerOnly ? MenuBarChat.answerFont : NotchBody.idleFontSize)
+                * AppearanceStore.shared.textScale))
         _measuredAnswerHeight = State(initialValue: model.lastMeasuredAnswerHeight)
         _idleBottomHeight = State(initialValue: model.idleBottomRestHeight)
     }
@@ -573,9 +575,13 @@ struct NotchBody: View {
     // The panel, its pickers' open-state wiring, and its focus handling are three
     // properties rather than one modifier chain: as one chain the Release build
     // could not type-check `body` in reasonable time.
+    @State private var sentListGlide = SentListGlide()
+
     var body: some View {
         let _ = RenderCounter.tick("NotchBody.body")
         return panelWithPickerState
+        // The sent text on its way from the composer to its row.
+        .modifier(MessageFlightStage())
         .environment(\.textScale, textScale)
         .background(HostWindowProbe(box: hostWindow))
         // The passport is in its own window; here only the dim behind it, as
@@ -1274,7 +1280,7 @@ private struct QuickReplyChoices: View {
     /// and text/placeholder styling.
     private var followUpStandIn: some View {
         let slotFloor = Self.splitRailChip - 12
-        let fieldHeight = PromptField.lineHeight(for: Self.followUpFontSize)
+        let fieldHeight = PromptField.lineHeight(for: Self.followUpFontSize * look.textScale)
         let rowHeight = max(slotFloor, fieldHeight)
         let shape = NotchBody.composerShape(height: rowHeight + 12)
         return HStack(alignment: .bottom, spacing: 6) {
@@ -1703,7 +1709,7 @@ private struct QuickReplyChoices: View {
                             toggleRecent: { model.showHistory = true },
                             openSettings: headerShown ? nil : { model.openSettings() },
                             openReleaseNotes: headerShown ? nil : { model.showWhatsNew = true },
-                            openHistory: headerShown ? nil : { HistoryArchiveWindowController.shared.present(model: model) })
+                            openHistory: headerShown ? nil : { model.presentPage(.history) })
                             .transition(.scale(scale: 0.7).combined(with: .opacity))
                     }
                 }
@@ -1801,7 +1807,7 @@ private struct QuickReplyChoices: View {
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
                     _ = model.collapseHistory()
                 }
-                HistoryArchiveWindowController.shared.present(model: model)
+                model.presentPage(.history)
             } : nil
         )
     }
@@ -1969,7 +1975,7 @@ private struct QuickReplyChoices: View {
 
     /// The prompt's first line, which the + and ⋯ center on.
     private var composerChipLine: CGFloat {
-        PromptField.lineHeight(for: MenuBarChat.answerFont)
+        PromptField.lineHeight(for: MenuBarChat.answerFont * look.textScale)
     }
 
     @ViewBuilder
@@ -2015,7 +2021,7 @@ private struct QuickReplyChoices: View {
         let limit = composerInlineFieldWidth
         guard limit > 0 else { return }
         let singleLineWidth = (model.text as NSString).size(
-            withAttributes: [.font: NSFont.systemFont(ofSize: MenuBarChat.answerFont)]
+            withAttributes: [.font: NSFont.systemFont(ofSize: MenuBarChat.answerFont * look.textScale)]
         ).width
         let effectiveWidth = max(singleLineWidth, caretWidth)
         if effectiveWidth + PromptField.textInset * 2 + 12 < limit {
@@ -3549,8 +3555,8 @@ private struct QuickReplyChoices: View {
                         compact: compact
                     ) {
                         // Fold the expanded recent list back to the compact prompt as
-                        // the standalone archive takes over. Otherwise the still-open
-                        // list floats above the newly centered History window and its
+                        // the archive takes over. Otherwise the still-open
+                        // list floats above the Notchi window and its
                         // top gets covered — and it's redundant, since the archive now
                         // holds everything. Same spring as the list's open/close.
                         withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
@@ -3558,8 +3564,7 @@ private struct QuickReplyChoices: View {
                         }
                         NotificationCenter.default.post(
                             name: .openHistoryArchiveRequested,
-                            object: nil,
-                            userInfo: ["scope": HistoryArchiveScope.all.rawValue]
+                            object: nil
                         )
                     }
                 }
@@ -4201,17 +4206,13 @@ private struct QuickReplyChoices: View {
                     HStack(spacing: 6) {
                         MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                         if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
-                            ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                            ReactionChips(turnID: turn.id, reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
                                           userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(savedReact, turn))
-                                .transition(ReactionChips.appear)
                         }
                     }
                     .padding(.top, ReactionChips.gap - 8)
                 }
             }
-            .animation(ReactionChips.spring, value: turn.userReactions)
-            .animation(ReactionChips.spring, value: turn.reaction)
-            .animation(ReactionChips.spring, value: turn.modelReactions)
         } else {
             let subReportTarget = turn.threadReport ? turn.threadLink : nil
             let subReportTitle = subReportTarget.flatMap { model.subThreadTitle(for: $0) }
@@ -4656,11 +4657,11 @@ private struct QuickReplyChoices: View {
                                                 .sfFont(Tokens.TypeSize.badge, weight: .semibold)
                                             Text(SubThreadList.nextRun(next))
                                         }
-                                        .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                                        .sfFont(Tokens.TypeSize.meta).monospacedDigit()
                                         .foregroundStyle(Tokens.text4)
                                     } else {
                                         Text(relativeTime(item.t))
-                                            .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                                            .sfFont(Tokens.TypeSize.meta).monospacedDigit()
                                             .tracking(0.2)
                                             .foregroundStyle(Tokens.text4)
                                     }
@@ -5006,7 +5007,7 @@ private struct QuickReplyChoices: View {
         }
 
         // Bubbles and answer cards both set one step under the reading size.
-        let card = Tokens.TypeSize.stepDown(Tokens.TypeSize.reading)
+        let card = Tokens.TypeSize.stepDown(Tokens.TypeSize.reading) * AppearanceStore.shared.textScale
         var total: CGFloat = 0
         for turn in turns where !turn.hidesUserBubble {
             if turn.role == "user" {
@@ -5456,7 +5457,8 @@ private struct QuickReplyChoices: View {
                     .equatable()
                     .modifier(ThreadSearchMark(search: model.threadSearch, turnID: turn.id))
                 }
-                .modifier(MessageFlyIn(turnID: turn.id, enabled: model.open))
+                .modifier(MessageFlightRow(turnID: turn.id))
+                .transition(.identity)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .id(turn.id)
             }
@@ -6306,6 +6308,7 @@ private struct QuickReplyChoices: View {
                 // bottom before an upward swipe folds it into the peek.
                 .background(EnclosingScrollViewReporter {
                     model.threadScrollView = $0
+                    sentListGlide.watch($0)
                 })
                 .background(GeometryReader { geo in
                     Color.clear.preference(
@@ -6345,16 +6348,20 @@ private struct QuickReplyChoices: View {
                             if hasNewerTurns { pinThreadWindow() }
                             resultFollowsTail = true
                             DispatchQueue.main.async {
-                                withAnimation(.easeOut(duration: 0.25)) {
+                                ThreadGlide.toEnd(of: model.threadScrollView) {
                                     proxy.scrollTo(scrollBottomID, anchor: .bottom)
                                 }
                             }
                         }
-                        .padding(.bottom, max(floatingFollowUpHeight, Self.followUpRowHeight) + 6)
-                        .transition(.scale(scale: 0.8).combined(with: .opacity))
+                        .transition(.offset(y: Tokens.Control.header + 6))
                     }
                 }
-                .animation(.spring(response: 0.3, dampingFraction: 0.85), value: resultFollowsTail)
+                // It comes up from behind the composer's top edge.
+                .padding([.top, .horizontal], 16)
+                .padding(.bottom, 6)
+                .clipped()
+                .padding(.bottom, max(floatingFollowUpHeight, Self.followUpRowHeight))
+                .animation(MessageMotion.jumpButton.animation, value: resultFollowsTail)
             }
             // Sticky affordances inside the thread (a code block's copy button)
             // park below the floating header block instead of at the bare viewport
@@ -6410,7 +6417,7 @@ private struct QuickReplyChoices: View {
                     if replaced {
                         proxy.scrollTo(target, anchor: .center)
                     } else {
-                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .center) }
+                        withAnimation(MessageMotion.scrollNear.animation) { proxy.scrollTo(target, anchor: .center) }
                     }
                 }
             }
@@ -6423,7 +6430,7 @@ private struct QuickReplyChoices: View {
                     if replaced {
                         proxy.scrollTo(target, anchor: .center)
                     } else {
-                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .center) }
+                        withAnimation(MessageMotion.scrollNear.animation) { proxy.scrollTo(target, anchor: .center) }
                     }
                 }
             }
@@ -6556,9 +6563,7 @@ private struct QuickReplyChoices: View {
         let onDelete: (() -> Void)? = targetThreadID == nil || model.threadIsAgentRun
             || model.isStreaming ? nil : {
                 if let targetThreadID, thread != nil {
-                    withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
-                        model.deleteTurn(turn.id, threadID: targetThreadID)
-                    }
+                    MessageDissolve.remove(turn.id) { model.deleteTurn(turn.id, threadID: targetThreadID) }
                 } else {
                     deleteTurn(turn)
                 }
@@ -6644,17 +6649,13 @@ private struct QuickReplyChoices: View {
                     HStack(spacing: 6) {
                         MessageChannelChip(fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu)
                         if !turn.notchiMessageReactions.isEmpty || !turn.messageReactions.isEmpty {
-                            ReactionChips(reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
+                            ReactionChips(turnID: turn.id, reactions: turn.messageReactions, modelReactions: turn.notchiMessageReactions,
                                           userTint: ReactionChips.userTint(isAgent: turn.isAgent), toggle: ReactionChips.whole(onReact, turn))
-                                .transition(ReactionChips.appear)
                         }
                     }
                     .padding(.top, ReactionChips.gap - 5)
                 }
             }
-            .animation(ReactionChips.spring, value: turn.userReactions)
-            .animation(ReactionChips.spring, value: turn.reaction)
-            .animation(ReactionChips.spring, value: turn.modelReactions)
             .padding(.top, followsUser ? -8 : 0)
         } else {
             // Assistant turn — streaming AND settled share ONE view tree, so the
@@ -6798,9 +6799,7 @@ private struct QuickReplyChoices: View {
     }
 
     private func deleteTurn(_ turn: NotchModel.Turn) {
-        withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
-            model.deleteTurn(turn.id, threadID: model.threadHistoryID)
-        }
+        MessageDissolve.remove(turn.id) { model.deleteTurn(turn.id, threadID: model.threadHistoryID) }
     }
 
     // Trailing chips sit top-right. Pinning holds the panel open when the
@@ -6940,7 +6939,10 @@ private struct QuickReplyChoices: View {
     // MARK: - Inputs
 
     /// The floating card's text scale (`NotchMetrics.floatingTextScale`).
-    private var textScale: CGFloat { metrics.floating ? NotchMetrics.floatingTextScale : 1 }
+    /// times the size chosen in Settings.
+    private var textScale: CGFloat {
+        (metrics.floating ? NotchMetrics.floatingTextScale : 1) * look.textScale
+    }
 
     /// The prompt's type size, and the follow-up field's — shared by the field, its
     /// inline hint and the row metrics, so a one-line box and its row agree.
@@ -6999,7 +7001,7 @@ private struct QuickReplyChoices: View {
     private func inputRow(placeholder: String, followUp: Bool) -> some View {
         // The menu bar chat sets its prompt in its answers' size and spacing.
         let fontSize: CGFloat = composerOnly
-            ? MenuBarChat.answerFont
+            ? MenuBarChat.answerFont * look.textScale
             : (followUp ? NotchBody.followUpFontSize : NotchBody.idleFontSize) * textScale
         let trailingHint = followUp ? nil : trailingModeHint
         let rowHeight: CGFloat = followUp ? 30
@@ -7202,13 +7204,13 @@ private struct QuickReplyChoices: View {
                 if !followUp && license.locked {
                     // Trial ended: the field is read-only, so the placeholder
                     // says so and carries the way to a license.
-                    lockedPromptCue(fontSize: fontSize)
+                    lockedPromptCue(fontSize: fontSize / look.textScale)
                         .padding(.leading, PromptField.textInset)
                         .transition(.opacity)
                 } else if !followUp {
                     let showsPlaceholder = model.text.isEmpty && caretWidth == 0
                     Text(voiceInput.isRecording ? L("voice.listening") : placeholder)
-                        .sfFont(fontSize)
+                        .sfFont(fontSize / look.textScale)
                         .foregroundStyle(Tokens.placeholder)
                         .lineLimit(1)
                         // Sit on the box's own ~2pt left inset so the label lands
@@ -7218,13 +7220,13 @@ private struct QuickReplyChoices: View {
                         .allowsHitTesting(false)
                         .animation(.easeOut(duration: 0.16), value: showsPlaceholder)
                 }
-                if !followUp && !license.locked && model.slashMenuOpen && (model.text == "/" || model.text == "@") {
+                if !followUp && !license.locked && model.slashMenuOpen && model.commandQuery == "" {
                     // The bare "/" gets its own hint, parked right after the slash:
                     // the menu below already lists every command, so the one thing
                     // left to say is that typing narrows it. Gone the moment a
                     // letter lands — the filtering has begun; saying so is noise.
                     Text(L("slash.filter"))
-                        .sfFont(fontSize)
+                        .sfFont(fontSize / look.textScale)
                         .foregroundStyle(Tokens.placeholder)
                         .lineLimit(1)
                         .padding(.leading, PromptField.textInset + caretWidth + 1)
@@ -9262,6 +9264,7 @@ struct RecentEntryStyle: ButtonStyle {
 /// the smaller radius keeps a multi-line quote reading as a tidy card.
 /// `style: .continuous` matches the panel's other rounded shapes.
 struct UserQuestionBubble: View {
+    @ObservedObject private var look = AppearanceStore.shared
     let text: String
     /// The surface's reading size. The bubble sets its text one step under it.
     var baseFont: CGFloat = Tokens.TypeSize.reading
@@ -9289,7 +9292,6 @@ struct UserQuestionBubble: View {
     var glassOpacity: Double = 1
     /// The bubble's own size, not the column it sits in
     /// (`FlyingUserBubbleOverlay` grows its glass to it).
-    var onBubbleSize: ((CGSize) -> Void)? = nil
     /// Draws the Telegram / Signal mark under the bubble. Off where the row
     /// puts it in one line with the reactions (`MessageChannelChip`).
     var showsChannelChip: Bool = true
@@ -9347,12 +9349,6 @@ struct UserQuestionBubble: View {
     /// keeps its contribution bounded, so that loop can't form.
     private let expandedMaxHeight: CGFloat = 240
 
-    /// Corner radius — a fixed modest card once the bubble is clearly multi-line, a
-    /// pill when it's a short single/double line. Derived purely from the text (no
-    /// geometry read), so there's no measurement feeding back into layout.
-    private var multiLineRadius: CGFloat { ChatBubbleChrome.cardRadius }
-    private var pillRadius: CGFloat { ChatBubbleChrome.pillRadius }
-
     /// Cheap, allocation-light estimate of whether the collapsed text is truncated —
     /// purely from the string, NO GeometryReader (a height probe here is exactly what
     /// caused the relayout freeze). Counts hard newlines, plus an approximate wrap
@@ -9373,45 +9369,6 @@ struct UserQuestionBubble: View {
     private func estimatedLineCount(for value: String) -> Int {
         value.split(separator: "\n", omittingEmptySubsequences: false)
             .reduce(0) { $0 + 1 + $1.count / 48 }
-    }
-
-    /// The wrapped glass bubble's height, from the string alone (no geometry
-    /// read, see `isTruncated`): ~19pt a line, full-width characters counted as
-    /// two columns. Only sizes the corner radius.
-    private var estimatedGlassHeight: CGFloat {
-        let wrapped = visibleText.split(separator: "\n", omittingEmptySubsequences: false)
-            .reduce(0) { total, line in
-                let columns = line.unicodeScalars.reduce(0) { $0 + ($1.value >= 0x2E80 ? 2 : 1) }
-                return total + 1 + columns / 48
-            }
-        let lines = expanded ? wrapped : min(wrapped, collapsedLineLimit)
-        return CGFloat(max(2, lines)) * (19 + bubbleFont * 0.6) + ChatBubbleChrome.glassVerticalPad * 2
-    }
-
-    /// The wrapped notch bubble's height, from the string alone: ~19pt a line
-    /// plus vertical padding. Sizes the multi-line corner radius to match
-    /// `AnswerCard` (`ChatBubbleChrome.wrappedRadius`) instead of jumping
-    /// straight to `cardRadius` (26pt) on a 2-line question.
-    private var estimatedNotchHeight: CGFloat {
-        let wrapped = visibleText.split(separator: "\n", omittingEmptySubsequences: false)
-            .reduce(0) { total, line in
-                let columns = line.unicodeScalars.reduce(0) { $0 + ($1.value >= 0x2E80 ? 2 : 1) }
-                return total + 1 + columns / 48
-            }
-        let lines = expanded ? wrapped : min(wrapped, collapsedLineLimit)
-        return CGFloat(max(2, lines)) * (21 + bubbleFont * 0.6) + 20
-    }
-
-    /// Pill only for a genuinely short question; anything that wraps uses the
-    /// same height-scaled continuous corner as `AnswerCard`.
-    private var isMultiLine: Bool {
-        isTruncated || visibleText.contains("\n") || visibleText.count > 44
-    }
-
-    private var radius: CGFloat {
-        isMultiLine
-            ? ChatBubbleChrome.wrappedRadius(multiLineRadius, pill: pillRadius, height: estimatedNotchHeight)
-            : pillRadius
     }
 
     @ViewBuilder
@@ -9488,12 +9445,13 @@ struct UserQuestionBubble: View {
     }
 
     @Environment(\.ownMessagesTrailing) private var ownTrailing
+    @Environment(\.flightTarget) private var flightTarget
 
     private var framedBody: some View {
         FractionWidthLayout(fraction: cardWidthFraction, hugs: true, trailing: ownTrailing) {
             bubble
                 .modifier(BubbleQuickReactions(selected: reactions, onToggle: onQuickReact, enabled: !flat))
-                .onGeometryChange(for: CGSize.self) { $0.size } action: { onBubbleSize?($0) }
+                .background { if let flightTarget { MotionAnchor(key: .bubble(flightTarget)) } }
         }
     }
 
@@ -9557,13 +9515,25 @@ struct UserQuestionBubble: View {
         }
         .padding(.horizontal, flat ? 0 : (glass ? ChatBubbleChrome.glassHorizontalPad : ChatBubbleChrome.horizontalPad))
         .padding(.vertical, flat ? 0 : (glass ? ChatBubbleChrome.glassVerticalPad : ChatBubbleChrome.verticalPad))
-        .modifier(GlassBubbleSurface(on: glass && !flat, pill: !isMultiLine,
-                                     height: estimatedGlassHeight, tint: tint,
-                                     opacity: glassOpacity))
+        // The corner comes from the height the bubble is laid out at, as the
+        // answer card's, the native row's and the flying copy's do
+        // (`ChatBubbleChrome`), so it is the same whichever of them draws it.
+        // Read behind the bubble: it sizes nothing, so nothing feeds back into
+        // layout.
         .background {
-            if !glass && !flat {
-                QuestionBubbleBackground(shape: RoundedRectangle(cornerRadius: radius, style: .continuous),
-                                         tint: tint)
+            if !flat {
+                GeometryReader { proxy in
+                    if glass {
+                        Color.clear.smokedGlass(radius: ChatBubbleChrome.glassRadius(forHeight: proxy.size.height),
+                                                tint: tint, opacity: glassOpacity)
+                    } else {
+                        QuestionBubbleBackground(
+                            shape: RoundedRectangle(cornerRadius: ChatBubbleChrome.radius(forHeight: proxy.size.height),
+                                                    style: .continuous),
+                            tint: tint)
+                            .opacity(glassOpacity)
+                    }
+                }
             }
         }
     }
@@ -9610,13 +9580,14 @@ struct QuestionBubbleBackground<S: InsettableShape>: View {
     let shape: S
     let tint: Color
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var look = AppearanceStore.shared
 
     var body: some View {
         shape
             .fill(colorScheme == .dark
-                ? Color(red: 0.115, green: 0.115, blue: 0.122).opacity(0.36)
-                : Color(white: 0.985).opacity(0.58))
-            .overlay(shape.fill(tint.opacity(colorScheme == .dark ? 0.22 : 0.16)))
+                ? look.palette.dark(0.115, 0.115, 0.122).opacity(0.36)
+                : (look.palette.isOriginal ? Color(white: 0.985) : GlassMaterial.opaqueLight).opacity(0.58))
+            .overlay(shape.fill(look.palette.wash(tint, colorScheme == .dark ? 0.22 : 0.16)))
             .overlay(
                 shape.fill(
                     LinearGradient(
@@ -9652,36 +9623,11 @@ struct QuestionBubbleBackground<S: InsettableShape>: View {
 /// ticking clock already say it's alive, and a pulsing dot on top of them was
 /// only noise. The slot is held either way, so the phrase beside it doesn't
 /// slide sideways the moment the bead lights up.
-/// The question bubble's glass on the desktop (`MenuBarChat`): a pill on one
-/// line, the glass card radius once it wraps.
-private struct GlassBubbleSurface: ViewModifier {
-    let on: Bool
-    let pill: Bool
-    /// Estimated height of a wrapped bubble; sizes its radius.
-    let height: CGFloat
-    let tint: Color
-    var opacity: Double = 1
-
-    func body(content: Content) -> some View {
-        if on {
-            let r = pill
-                ? ChatBubbleChrome.glassPillRadius
-                : ChatBubbleChrome.wrappedRadius(ChatBubbleChrome.glassCardRadius,
-                                                 pill: ChatBubbleChrome.glassPillRadius,
-                                                 height: height)
-            content.smokedGlass(radius: r, tint: tint, opacity: opacity)
-        } else {
-            content
-        }
-    }
-}
-
 struct AgentStatusDot: View {
     let running: Bool
     let outcome: AgentTaskManager.Outcome?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var breathing = false
 
     private var tint: Color {
         switch outcome {
@@ -9695,17 +9641,9 @@ struct AgentStatusDot: View {
         ZStack {
             if running {
                 // A working run breathes a flat translucent white dot in the slot —
-                // the "it's alive" pulse that rides alongside the ticking activity
-                // line, swinging transparency and scale as it breathes so it reads
-                // without any glass sheen.
-                Circle()
-                    .fill(.white.opacity(0.5))
-                    .opacity(reduceMotion ? 0.5 : (breathing ? 0.7 : 0.26))
-                    .scaleEffect(reduceMotion ? 1 : (breathing ? 1.0 : 0.72))
-                    .onAppear { if !reduceMotion { breathing = true } }
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.9)
-                        .repeatForever(autoreverses: true),
-                               value: breathing)
+                // driven by Core Animation on a CALayer so the continuous pulse runs
+                // in the render server without waking SwiftUI's view body on each tick.
+                BreathingDotLayerView(reduceMotion: reduceMotion)
                     .transition(.scale(scale: 0.4).combined(with: .opacity))
             } else {
                 // A settled run marks its slot with a flat coloured dot.
@@ -9717,6 +9655,79 @@ struct AgentStatusDot: View {
         .frame(width: 7, height: 7)
         .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.7),
                    value: running)
+    }
+}
+
+/// Render-server-driven 7pt breathing circle for `AgentStatusDot`.
+private struct BreathingDotLayerView: NSViewRepresentable {
+    let reduceMotion: Bool
+
+    func makeNSView(context: Context) -> DotView {
+        DotView()
+    }
+
+    func updateNSView(_ view: DotView, context: Context) {
+        view.setReduceMotion(reduceMotion)
+    }
+
+    final class DotView: NSView {
+        private static let size: CGFloat = 7
+        private static let animKey = "agentStatusDot.breathe"
+        private let circleLayer = CAShapeLayer()
+        private var reduceMotion = false
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.masksToBounds = false
+            circleLayer.bounds = CGRect(x: 0, y: 0, width: Self.size, height: Self.size)
+            circleLayer.position = CGPoint(x: Self.size / 2, y: Self.size / 2)
+            circleLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            circleLayer.path = CGPath(ellipseIn: circleLayer.bounds, transform: nil)
+            circleLayer.fillColor = NSColor.white.withAlphaComponent(0.5).cgColor
+            layer?.addSublayer(circleLayer)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            syncAnimation()
+        }
+
+        func setReduceMotion(_ reduce: Bool) {
+            guard reduceMotion != reduce else { return }
+            reduceMotion = reduce
+            syncAnimation()
+        }
+
+        private func syncAnimation() {
+            circleLayer.removeAnimation(forKey: Self.animKey)
+            guard window != nil, !reduceMotion else {
+                circleLayer.opacity = 0.5
+                circleLayer.transform = CATransform3DIdentity
+                return
+            }
+            circleLayer.opacity = 0.26
+            circleLayer.transform = CATransform3DMakeScale(0.72, 0.72, 1)
+
+            let opacity = CABasicAnimation(keyPath: "opacity")
+            opacity.fromValue = 0.26
+            opacity.toValue = 0.70
+
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = 0.72
+            scale.toValue = 1.0
+
+            let group = CAAnimationGroup()
+            group.animations = [opacity, scale]
+            group.duration = 0.9
+            group.autoreverses = true
+            group.repeatCount = .infinity
+            group.isRemovedOnCompletion = false
+            group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            circleLayer.add(group, forKey: Self.animKey)
+        }
     }
 }
 
@@ -10558,12 +10569,9 @@ private final class MenuCardAnchorView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// The `/` command menu — a small floating card of plain words under the prompt.
+/// The command menu `/` and `@` both open — a small floating card under the prompt.
 ///
-/// Deliberately spare: one word per row, no icons, no descriptions, no shortcut
-/// column. The whole menu is a completion list for what the user is already
-/// typing, so the words ARE the content — anything else beside them is furniture
-/// competing with the four things that matter. It sizes to its longest word and
+/// One icon and one word per row, no descriptions. It sizes to its longest word and
 /// hangs at the prompt's left edge, in the same Liquid Glass the manage menu
 /// wears, so it reads as a card hovering over the panel rather than a new block
 /// bolted into it.
@@ -10585,37 +10593,36 @@ struct SlashCommandMenu: View {
         switch match {
         case .shortcut(let shortcut): return shortcut.shortcut?.displayString
         case .skill: return "Skill"
-        case .mode, .mention: return nil
+        case .command: return nil
         }
     }
 
-    private static func symbol(for match: NotchModel.SlashMatch) -> String? {
-        if case .mention(let command) = match { return command.symbol }
-        return nil
+    private static func symbol(for match: NotchModel.SlashMatch) -> String {
+        switch match {
+        case .command(let command): return command.symbol
+        case .shortcut: return "text.quote"
+        case .skill: return "ph.scroll"
+        }
     }
 
     private static func title(for match: NotchModel.SlashMatch) -> String {
         switch match {
-        case .mode(let command): return command.title
+        case .command(let command): return command.title
         case .shortcut(let shortcut): return shortcut.displayName
         case .skill(let skill): return skill.displayName
-        case .mention(let command): return command.title
         }
     }
 
-    /// Measured off ALL the rows the menu can ever hold — modes, ready prompt
+    /// Measured off ALL the rows the menu can ever hold — commands, ready prompt
     /// shortcuts, and enabled skills — so the card holds still as the list filters
     /// down instead of breathing in and out per keystroke.
     private var cardWidth: CGFloat {
-        if model.text.hasPrefix("@") {
-            return MenuCard.width(titles: NotchModel.MentionCommand.allCases.map { ($0.title, nil) }, max: 260)
-                + MenuCard.symbolWidth + 6
-        }
-        let modes = NotchModel.SlashCommand.allCases.map { ($0.title, String?.none) }
+        let commands = NotchModel.SlashCommand.allCases.map { ($0.title, String?.none) }
         let shortcuts = PromptShortcutStore.current.filter(\.isReady)
             .map { ($0.displayName, $0.shortcut?.displayString) }
         let skills = model.agentSkills.map { ($0.displayName, String?.some("Skill")) }
-        return MenuCard.width(titles: modes + shortcuts + skills, max: 260)
+        return MenuCard.width(titles: commands + shortcuts + skills, max: 260)
+            + MenuCard.symbolWidth + 6
     }
 
     private var menuHeight: CGFloat {
@@ -10627,24 +10634,33 @@ struct SlashCommandMenu: View {
     }
 
     var body: some View {
-        NotchScrollView(.vertical) {
-            LazyVStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
-                ForEach(Array(model.slashMatches.enumerated()), id: \.element.id) { index, match in
-                    MenuCardRow(
-                        title: Self.title(for: match),
-                        symbol: Self.symbol(for: match),
-                        accessory: Self.chord(for: match),
-                        selected: index == model.slashHighlight,
-                        onHoverIn: { model.slashHighlight = index },
-                        action: {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                                model.applySlashCommand(match)
+        ScrollViewReader { proxy in
+            NotchScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
+                    ForEach(Array(model.slashMatches.enumerated()), id: \.element.id) { index, match in
+                        MenuCardRow(
+                            title: Self.title(for: match),
+                            symbol: Self.symbol(for: match),
+                            accessory: Self.chord(for: match),
+                            selected: index == model.slashHighlight,
+                            onHoverIn: { model.slashHighlight = index },
+                            action: {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                    model.applySlashCommand(match)
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
                 }
+                .padding(MenuCard.cardPad)
             }
-            .padding(MenuCard.cardPad)
+            // Keyboard only: scrolling under the pointer would move the highlight
+            // to whichever row slid beneath it.
+            .onChange(of: model.slashHighlight) { index in
+                let matches = model.slashMatches
+                guard MenuHoverScope.shared.hovered == nil, matches.indices.contains(index) else { return }
+                proxy.scrollTo(matches[index].id)
+            }
         }
         .frame(height: menuHeight)
         // Sized by its own words, pinned left under the caret — a menu, not a bar.
@@ -10689,7 +10705,7 @@ private struct UnifiedComposeModeControl: View {
         return Button {
             guard model.agentAvailable else { return }
             withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                model.applyComposeMode(model.agentComposeActive ? .ask : .agent)
+                model.applyCommand(model.agentComposeActive ? .ask : .agent)
             }
         } label: {
             Text(title)
@@ -11467,6 +11483,7 @@ private struct WelcomeGuideInvite: View {
 struct WelcomeLicenseCard: View {
     @ObservedObject var model: NotchModel
     @ObservedObject private var license = NotchiLicense.shared
+    @ObservedObject private var look = AppearanceStore.shared
     @Environment(\.cardWidthFraction) private var cardWidthFraction
     @Environment(\.chatBubbleGlass) private var onDesktop
     @State private var hovering = false
@@ -11869,7 +11886,6 @@ struct WelcomeExampleCard: View {
             if showsAnswer, !example.reaction.isEmpty {
                 ReactionChips(reactions: [], modelReactions: [example.reaction])
                     .padding(.top, ReactionChips.gap - 5)
-                    .transition(ReactionChips.appear)
             }
             Group {
                 if showsAnswer {
@@ -12494,7 +12510,7 @@ struct RoutinesPanel: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Text("(\(mailbox.inbox.count))")
-                            .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                            .sfFont(Tokens.TypeSize.meta).monospacedDigit()
                             .foregroundStyle(Tokens.text4)
                         Image(icon: mailExpanded ? "chevron.down" : "chevron.right")
                             .sfFont(Tokens.TypeSize.badge, weight: .semibold)
@@ -12562,7 +12578,7 @@ struct RoutinesPanel: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text("(\(mailbox.inbox.count))")
-                    .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                    .sfFont(Tokens.TypeSize.meta).monospacedDigit()
                     .foregroundStyle(Tokens.text4)
             }
             Spacer(minLength: 0)
@@ -12676,7 +12692,7 @@ struct RoutinesPanel: View {
                     Text(L("pages.title"))
                         .sfFont(Tokens.TypeSize.meta, weight: .medium)
                     Text("(\(pages.pages.count))")
-                        .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                        .sfFont(Tokens.TypeSize.meta).monospacedDigit()
                         .foregroundStyle(Tokens.text4)
                     Image(icon: artifactsExpanded ? "chevron.down" : "chevron.right")
                         .sfFont(Tokens.TypeSize.badge, weight: .semibold)
@@ -13187,7 +13203,7 @@ struct SidePageChrome: ViewModifier {
                             tint: light ? .white : .black,
                             frosted: true
                         )
-                    light ? Color.white.opacity(0.4) : Color.black.opacity(0.45)
+                    light ? GlassMaterial.mist(0.4) : GlassMaterial.smoke(0.45)
                 }
                 .compositingGroup()
                 .mask {
@@ -13305,7 +13321,7 @@ struct SubThreadList: View {
                                     .sfFont(Tokens.TypeSize.meta, weight: .medium)
                                     .foregroundStyle(stoppedExpanded ? Tokens.text1 : Tokens.text2)
                                 Text("(\(stoppedLoops.count))")
-                                    .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                                    .sfFont(Tokens.TypeSize.meta).monospacedDigit()
                                     .foregroundStyle(Tokens.text4)
                                 Spacer(minLength: 0)
                             }
@@ -13332,7 +13348,7 @@ struct SubThreadList: View {
                                         .sfFont(Tokens.TypeSize.meta, weight: .medium)
                                         .foregroundStyle(archivedExpanded ? Tokens.text1 : Tokens.text2)
                                     Text("(\(archivedRows.count))")
-                                        .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                                        .sfFont(Tokens.TypeSize.meta).monospacedDigit()
                                         .foregroundStyle(Tokens.text4)
                                     Spacer(minLength: 0)
                                 }
@@ -13457,7 +13473,7 @@ struct SubThreadList: View {
                 .sfFont(Tokens.TypeSize.meta, weight: .medium)
                 .foregroundStyle(Tokens.text3)
             Text("(\(count))")
-                .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                .sfFont(Tokens.TypeSize.meta).monospacedDigit()
                 .foregroundStyle(Tokens.text4)
         }
         .padding(.horizontal, 8)
@@ -13475,7 +13491,7 @@ struct SubThreadList: View {
                     .sfFont(Tokens.TypeSize.meta, weight: .medium)
                     .foregroundStyle(Tokens.text3)
                 Text("(\(count))")
-                    .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                    .sfFont(Tokens.TypeSize.meta).monospacedDigit()
                     .foregroundStyle(Tokens.text4)
                 Image(icon: expanded.wrappedValue ? "chevron.down" : "chevron.right")
                     .sfFont(Tokens.TypeSize.badge, weight: .semibold)
@@ -13503,7 +13519,7 @@ struct SubThreadList: View {
                 .layoutPriority(-1)
             Spacer(minLength: 4)
             Text(meta(for: item))
-                .font(.sf(Tokens.TypeSize.meta).monospacedDigit())
+                .sfFont(Tokens.TypeSize.meta).monospacedDigit()
                 .foregroundStyle(active ? Tokens.text3 : Tokens.text4)
         }
     }
@@ -13579,19 +13595,13 @@ extension UserQuestionBubble {
     struct NativeLook {
         let text: String
         let font: CGFloat
-        let radius: CGFloat
         let tint: Color
     }
 
     var nativeLook: NativeLook? {
         guard !flat, !text.isEmpty, !NotchModel.isImageOnlyPrompt(shownText),
               selectedTextQuote == nil, !isTruncated, !savedOnly else { return nil }
-        let radius = isMultiLine
-            ? ChatBubbleChrome.wrappedRadius(ChatBubbleChrome.glassCardRadius,
-                                             pill: ChatBubbleChrome.glassPillRadius,
-                                             height: estimatedGlassHeight)
-            : ChatBubbleChrome.glassPillRadius
-        return NativeLook(text: shownText, font: bubbleFont, radius: radius, tint: tint)
+        return NativeLook(text: shownText, font: bubbleFont, tint: tint)
     }
 }
 
