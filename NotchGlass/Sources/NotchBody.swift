@@ -1780,9 +1780,9 @@ private struct QuickReplyChoices: View {
                             .transition(.scale(scale: 0.7).combined(with: .opacity))
                     }
                     if showsUpdate { UpdatePill(flat: model.unifiedThreadsEnabled) }
-                    HStack(spacing: model.unifiedThreadsEnabled ? 0 : 4) {
+                    HStack(spacing: model.unifiedThreadsEnabled ? 6 : 4) {
                         if showsMic {
-                            VoiceInputChip(model: model, flat: model.unifiedThreadsEnabled)
+                            VoiceInputChip(model: model, flat: model.unifiedThreadsEnabled, hoverOnly: false)
                                 .transition(.opacity)
                         }
                         if !cluster.isEmpty { cluster }
@@ -8804,6 +8804,7 @@ struct ComposerRoundChip: View {
     var mark: PhosphorIcons.Mark
     var flat: Bool = false
     var chipSize: CGFloat = Tokens.Control.chip
+    var hoverOnly: Bool = true
     var action: () -> Void
 
     @State private var hovering = false
@@ -8816,7 +8817,7 @@ struct ComposerRoundChip: View {
             PhosphorIcon(mark: mark, size: glyphSize + 2)
                 .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
                 .frame(width: size, height: size)
-                .modifier(ClusterChipSurface(flat: flat, hovering: hovering, shape: Circle(), smoked: true, hoverOnly: true))
+                .modifier(ClusterChipSurface(flat: flat, hovering: hovering, shape: Circle(), smoked: true, hoverOnly: hoverOnly))
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }

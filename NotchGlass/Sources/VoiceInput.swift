@@ -607,10 +607,11 @@ struct VoiceInputChip: View {
     @ObservedObject private var voice = VoiceInput.shared
     var flat: Bool
     var chipSize: CGFloat = Tokens.Control.chip
+    var hoverOnly: Bool = true
 
     var body: some View {
         ComposerRoundChip(mark: voice.isRecording ? PhosphorIcons.microphoneFill : PhosphorIcons.microphone,
-                          flat: flat, chipSize: chipSize) {
+                          flat: flat, chipSize: chipSize, hoverOnly: hoverOnly) {
             voice.toggle(into: model)
         }
         .opacity(voice.isTranscribing ? 0.5 : 1)
