@@ -42,9 +42,26 @@ enum ShellEnvironment {
             return (cached ?? "").split(separator: ":").map(String.init)
         }
         lock.unlock()
-        let probed = probePATH()
+        // One shell for callers that arrive while the first probe runs.
+        probing.lock()
+        defer { probing.unlock() }
+        lock.lock()
+        let meanwhile = cachedPATH
+        lock.unlock()
+        let probed = meanwhile ?? probePATH()
         lock.lock(); cachedPATH = .some(probed); lock.unlock()
         return (probed ?? "").split(separator: ":").map(String.init)
+    }
+    private static let probing = NSLock()
+
+    /// Waits for the PATH and the shell's proxy without holding the caller's
+    /// thread. A main-actor caller awaits this before `makeProcess`, which
+    /// reads both.
+    static func ready() async {
+        await Task.detached(priority: .userInitiated) {
+            _ = pathDirs
+            _ = ProxyConfig.resolved()
+        }.value
     }
 
     /// Probe the PATH off the main thread.

@@ -916,8 +916,20 @@ final class ChatLoopManager: ObservableObject {
         timers[id]?.cancel()
         timers[id] = Task { [weak self] in
             do { try await LoopInterval.wait(until: next) } catch { return }
+            await self?.readAhead(id)
+            guard !Task.isCancelled else { return }
             self?.fire(id)
         }
+    }
+
+    /// The thread and the state of its last session, read from disk off the
+    /// main thread before `fire` asks for them there.
+    private func readAhead(_ id: UUID) async {
+        guard let thread = loops.first(where: { $0.id == id })?.threadID else { return }
+        await Task.detached(priority: .userInitiated) {
+            NotchModel.readAhead(thread)
+            _ = ThreadTrajectory.shared.sessionState(thread: thread, key: "")
+        }.value
     }
 
     private func persist() {

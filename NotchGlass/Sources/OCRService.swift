@@ -274,14 +274,18 @@ enum OCRService {
 /// `ocr`: extracts text verbatim from an image or scanned PDF using the
 /// configured cloud OCR backend (Notchi Moondream 3.1 or BYOK Google Cloud
 /// Vision) with macOS on-device Vision as fallback.
-struct OCRTool: NotchTool {
+struct OCRTool: VisualTool {
     static let toolName = "ocr"
+    /// Whether the answering model takes pictures (`look`).
+    var canSee = false
     let name = toolName
     let description = """
     Extracts text verbatim from an image or scanned PDF using Notchi's OCR \
     service (cloud OCR with on-device Vision fallback). Pass a local file `path` \
     on this Mac (image or PDF), a public `http(s)` image `url`, or \
-    `clipboard=true` to read an image currently on the macOS clipboard.
+    `clipboard=true` to read an image currently on the macOS clipboard. With \
+    `path` and `look=true` you get the picture itself instead of its text: use \
+    it to see a picture from earlier in the conversation again.
     """
     let schema: [String: Any] = [
         "type": "object",
@@ -298,11 +302,30 @@ struct OCRTool: NotchTool {
                 "type": "boolean",
                 "description": "Set true to recognize text from an image currently on the macOS clipboard.",
             ],
+            "look": [
+                "type": "boolean",
+                "description": "With path: return the picture itself, not its text.",
+            ],
         ],
     ]
 
     private static let maxDownloadBytes = 12 * 1024 * 1024
     private static let textLimit = 200_000
+
+    func runVisual(_ input: [String: Any]) async throws -> (text: String, images: [ChatImage]) {
+        let look = (input["look"] as? Bool) ?? ((input["look"] as? NSNumber)?.boolValue ?? false)
+        let rawPath = (input["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard look, canSee, !rawPath.isEmpty else { return (try await execute(input), []) }
+        guard let url = FilePaths.resolve(rawPath) else {
+            return ("Error: that path holds credentials and cannot be read.", [])
+        }
+        let jpeg = await Task.detached(priority: .userInitiated) {
+            NSImage(contentsOf: url).flatMap { NotchModel.encodeJPEGForVision($0) }
+        }.value
+        guard let jpeg else { return ("Error: there is no picture that opens at \(rawPath).", []) }
+        return ("The picture at \(rawPath) follows.",
+                [ChatImage(base64: jpeg.base64EncodedString(), mediaType: "image/jpeg")])
+    }
 
     func execute(_ input: [String: Any]) async throws -> String {
         let rawPath = (input["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

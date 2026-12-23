@@ -200,6 +200,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// chord only while our panel holds focus lets ⌘D work immediately without
     /// stealing focus or interfering with other apps once the panel closes.
     private var dictateHotKey: HotKey?
+    /// The same for `.quote` (⌘⇧L).
+    private var quoteHotKey: HotKey?
     private var screenshotDoubleTap: DoubleTapModifierMonitor?
     private var screenshotBothSides: BothSidesModifierMonitor?
     private var summonDoubleTap: DoubleTapModifierMonitor?
@@ -337,7 +339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Right-click → Quote on selected answer text in the notch and the
         // menu bar card replies into the thread on screen.
         SelectionQuote.fallback = { [weak model] in
-            guard let model, !model.turns.isEmpty else { return nil }
+            guard let model, !model.searchableTurns.isEmpty else { return nil }
             return { quote in
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
                     model.beginReply(quote: quote)
@@ -417,6 +419,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.model.prewarmPanel(on: self.model.activeDisplay ?? self.preferredScreen()?.displayID)
         }
+
+        prewarmWorkspaceWindow(after: 4)
 
         // Seed the configured flag to match the service the model launched with.
         model.isConfigured = AppDelegate.isConfigured()
@@ -619,19 +623,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if NSApp.activationPolicy() != .regular {
                     // Switching from `.accessory` to `.regular` does a synchronous
                     // Dock / WindowServer handshake; defer it past the window's
-                    // first orderFront so opening feels instant.
-                    DispatchQueue.main.async {
+                    // reveal so it does not hold the animation back.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                         guard WorkspaceWindowController.shared.isVisible else { return }
+                        // The user may have gone to another app since: then
+                        // the Dock tile appears without taking it back.
+                        let wasActive = NSApp.isActive
                         if NSApp.activationPolicy() != .regular {
                             NSApp.setActivationPolicy(.regular)
                         }
-                        NSApp.activate(ignoringOtherApps: true)
+                        if wasActive { NSApp.activate(ignoringOtherApps: true) }
                         DispatchQueue.main.async { self.applyAppIconStyle() }
                     }
                 }
             } else {
                 self.applyDockIconVisibility()
             }
+        }
+        WorkspaceWindowController.shared.onWillTakeConversation = { [weak self] in
+            guard let self, self.model.open, let active = self.model.activeDisplay,
+                  self.cornerDisplays.contains(active),
+                  !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+            self.dissolveCorner(active)
         }
         model.onCardDrag = { [weak self] ended in self?.dragCard(ended: ended) }
         model.onCardPositionReset = { [weak self] in self?.resetCardPosition() }
@@ -690,9 +703,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     for p in self.panels.values where p !== target && p.isKeyWindow {
                         p.resignKey()
                     }
-                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.activate(for: target)
                     target?.makeKeyAndOrderFront(nil)
-                self.syncDictateHotKey()
+                    self.syncPanelHotKeys()
                 }
             }
         model.onOpenStateDidChange = { [weak self] isOpen, active in
@@ -1438,18 +1451,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self,
                       let id = note.userInfo?[NotificationService.threadIDKey] as? UUID
                 else { return }
-                // Bring the app forward so the summoned panel is interactive even
-                // when Notch wasn't frontmost, then open on the screen under the
-                // mouse and route straight to that thread's detail view.
-                NSApp.activate(ignoringOtherApps: true)
-                let display = self.displayForSummon()
+                // Bring the conversation forward, then route straight to that
+                // thread's detail view.
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
-                    if !self.model.open {
-                        self.model.mode = .idle
-                        self.model.openPanel(on: display)
-                    } else if let display {
-                        self.model.activeDisplay = display
-                    }
+                    self.summonForNotification()
                     self.model.openThreadFromNotification(id: id)
                 }
             }
@@ -1488,15 +1493,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] note in
             Task { @MainActor in
                 guard let self else { return }
-                NSApp.activate(ignoringOtherApps: true)
-                let display = self.displayForSummon()
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
-                    if !self.model.open {
-                        self.model.mode = .idle
-                        self.model.openPanel(on: display)
-                    } else if let display {
-                        self.model.activeDisplay = display
-                    }
+                    self.summonForNotification()
                     if let id = note.userInfo?[NotificationService.threadIDKey] as? UUID {
                         self.model.openThreadFromNotification(id: id)
                     }
@@ -1562,7 +1560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.registerAskScreenHotKey()
-                self?.syncDictateHotKey()
+                self?.syncPanelHotKeys()
             }
         }
         for name in [NSWindow.didBecomeKeyNotification,
@@ -1575,7 +1573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor in
-                    self?.syncDictateHotKey()
+                    self?.syncPanelHotKeys()
                 }
             }
         }
@@ -1711,11 +1709,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Keep the scoped `.dictate` Carbon hot key in sync with panel focus:
+    /// Keep the scoped `.dictate` and `.quote` Carbon hot keys in sync with panel focus:
     /// active only while a non-activating panel is open and key with `NSApp`
     /// inactive (when `NSApp` is active, `KeyEventCatcher` owns it directly).
-    private func syncDictateHotKey() {
+    private func syncPanelHotKeys() {
         dictateHotKey = nil
+        quoteHotKey = nil
         guard model.open,
               !model.showSettings,
               !model.showWhatsNew,
@@ -1723,6 +1722,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               !NSApp.isActive,
               panels.values.contains(where: \.isKeyWindow)
         else { return }
+        let quote = AppShortcutStore.chord(for: .quote)
+        if !model.showHistory, !quote.isDoubleTap {
+            quoteHotKey = HotKey(keyCode: quote.keyCode, modifiers: quote.modifiers) { [weak self] in
+                guard let self, self.model.open,
+                      !self.model.showSettings, !self.model.showWhatsNew, !self.model.showHistory,
+                      !ShortcutRecording.isActive,
+                      let window = self.panels.values.first(where: \.isKeyWindow)
+                else { return }
+                _ = SelectionQuote.quoteSelection(in: window)
+            }
+        }
         let chord = AppShortcutStore.chord(for: .dictate)
         guard !chord.isDoubleTap else { return }
         dictateHotKey = HotKey(keyCode: chord.keyCode, modifiers: chord.modifiers) { [weak self] in
@@ -2012,6 +2022,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildPanels()
     }
 
+    /// Build the Notchi window once, unseen, while nothing of Notchi's is open:
+    /// the first build held the main thread for 0.3 to 0.6s after the click.
+    private func prewarmWorkspaceWindow(after delay: TimeInterval) {
+        guard NotchModel.workspaceEnabled else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, WorkspaceWindowController.shared.nsWindow == nil else { return }
+            guard !self.model.open else { return self.prewarmWorkspaceWindow(after: 5) }
+            WorkspaceWindowController.shared.prewarm(model: self.model)
+        }
+    }
+
+    /// A tapped banner opens the conversation: in the Notchi window while that
+    /// is up, otherwise in the panel on the screen under the mouse.
+    private func summonForNotification() {
+        if WorkspaceWindowController.shared.isVisible {
+            model.openWorkspace()
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let display = displayForSummon()
+        if !model.open {
+            model.mode = .idle
+            model.openPanel(on: display)
+        } else if let display {
+            model.activeDisplay = display
+        }
+    }
+
     /// Give the keyboard to the Notchi window, which holds the conversation.
     private func focusWorkspaceWindow() {
         guard let window = WorkspaceWindowController.shared.nsWindow, window.isVisible else { return }
@@ -2029,11 +2067,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// non-activating overlays, so this never steals focus from them at rest; it
     /// just lets the Dock icon appear right after the user asks for it instead of
     /// on the next app switch. `.accessory` needs no such nudge.
+    ///
+    /// While the Notchi window is up the app stays `.regular` whatever the
+    /// setting says: `.accessory` would send the window behind other apps. The
+    /// setting applies when the window closes. A policy that does not change
+    /// activates nothing.
     private func applyDockIconVisibility() {
         let visibility = DockIconVisibility.current
-        NSApp.setActivationPolicy(visibility.activationPolicy)
-        if visibility == .shown {
-            NSApp.activate(ignoringOtherApps: true)
+        let policy = model.workspaceShown ? .regular : visibility.activationPolicy
+        let changed = NSApp.activationPolicy() != policy
+        if changed { NSApp.setActivationPolicy(policy) }
+        if policy == .regular {
+            if changed { NSApp.activate(ignoringOtherApps: true) }
             // AppKit commits a mid-session activation-policy change on the next
             // main-loop turn. Reapply then so the newly-created tile cannot replace
             // the user's selected artwork with the bundle icon.
@@ -2355,6 +2400,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateCornerVisibility(isOpen: isOpen, active: active)
         syncFullScreenPoll(isOpen: isOpen)
         if isOpen, let active { lastPageDisplay = active }
+        // The app recorded for the island's close is out of date once the
+        // conversation is in the Notchi window. Activated later, it would cover
+        // the window or whatever app the user has gone to since.
+        if isOpen, active == NotchModel.workspaceDisplay { appToRestoreOnClose = nil }
+        #if DEBUG
+        // The parked bench island takes no keyboard focus.
+        if active == NotchModel.benchDisplay { return }
+        #endif
         if isOpen {
             let takesKey = !(active == NotchModel.workspaceDisplay
                      && WorkspaceWindowController.shared.quietReclaim)
@@ -2367,7 +2420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // The Notchi window takes the keyboard itself: it is an
                 // ordinary window of an app that is active while it is up.
                 if active == NotchModel.workspaceDisplay {
-                    self.focusWorkspaceWindow()
+                    if self.model.holdsWorkspace { self.focusWorkspaceWindow() }
                     return
                 }
                 // Debug paths set `open` without claiming a display; fall
@@ -2379,15 +2432,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     p.resignKey()
                 }
                 target?.makeKeyAndOrderFront(nil)
-                self.syncDictateHotKey()
+                self.syncPanelHotKeys()
                 // No app activation: the panel is a non-activating
                 // panel, so key status alone takes the keyboard and the
                 // front app keeps focus. Still record the front app so a
                 // path that did activate us can hand focus back on close.
-                if let front = NSWorkspace.shared.frontmostApplication,
-                   front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                    self.appToRestoreOnClose = front
-                }
+                self.recordAppToRestore()
                 // Long-running agent: piggyback the daily update check on
                 // panel opens so it still happens without relaunches, deferred
                 // past the open spring so it doesn't tax the unfurl frames.
@@ -2396,7 +2446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         } else {
-            syncDictateHotKey()
+            syncPanelHotKeys()
             for p in panels.values {
                 if p.isKeyWindow { p.resignKey() }
                 // Closing mid-composition can skip the field's end-editing
@@ -2422,7 +2472,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private var cornerFadeOutGen: [CGDirectDisplayID: Int] = [:]
+    /// The corner panels dissolving into the Notchi window. The token tells a
+    /// finished dissolve from one a reopen has cancelled.
+    private var dissolving: [CGDirectDisplayID: UUID] = [:]
+    private static let dissolveKey = "workspaceHandoff"
+
+    /// The card leaves for the Notchi window: it blurs and fades where it is.
+    /// Runs on the content's layer in the render server, and is committed at
+    /// once, so it plays while the main thread builds the window.
+    private func dissolveCorner(_ id: CGDirectDisplayID) {
+        guard dissolving[id] == nil, let panel = panels[id], panel.isVisible else { return }
+        let token = UUID()
+        dissolving[id] = token
+        panel.contentView?.wantsLayer = true
+        if let layer = panel.contentView?.layer {
+            let bounds = layer.bounds
+            // The layer transforms about its anchor point; scale about the centre.
+            let dx = bounds.width * (0.5 - layer.anchorPoint.x)
+            let dy = bounds.height * (0.5 - layer.anchorPoint.y)
+            var end = CATransform3DMakeTranslation(dx, dy, 0)
+            end = CATransform3DScale(end, 0.96, 0.96, 1)
+            end = CATransform3DTranslate(end, -dx, -dy, 0)
+            let scale = CABasicAnimation(keyPath: "transform")
+            scale.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+            scale.toValue = NSValue(caTransform3D: end)
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0
+            var animations: [CAAnimation] = [scale, fade]
+            if let blur = Self.gaussianBlur(named: "dissolve") {
+                layer.filters = [blur]
+                let radius = CABasicAnimation(keyPath: "filters.dissolve.inputRadius")
+                radius.fromValue = 0
+                radius.toValue = 18
+                animations.append(radius)
+            }
+            let group = CAAnimationGroup()
+            group.animations = animations
+            group.duration = NotchModel.cardDissolveDuration
+            group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            group.fillMode = .forwards
+            group.isRemovedOnCompletion = false
+            layer.add(group, forKey: Self.dissolveKey)
+            CATransaction.flush()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + NotchModel.cardDissolveDuration + 0.05) { [weak self] in
+            guard let self, self.dissolving[id] == token else { return }
+            self.panels[id]?.orderOut(nil)
+            self.cancelDissolve(id)
+        }
+    }
+
+    /// Puts the panel's layer back to rest, after a dissolve or for a reopen
+    /// during one.
+    private func cancelDissolve(_ id: CGDirectDisplayID) {
+        guard dissolving.removeValue(forKey: id) != nil,
+              let layer = panels[id]?.contentView?.layer else { return }
+        layer.removeAnimation(forKey: Self.dissolveKey)
+        layer.filters = nil
+    }
+
+    /// Core Animation's own blur, which the render server draws. A Core Image
+    /// filter on a layer would move the whole window's drawing into this
+    /// process. Nil if the class is missing: the card then only fades.
+    private static func gaussianBlur(named name: String) -> NSObject? {
+        let make = NSSelectorFromString("filterWithType:")
+        guard let type = NSClassFromString("CAFilter") as? NSObject.Type, type.responds(to: make),
+              let filter = type.perform(make, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject
+        else { return nil }
+        filter.setValue(name, forKey: "name")
+        filter.setValue(0, forKey: "inputRadius")
+        return filter
+    }
 
     /// Show a corner panel only while it is open; there is no resting island to
     /// keep on screen. Same per-display rule as `NotchModel.isOpen(on:)`, but
@@ -2435,9 +2556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let shows = isOpen && (active == id
                 || (active == nil && id != NotchModel.menuBarCardDisplay))
             if shows {
-                cornerFadeOutGen[id, default: 0] += 1
-                panel.contentView?.layer?.removeAnimation(forKey: "workspaceHandoff")
-                panel.contentView?.layer?.transform = CATransform3DIdentity
+                cancelDissolve(id)
                 if !panel.isVisible {
                     cornerFlight.stop()
                     panel.alphaValue = 1
@@ -2457,39 +2576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else if panel.isVisible {
                 if active == NotchModel.workspaceDisplay,
                    !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                    let gen = cornerFadeOutGen[id, default: 0] + 1
-                    cornerFadeOutGen[id] = gen
-                    panel.contentView?.wantsLayer = true
-                    if let layer = panel.contentView?.layer {
-                        let bounds = layer.bounds
-                        let cx = bounds.midX, cy = bounds.midY
-                        let pivot = CGPoint(x: bounds.width * layer.anchorPoint.x,
-                                            y: bounds.height * layer.anchorPoint.y)
-                        var end = CATransform3DMakeTranslation(cx - pivot.x, cy - pivot.y, 0)
-                        end = CATransform3DScale(end, 0.96, 0.96, 1)
-                        end = CATransform3DTranslate(end, pivot.x - cx, pivot.y - cy, 0)
-                        let anim = CABasicAnimation(keyPath: "transform")
-                        anim.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
-                        anim.toValue = NSValue(caTransform3D: end)
-                        anim.duration = 0.18
-                        anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                        anim.fillMode = .forwards
-                        anim.isRemovedOnCompletion = false
-                        layer.add(anim, forKey: "workspaceHandoff")
-                    }
-                    NSAnimationContext.runAnimationGroup({ ctx in
-                        ctx.duration = 0.18
-                        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                        panel.animator().alphaValue = 0
-                    }, completionHandler: { [weak self, weak panel] in
-                        DispatchQueue.main.async {
-                            guard let self, let panel, self.cornerFadeOutGen[id] == gen else { return }
-                            panel.orderOut(nil)
-                            panel.alphaValue = 1
-                            panel.contentView?.layer?.removeAnimation(forKey: "workspaceHandoff")
-                            panel.contentView?.layer?.transform = CATransform3DIdentity
-                        }
-                    })
+                    dissolveCorner(id)
                 } else {
                     panel.orderOut(nil)
                 }
@@ -2864,11 +2951,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             p.resignKey()
         }
         panel.makeKeyAndOrderFront(nil)
-        if let front = NSWorkspace.shared.frontmostApplication,
-           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            appToRestoreOnClose = front
-        }
-        NSApp.activate(ignoringOtherApps: true)
+        recordAppToRestore()
+        NSApp.activate(for: panel)
+    }
+
+    /// Records the app the user is in, for the panel's close to hand back to.
+    private func recordAppToRestore() {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        appToRestoreOnClose = front
     }
 
     /// Whether each panel was open when its last press arrived. A double-click
@@ -3657,6 +3748,10 @@ enum TMPClickProbe {
     nonisolated(unsafe) static var t0 = CACurrentMediaTime()
     static func log(_ s: String) {
         let line = String(format: "%.3f %@\n", CACurrentMediaTime() - t0, s)
+        writes.async { append(line) }
+    }
+    private static let writes = DispatchQueue(label: "com.notchglass.click-probe", qos: .utility)
+    private static func append(_ line: String) {
         if let h = FileHandle(forWritingAtPath: "/tmp/notchi-click-probe.log") {
             h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
         } else {

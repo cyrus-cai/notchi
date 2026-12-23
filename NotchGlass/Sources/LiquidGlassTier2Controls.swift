@@ -292,6 +292,9 @@ struct LiquidGlassButtonGroup<Content: View>: View {
     /// the page behind it: over a white page that card is as light as the default,
     /// and the highlight was only an outline, so it asks for a lighter one.
     var darkFill: Float = 0.16
+    /// The least the body covers of what is under it, 0 to 1. A word over
+    /// message text needs more than a glyph does.
+    var coverage: Float = 0
     @ViewBuilder var content: () -> Content
 
     // Verbatim glass-layer.tsx swell constants
@@ -315,6 +318,57 @@ struct LiquidGlassButtonGroup<Content: View>: View {
         var flash = LGFlash()
         @Published var contentScale: CGFloat = 1
         weak var surface: LiquidGlassSurfaceView?
+    }
+
+    /// The glass of the group's one body, `sizePt` being its canvas.
+    private func uniforms(_ s: GroupSim, tokens: LGGlassTokens, isDark: Bool, sizePt: CGSize,
+                          isHovered: Bool) -> LGEngineUniforms {
+        // Size the body from the canvas actually being drawn, not the
+        // GeometryReader size captured at configure time: when the content
+        // changes width (a back pill whose title changes), the two disagree
+        // for a frame and the body was drawn past the canvas edge, cut flat.
+        let w = max(Double(sizePt.width) - Self.pad * 2, 20)
+        let h = max(Double(sizePt.height) - Self.pad * 2, 20)
+        // GlassLayer's lens() for the group's one body: tinted glass in the
+        // group's colour (white; the app's dark fill as its `bg-*` on dark),
+        // and a stack's shadow brought back to one item's (STACKED).
+        var layer = LGLayerState()
+        layer.press = s.press
+        layer.growX = s.hoverX
+        layer.growY = s.hoverY
+        layer.scale = s.scale
+        layer.flash = s.flash
+        var optics = LGOptics()
+        if orientation == .vertical {
+            optics.shadowOffset = 0.35
+            optics.shadowSoftness = 0.35
+        }
+        let fill: SIMD3<Float> = isDark ? AppearanceStore.shared.palette.dark(SIMD3<Float>(darkFill, darkFill, darkFill + 0.01)) : SIMD3<Float>(1, 1, 1)
+        var u = lgLayerUniforms(
+            layer, w: w, h: h, padX: Self.pad, padTop: Self.pad,
+            corner: orientation == .vertical ? (cornerRadius ?? 20) : cornerRadius,
+            swell: true, optics: optics, tint: 0.6, surface: tokens.surface,
+            tinted: fill,
+            growCap: orientation == .vertical ? 3 : nil
+        )
+        // Cyrus's tuned group material (values in units of refH / 80, as tuned).
+        let refH = cornerRadius != nil ? min(min(w, h), 40.0) : min(w, h)
+        let f = Float(max(refH / 80, 0.05) / (h / LGLayer.designHeight))
+        let pc = Float(min(max(s.press.x, 0), 1))
+        let hov = Float(min(max(s.hoverX.x, 0), 1))
+        let bevel = min((34 + 28 * pc) * f, u.unit_devPx_rad_bev.z * 1.15)
+        u.unit_devPx_rad_bev.w = bevel
+        u.bodyX_band_css_fRad.y = cornerRadius != nil ? bevel * 0.35 : 0
+        u.rim_caustic_in_top = SIMD4<Float>(0.62 + 0.16 * hov, 0.08 + 0.04 * hov, 0.10, isDark ? (0.22 + 0.06 * hov) : (0.05 + 0.04 * hov))
+        u.topBase_rimW_fres_lm = SIMD4<Float>(isDark ? 0.02 : 0.0, 1.05, 0.025, 0)
+        u.sh_soft_off_flush = SIMD4<Float>(0.04 + 0.03 * hov, 10 * f, 5 * f, 0)
+        u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0.10)
+        u.color_textured = SIMD4<Float>(fill.x, fill.y, fill.z, 0)
+        u.border_alpha = SIMD4<Float>(1, 1, 1, isDark ? (isHovered ? 0.28 : 0.16) : 0.0)
+        u.outline = isDark ? SIMD4<Float>(0, 0, 0, 0) : SIMD4<Float>(0, 0, 0, 0.08)
+        u.borderW_outW_ref_mag = SIMD4<Float>(isDark ? 0.85 : 0, isDark ? 0 : 0.6, 0, 0)
+        u.extra.y = coverage
+        return u
     }
 
     var body: some View {
@@ -369,51 +423,7 @@ struct LiquidGlassButtonGroup<Content: View>: View {
                     }
                     view.onDrawEngine = { [weak sim] _, _, tokens, isDark, sizePt in
                         guard let s = sim else { return nil }
-                        // Size the body from the canvas actually being drawn, not the
-                        // GeometryReader size captured at configure time: when the content
-                        // changes width (a back pill whose title changes), the two disagree
-                        // for a frame and the body was drawn past the canvas edge, cut flat.
-                        let w = max(Double(sizePt.width) - Self.pad * 2, 20)
-                        let h = max(Double(sizePt.height) - Self.pad * 2, 20)
-                        // GlassLayer's lens() for the group's one body: tinted glass in the
-                        // group's colour (white; the app's dark fill as its `bg-*` on dark),
-                        // and a stack's shadow brought back to one item's (STACKED).
-                        var layer = LGLayerState()
-                        layer.press = s.press
-                        layer.growX = s.hoverX
-                        layer.growY = s.hoverY
-                        layer.scale = s.scale
-                        layer.flash = s.flash
-                        var optics = LGOptics()
-                        if orientation == .vertical {
-                            optics.shadowOffset = 0.35
-                            optics.shadowSoftness = 0.35
-                        }
-                        let fill: SIMD3<Float> = isDark ? AppearanceStore.shared.palette.dark(SIMD3<Float>(darkFill, darkFill, darkFill + 0.01)) : SIMD3<Float>(1, 1, 1)
-                        var u = lgLayerUniforms(
-                            layer, w: w, h: h, padX: Self.pad, padTop: Self.pad,
-                            corner: orientation == .vertical ? (cornerRadius ?? 20) : cornerRadius,
-                            swell: true, optics: optics, tint: 0.6, surface: tokens.surface,
-                            tinted: fill,
-                            growCap: orientation == .vertical ? 3 : nil
-                        )
-                        // Cyrus's tuned group material (values in units of refH / 80, as tuned).
-                        let refH = cornerRadius != nil ? min(min(w, h), 40.0) : min(w, h)
-                        let f = Float(max(refH / 80, 0.05) / (h / LGLayer.designHeight))
-                        let pc = Float(min(max(s.press.x, 0), 1))
-                        let hov = Float(min(max(s.hoverX.x, 0), 1))
-                        let bevel = min((34 + 28 * pc) * f, u.unit_devPx_rad_bev.z * 1.15)
-                        u.unit_devPx_rad_bev.w = bevel
-                        u.bodyX_band_css_fRad.y = cornerRadius != nil ? bevel * 0.35 : 0
-                        u.rim_caustic_in_top = SIMD4<Float>(0.62 + 0.16 * hov, 0.08 + 0.04 * hov, 0.10, isDark ? (0.22 + 0.06 * hov) : (0.05 + 0.04 * hov))
-                        u.topBase_rimW_fres_lm = SIMD4<Float>(isDark ? 0.02 : 0.0, 1.05, 0.025, 0)
-                        u.sh_soft_off_flush = SIMD4<Float>(0.04 + 0.03 * hov, 10 * f, 5 * f, 0)
-                        u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0.10)
-                        u.color_textured = SIMD4<Float>(fill.x, fill.y, fill.z, 0)
-                        u.border_alpha = SIMD4<Float>(1, 1, 1, isDark ? (isHovered ? 0.28 : 0.16) : 0.0)
-                        u.outline = isDark ? SIMD4<Float>(0, 0, 0, 0) : SIMD4<Float>(0, 0, 0, 0.08)
-                        u.borderW_outW_ref_mag = SIMD4<Float>(isDark ? 0.85 : 0, isDark ? 0 : 0.6, 0, 0)
-                        return u
+                        return uniforms(s, tokens: tokens, isDark: isDark, sizePt: sizePt, isHovered: isHovered)
                     }
                 }
                 .frame(width: w + Self.pad * 2, height: h + Self.pad * 2)
@@ -655,7 +665,7 @@ final class LGGrowDriver: ObservableObject {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
                 ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let l = screen.displayLink(target: self, selector: #selector(tick(_:)))
-        l.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        l.preferredFrameRateRange = .motion
         l.add(to: .main, forMode: .common)
         link = l
         last = 0
@@ -1068,7 +1078,7 @@ final class LiquidGlassGatherView: NSView {
         startTime = CACurrentMediaTime()
         displayLink?.invalidate()
         let link = self.displayLink(target: self, selector: #selector(tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.preferredFrameRateRange = .motion
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -1315,8 +1325,6 @@ final class MenuHoverScope: ObservableObject {
 /// Message reactions offered at the top of a message's context menu.
 enum MessageReactions {
     static let all = ["👌", "❌", "❓", "👍", "👎", "❤️", "🎉", "👀", "🚀", "🙏"]
-    /// First three reactions surfaced in a message bubble's hover quick-react pill.
-    static let quick = Array(all.prefix(3))
 }
 
 /// The emoji row at the top of a context menu: horizontally scrollable strip
@@ -1364,66 +1372,6 @@ struct LGReactionRow: View {
                 }
             }
             .padding(.horizontal, MenuCard.pickerRowPad - 4)
-        }
-    }
-}
-
-/// Compact Liquid Glass pill offering the first three reactions (`👌`, `❌`, `❓`)
-/// perched at the top-right corner of a hovered message bubble.
-struct QuickReactionPill: View {
-    let selected: [String]
-    let pick: (String) -> Void
-    var onHoverChange: ((Bool) -> Void)? = nil
-
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var hovered: String? = nil
-    @State private var pillHovered = false
-    @State private var id = UUID()
-
-    private var ink: Color { colorScheme == .dark ? .white : .black }
-
-    var body: some View {
-        LiquidGlassButtonGroup(orientation: .horizontal, hovered: pillHovered) {
-            HStack(spacing: 2) {
-                ForEach(MessageReactions.quick, id: \.self) { emoji in
-                    let on = selected.contains(emoji)
-                    let isHovered = hovered == emoji
-                    Button {
-                        ReactionPickSource.picked(emoji, in: id)
-                        pick(emoji)
-                    } label: {
-                        Text(emoji)
-                            .font(.system(size: (emoji == "❌" || emoji == "❓") ? 10.5 : 12))
-                            .scaleEffect(isHovered ? MessageMotion.emojiHoverScale : 1)
-                            .animation(MessageMotion.emojiHover.animation, value: isHovered)
-                            .modifier(ReactionPickSource(picker: id, emoji: emoji))
-                            .frame(width: 22, height: 22)
-                            .background {
-                                if on {
-                                    Circle().fill(ink.opacity(0.08))
-                                }
-                            }
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { inside in
-                        if inside {
-                            if hovered != emoji {
-                                hovered = emoji
-                                Haptics.alignment()
-                            }
-                        } else if hovered == emoji {
-                            hovered = nil
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 1)
-        }
-        .arrowCursor()
-        .onHover { inside in
-            pillHovered = inside
-            onHoverChange?(inside)
         }
     }
 }

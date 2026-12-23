@@ -714,6 +714,9 @@ enum ChatGlassStatic {
     /// The menu bar card: the desktop is behind the bubbles, so the fill is
     /// denser, to keep the text readable on any wallpaper.
     case card
+    /// The notch's thread: the panel's faint fill and hairline
+    /// (`AnswerBubbleBackground`, `QuestionBubbleBackground`), not glass.
+    case panel
 }
 
 private struct ChatGlassStaticKey: EnvironmentKey {
@@ -763,6 +766,7 @@ extension GlassMaterial {
         case (.card, _):
             if #available(macOS 26.0, *) { return .clear }
             base = (light ? palette.mist : palette.smoke, 0.46)
+        case (.panel, _): return .clear
         }
         return Color(nsColor: base.color).opacity(base.alpha)
     }
@@ -885,8 +889,9 @@ struct StaticGlassSnapshot: NSViewRepresentable {
         private var level = GlassStore.shared.settled
         private var lastDraw: CFTimeInterval = 0
         private var redrawQueued = false
-        /// Room around the bubble for the light-mode shadow (blur 2.5, 1 pt down).
-        private static let margin: CGFloat = 5
+        /// Room around the bubble for its shadow: the light-mode glass's (blur
+        /// 2.5, 1 pt down), or the panel's (blur 8, 3 pt down).
+        private var margin: CGFloat { inputs?.backdrop == .panel ? 24 : 5 }
         /// Sizes changing faster than this are stretched, then drawn once settled.
         private static let settle: CFTimeInterval = 0.15
 
@@ -930,7 +935,7 @@ struct StaticGlassSnapshot: NSViewRepresentable {
 
         override func layout() {
             super.layout()
-            let m = Self.margin
+            let m = margin
             picture.frame = bounds.insetBy(dx: -m, dy: -m)
             guard let inputs, bounds.width > 0, bounds.height > 0 else { return }
             placeBlur(inputs)
@@ -1053,10 +1058,22 @@ struct StaticGlassSnapshot: NSViewRepresentable {
             }
         }
 
+        @ViewBuilder
+        private func drawing(_ inputs: Inputs) -> some View {
+            let shape = RoundedRectangle(cornerRadius: inputs.radius, style: .continuous)
+            if inputs.backdrop != .panel {
+                SmokedGlassDrawing(radius: inputs.radius, tint: inputs.tint)
+            } else if let tint = inputs.tint {
+                QuestionBubbleBackground(shape: shape, tint: tint)
+            } else {
+                AnswerBubbleBackground(shape: shape)
+            }
+        }
+
         private func draw(_ inputs: Inputs, scale: CGFloat) {
             let size = bounds.size
-            let m = Self.margin
-            let view = SmokedGlassDrawing(radius: inputs.radius, tint: inputs.tint)
+            let m = margin
+            let view = drawing(inputs)
                 .frame(width: size.width, height: size.height)
                 .padding(m)
                 .environment(\.colorScheme, inputs.scheme)

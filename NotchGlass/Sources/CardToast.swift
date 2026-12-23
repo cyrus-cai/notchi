@@ -21,6 +21,7 @@ final class WindowFlight: NSObject {
         from = window.frame.origin
         to = target
         let link = screen.displayLink(target: self, selector: #selector(step))
+        link.preferredFrameRateRange = .motion
         link.add(to: .main, forMode: .common)
         self.link = link
     }

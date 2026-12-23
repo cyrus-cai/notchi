@@ -3762,6 +3762,22 @@ enum CredentialVault {
         (all()[ref]?["values"] as? [String: String])?[field]
     }
 
+    /// A saved entry without its values, for the sidebar's list.
+    struct Login: Identifiable {
+        let id: String
+        let site: String
+        let savedAt: Date
+    }
+
+    /// Every saved entry, newest first.
+    static func logins() -> [Login] {
+        all().compactMap { ref, entry in
+            guard let site = entry["site"] as? String else { return nil }
+            return Login(id: ref, site: site,
+                         savedAt: Date(timeIntervalSince1970: entry["savedAt"] as? Double ?? 0))
+        }.sorted { $0.savedAt > $1.savedAt }
+    }
+
     static func token(ref: String, field: String) -> String { "{{cred:\(ref).\(field)}}" }
 
     /// 20 random characters with at least one lowercase letter, uppercase

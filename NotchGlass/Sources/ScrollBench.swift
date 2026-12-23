@@ -287,6 +287,7 @@ final class OffscreenScrollBench {
             let info = (note.userInfo as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
             MainActor.assumeIsolated {
                 guard current == nil, let out = info["out"] else { return }
+                if info["mode"] == "island" { IslandMotionBench.run(model: model, info: info, out: out); return }
                 let bench = OffscreenScrollBench(model: model, info: info, out: out)
                 current = bench
                 bench.start()
@@ -307,6 +308,7 @@ final class OffscreenScrollBench {
     private var restUntil: CFTimeInterval = 0
     private var flickDirection: CGFloat = -1
     private var lastTick: CFTimeInterval = 0
+    private var savedThreadScroll: NSScrollView?
     private var savedTableOff = false
     private var savedNativeOff = false
     private var savedTuckOff = false
@@ -315,6 +317,7 @@ final class OffscreenScrollBench {
     private var observer: CFRunLoopObserver?
     private var wokeAt: CFTimeInterval = 0
     private var spans: [Double] = []
+    private var lastChurn: CFTimeInterval = 0
 
     private init(model: NotchModel, info: [String: String], out: String) {
         self.model = model
@@ -339,9 +342,22 @@ final class OffscreenScrollBench {
             startSidebar(size: size)
             return
         }
-        let conversation = WorkspaceWindowController.benchConversation(model: model, size: size)
-        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -20000, y: -20000), size: conversation.size),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
+        // `surface`: the notch's thread, the list at the card's size, or the
+        // Notchi window's (default).
+        let conversation: (view: AnyView, size: NSSize)
+        switch info["surface"] {
+        case "notch":
+            savedThreadScroll = model.threadScrollView
+            conversation = NotchBody.benchThread(model: model)
+        case "card":
+            conversation = WorkspaceWindowController.benchConversation(model: model, size: NSSize(
+                width: NotchMetrics.chatWidth + WorkspaceMetrics.columnMargin * 2, height: WorkspaceMetrics.titlebarHeight + 360))
+        default:
+            conversation = WorkspaceWindowController.benchConversation(model: model, size: size)
+        }
+        let window = OffscreenSettingsShot.ParkedWindow(
+            contentRect: NSRect(origin: NSPoint(x: -20000, y: -20000), size: conversation.size),
+            styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSApp.effectiveAppearance
         window.contentView = NSHostingView(rootView:
@@ -349,7 +365,37 @@ final class OffscreenScrollBench {
                 .environmentObject(Localization.shared)
                 .notchTooltipClipBox())
         self.window = window
-        settle(rounds: 30) { [weak self] in self?.begin() }
+        if info["mode"] == "shots", let dir = info["frames"] {
+            window.isExcludedFromWindowsMenu = true
+            window.collectionBehavior = [.stationary, .ignoresCycle, .transient]
+            if info["surface"] == "notch" { window.backgroundColor = .black }
+            window.orderFrontRegardless()
+            window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+            settle(rounds: 30) { [weak self] in self?.shoot(dir, back: [0, 900, 2500, 6000, 12000]) }
+            return
+        }
+        // `rest`: seconds the list stands still before the scroll.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (Double(info["rest"] ?? "") ?? 0)) { [weak self] in
+            self?.settle(rounds: 30) { [weak self] in self?.begin() }
+        }
+    }
+
+    // MARK: Pictures of the list
+
+    /// The list at each distance from its end, one picture each in `dir`.
+    private func shoot(_ dir: String, back: [CGFloat]) {
+        guard let s = longestScroll(), let doc = s.documentView else { finish(error: "no-scrollable-list"); return }
+        guard let distance = back.first else { finish(error: nil); return }
+        let clip = s.contentView
+        // As a reader's scroll: any other move goes back to the end.
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: s)
+        clip.scroll(to: NSPoint(x: 0, y: max(0, doc.frame.height - clip.bounds.height - distance)))
+        s.reflectScrolledClipView(clip)
+        settle(rounds: 12) { [weak self] in
+            guard let self, let window = self.window else { return }
+            self.recorder = MotionRecorder(window: window, name: dir + "/\(self.info["surface"] ?? "window")-\(Int(distance))", seconds: 0.03)
+            self.settle(rounds: 4) { self.shoot(dir, back: Array(back.dropFirst())) }
+        }
     }
 
     // MARK: The Threads column opening and closing
@@ -466,6 +512,11 @@ final class OffscreenScrollBench {
         lastTick = now
         guard now - started < duration, let s = scroll, let doc = s.documentView else { finish(error: nil); return }
         if sidebar { sidebarTick(now: now); return }
+        // The page redrawn while it scrolls, as any change of the model does.
+        if let churn = Double(info["churn"] ?? ""), churn > 0, now - lastChurn > 1 / churn {
+            lastChurn = now
+            NotchBody.benchStore?.objectWillChange.send()
+        }
         let t0 = CACurrentMediaTime()
         let clip = s.contentView
         let maxY = max(0, doc.frame.height - clip.bounds.height)
@@ -508,7 +559,7 @@ final class OffscreenScrollBench {
         if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
         let elapsed = (CACurrentMediaTime() - started) * 1000
         if let scroll { NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll) }
-        var line = "mode=\(info["mode"] ?? "steady") table=\(MenuBarChat.tableOff ? 0 : 1) native=\(MenuBarChat.nativeRowsOff ? 0 : 1) tuck=\(ComposerTuck.off ? 0 : 1)"
+        var line = "surface=\(info["surface"] ?? "window") mode=\(info["mode"] ?? "steady") table=\(MenuBarChat.tableOff ? 0 : 1) native=\(MenuBarChat.nativeRowsOff ? 0 : 1) tuck=\(ComposerTuck.off ? 0 : 1)"
         if let error {
             line += " error=\(error)"
         } else if !steps.isEmpty {
@@ -554,6 +605,7 @@ final class OffscreenScrollBench {
         window?.contentView = nil
         window?.close()
         window = nil
+        if info["surface"] == "notch" { model.threadScrollView = savedThreadScroll }
         MenuBarChat.tableOff = savedTableOff
         MenuBarChat.nativeRowsOff = savedNativeOff
         ComposerTuck.off = savedTuckOff
@@ -600,13 +652,42 @@ private struct SentBubbleSheet: View {
     }
 }
 
+/// A code block and a table as they sit in an answer, on glass and on the panel.
+/// `scripts/settings-shot.sh <dir> Wells`.
+private struct WellSheet: View {
+    var body: some View {
+        HStack(alignment: .top, spacing: 24) {
+            column.environment(\.chatGlassStatic, .window).environment(\.chatBubbleGlass, true)
+            column
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var column: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            AnswerCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("优化后的句子：").sfFont(Tokens.TypeSize.form)
+                    MarkdownBlockRow(block: .code(language: nil, text: "Thanks for reaching out. I've downloaded RecQ and been trying it out, and yes, I'd love a license."),
+                                     baseFont: Tokens.TypeSize.form)
+                }
+            }
+            MarkdownBlockRow(block: .table(header: ["Plan", "Price"], rows: [["Monthly", "$5"], ["Yearly", "$48"]]),
+                             baseFont: Tokens.TypeSize.form)
+        }
+        .frame(width: 380, alignment: .leading)
+    }
+}
+
 /// A small thread of made-up messages in the real list, composer and chips,
 /// for looking at the motion frame by frame: a send, a reaction, a delete.
 /// `settings-shot-post post open=Motion frames=<dir> out=<file>`. No thread of the user's
 /// is read or written.
 @MainActor
 private final class MotionSheet: ObservableObject {
-    struct Row: Identifiable { let id = UUID(); let text: String; var reactions: [String] = [] }
+    struct Row: Identifiable { let id = UUID(); let text: String; var reactions: [String] = []; var answer = false }
     @Published var rows: [Row] = [
         "早上好", "今天下午三点开会，记得带上上周的数据。", "How long does the subway take to the airport?",
         "约 40 分钟。", "那我两点出发。", "好的，路上小心。", "帮我把会议纪要发给大家", "已经发了。",
@@ -622,7 +703,15 @@ private final class MotionSheet: ObservableObject {
 
     let glass: ChatGlassStatic
 
-    init(table: Bool, glass: ChatGlassStatic) { self.table = table; self.glass = glass }
+    /// For `playMoves`: some rows are AppKit's.
+    let moves: Bool
+
+    init(moves: Bool, table: Bool, glass: ChatGlassStatic) {
+        self.moves = moves
+        self.table = table
+        self.glass = glass
+        if moves { rows[4] = Row(text: "第一条气泡。\n\n第二条气泡，**只拉这条**。\n\n第三条气泡。", answer: true) }
+    }
 
     func send(_ text: String) {
         let row = Row(text: text)
@@ -632,6 +721,53 @@ private final class MotionSheet: ObservableObject {
             flyingUser: .init(id: row.id, text: text, isAgent: false, savedOnly: false))
         scroll.armArrivalPush()
         rows.append(row)
+    }
+
+    /// The rows AppKit draws: the first three.
+    func native(_ id: UUID) -> NativeMessageRow.Content? {
+        guard let i = rows.firstIndex(where: { $0.id == id }), i < 3 else { return nil }
+        return .init(id: id, kind: .question(text: rows[i].text, tint: .clear), font: Tokens.TypeSize.reading,
+                     color: Tokens.text2, sentAt: nil, tightTop: false, menu: { [] })
+    }
+
+    /// The light a jump leaves, on an AppKit row, a SwiftUI one and one bubble
+    /// of an answer; and the lookups.
+    func playMoves(in window: NSWindow, frames dir: String) {
+        func at(_ t: Double, _ run: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: run) }
+        var log: [String] = []
+        func check(_ name: String, _ ok: Bool) { log.append((ok ? "ok   " : "FAIL ") + name) }
+        at(0.5) {
+            self.recorder = MotionRecorder(window: window, name: dir + "/light", seconds: 3.7)
+            MessageJumps.shared.light(self.rows[1].id)
+        }
+        at(4.8) {
+            self.recorder = MotionRecorder(window: window, name: dir + "/light2", seconds: 0.8)
+            MessageJumps.shared.light(self.rows[6].id)
+        }
+        at(6) {
+            self.recorder = MotionRecorder(window: window, name: dir + "/partlight", seconds: 0.8)
+            MessageJumps.shared.light(self.rows[4].id, quote: "第二条气泡，只拉这条。")
+        }
+        at(7.5) {
+            typealias T = NotchModel.Turn
+            let long = String(repeating: "长消息 with words ", count: 60)
+            let t = [T(role: "user", text: "hello"), T(role: "assistant", text: "**Hello** there"), T(role: "user", text: "hello"),
+                     T(role: "assistant", text: long), T(role: "user", text: "last")]
+            let end = t[4].id
+            check("the nearest same message", NotchModel.quoted("hello", before: end, in: t) == t[2].id)
+            check("one before the reply only", NotchModel.quoted("hello", before: t[2].id, in: t) == t[0].id)
+            check("an answer's plain text", NotchModel.quoted(NotchModel.replyQuote(for: t[1]), before: end, in: t) == t[1].id)
+            check("a cut quote", NotchModel.quoted(NotchModel.replyQuote(for: t[3]), before: end, in: t) == t[3].id)
+            let card = [T(role: "assistant", text: "看这页\n\n[标题](https://example.com/a)"), T(role: "user", text: "x")]
+            check("a link card", NotchModel.quoted("另一个标题\nhttps://example.com/a", before: card[1].id, in: card) == card[0].id)
+            check("nothing to find", NotchModel.quoted("absent", before: end, in: t) == nil)
+            var remote = T(role: "user", text: "from the phone"); remote.fromTelegram = true
+            check("an answer came in", NotchModel.cameIn(after: end, in: t + [T(role: "assistant", text: "a")]) == 1)
+            check("a phone exchange came in", NotchModel.cameIn(after: end, in: t + [remote, T(role: "assistant", text: "a")]) == 2)
+            check("sent here", NotchModel.cameIn(after: end, in: t + [T(role: "user", text: "b")]) == nil)
+            check("another thread", NotchModel.cameIn(after: UUID(), in: t) == nil)
+            try? log.joined(separator: "\n").write(toFile: dir + "/done", atomically: true, encoding: .utf8)
+        }
     }
 
     func play(in window: NSWindow, frames dir: String) {
@@ -671,7 +807,7 @@ private struct MotionSheetView: View {
             if sheet.table {
                 MessageTable(controller: sheet.controller, ids: sheet.rows.map(\.id), gap: 8, topInset: 8, bottomInset: 8,
                              sideInset: 8, minHeight: nil, scrollEnabled: true, trackpadGain: 1, search: sheet.search,
-                             estimate: { _ in 44 }, native: { _ in nil },
+                             estimate: { _ in 44 }, native: { sheet.moves ? sheet.native($0) : nil },
                              row: { id in AnyView(byID[id].map(row)) },
                              rowsHeightChanged: { _ in },
                              scrollViewReady: { [sheet] view in sheet.scroll.view = view; sheet.scroll.scrollToEnd() })
@@ -707,7 +843,7 @@ private struct MotionSheetView: View {
 
     private func row(_ row: MotionSheet.Row) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            UserQuestionBubble(text: row.text)
+            if row.answer { AssistantTurnView(text: row.text, turnID: row.id) } else { UserQuestionBubble(text: row.text) }
             if !row.reactions.isEmpty { ReactionChips(turnID: row.id, reactions: row.reactions) }
         }
         .modifier(MessageFlightRow(turnID: row.id))
@@ -768,6 +904,49 @@ final class OffscreenSettingsShot {
         override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     }
 
+    /// Works the drawn page without the user's pointer or keyboard:
+    /// `do=click x= y=` (points from the top left), `do=type text=`,
+    /// `do=return`, `do=escape`. Presses go through `NSApp.sendEvent`, so the
+    /// app's event monitors see them.
+    private static func perform(_ act: String, _ info: [String: String], in window: NSWindow) {
+        let point = NSPoint(x: Double(info["x"] ?? "") ?? 0,
+                            y: window.frame.height - (Double(info["y"] ?? "") ?? 0))
+        func event(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: type == .mouseMoved ? 0 : 1, pressure: 1)
+        }
+        let editor = window.firstResponder as? NSTextView
+        switch act {
+        case "click":
+            guard let down = event(.leftMouseDown), let up = event(.leftMouseUp) else { return }
+            // A text field tracks the press until the release, so that is queued first.
+            NSApp.postEvent(up, atStart: false)
+            NSApp.sendEvent(down)
+        case "type": editor?.insertText(info["text"] ?? "", replacementRange: editor?.selectedRange() ?? NSRange())
+        case "state":
+            var lines = ["first \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nil")"]
+            func walk(_ v: NSView) {
+                if let f = v as? NSTextField {
+                    lines.append("field \(f.stringValue) editor=\(f.currentEditor() != nil)")
+                }
+                for area in v.trackingAreas {
+                    lines.append("area \(type(of: v)) owner=\(area.owner.map { String(describing: type(of: $0)) } ?? "nil") \(area.rect) \(area.options.rawValue)")
+                }
+                v.subviews.forEach(walk)
+            }
+            window.contentView.map(walk)
+            try? lines.joined(separator: "\n").write(toFile: info["out"] ?? "/dev/null", atomically: true, encoding: .utf8)
+        case "avatar":
+            // For the page only: the Signal chat keeps its picture.
+            if let path = info["path"] { BotAvatar.shared.set(from: URL(fileURLWithPath: path), tellsSignal: false) }
+            else { BotAvatar.shared.restoreStandard(tellsSignal: false) }
+        case "return": editor?.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        case "escape": editor?.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        default: break
+        }
+    }
+
     static func install(model: NotchModel) {
         DistributedNotificationCenter.default().addObserver(forName: request, object: nil, queue: .main) { note in
             let info = (note.userInfo as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
@@ -778,6 +957,39 @@ final class OffscreenSettingsShot {
     /// `open` with a page's raw name draws it and writes the window's number to
     /// `out`; `close` puts the page the user was on back.
     private static var savedSection: String?
+    private static var identityRecorder: MotionRecorder?
+
+    /// The header's name through a round: thinking, two tools with a gap
+    /// between them, a tool too short to show, then the answer.
+    private struct IdentityScript: View {
+        let plays: Bool
+        var hovers = false
+        @State private var hovering = false
+        @State private var status: HeaderStatus?
+        private let answerID = UUID()
+
+        var body: some View {
+            BotIdentityChip(status: status, hovering: hovering)
+                .task {
+                    if hovers {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        hovering = true
+                        try? await Task.sleep(for: .seconds(2))
+                        hovering = false
+                        return
+                    }
+                    guard plays else { return }
+                    let steps: [(Double, String?)] = [
+                        (1.3, ""), (1.1, L("agent.activity.search")), (0.9, ""), (0.2, L("agent.activity.composing")),
+                        (0.1, "x"), (0.1, L("agent.activity.composing")), (1.0, nil),
+                    ]
+                    for (wait, next) in steps {
+                        try? await Task.sleep(for: .seconds(wait))
+                        status = next.map { HeaderStatus(answerID: answerID, question: "看看今天有什么安排，再查一下去机场怎么走", step: $0) }
+                    }
+                }
+        }
+    }
     private static func handle(_ info: [String: String], model: NotchModel) {
         if info["close"] != nil {
             window?.orderOut(nil)
@@ -785,6 +997,10 @@ final class OffscreenSettingsShot {
             window = nil
             if let savedSection { model.settingsSection = savedSection }
             savedSection = nil
+            return
+        }
+        if let act = info["do"] {
+            if let window { perform(act, info, in: window) }
             return
         }
         guard let page = info["open"], let out = info["out"] else { return }
@@ -806,11 +1022,14 @@ final class OffscreenSettingsShot {
             switch page {
             case "Bubble":
                 parked.contentView = NSHostingView(rootView: SentBubbleSheet().environmentObject(Localization.shared))
+            case "Wells":
+                parked.contentView = NSHostingView(rootView: WellSheet().environmentObject(Localization.shared))
             case "Motion":
-                let sheet = MotionSheet(table: info["list"] != "swiftui", glass: info["list"] == "card" ? .card : .window)
+                let sheet = MotionSheet(moves: info["part"] == "moves", table: info["list"] != "swiftui", glass: info["list"] == "card" ? .card : .window)
                 parked.contentView = NSHostingView(rootView: MotionSheetView(sheet: sheet).environmentObject(Localization.shared))
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                    if let dir = info["frames"] { sheet.play(in: parked, frames: dir) }
+                    guard let dir = info["frames"] else { return }
+                    if info["part"] == "moves" { sheet.playMoves(in: parked, frames: dir) } else { sheet.play(in: parked, frames: dir) }
                 }
             case "CommandMenu", "CommandMenuOnWhite":
                 // With nothing typed, the menu lists every row.
@@ -820,6 +1039,108 @@ final class OffscreenSettingsShot {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(white: page == "CommandMenu" ? 0.12 : 1))
                     .environmentObject(Localization.shared))
+            case "Activity", "Approvals", "Identity", "Drawer", "DrawerThread", "ApprovalsSheet":
+                // The sidebar on the window's background: a tab of the docked
+                // column, the drawer, or sample approvals.
+                // The drawers have the header's chips over their corner.
+                let drawer = page.hasPrefix("Drawer")
+                let store = NotchModel.SidePageStore()
+                if page == "DrawerThread" { store.activeSubThreadID = ScheduledRoutine.all().first?.threadID }
+                let sidebar: AnyView = page == "ApprovalsSheet" ? AnyView(SidebarApprovalsSheet()) : AnyView(RoutinesPanel(
+                    homeTab: page == "Approvals" ? .approvals : page == "Identity" ? .identity : .activity,
+                    model: model, sidePage: store, onClose: {},
+                    copies: { AnyView(EmptyView()) }, subThread: { _ in AnyView(EmptyView()) },
+                    docked: !drawer))
+                let light = info["look"] == "light"
+                let chip = { (icon: String) in
+                    GlassSegmentCluster.Segment(id: icon, tooltip: "", action: {}) { Image(icon: icon) }
+                }
+                parked.contentView = NSHostingView(rootView: sidebar
+                    .overlay(alignment: .topTrailing) {
+                        if drawer {
+                            GlassSegmentCluster(segments: ["plus", "pin", "xmark"].map(chip))
+                                .padding(.top, NotchBody.panelPadding)
+                                .padding(.trailing, NotchBody.panelPadding + NotchBody.resultSideInset)
+                        }
+                    }
+                    .background(Color(white: light ? 0.97 : 0.12))
+                    .environment(\.colorScheme, light ? .light : .dark)
+                    .environmentObject(Localization.shared))
+            case "IdentityRow":
+                // The conversation's header row over message text: the card's
+                // on white and on dark, then the island's.
+                let chip = { (icon: String) in
+                    GlassSegmentCluster.Segment(id: icon, tooltip: "", action: {}) { Image(icon: icon) }
+                }
+                let row = { (back: Bool, light: Bool) in
+                    Text(String(repeating: "说明有人在拿你的邮箱试，别点邮件里的链接。", count: 6))
+                        .font(.sf(Tokens.TypeSize.form))
+                        .padding(10)
+                        .overlay(alignment: .top) {
+                            CenteredHeaderRow(spacing: back ? 10 : 6) {
+                                ZStack { if back { GlassBackButton(size: 32) {} } }
+                                IdentityScript(plays: info["frames"] != nil && (info["all"] != nil || (light && !back)), hovers: info["hover"] != nil)
+                                GlassSegmentCluster(segments: ["plus", "pin", "xmark"].map(chip))
+                            }
+                            .padding(.top, 10)
+                        }
+                        .padding(14)
+                        .background(Color(white: light ? 0.95 : 0.08))
+                        .environment(\.colorScheme, light ? .light : .dark)
+                }
+                parked.contentView = NSHostingView(rootView: VStack(spacing: 0) {
+                    row(false, true); row(false, false); row(true, false)
+                }
+                .environmentObject(Localization.shared))
+                if let dir = info["frames"] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                        identityRecorder = MotionRecorder(window: parked, name: dir + "/identity", seconds: 6)
+                    }
+                }
+            case "WaitDots":
+                // An answer on its way: with a tool's line, and before any word.
+                let sheet = { (light: Bool) in
+                    VStack(alignment: .leading, spacing: 14) {
+                        AssistantTurnView(text: "", streaming: true, activity: L("agent.activity.search"), orbState: .searching)
+                        ThinkingDots()
+                    }
+                    .environment(\.chatBubbleGlass, true)
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(white: light ? 0.95 : 0.12))
+                    .environment(\.colorScheme, light ? .light : .dark)
+                }
+                parked.contentView = NSHostingView(rootView: VStack(spacing: 0) { sheet(true); sheet(false) }
+                    .environmentObject(Localization.shared))
+            case "Conversation":
+                // The Notchi window's conversation.
+                parked.contentView = NSHostingView(rootView: WorkspaceRootView(model: model, sidePage: model.sidePage)
+                    .environmentObject(Localization.shared)
+                    .notchTooltipClipBox())
+            case "BotName":
+                // The name at rest, under the pointer and as a field: same place, same width.
+                parked.contentView = NSHostingView(rootView: VStack(spacing: 30) {
+                    HStack(spacing: 20) {
+                        BotFace(side: 76, choose: {})
+                        BotFace(side: 76, choose: {}, hovering: true)
+                    }
+                    BotNameEditor(size: Tokens.TypeSize.reading)
+                    BotNameEditor(size: Tokens.TypeSize.reading, hovering: true)
+                    BotNameEditor(size: Tokens.TypeSize.reading, editing: true, draft: BotName.current)
+                    BotNameEditor(size: Tokens.TypeSize.reading, editing: true)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(white: info["look"] == "light" ? 0.97 : 0.12))
+                .environmentObject(Localization.shared))
+            case "TokenBreakdown":
+                parked.contentView = NSHostingView(rootView: LiquidGlassPopupChrome(cornerRadius: 22) {
+                    TokenBreakdown(usage: RequestAudit.shared.proactiveUsageSummary())
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                }
+                .padding(30)
+                .background(Color(white: info["look"] == "light" ? 0.95 : 0.12))
+                .environmentObject(Localization.shared))
             case "History":
                 parked.contentView = WorkspacePageContent.history(model: model, search: HistoryArchiveSearch())
             case "Window":
@@ -847,6 +1168,185 @@ final class OffscreenSettingsShot {
             try? "\(window.windowNumber) \(window.frame) hit=\(hit.map { String(describing: type(of: $0)) } ?? "nil")\n"
                 .write(toFile: out, atomically: true, encoding: .utf8)
         }
+    }
+}
+
+/// The island's own motion, timed off screen: a real `ContentView` in a parked
+/// window opens, pulls into the main thread, folds back and closes through the
+/// model's own calls, on a display key no screen has. Each phase reports the
+/// main thread's turns: a turn longer than a frame is a frame that came late.
+/// `scripts/scroll-bench.sh island`. Refuses to run while a panel is open, and
+/// stops when the user opens one.
+@MainActor
+final class IslandMotionBench {
+    private static var current: IslandMotionBench?
+
+    static func run(model: NotchModel, info: [String: String], out: String) {
+        guard current == nil else { return }
+        guard !model.open else {
+            try? "mode=island error=panel-open\n".write(toFile: out, atomically: true, encoding: .utf8)
+            return
+        }
+        let bench = IslandMotionBench(model: model, info: info, out: out)
+        current = bench
+        bench.start()
+    }
+
+    private let model: NotchModel
+    private let info: [String: String]
+    private let out: String
+    private var window: NSWindow?
+    private var timer: Timer?
+    private var observer: CFRunLoopObserver?
+    private var wokeAt: CFTimeInterval = 0
+    private var phase = "rest"
+    private var phaseStart: CFTimeInterval = 0
+    private var turns: [String: [(at: Double, ms: Double)]] = [:]
+    private var counts: [String: Int] = [:]
+    private var cycle = 0
+    private var recorder: MotionRecorder?
+    private var cycles: Int { Int(info["cycles"] ?? "") ?? 3 }
+    /// The seconds after each step that count as its motion.
+    private static let motion = 0.8
+
+    private init(model: NotchModel, info: [String: String], out: String) {
+        self.model = model
+        self.info = info
+        self.out = out
+    }
+
+    private var listsAtStart = 0
+    /// The motions of one cycle, in order. `pages`: the menus and pages opened
+    /// from the panel instead of the panel's own motions.
+    private var phases: [String] {
+        info["set"] == "pages"
+            ? ["open", "menuOpen", "menuClose", "settings", "settingsBack", "pull", "sideOpen", "sideClose", "closeThread"]
+            : ["open", "pull", "closeThread", "openThread", "fold", "close"]
+    }
+
+    private func start() {
+        listsAtStart = MessageTable.Document.alive
+        model.benchBegin()
+        let width: CGFloat = 760, height = NotchMetrics.canvasHeight
+        let window = OffscreenSettingsShot.ParkedWindow(
+            contentRect: NSRect(x: -20000, y: -20000, width: width, height: height),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.isExcludedFromWindowsMenu = true
+        window.collectionBehavior = [.stationary, .ignoresCycle, .transient]
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.ignoresMouseEvents = true
+        window.appearance = NSAppearance(named: .darkAqua)
+        let hosting = NSHostingView(rootView: ContentView(model: model)
+            .frame(width: width, height: height, alignment: .top)
+            .environmentObject(Localization.shared)
+            .environment(\.notchMetrics, NotchMetrics(canvasWidth: width, displayID: NotchModel.benchDisplay,
+                                                      restHeight: 33, hasHardwareNotch: true,
+                                                      hardwareNotchWidth: 185)))
+        hosting.sizingOptions = []
+        window.contentView = hosting
+        window.orderFrontRegardless()
+        window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        self.window = window
+        let activities: CFRunLoopActivity = [.afterWaiting, .beforeWaiting]
+        observer = CFRunLoopObserverCreateWithHandler(nil, activities.rawValue, true, 0) { [weak self] _, activity in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let now = CACurrentMediaTime()
+                if activity == .afterWaiting {
+                    self.wokeAt = now
+                } else if self.wokeAt > 0 {
+                    // From the step itself when the turn began before it.
+                    if self.phase != "rest", now - self.phaseStart < Self.motion {
+                        self.turns[self.phase, default: []].append((self.wokeAt - self.phaseStart, (now - self.wokeAt) * 1000))
+                    }
+                    self.wokeAt = 0
+                }
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.render() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.step(0) }
+    }
+
+    private func render() {
+        guard phase != "rest", CACurrentMediaTime() - phaseStart < Self.motion else { return }
+        window?.layoutIfNeeded()
+        window?.displayIfNeeded()
+        CATransaction.flush()
+    }
+
+    private func enter(_ name: String) {
+        phase = name
+        phaseStart = CACurrentMediaTime()
+        BenchCount.counts = [:]
+        if cycle == 1, let dir = info["frames"], let window {
+            recorder = MotionRecorder(window: window, name: dir + "/island-\(name)", seconds: Self.motion)
+        }
+    }
+
+    /// One cycle: open, pull into the thread, close from it, reopen on it,
+    /// fold it back, close from the prompt.
+    private func step(_ index: Int) {
+        for (key, n) in BenchCount.counts { counts[phase + "." + key, default: 0] += n }
+        guard cycle < cycles else { finish(error: nil); return }
+        // The user opened a panel of their own.
+        if model.open, model.activeDisplay != NotchModel.benchDisplay { finish(error: "interrupted"); return }
+        let name = phases[index]
+        enter(name)
+        switch name {
+        case "open", "openThread": model.openPanel(on: NotchModel.benchDisplay)
+        case "pull": model.animateThreadPullOpen()
+        case "fold": _ = model.benchCollapse()
+        case "menuOpen": model.showAskModelPicker = true
+        case "menuClose": model.showAskModelPicker = false
+        case "settings": model.showSettings = true
+        case "settingsBack": model.showSettings = false
+        case "sideOpen": model.showRoutines = true
+        case "sideClose": model.showRoutines = false
+        default: model.beginClose()
+        }
+        let next = (index + 1) % phases.count
+        if next == 0 { cycle += 1 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
+            guard let self else { return }
+            if next == 0 { self.model.benchForgetPage() }
+            self.step(next)
+        }
+    }
+
+    private func finish(error: String?) {
+        phase = "rest"
+        timer?.invalidate()
+        if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
+        if model.open, model.activeDisplay == NotchModel.benchDisplay { model.fullClose() }
+        model.benchEnd()
+        var text = "mode=island cycles=\(cycle) lists=\(listsAtStart)->\(MessageTable.Document.alive)" + (error.map { " error=\($0)" } ?? "") + "\n"
+        for name in phases {
+            guard let all = turns[name], !all.isEmpty else { continue }
+            let sorted = all.map(\.ms).sorted()
+            func pct(_ p: Double) -> Double { sorted[min(sorted.count - 1, Int(Double(sorted.count) * p))] }
+            let per = Double(max(cycle, 1))
+            text += name.padding(toLength: 12, withPad: " ", startingAt: 0) + String(
+                format: " p50=%.1f p95=%.1f max=%.0f late>8ms=%.1f late>16ms=%.1f late>33ms=%.1f lost=%.0fms/run",
+                pct(0.5), pct(0.95), sorted.last ?? 0,
+                Double(sorted.filter { $0 > 8.3 }.count) / per, Double(sorted.filter { $0 > 16.7 }.count) / per,
+                Double(sorted.filter { $0 > 33.3 }.count) / per,
+                sorted.reduce(0) { $0 + max(0, $1 - 8.3) } / per)
+            let slow = all.sorted { $0.ms > $1.ms }.prefix(6).map { String(format: "%.0f@%.0f", $0.ms, $0.at * 1000) }
+            text += " slowest(ms@t)=" + slow.joined(separator: ",") + "\n"
+        }
+        text += counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + "\n"
+        window?.contentView = nil
+        window?.close()
+        window = nil
+        try? text.write(toFile: out, atomically: true, encoding: .utf8)
+        Self.current = nil
     }
 }
 #endif

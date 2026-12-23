@@ -601,7 +601,7 @@ private enum PCM16Converter {
     }
 }
 
-/// The mic chip beside + in the composer row. Shows a stop glyph while recording.
+/// The mic chip on the right of the composer row. Shows a stop glyph while recording.
 struct VoiceInputChip: View {
     @ObservedObject var model: NotchModel
     @ObservedObject private var voice = VoiceInput.shared

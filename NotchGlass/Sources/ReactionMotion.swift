@@ -116,9 +116,11 @@ private final class ReactionStage {
     func run(started: @escaping () -> Void, landed: @escaping () -> Void, ended: @escaping () -> Void) {
         self.landed = landed
         self.ended = ended
-        link = ThreadPullDisplayLink(screen: NSScreen.main) { [weak self] _ in
+        // The display the message is on, which need not be the active one.
+        let screen = MotionAnchors.shared.view(.row(key.turn))?.window?.screen
+        link = ThreadPullDisplayLink(screen: screen ?? NSScreen.main) { [weak self] now in
             guard let self else { return false }
-            return self.frame(CACurrentMediaTime(), started: started)
+            return self.frame(now, started: started)
         }
     }
 
@@ -334,47 +336,5 @@ struct PressRipple<S: Shape>: ViewModifier {
 
     private func release() {
         withAnimation(MessageMotion.Timing(curve: .linear, duration: 0.2).animation) { fading = true }
-    }
-}
-
-// MARK: - The pill over a hovered bubble
-
-/// When the hover pill comes and goes: 0.18s after the pointer rests, and 0.3s
-/// after it leaves.
-@MainActor
-final class QuickPillHover {
-    private var timer: Timer?
-    private(set) var shown = false
-    var changed: ((Bool) -> Void)?
-
-    func moved() {
-        guard !shown else { timer?.invalidate(); timer = nil; return }
-        schedule(true)
-    }
-
-    func left() {
-        timer?.invalidate()
-        timer = nil
-        if shown { schedule(false) }
-    }
-
-    func reset() {
-        timer?.invalidate()
-        timer = nil
-        shown = false
-    }
-
-    private func schedule(_ value: Bool) {
-        timer?.invalidate()
-        let t = Timer(timeInterval: value ? MessageMotion.pillShowDelay : MessageMotion.pillHideDelay, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.timer = nil
-                self.shown = value
-                self.changed?(value)
-            }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
     }
 }

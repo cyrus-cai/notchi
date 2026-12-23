@@ -361,8 +361,10 @@ final class AppearanceStore: ObservableObject {
     struct Look: Equatable {
         var paletteVersion: Int
         var textSize: TextSizeChoice
+        /// Rows name the bot: under a reaction, in its own local lines.
+        var botName: String
     }
-    var look: Look { Look(paletteVersion: paletteVersion, textSize: textSize) }
+    var look: Look { Look(paletteVersion: paletteVersion, textSize: textSize, botName: BotName.current) }
 
     private init() {
         let defaults = UserDefaults.standard // internal-state: the three keys below are registered in SettingsRegistry

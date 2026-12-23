@@ -34,6 +34,12 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
     /// window is up, and returns to the Dock setting the user chose after.
     var onVisibilityChange: ((Bool) -> Void)?
 
+    /// Set by the AppDelegate: the window is about to take the conversation.
+    /// Called before any of the opening's work, so the card can start leaving.
+    var onWillTakeConversation: (() -> Void)?
+    /// The window has been put on a screen by a first open.
+    private var placed = false
+
     // The page over the conversation (`WorkspacePage.swift`).
     private(set) var pageLayer: WorkspacePageLayer?
     var settingsView: NSView?
@@ -69,9 +75,12 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         TMPClickProbe.log("present start")
         #endif
         self.model = model
+        onWillTakeConversation?()
         let resolvedSpawn = spawn
             ?? NSApp.windows.first(where: { $0 is NotchPanel && $0.isVisible })?.frame
+        #if DEBUG
         let isNew = window == nil
+        #endif
         let window = self.window ?? makeWindow(model: model)
         let wasShown = window.isVisible && !window.isMiniaturized
         #if DEBUG
@@ -86,11 +95,13 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
             showPage(page, in: window, model: model, focusSearch: focusSearch)
         }
         if window.isMiniaturized { window.deminiaturize(nil) }
+        bringToActiveSpace(window)
         NSApp.activate(ignoringOtherApps: true)
         if wasShown {
             window.makeKeyAndOrderFront(nil)
         } else {
-            if isNew { placeOnScreen(window, near: resolvedSpawn) }
+            if !placed { placeOnScreen(window, near: resolvedSpawn) }
+            placed = true
             reveal(window, from: resolvedSpawn)
         }
         if !wasShown { onVisibilityChange?(true) }
@@ -98,6 +109,19 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         #if DEBUG
         TMPClickProbe.log("present end")
         DispatchQueue.main.async { TMPClickProbe.log("next runloop") }
+        #endif
+    }
+
+    /// Builds and lays out the window without showing it.
+    func prewarm(model: NotchModel) {
+        guard window == nil else { return }
+        self.model = model
+        #if DEBUG
+        TMPClickProbe.log("prewarm start")
+        #endif
+        makeWindow(model: model).contentView?.layoutSubtreeIfNeeded()
+        #if DEBUG
+        TMPClickProbe.log("prewarm end")
         #endif
     }
 
@@ -112,14 +136,28 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// A window asked for comes to the Space the user is on. Activating it where
+    /// it was would switch Spaces and take every other window off the screen.
+    /// Only for this request: afterwards it stays on its Space.
+    private func bringToActiveSpace(_ window: NSWindow) {
+        guard window.isVisible, !window.isOnActiveSpace else { return }
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak window] in
+            window?.collectionBehavior.remove(.moveToActiveSpace)
+        }
+    }
+
     /// The island or the card has just closed while the window is up: the
     /// session comes back here, without taking the keyboard from the app the
-    /// user is in.
+    /// user is in. With Notchi itself in front, the keyboard comes back too.
     func reclaimAfterClose() {
         guard let model, model.workspaceShown, isVisible, !model.open else { return }
         quietReclaim = true
         defer { quietReclaim = false }
         model.claimWorkspace()
+        if NSApp.isActive, NSApp.keyWindow == nil || NSApp.keyWindow is NotchPanel {
+            window?.makeKey()
+        }
     }
 
     /// True during `reclaimAfterClose`: the open that follows leaves the
@@ -142,7 +180,13 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         // The green button fills the screen instead of opening a full-screen
         // Space: a Space of its own would take the window away from the
         // island and the app the user is working in.
-        window.collectionBehavior = [.fullScreenNone, .managed]
+        //
+        // Stage Manager shows one app's windows at a time: an ordinary window
+        // sends every other app's windows to the side when it comes forward,
+        // and goes there itself when the user returns to another app.
+        // `.canJoinAllApplications` puts it on the stage with whatever app is
+        // there, as with Stage Manager off.
+        window.collectionBehavior = [.fullScreenNone, .managed, .canJoinAllApplications]
         window.tabbingMode = .disallowed
         let content = StandaloneWindowStyle.content(
             WorkspaceRootView(model: model, sidePage: model.sidePage)
@@ -190,6 +234,21 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         window.contentView?.wantsLayer = true
         window.alphaValue = 0
         window.makeKeyAndOrderFront(nil)
+        // The window draws its first frame unseen, and the animation starts
+        // after it. Started before, its time ran out while that frame held the
+        // main thread, and the window appeared without it.
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window else { return }
+            window.displayIfNeeded()
+            CATransaction.flush()
+            self.animateReveal(window, from: spawn, reduceMotion: reduceMotion)
+            #if DEBUG
+            TMPClickProbe.log("reveal started")
+            #endif
+        }
+    }
+
+    private func animateReveal(_ window: NSWindow, from spawn: NSRect?, reduceMotion: Bool) {
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = reduceMotion ? 0.12 : 0.24
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -273,6 +332,21 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+extension NSApplication {
+    /// Activates Notchi for `target`, which is about to take the keyboard.
+    ///
+    /// Activation also raises the Notchi window, over the app the user is in.
+    /// A non-activating panel (the island, the card, a pointer-side window)
+    /// takes the keyboard by being key alone, so while the Notchi window is up
+    /// behind another app, Notchi is not activated for one.
+    @MainActor
+    func activate(for target: NSWindow?) {
+        if !isActive, WorkspaceWindowController.shared.isVisible,
+           let target, target.styleMask.contains(.nonactivatingPanel) { return }
+        activate(ignoringOtherApps: true)
+    }
+}
+
 /// The Notchi window's sizes.
 enum WorkspaceMetrics {
     static let defaultSize = NSSize(width: 1080, height: 760)
@@ -284,10 +358,10 @@ enum WorkspaceMetrics {
     /// The least space beside the column.
     static let columnMargin: CGFloat = 28
     /// The Threads column.
-    static let sidebarWidth: CGFloat = 300
+    static let sidebarWidth: CGFloat = 320
     /// Below this window width the Threads column folds away on its own, so
     /// the conversation keeps a usable width.
-    static let sidebarMinWindowWidth: CGFloat = 820
+    static let sidebarMinWindowWidth: CGFloat = 840
     /// The titlebar row: the traffic lights and the header chips, level.
     static let titlebarHeight: CGFloat = 52
     /// Room the traffic lights take at the row's leading end.
@@ -448,9 +522,10 @@ struct WorkspaceRootView: View {
         max(280, min(WorkspaceMetrics.maxColumnWidth, width - WorkspaceMetrics.columnMargin * 2))
     }
 
-    /// The column's leading edge in an area `width` wide.
+    /// The column's leading edge in an area `width` wide. The bubbles and the
+    /// composer are centred, not the column: they leave its trailing part empty.
     private func conversationLeading(in width: CGFloat) -> CGFloat {
-        max(0, (width - columnWidth(in: width)) / 2)
+        max(0, (width - MenuBarChat.windowContentWidth(column: columnWidth(in: width))) / 2)
     }
 
     @ViewBuilder
@@ -461,7 +536,8 @@ struct WorkspaceRootView: View {
             agentDetail(width: column, height: height)
                 .frame(width: width)
         } else {
-            MenuBarChat(model: model, isOpen: true, surface: .window(width: column, height: height))
+            MenuBarChat(model: model, isOpen: true, surface: .window(width: column, height: height),
+                        windowShown: model.workspaceShown)
                 .frame(width: column, height: height, alignment: .bottom)
                 .padding(.leading, conversationLeading(in: width))
         }
@@ -499,7 +575,6 @@ struct WorkspaceRootView: View {
                     .frame(width: 1)
             }
             RoutinesPanel(
-                tab: .copies,
                 model: model,
                 sidePage: sidePage,
                 onClose: {
@@ -524,13 +599,13 @@ struct WorkspaceRootView: View {
     /// The row beside the traffic lights: the ⋯ menu and the Threads toggle at
     /// the conversation's trailing end. The rest of the row moves the window.
     private func titlebar(chatWidth: CGFloat, sidebar: Bool, fits: Bool) -> some View {
-        HStack(spacing: 8) {
-            Color.clear.frame(width: WorkspaceMetrics.trafficLightsWidth)
-            Spacer(minLength: 0)
+        CenteredHeaderRow(spacing: 8) {
+            Color.clear.frame(width: WorkspaceMetrics.trafficLightsWidth, height: 1)
+            BotIdentityChip(status: model.headerStatus(in: model.headerThread))
             headerChips(sidebar: sidebar, fits: fits)
                 .background(GlassToastAnchor())
+                .padding(.trailing, 14)
         }
-        .padding(.trailing, 14)
         .frame(width: chatWidth, height: WorkspaceMetrics.titlebarHeight)
         .background(WindowDragArea())
         .frame(maxWidth: .infinity, alignment: .leading)

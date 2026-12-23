@@ -894,7 +894,7 @@ enum CustomProvider {
         let fmt = DateFormatter()
         fmt.dateStyle = .full
         fmt.timeStyle = .none
-        var prompt = "You are Notchi, an assistant on the user's Mac. Answer briefly "
+        var prompt = "You are \(BotName.persona), an assistant on the user's Mac. Answer briefly "
             + "and directly, in the language the user writes in. Today is "
             + fmt.string(from: Date()) + "."
         if tools.contains(WebSearchTool.toolName) {

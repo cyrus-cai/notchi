@@ -41,6 +41,15 @@ enum Tokens {
     static let switchTint = adaptive(dark: .white.withAlphaComponent(0.74),
                                      light: .controlAccentColor)
 
+    /// A fill that is white in both appearances, each at its own opacity.
+    static func lightWhite(dark: CGFloat, light: CGFloat) -> Color {
+        adaptive(dark: .white.withAlphaComponent(dark), light: .white.withAlphaComponent(light))
+    }
+
+    /// The floor of a block set inside content: code, tables, media, notices.
+    /// Always drawn with a hairline rim, which is its edge in light mode.
+    static let wellFill = lightWhite(dark: 0.05, light: 0.70)
+
     // MARK: Recessed surface
     //
     // The flat chip surface worn by controls that sit INSIDE a panel rather than
@@ -52,16 +61,18 @@ enum Tokens {
     // Two states, one recipe: a faint white floor with a hairline rim at rest,
     // both lifting together when the control is hovered/focused. Route new
     // recessed controls through `recessedSurface` rather than hand-picking a pair.
-    static let recessFill    = ink.opacity(0.06)
-    static let recessFillLit = ink.opacity(0.10)
+    // In light mode the floor is white, like the popup buttons and the selected
+    // sidebar row: ink at these opacities reads as grey on a light panel.
+    static let recessFill    = lightWhite(dark: 0.06, light: 0.80)
+    static let recessFillLit = lightWhite(dark: 0.10, light: 1)
     static let recessRim     = ink.opacity(0.12)
     static let recessRimLit  = ink.opacity(0.22)
 
     /// The same surface one step louder, for the *primary* action of a screen —
     /// the onboarding's Next/Ask, Settings' "Connect OpenRouter". One rung above
     /// the recessed rest so the eye lands on it first; it still answers a hover.
-    static let prominentFill    = ink.opacity(0.12)
-    static let prominentFillLit = ink.opacity(0.18)
+    static let prominentFill    = lightWhite(dark: 0.12, light: 1)
+    static let prominentFillLit = lightWhite(dark: 0.18, light: 1)
     static let prominentRim     = ink.opacity(0.22)
     static let prominentRimLit  = ink.opacity(0.32)
 
@@ -906,15 +917,29 @@ struct NotchScrollView<Content: View>: View {
     }
 }
 
+/// Behind a scroller's content: whether the reader is within `slack` points of
+/// its end, reported only when that changes. A `GeometryReader` preference in
+/// the scroller's space ran through SwiftUI on every scroll frame instead.
+struct ScrollTailReader: View {
+    var slack: CGFloat
+    var changed: (Bool) -> Void
+
+    var body: some View {
+        ScrollEdgeOverflowObserver(axis: .vertical, endSlack: slack) { _, more in changed(!more) }
+    }
+}
+
 /// Observes the enclosing `NSScrollView`'s clip bounds and document size to
 /// report whether off-screen content exists past the start (top/leading) and
 /// end (bottom/trailing) edges. Only fires when the boolean pair changes, so
 /// mid-scroll frames trigger zero SwiftUI re-renders.
 private struct ScrollEdgeOverflowObserver: NSViewRepresentable {
     var axis: ScrollEdgeFade.Axis
+    /// Points past the end edge that still count as being at the end.
+    var endSlack: CGFloat = 0.5
     var onChange: (Bool, Bool) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(axis: axis, onChange: onChange) }
+    func makeCoordinator() -> Coordinator { Coordinator(axis: axis, endSlack: endSlack, onChange: onChange) }
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
@@ -933,6 +958,7 @@ private struct ScrollEdgeOverflowObserver: NSViewRepresentable {
 
     final class Coordinator {
         let axis: ScrollEdgeFade.Axis
+        let endSlack: CGFloat
         var onChange: (Bool, Bool) -> Void
         weak var scrollView: NSScrollView?
         weak var clipView: NSClipView?
@@ -940,8 +966,9 @@ private struct ScrollEdgeOverflowObserver: NSViewRepresentable {
         private var lastReported: (Bool, Bool)?
         private var scheduled = false
 
-        init(axis: ScrollEdgeFade.Axis, onChange: @escaping (Bool, Bool) -> Void) {
+        init(axis: ScrollEdgeFade.Axis, endSlack: CGFloat, onChange: @escaping (Bool, Bool) -> Void) {
             self.axis = axis
+            self.endSlack = endSlack
             self.onChange = onChange
         }
 
@@ -1017,18 +1044,18 @@ private struct ScrollEdgeOverflowObserver: NSViewRepresentable {
                 let viewport = clip.bounds.width
                 let content = doc.bounds.width
                 startActive = offset > threshold
-                endActive = (content - viewport - offset) > threshold
+                endActive = (content - viewport - offset) > endSlack
             case .vertical:
                 let viewport = clip.bounds.height
                 let content = doc.bounds.height
                 if clip.isFlipped {
                     let offset = clip.bounds.origin.y
                     startActive = offset > threshold
-                    endActive = (content - viewport - offset) > threshold
+                    endActive = (content - viewport - offset) > endSlack
                 } else {
                     let offsetFromBottom = clip.bounds.origin.y
                     startActive = (content - viewport - offsetFromBottom) > threshold
-                    endActive = offsetFromBottom > threshold
+                    endActive = offsetFromBottom > endSlack
                 }
             }
             if let last = lastReported, last.0 == startActive, last.1 == endActive {

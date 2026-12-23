@@ -27,6 +27,8 @@ struct MCPServerSpec: Sendable, Equatable {
     var exclude: [String] = []
     /// The built-in connector whose OAuth sign-in authorizes this server.
     var oauthConnector: String?
+    /// One tool call at a time: for a shared public server with a tight limit.
+    var serialCalls = false
 
     func offers(_ tool: String) -> Bool {
         (include.isEmpty || include.contains { MCPConfig.matches($0, tool) })
@@ -126,7 +128,10 @@ enum MCPConfig {
             taken.insert(connector.id)
             var spec = MCPServerSpec(name: connector.id)
             spec.url = connector.composio ? ComposioGateway.mcpURL(for: connector.id) : connector.url
-            spec.oauthConnector = connector.id
+            // An open server gets no Authorization header.
+            spec.oauthConnector = connector.open ? nil : connector.id
+            spec.include = connector.allowedTools
+            spec.serialCalls = connector.open
             if connector.composio, let saved = ComposioConnectorStore.load(connector.id) {
                 spec.headers["X-Composio-Session"] = saved.sessionID
             }
@@ -747,12 +752,28 @@ struct MCPToolInfo: @unchecked Sendable {
     let readOnly: Bool
 }
 
+/// Lets one call through at a time, in the order they arrived.
+actor MCPCallGate {
+    private var busy = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func enter() async {
+        guard busy else { busy = true; return }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    func leave() {
+        if waiting.isEmpty { busy = false } else { waiting.removeFirst().resume() }
+    }
+}
+
 /// One live server: its transport, past `initialize`, and its tools.
 final class MCPConnection: @unchecked Sendable {
     static let protocolVersion = "2025-06-18"
 
     let spec: MCPServerSpec
     let transport: MCPTransport
+    private let gate = MCPCallGate()
 
     private init(spec: MCPServerSpec, transport: MCPTransport) {
         self.spec = spec
@@ -820,13 +841,48 @@ final class MCPConnection: @unchecked Sendable {
     }
 
     func call(_ tool: String, arguments: [String: Any]) async throws -> String {
-        let params: [String: Any] = ["name": tool, "arguments": arguments]
-        let result: [String: Any]
+        guard spec.serialCalls else { return try await send(tool, arguments: arguments) }
+        await gate.enter()
         do {
-            result = try await transport.request("tools/call", params: params, timeout: 300)
-        } catch is MCPSessionExpired {
-            try await initialize()
-            result = try await transport.request("tools/call", params: params, timeout: 300)
+            try Task.checkCancellation()
+            let text = try await send(tool, arguments: arguments)
+            await gate.leave()
+            return text
+        } catch {
+            await gate.leave()
+            throw error
+        }
+    }
+
+    /// Times a call refused for its rate is sent again.
+    private static let rateLimitRetries = 2
+
+    /// The wait a rate-limited result asks for; nil for any other result.
+    /// Trip.com sends `structuredContent.error` with `retryAfter` as a string.
+    static func retryDelay(_ result: [String: Any], attempt: Int) -> TimeInterval? {
+        guard result["isError"] as? Bool == true,
+              let error = (result["structuredContent"] as? [String: Any])?["error"] as? [String: Any],
+              error["type"] as? String == "rate_limit_error" else { return nil }
+        let asked = (error["retryAfter"] as? String).flatMap(Double.init)
+            ?? (error["retryAfter"] as? NSNumber)?.doubleValue ?? 0
+        return min(max(asked, 2 * Double(attempt + 1)), 15)
+    }
+
+    private func send(_ tool: String, arguments: [String: Any]) async throws -> String {
+        let params: [String: Any] = ["name": tool, "arguments": arguments]
+        var result: [String: Any]
+        var attempt = 0
+        while true {
+            do {
+                result = try await transport.request("tools/call", params: params, timeout: 300)
+            } catch is MCPSessionExpired {
+                try await initialize()
+                result = try await transport.request("tools/call", params: params, timeout: 300)
+            }
+            guard attempt < Self.rateLimitRetries,
+                  let delay = Self.retryDelay(result, attempt: attempt) else { break }
+            attempt += 1
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
         let text = Self.render(result) { ComposioCatalog.compactResult(tool: tool, text: $0) }
         if result["isError"] as? Bool == true { throw MCPError(text.isEmpty ? "The tool failed." : text) }
@@ -1012,6 +1068,25 @@ final class MCPHub: ObservableObject {
         }
     }
 
+    /// The apps that are set up but not ready now, without tools. `load_tools`
+    /// names them all the same: a tool list that changes when an app
+    /// reconnects misses the provider's prompt cache for the whole request.
+    func pendingApps() -> [ConnectedApp] {
+        servers.compactMap { server in
+            let reason: String
+            switch server.status {
+            case .ready, .off: return nil
+            case .starting: reason = "still starting"
+            case .failed(let why): reason = "failed to start: \(why.prefix(160))"
+            }
+            let connector = MCPConnector.find(server.name)
+            return ConnectedApp(title: connector?.title ?? server.name, tools: [], defaults: [],
+                                server: connector?.composio == true ? server.name : nil,
+                                reach: ConnectorReach.load(server.name) ?? connector?.summary,
+                                unavailable: reason)
+        }
+    }
+
     /// Restarts one server, from Settings.
     func restart(_ name: String) {
         // A server the file can't start (an unset secret) needs the file
@@ -1057,7 +1132,7 @@ final class MCPHub: ObservableObject {
         set(name, .failed(reason))
     }
 
-    private func refreshTools(_ name: String) async {
+    func refreshTools(_ name: String) async {
         guard let connection = connections[name],
               let list = try? await connection.listTools(),
               connections[name] === connection else { return }
@@ -1176,6 +1251,7 @@ struct MCPTool: NotchTool {
         var text = info.description.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { text = info.title ?? info.name }
         if text.count > descriptionLimit { text = text.prefix(descriptionLimit) + "…" }
+        if let guide = MCPConnector.find(server)?.toolGuides[info.name] { text += "\n\n" + guide }
         description = text + "\n\n(A tool from the user's \(server) MCP server.)"
         schema = Self.sanitized(info.inputSchema)
     }
@@ -1190,6 +1266,12 @@ struct MCPTool: NotchTool {
             if let note = await Self.lostConnectionNote(server: server, text: text) { return text + "\n\n" + note }
             return text
         } catch {
+            // The server withdrew the tool after it was listed.
+            if MCPConnector.find(server)?.open == true,
+               error.localizedDescription.contains("Tool is unavailable") {
+                await MCPHub.shared.refreshTools(server)
+                throw MCPError("\(MCPConnector.find(server)?.title ?? server) has turned this tool off. Do not retry it.")
+            }
             if let note = await Self.lostConnectionNote(server: server, text: error.localizedDescription) {
                 throw MCPError(error.localizedDescription + "\n\n" + note)
             }
@@ -1461,6 +1543,12 @@ struct MCPConnector: Identifiable, Sendable {
     var qrLogin: Bool
     /// True for a connector signed in via in-app account + password (e.g. Midea Meiju).
     var credentialsLogin: Bool
+    /// True for a public server that takes no sign-in: Connect only turns it on.
+    var open: Bool
+    /// The only tools offered, by the server's names. Empty: all of them.
+    var allowedTools: [String]
+    /// How to call a tool, added to its description, by the server's names.
+    var toolGuides: [String: String]
     /// The tools `load_tools(app:)` adds, by the server's names; the rest load
     /// by name. Empty: all of them when there are ten or fewer.
     var defaultTools: [String]
@@ -1468,6 +1556,7 @@ struct MCPConnector: Identifiable, Sendable {
     var category: Category
 
     var isConnected: Bool {
+        if open { return OpenConnectorStore.isOn(id) }
         if qrLogin { return MijiaCredentialStore.load() != nil }
         if credentialsLogin {
             if id == "homeassistant" { return HomeAssistantCredentialStore.load() != nil }
@@ -1478,7 +1567,7 @@ struct MCPConnector: Identifiable, Sendable {
     }
 
     enum Category: String, CaseIterable {
-        case recommended, docs, mail, social, projects, media, developer, business, smartHome
+        case recommended, docs, mail, social, projects, media, developer, business, travel, smartHome
     }
 
     /// Top everyday connectors surfaced first under the Recommended tab (each
@@ -1536,6 +1625,7 @@ struct MCPConnector: Identifiable, Sendable {
     init(_ id: String, _ title: String, _ url: String, summary: String = "", scopes: [String]? = nil,
          githubClientID: String? = nil, client: StaticClient? = nil, localFolder: Bool = false,
          composio: Bool = false, qrLogin: Bool = false, credentialsLogin: Bool = false,
+         open: Bool = false, allowedTools: [String] = [], toolGuides: [String: String] = [:],
          defaultTools: [String] = [], category: Category = .developer) {
         self.id = id
         self.title = title
@@ -1548,6 +1638,9 @@ struct MCPConnector: Identifiable, Sendable {
         self.composio = composio
         self.qrLogin = qrLogin
         self.credentialsLogin = credentialsLogin
+        self.open = open
+        self.allowedTools = allowedTools
+        self.toolGuides = toolGuides
         self.defaultTools = defaultTools
         self.category = category
     }
@@ -1580,9 +1673,13 @@ struct MCPConnector: Identifiable, Sendable {
         composioConnector("googledocs", "Google Docs", "Read, create, and edit Google Docs.", category: .docs),
         composioConnector("googlesheets", "Google Sheets", "Read, write, and format spreadsheets.", category: .docs),
         composioConnector("googleslides", "Google Slides", "Read and create presentations.", category: .docs),
+        composioConnector("microsoft_word", "Microsoft Word", "Read, create, and edit Word documents.", category: .docs),
+        composioConnector("excel", "Microsoft Excel", "Read, write, and format Excel workbooks.", category: .docs),
+        composioConnector("microsoft_powerpoint", "Microsoft PowerPoint", "Read and create PowerPoint presentations.", category: .docs),
         MCPConnector("dropbox", "Dropbox", "https://mcp.dropbox.com/mcp",
                      summary: "Search and access files in Dropbox.", category: .docs),
         composioConnector("one_drive", "OneDrive", "Search, read, and upload OneDrive files.", category: .docs),
+        composioConnector("onenote", "OneNote", "Read, create, and organize OneNote pages.", category: .docs),
         composioConnector("notebook_lm", "NotebookLM", "Query and manage NotebookLM notebooks.", category: .docs),
         composioConnector("airtable", "Airtable", "Query and update Airtable bases and records.", category: .docs),
         composioConnector("confluence", "Confluence", "Search, read, and update Confluence pages.", category: .docs),
@@ -1606,6 +1703,7 @@ struct MCPConnector: Identifiable, Sendable {
         composioConnector("whatsapp", "WhatsApp", "Send and manage WhatsApp messages.", category: .social),
         composioConnector("youtube", "YouTube", "Search videos, channels, and playlists.", category: .media),
         composioConnector("reddit", "Reddit", "Search posts, threads, and subreddits.", category: .social),
+        composioConnector("linkedin", "LinkedIn", "Read your profile and publish LinkedIn posts.", category: .social),
 
         // Projects — issue & project tracking, personal tasks, then design & boards
         MCPConnector("linear", "Linear", "https://mcp.linear.app/mcp",
@@ -1619,6 +1717,7 @@ struct MCPConnector: Identifiable, Sendable {
         composioConnector("monday", "Monday", "Query and update Monday.com boards.", category: .projects),
         composioConnector("todoist", "Todoist", "View, add, and complete Todoist tasks.", category: .projects),
         composioConnector("ticktick", "TickTick", "View, add, and complete TickTick tasks.", category: .projects),
+        composioConnector("microsoft_todo", "Microsoft To Do", "View, add, and complete Microsoft To Do tasks.", category: .projects),
         composioConnector("googletasks", "Google Tasks", "View and manage Google Tasks lists.", category: .projects),
         composioConnector("figma", "Figma", "Inspect Figma designs, comments, and components.", category: .projects),
         MCPConnector("miro", "Miro", "https://mcp.miro.com/",
@@ -1662,6 +1761,12 @@ struct MCPConnector: Identifiable, Sendable {
         composioConnector("typeform", "Typeform", "Inspect Typeform forms and responses.", category: .business),
         composioConnector("gumroad", "Gumroad", "Check Gumroad products and sales.", category: .business),
 
+        // Travel
+        MCPConnector("tripcom", "Trip.com", "https://ext-agent-api.trip.com/mcp",
+                     summary: "Search hotels and train tickets on Trip.com.",
+                     open: true, allowedTools: ["search_hotels", "search_trains"],
+                     toolGuides: TripGuide.tools, category: .travel),
+
         // Smart home
         MCPConnector("homeassistant", "Home Assistant", "http://homeassistant.local:8123",
                      summary: "Inspect entities, check sensor states, and control any Home Assistant device or scene.",
@@ -1685,6 +1790,52 @@ struct MCPConnector: Identifiable, Sendable {
             .map { "\($0.id) (\($0.title))" }
             .joined(separator: ", ")
     }
+}
+
+/// The open connectors the user turned on.
+enum OpenConnectorStore {
+    private static func key(_ id: String) -> String { "mcp_open.\(id)" }
+
+    static func isOn(_ id: String) -> Bool {
+        UserDefaults.standard.bool(forKey: key(id)) // internal-state: connector turned on in Settings > Connect
+    }
+
+    static func turnOn(_ id: String) {
+        UserDefaults.standard.set(true, forKey: key(id)) // internal-state: connector turned on in Settings > Connect
+    }
+
+    static func turnOff(_ id: String) {
+        UserDefaults.standard.removeObject(forKey: key(id)) // internal-state: connector turned on in Settings > Connect
+    }
+}
+
+/// How to call Trip.com's tools, from the `trip-travel-search` skill in
+/// github.com/Trip-com-Group/trip-deals-plugin (Apache-2.0), shortened.
+enum TripGuide {
+    private static let shared = """
+        Ask the user only for a missing place, date or number of travelers; fill the other fields yourself. \
+        Never send a name, email, phone number or uid. \
+        Give the Trip.com link of every option you mention, exactly as returned. \
+        Search once, then wait for the result: the server limits requests.
+        """
+
+    static let tools: [String: String] = [
+        "search_hotels": """
+            How to call it: stay.checkIn and stay.checkOut are yyyyMMdd; stay.roomCount is always 1. \
+            Always give destination.latitude and destination.longitude, of the city center or the landmark \
+            the user named; ask when you cannot identify the place. head.deviceType is Desktop; \
+            head.userCountryCode and head.pos are the user's two-letter country; head.locale is zh-HK for \
+            Chinese, else en-US. Prices are reference prices: say that the final price is on the Trip.com page.
+            """ + " " + shared,
+        "search_trains": """
+            How to call it: dates are yyyy-MM-dd. Name each place in departureLocation.name and \
+            arrivalLocation.name; use code only from an earlier result. head.locale is zh-HK for Chinese, \
+            else language-REGION such as en-US. For a return trip, call with tripType return and returnDate; \
+            after the user picks a train, repeat that call unchanged with leg inbound and selectedOutbound, \
+            its departureDateTime, arrivalDateTime and trainNumbers copied exactly. Fares are the lowest \
+            found: say that price and availability are confirmed on the Trip.com page.
+            """ + " " + shared,
+    ]
 }
 
 /// What one OAuth sign-in left: the client Notchi registered for it and the
@@ -2096,6 +2247,14 @@ final class MCPConnectorAuth: ObservableObject {
             connectLocalFolder(connector)
             return
         }
+        if connector.open {
+            OpenConnectorStore.turnOn(connector.id)
+            connected.insert(connector.id)
+            phases[connector.id] = .idle
+            MCPHub.shared.reload()
+            notifyIfFromChat(connector)
+            return
+        }
         if connector.credentialsLogin {
             current = connector.id
             phases[connector.id] = .credentials
@@ -2270,6 +2429,7 @@ final class MCPConnectorAuth: ObservableObject {
         MCPTokenStore.delete(connector.id)
         LocalDriveStore.delete(connector.id)
         ComposioConnectorStore.delete(connector.id)
+        OpenConnectorStore.turnOff(connector.id)
         if connector.qrLogin { MijiaCredentialStore.delete() }
         if connector.credentialsLogin {
             if connector.id == "homeassistant" {

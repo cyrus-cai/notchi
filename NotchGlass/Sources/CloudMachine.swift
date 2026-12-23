@@ -2027,6 +2027,9 @@ struct CloudMachineTool: NotchTool {
     select by the numbers in the page state. Check the result after each submit and go on until the task \
     is done. Open a page once: to see more of it use page_state find=<words> or scroll, or read the saved \
     result file named in the earlier result. Never use a search engine in this browser.
+    - Several pages you only need to read (profiles, posts, listings): send their browse calls together \
+    in one step, with nothing else from this tool in it. They open at the same time; you can go on working \
+    only in the last one.
     - Fill the user's own details (name, ID or passport number, birthday, address, phone, email) from \
     memory, their files and their photos without asking; ask only for a detail found nowhere. A site that \
     wants a new password: credentials action=generate makes one and returns a {{cred:…}} reference; fill \
@@ -2130,6 +2133,25 @@ struct CloudMachineTool: NotchTool {
 
     /// The action a call without a valid one most likely meant, from its other
     /// arguments. Reading the page is the default: it changes nothing.
+    /// Set by the harness while it runs a browse that opens its page in a tab
+    /// of its own (`opensAside`). Not an argument, so the model never sees it.
+    @TaskLocal static var opensAside = false
+
+    /// Whether every cloud_machine call of one step only opens a URL (browse
+    /// with url, and find or activity at most). Such opens do not depend on
+    /// each other: run one after another, every page but the last is replaced
+    /// before the model can act on it. They are run at the same time, the
+    /// last in the working tab and the others aside. On 2026-12-22 12:40 seven
+    /// X profiles opened in one round took about 7.7 s each, one after another.
+    static func onlyOpens(_ inputs: [[String: Any]]) -> Bool {
+        let allowed: Set<String> = ["action", "url", "find", "activity"]
+        return inputs.count > 1 && inputs.allSatisfy { input in
+            let action = input["action"] as? String
+            guard action == "browse" || (action == nil && text(input, "url") != nil) else { return false }
+            return text(input, "url") != nil && Set(input.keys).isSubset(of: allowed)
+        }
+    }
+
     static func inferAction(_ input: [String: Any]) -> String {
         let has = { (key: String) in text(input, key) != nil || input[key] is NSNumber }
         if has("command") { return "shell" }
@@ -2163,6 +2185,7 @@ struct CloudMachineTool: NotchTool {
             if !url.contains("://") && !url.hasPrefix("data:") { url = "https://" + url }
             if let refusal = Self.searchInBrowser(url) { return refusal }
             job["url"] = url
+            if Self.opensAside { job["aside"] = true }
         case "click", "fill", "select", "show_element":
             guard let index else { return "Error: index is required." }
             job["index"] = index
@@ -4390,7 +4413,27 @@ async function launch(waitMs) {
   return false;
 }
 
+// Calls of one step can run at the same time (pages opened `aside`, and
+// read_page reads). Two of them that both find no browser would each stop the
+// other's launch with pkill, so the check and the launch hold this lock (a
+// directory: mkdir either creates it or fails). A lock older than a minute
+// was left by a call that died and is taken over.
+const LAUNCH_LOCK = '/tmp/notchi-cdp-launch.lock';
+
 async function ensureBrowser() {
+  const until = Date.now() + 45000;
+  for (;;) {
+    try { fs.mkdirSync(LAUNCH_LOCK); break; } catch {}
+    try {
+      if (Date.now() - fs.statSync(LAUNCH_LOCK).mtimeMs > 60000) { fs.rmdirSync(LAUNCH_LOCK); continue; }
+    } catch { continue; }
+    if (Date.now() > until) break;
+    await sleep(250);
+  }
+  try { return await ensureBrowserLocked(); } finally { try { fs.rmdirSync(LAUNCH_LOCK); } catch {} }
+}
+
+async function ensureBrowserLocked() {
   ensureBrowserEnv();
   const desired = desiredLaunchCfg();
   if (await cdpUp()) {
@@ -4484,9 +4527,37 @@ function connect(url) {
 
 const isPage = (t) => t.type === 'page' && !/^(chrome|devtools|chrome-extension):/.test(t.url);
 
+// Pages opened `aside`: several browse calls of one step that only open a
+// URL run at the same time, each in a tab of its own, and the tab is closed
+// once its page is read. Only the step's last open loads in the working tab
+// (TARGET_FILE), as it would if the opens ran one after another. Each aside
+// tab is marked by a file here so the working tab's open does not close it
+// and pickTarget does not choose it. A mark older than 3 minutes belongs to a
+// call that died; its tab is then an ordinary old tab.
+const ASIDE_DIR = '/tmp/notchi-cdp-aside';
+
+function asideTabs() {
+  const fresh = Date.now() - 180000;
+  try {
+    return new Set(fs.readdirSync(ASIDE_DIR).filter((id) => {
+      try { return fs.statSync(`${ASIDE_DIR}/${id}`).mtimeMs > fresh; } catch { return false; }
+    }));
+  } catch { return new Set(); }
+}
+
+async function asideTarget() {
+  const all = (await json('/json/list')).filter(isPage);
+  const target = await json('/json/new?about:blank').catch(() => null)
+    || await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?about:blank`, { method: 'PUT' }).then((r) => r.json());
+  fs.mkdirSync(ASIDE_DIR, { recursive: true });
+  fs.writeFileSync(`${ASIDE_DIR}/${target.id}`, '');
+  return { target, all };
+}
+
 // The tab Notchi works in: the one used last, else the newest page.
 async function pickTarget() {
-  const targets = (await json('/json/list')).filter(isPage);
+  const aside = asideTabs();
+  const targets = (await json('/json/list')).filter(isPage).filter((t) => !aside.has(t.id));
   let saved = '';
   try { saved = fs.readFileSync(TARGET_FILE, 'utf8').trim(); } catch {}
   let target = targets.find((t) => t.id === saved) || targets[0];
@@ -5268,7 +5339,9 @@ async function run() {
   watchIdle();
   const launched = await ensureBrowser();
   if (launched) timing.launched = true;
-  let { target, all } = await pickTarget();
+  const aside = job.op === 'open' && job.aside === true;
+  if (aside) timing.aside = true;
+  let { target, all } = aside ? await asideTarget() : await pickTarget();
   let page = await connect(target.webSocketDebuggerUrl);
   await page.send('Page.enable');
   await track(page);
@@ -5301,13 +5374,23 @@ async function run() {
   try {
     switch (job.op) {
       case 'open': {
-        // One tab: other pages are closed, the URL loads in this one.
-        for (const other of all) if (other.id !== target.id) fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${other.id}`).catch(() => {});
+        // One tab: other pages are closed, the URL loads in this one. Tabs
+        // of opens running aside in the same step are left to finish.
+        if (!aside) {
+          const busy = asideTabs();
+          for (const other of all) {
+            if (other.id !== target.id && !busy.has(other.id)) fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${other.id}`).catch(() => {});
+          }
+        }
         const nav = await page.send('Page.navigate', { url: job.url }, 20000);
         if (nav.errorText) throw new Error(`${job.url} did not open: ${nav.errorText}.`);
         settleMs = 12000;
-        try { fs.writeFileSync(OPENED_FILE, job.url); } catch {}
+        if (!aside) try { fs.writeFileSync(OPENED_FILE, job.url); } catch {}
         lines.push(`Opened ${job.url}.`);
+        if (aside) {
+          lines.push('It opened in a tab of its own, at the same time as the other pages of this step, and '
+            + 'the tab is closed now. To click, type or scroll on this page, browse it again.');
+        }
         break;
       }
       case 'state': settleMs = 0; break;
@@ -5513,6 +5596,10 @@ async function run() {
     }
   }
   page.close();
+  if (aside) {
+    await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${target.id}`).catch(() => {});
+    try { fs.unlinkSync(`${ASIDE_DIR}/${target.id}`); } catch {}
+  }
 
   let out = lines.join('\n');
   if (out.length > 30000) out = out.slice(0, 30000) + '\n[Cut at 30000 characters. Pass find=<words> to get the part you need.]';
@@ -5865,29 +5952,59 @@ private struct CloudPointer: View {
     let status: CloudMachineAccount.Status
     let busy: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
     private static let green = Image(nsImage: MacControlPointerArt.monitor(.cloud))
     private static let red = Image(nsImage: MacControlPointerArt.monitor(.cloudFailed))
 
+    private enum PulseMode: Equatable { case off, connecting, inUse }
+
     private var inUse: Bool { status == .connected && busy }
-    private var breathes: Bool { !reduceMotion && (status == .connecting || inUse) }
+    private var pulseMode: PulseMode {
+        guard !reduceMotion else { return .off }
+        if status == .connecting { return .connecting }
+        if inUse { return .inUse }
+        return .off
+    }
+
+    private var opacity: Double {
+        if status == .failed { return 0.75 }
+        if status == .connecting { return reduceMotion ? 0.7 : (pulse ? 0.85 : 0.45) }
+        if inUse { return reduceMotion ? 1 : (pulse ? 1.0 : 0.8) }
+        return 0.85
+    }
 
     var body: some View {
         let scale = ComputerPointerBadges.scale
         let size = MacControlPointerArt.monitorSize
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !breathes)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            (status == .failed ? Self.red : Self.green)
-                .resizable()
-                .opacity(opacity(t))
-                .frame(width: size.width * scale, height: size.height * scale)
-        }
+        (status == .failed ? Self.red : Self.green)
+            .resizable()
+            .opacity(opacity)
+            .frame(width: size.width * scale, height: size.height * scale)
+            .onAppear { syncPulse() }
+            .onChange(of: pulseMode) { _, _ in syncPulse() }
     }
 
-    private func opacity(_ t: TimeInterval) -> Double {
-        if status == .failed { return 0.75 }
-        if status == .connecting { return reduceMotion ? 0.7 : 0.45 + 0.4 * (0.5 + 0.5 * sin(t * 4)) }
-        if inUse { return reduceMotion ? 1 : 0.8 + 0.2 * (0.5 + 0.5 * sin(t * 3)) }
-        return 0.85
+    // Drive the breathing opacity on the Core Animation render server instead of
+    // re-evaluating SwiftUI body at 30 Hz via TimelineView.
+    private func syncPulse() {
+        switch pulseMode {
+        case .off:
+            if reduceMotion {
+                pulse = false
+            } else {
+                withAnimation(.easeOut(duration: 0.15)) { pulse = false }
+            }
+        case .connecting:
+            pulse = false
+            withAnimation(.easeInOut(duration: .pi / 4).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        case .inUse:
+            pulse = false
+            withAnimation(.easeInOut(duration: .pi / 3).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
     }
 }
 

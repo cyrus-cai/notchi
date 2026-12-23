@@ -425,7 +425,7 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
     /// The live glide that opens the window as the answer lands: where it's
     /// headed, the tick that takes it there, and when that tick last ran.
     private var compactTargetHeight: CGFloat = 0
-    private var compactGlideTimer: Timer?
+    private var compactGlideTicker: ThreadPullDisplayLink?
     private var compactGlideAt: TimeInterval = 0
     private var compactRevealCompletion: DispatchWorkItem?
     private var compactRevealGeneration = 0
@@ -896,7 +896,7 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
         resizeCompactThread(to: composerRestingHeight, reset: true)
         armSummonGrace()
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate(for: window)
         // The capsule the press stretched IS this window's capsule, so there is no
         // cue to take off screen — only the herald's bookkeeping to let go of.
         if state.grownIn { ForceClickHerald.shared.handOff() }
@@ -1430,12 +1430,11 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
     /// when the answer stops growing.
     private func glideCompact(to height: CGFloat) {
         compactTargetHeight = height
-        guard compactGlideTimer == nil else { return }  // already moving: re-aimed
-        compactGlideAt = ProcessInfo.processInfo.systemUptime
+        guard compactGlideTicker == nil else { return }  // already moving: re-aimed
+        compactGlideAt = CACurrentMediaTime()
         var frame = 0
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] timer in
-            guard let self, self.window != nil else { timer.invalidate(); return }
-            let now = ProcessInfo.processInfo.systemUptime
+        compactGlideTicker = ThreadPullDisplayLink(screen: window?.screen ?? NSScreen.main) { [weak self] now in
+            guard let self, self.window != nil else { return false }
             // Clamped so a stalled run loop can't teleport the window.
             let dt = min(max(now - self.compactGlideAt, 1.0 / 240.0), 1.0 / 20.0)
             self.compactGlideAt = now
@@ -1446,15 +1445,14 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
             if done { next = self.compactTargetHeight }
             frame += 1
             self.setCompactHeight(next, reshadow: done || frame % 6 == 0)
-            if done { self.stopCompactGlide() }
+            if done { self.compactGlideTicker = nil }
+            return !done
         }
-        RunLoop.main.add(timer, forMode: .common)
-        compactGlideTimer = timer
     }
 
     private func stopCompactGlide() {
-        compactGlideTimer?.invalidate()
-        compactGlideTimer = nil
+        compactGlideTicker?.invalidate()
+        compactGlideTicker = nil
     }
 
     /// Put the window at `width` now, without animating — the path back from an
@@ -1993,7 +1991,7 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
         // `closeIfLeftBehind` off it.
         armSummonGrace()
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate(for: window)
         armMergeTracking()
     }
 
@@ -2052,7 +2050,7 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
             guard let self, let window = self.window, window.isVisible,
                   !window.isKeyWindow, self.isInSummonGrace else { return }
             window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate(for: window)
         }
     }
 
@@ -2139,6 +2137,9 @@ final class DetachedSessionWindowController: NSObject, NSWindowDelegate {
                 object: state
             )
             return true
+        }
+        if AppShortcutStore.matches(.quote, event: event) {
+            return SelectionQuote.quoteSelection(in: window)
         }
         // ⌘P floats/unfloats the window — the keyboard twin of the header's pin
         // chip. Unguarded by the field editor: ⌘P is not a text-editing key, and
@@ -4657,7 +4658,7 @@ struct DetachedThreadView: View {
                     .onReceive(model?.jumpToTurn.eraseToAnyPublisher()
                                ?? Empty<UUID, Never>().eraseToAnyPublisher()) { target in
                         guard renderedTurns.contains(where: { $0.id == target }) else { return }
-                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .center) }
+                        withAnimation(MessageMotion.scrollNear.animation) { proxy.scrollTo(target, anchor: .center) }
                     }
                     .onChange(of: store.turns.count) { _, _ in
                         if store.turns.last?.isReactionReply == true { return }
@@ -4888,7 +4889,12 @@ struct DetachedThreadView: View {
                     header: {
                         VStack(alignment: .leading, spacing: 0) {
                             if let quote = replyTarget?.quote {
-                                SelectionContextChip(selection: quote, isReply: true, embedded: true) {
+                                SelectionContextChip(selection: quote, isReply: true, embedded: true,
+                                                     open: {
+                                                         guard let reply = replyTarget else { return }
+                                                         model?.jumpToTurn.send(reply.turnID)
+                                                         MessageJumps.shared.light(reply.turnID, quote: reply.quote)
+                                                     }) {
                                     withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { replyTarget = nil }
                                 }
                                 .padding(.horizontal, 6)
@@ -5188,7 +5194,7 @@ struct DetachedThreadView: View {
                                                  onToggleReaction: ReactionChips.whole(reactAction(for: turn), turn),
                                                  image: url, messageText: turn.displayText,
                                                  sentAt: turnSentAt)
-                    }, quickReactions: turn.messageReactions, onQuickReact: ReactionChips.whole(reactAction(for: turn), turn))
+                    })
                         .padding(.leading, 12)
                 } else if turn.usedClipboard {
                     Text(L("result.basedOnCopied"))
@@ -5200,8 +5206,7 @@ struct DetachedThreadView: View {
                 UserQuestionBubble(text: turn.displayText, isAgent: turn.isAgent,
                                    fromTelegram: turn.fromTelegram, fromSignal: turn.fromSignal, fromFeishu: turn.fromFeishu,
                                    savedOnly: turn.savedOnly, flat: compactShortcut,
-                                   sentAt: turnSentAt, showsChannelChip: false,
-                                   reactions: turn.messageReactions, onQuickReact: ReactionChips.whole(reactAction(for: turn), turn))
+                                   sentAt: turnSentAt, showsChannelChip: false)
                     .liquidGlassContextMenu(
                         entries: { QuestionTurnMenu.entries(onReply: replyAction(for: turn),
                                                             onDelete: deleteAction(for: turn),
@@ -5347,12 +5352,9 @@ struct DetachedAgentTaskView: View {
     /// newest line only while the reader is still at the bottom. Measured rather
     /// than assumed, because this window's viewport is resizable.
     @State private var followsTail = true
-    @State private var contentBottom: CGFloat = 0
-    @State private var viewportHeight: CGFloat = 0
     @State private var showLoopIntervalPicker = false
 
     private static let bottomID = "detached-agent-bottom"
-    private static let scrollSpace = "detached-agent-scroll"
     private static let tailSlack: CGFloat = 28
     /// The floating composer's reach up from the viewport's bottom edge: its own
     /// 34pt box plus its 8pt gap.
@@ -5415,26 +5417,9 @@ struct DetachedAgentTaskView: View {
                         // frost out on both edges (see ThreadScroll).
                         .padding(.top, ThreadScroll.runway)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(GeometryReader { geo in
-                            Color.clear.preference(
-                                key: DetachedAgentContentBottomKey.self,
-                                value: geo.frame(in: .named(Self.scrollSpace)).maxY)
+                        .background(ScrollTailReader(slack: Self.tailSlack) { atTail in
+                            if atTail != followsTail { followsTail = atTail }
                         })
-                    }
-                    .coordinateSpace(name: Self.scrollSpace)
-                    // Overlay, not a wrapper: the viewport's height is needed to know
-                    // where "the bottom" is, and measuring it must not touch layout.
-                    .overlay(GeometryReader { geo in
-                        Color.clear.preference(key: DetachedAgentViewportKey.self,
-                                               value: geo.size.height)
-                    })
-                    .onPreferenceChange(DetachedAgentViewportKey.self) { height in
-                        viewportHeight = height
-                        refreshTailFollow()
-                    }
-                    .onPreferenceChange(DetachedAgentContentBottomKey.self) { bottom in
-                        contentBottom = bottom
-                        refreshTailFollow()
                     }
                     // Sticky affordances inside the record (a code block's copy
                     // button) park below the top fade band, not in it.
@@ -5532,15 +5517,6 @@ struct DetachedAgentTaskView: View {
 
     private func elapsedLabel(_ elapsed: TimeInterval) -> some View {
         EmptyView()
-    }
-
-    /// Whether the content's end still sits at (or just below) the viewport's
-    /// bottom edge — the one thing that decides if the page keeps chasing the
-    /// tail. Both measurements arrive independently, so this runs on either.
-    private func refreshTailFollow() {
-        guard viewportHeight > 0 else { return }
-        let atTail = contentBottom - viewportHeight <= Self.tailSlack
-        if atTail != followsTail { followsTail = atTail }
     }
 
     private func followTail(_ proxy: ScrollViewProxy) {
@@ -5647,20 +5623,3 @@ struct DetachedAgentTaskView: View {
     }
 }
 
-/// Where the detached agent window's scroll content ends, and how tall its
-/// viewport is — together they say whether the page is still at the tail.
-private struct DetachedAgentContentBottomKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next != 0 { value = next }
-    }
-}
-
-private struct DetachedAgentViewportKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next != 0 { value = next }
-    }
-}

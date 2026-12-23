@@ -121,7 +121,7 @@ final class NotchiMarkView: NSView {
     /// Frame rate for marks up to 12pt tall (the resting notch, the wait
     /// line). The forms are slow; 30 fps looks the same at that size.
     private static let smallRate: Float = 30
-    private static let largeRate: Float = 60
+    private static let largeRate: Float = 120
 
     var mood: NotchiMark.Mood = .composing
     var unit: CGFloat = 10 {
@@ -793,8 +793,8 @@ final class NotchiDirector {
     static let work = NotchiDirector()
 
     /// What the running work is doing, set in one place (`AppDelegate`). While
-    /// set it overrides the mood each caller asks for: callers asking for
-    /// different moods would restart the form on every frame.
+    /// set it overrides the mood each caller asks for, and a change starts a
+    /// new form at once.
     @ObservationIgnored var workMood: NotchiMark.Mood?
 
     private struct Play {
@@ -836,9 +836,13 @@ final class NotchiDirector {
     /// The animation clock: wall time with each frame's step capped at
     /// `maxStep`. Every form is played on this, not on wall time.
     @ObservationIgnored private var clock: Double = 0
-    /// How many forms have started. Observed by `ThanksRotation` so it updates
-    /// on actual form transitions instead of polling at 10 Hz.
+    /// How many forms have started, for views that change with the form
+    /// (`ThanksRotation`). The only observed property. Drawing runs inside
+    /// `updateNSView`, so it must not read or write this: SwiftUI would track
+    /// it for the mark and lay the window out again on every change.
+    /// `begin` publishes it on the next main queue turn.
     private(set) var formsStarted = 0
+    @ObservationIgnored private var startedCount = 0
 
     init() {
         rng = SystemRandomNumberGenerator()
@@ -870,9 +874,12 @@ final class NotchiDirector {
             latest = time
         }
         let time = clock
-        if current == nil || mood != self.mood {
-            // First frame, or the mood changed: start a form of the new mood
-            // now, blending from the frame drawn last.
+        if current == nil || (workMood != nil && mood != self.mood) {
+            // First frame, or the work's mood changed: start a form of the new
+            // mood now, blending from the frame drawn last. Without a work
+            // mood, marks sharing this director can ask for different moods;
+            // restarting for each would restart on every frame, so a caller's
+            // own mood applies from the next form.
             let wasEyes = current?.form.isEyes ?? false
             self.mood = mood
             snapshot = lastDrawn ?? NotchiForm.restingEyes
@@ -881,6 +888,7 @@ final class NotchiDirector {
         guard var play = current else { return NotchiForm.restingEyes }
         while time >= play.start + play.duration {
             snapshot = nil
+            self.mood = mood
             begin(next(eyes: nextIsEyes(after: play.form), mood: mood), at: play.start + play.duration)
             play = current!
         }
@@ -902,7 +910,9 @@ final class NotchiDirector {
     private func begin(_ form: NotchiForm, at time: Double) {
         previous = current
         current = Play(form: form, start: time, seed: random(), rate: 0.82 + 0.36 * random())
-        formsStarted += 1
+        startedCount += 1
+        let count = startedCount
+        DispatchQueue.main.async { [weak self] in self?.formsStarted = count }
         recent.append(form)
         if recent.count > 8 { recent.removeFirst() }
     }

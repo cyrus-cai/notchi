@@ -31,6 +31,16 @@ import SwiftUI
 // `MessagesScrollRef`) works on the scroll view and its document's frame, as
 // it does with `AppKitScrollView`.
 
+/// The time the panel's shell or page is moving: opening, closing, or a pull
+/// into the thread. Work nobody sees yet waits for its end.
+@MainActor
+enum PanelMotion {
+    private static var until: CFTimeInterval = 0
+    static var remaining: Double { max(0, until - CACurrentMediaTime()) }
+    static var active: Bool { remaining > 0 }
+    static func begin(_ seconds: Double = 0.7) { until = max(until, CACurrentMediaTime() + seconds) }
+}
+
 struct MessageTable: NSViewRepresentable {
     var controller: NotchScrollController
     var ids: [UUID]
@@ -38,6 +48,8 @@ struct MessageTable: NSViewRepresentable {
     var topInset: CGFloat
     var bottomInset: CGFloat
     var sideInset: CGFloat
+    /// More room kept free at the trailing side.
+    var trailingInset: CGFloat = 0
     /// A thread shorter than this sits at the bottom (the window's chat).
     var minHeight: CGFloat?
     var scrollEnabled: Bool
@@ -46,9 +58,42 @@ struct MessageTable: NSViewRepresentable {
     var estimate: (UUID) -> CGFloat
     var native: (UUID) -> NativeMessageRow.Content?
     var row: (UUID) -> AnyView
+    /// What message `id`'s row is drawn from. An update that finds it equal
+    /// leaves the row alone. Nil: the row is brought up to date every time.
+    var rowKey: ((UUID) -> RowKey?)? = nil
+    /// Points of rows above the end built before the list first shows.
+    var opensWith: CGFloat = 0
+    /// Points each way rows are built to at rest, when more than `idleReach`.
+    var restReach: CGFloat = 0
+    /// The page is open. A closed or closing page's list keeps its rows as
+    /// they are and takes the newest update once nothing moves
+    /// (`Coordinator.updateLater`).
+    var active = true
     /// The rows' height without the insets, as `VirtualStack` reported it.
     var rowsHeightChanged: (CGFloat) -> Void
     var scrollViewReady: (NSScrollView) -> Void
+    /// The list goes away: undo what `scrollViewReady` set.
+    var scrollViewClosed: (NSScrollView) -> Void = { _ in }
+
+    struct RowKey: Equatable {
+        var turn: NotchModel.Turn
+        /// The thread is streaming or is an agent's record.
+        var busy: Bool
+        /// Its text is on the way to the row, or just landed.
+        var arriving: Bool
+        var followsUser: Bool
+        var media: URL?
+    }
+
+    /// The parts of the environment the rows draw from.
+    fileprivate struct Setting: Equatable {
+        var scale: CGFloat, scheme: ColorScheme, fraction: CGFloat, topInset: CGFloat
+        var look: AppearanceStore.Look
+        init(_ e: EnvironmentValues) {
+            scale = e.textScale; scheme = e.colorScheme; fraction = e.cardWidthFraction
+            topInset = e.stickyScrollTopInset; look = AppearanceStore.shared.look
+        }
+    }
 
     typealias Scroller = AppKitScrollView<EmptyView>.Scroller
 
@@ -62,6 +107,15 @@ struct MessageTable: NSViewRepresentable {
         context.coordinator.update(self, environment: context.environment, transaction: context.transaction)
     }
 
+    /// The list takes the size it is offered. Without this SwiftUI asks the
+    /// scroll view for its `fittingSize`, which puts the constraints of every
+    /// built row into a new Auto Layout engine, on each layout of the window
+    /// a scroll causes: over half of a scroll frame. Telegram's table takes no
+    /// part in Auto Layout either (`TGFlipableTableView`).
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Scroller, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     static func dismantleNSView(_ scroller: Scroller, coordinator: Coordinator) {
         coordinator.teardown()
     }
@@ -72,6 +126,14 @@ struct MessageTable: NSViewRepresentable {
     /// coordinator from its own heights.
     final class Document: NSView {
         weak var coordinator: Coordinator?
+        #if DEBUG
+        /// Lists in memory (`IslandMotionBench` prints it): it must not grow
+        /// with each open and close.
+        nonisolated(unsafe) static var alive = 0
+        override init(frame: NSRect) { super.init(frame: frame); Self.alive += 1 }
+        required init?(coder: NSCoder) { fatalError() }
+        deinit { Self.alive -= 1 }
+        #endif
         override var isFlipped: Bool { true }
         /// While a stroke moves the list, the rows take no pointer events
         /// (`PausesPointerWhileScrolling`).
@@ -97,9 +159,14 @@ struct MessageTable: NSViewRepresentable {
 
         let content: NSView
         var inset: CGFloat = 0
+        var trailingInset: CGFloat = 0
         /// The content's height, without the gap under the row.
         var contentHeight: CGFloat = 0
         var generation = 0
+        /// What the row was last drawn from (`MessageTable.rowKey`).
+        var key: RowKey?
+        /// The `prepare` call that built it (`mountsLater`).
+        var builtIn = -1
         var isNative: Bool { content is NativeMessageRow.RowView }
 
         var overhangFrame: CGRect {
@@ -111,11 +178,18 @@ struct MessageTable: NSViewRepresentable {
             self.content = content
             super.init(frame: .zero)
             wantsLayer = true
+            layerContentsRedrawPolicy = .never
             layer?.masksToBounds = false
             addSubview(content)
         }
 
         required init?(coder: NSCoder) { fatalError() }
+
+        /// Takes the row off the list for good.
+        func discard() {
+            removeFromSuperview()
+            (content as? NativeMessageRow.RowView)?.release()
+        }
 
         override var isFlipped: Bool { true }
 
@@ -133,7 +207,7 @@ struct MessageTable: NSViewRepresentable {
 
         override func layout() {
             super.layout()
-            content.frame = CGRect(x: inset, y: 0, width: max(0, bounds.width - inset * 2), height: contentHeight)
+            content.frame = CGRect(x: inset, y: 0, width: max(0, bounds.width - inset * 2 - trailingInset), height: contentHeight)
         }
     }
 
@@ -144,6 +218,9 @@ struct MessageTable: NSViewRepresentable {
         private(set) weak var controller: NotchScrollController?
         private var config: MessageTable?
         private var environment = EnvironmentValues()
+        private var setting: Setting?
+        /// The reader has moved the list since it was made.
+        private var scrolled = false
         private var transaction = Transaction()
         private var scroller: Scroller?
         private var doc: Document?
@@ -165,11 +242,18 @@ struct MessageTable: NSViewRepresentable {
         private var adjusting = false
         private var searchSink: AnyCancellable?
         private var idleWork: DispatchWorkItem?
+        /// The `prepare` call or idle step under way that may leave a row out
+        /// until the next (`mountsLater`).
+        private var pass: Int?
+        private var passes = 0
 
+        /// The least a screen counts for below: the card and the notch are half
+        /// the window's height, and a stroke covers as many points in them.
+        private static let leastScreen: CGFloat = 700
         /// Screens ahead of the viewport a row is built while scrolling, at
         /// most one SwiftUI row a frame.
         private static let liveReach: CGFloat = 1.25
-        /// Screens each way rows are built to at rest, two a step.
+        /// Screens each way rows are built to at rest.
         private static let idleReach: CGFloat = 5
         /// Screens each way past which a built row lets its view go.
         private static let keepReach: CGFloat = 8
@@ -208,6 +292,10 @@ struct MessageTable: NSViewRepresentable {
             let doc = Document(frame: .zero)
             doc.coordinator = self
             doc.wantsLayer = true
+            // They draw nothing of their own, whatever their size becomes.
+            doc.layerContentsRedrawPolicy = .never
+            clip.layerContentsRedrawPolicy = .never
+            doc.autoresizesSubviews = false
             doc.layer?.masksToBounds = false
             scroller.documentView = doc
             doc.postsFrameChangedNotifications = true
@@ -231,12 +319,52 @@ struct MessageTable: NSViewRepresentable {
         func teardown() {
             NotificationCenter.default.removeObserver(self)
             idleWork?.cancel()
+            laterWork?.cancel()
+            later = nil
             searchSink = nil
+            if let scroller {
+                config?.scrollViewClosed(scroller)
+                controller?.detach(scroller)
+            }
+            config = nil
+            for cell in cells.values { (cell.content as? NativeMessageRow.RowView)?.release() }
         }
 
         // MARK: Updates
 
+        /// The newest update of a page that is not open, not applied yet.
+        private var later: (config: MessageTable, environment: EnvironmentValues)?
+        private var laterWork: DispatchWorkItem?
+
         func update(_ config: MessageTable, environment: EnvironmentValues, transaction: Transaction) {
+            if !config.active, self.config != nil {
+                later = (config, environment)
+                updateLater()
+                return
+            }
+            later = nil
+            laterWork?.cancel()
+            laterWork = nil
+            apply(config, environment: environment, transaction: transaction)
+        }
+
+        /// One update for all that arrived meanwhile, outside any motion of
+        /// the panel, so the list is ready when its page opens.
+        private func updateLater() {
+            guard laterWork == nil else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.laterWork = nil
+                guard let later = self.later else { return }
+                if PanelMotion.active { self.updateLater(); return }
+                self.later = nil
+                self.apply(later.config, environment: later.environment, transaction: Transaction())
+            }
+            laterWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        }
+
+        private func apply(_ config: MessageTable, environment: EnvironmentValues, transaction: Transaction) {
             guard let scroller else { return }
             #if DEBUG
             BenchCount.hit("tableUpdate")
@@ -246,7 +374,18 @@ struct MessageTable: NSViewRepresentable {
             self.config = config
             self.environment = environment
             self.transaction = transaction
+            let setting = Setting(environment)
+            let sameSetting = setting == self.setting
+            self.setting = setting
             generation += 1
+            // The notch's page redraws on any change of its model, also in the
+            // middle of a scroll: rows drawn from the same message stay as
+            // they are.
+            if sameSetting, let rowKey = config.rowKey {
+                for (id, cell) in cells where cell.generation == generation - 1 && cell.key != nil {
+                    if cell.key == rowKey(id) { cell.generation = generation }
+                }
+            }
 
             if controller !== config.controller || first {
                 controller = config.controller
@@ -267,7 +406,7 @@ struct MessageTable: NSViewRepresentable {
             scroller.trackpadGain = config.trackpadGain
             scroller.verticalScrollElasticity = config.scrollEnabled ? .allowed : .none
 
-            let width = max(0, scroller.contentView.bounds.width - config.sideInset * 2)
+            let width = max(0, scroller.contentView.bounds.width - config.sideInset * 2 - config.trailingInset)
             if abs(width - contentWidth) > 0.25 { widthChanged(width) }
 
             let old = ids
@@ -283,7 +422,7 @@ struct MessageTable: NSViewRepresentable {
                 for id in Set(old).subtracting(new) {
                     heights[id] = nil
                     estimates[id] = nil
-                    cells[id]?.removeFromSuperview()
+                    cells[id]?.discard()
                     cells[id] = nil
                 }
                 // Measure newly appended rows before sizing the document so the
@@ -445,6 +584,7 @@ struct MessageTable: NSViewRepresentable {
                 let frame = CGRect(x: 0, y: offsets[i], width: width, height: offsets[i + 1] - offsets[i])
                 let dy = frame.minY - cell.frame.minY
                 let placed = cell.superview === doc
+                if !placed, mountsLater(cell, frame) { continue }
                 if cell.frame != frame { cell.frame = frame }
                 if !placed { doc.addSubview(cell) }
                 if glides, placed, abs(dy) > 0.5 { LGGrow.glide(cell, from: dy) }
@@ -460,6 +600,15 @@ struct MessageTable: NSViewRepresentable {
             }
         }
 
+        /// A SwiftUI row built in this scroll frame, still off screen, joins the
+        /// list in the next one: building and measuring it, and its first
+        /// layout and drawing, are two costs of about the same size, and in one
+        /// frame they made it a late one.
+        private func mountsLater(_ cell: Cell, _ frame: CGRect) -> Bool {
+            guard let pass, cell.builtIn == pass, let scroller else { return false }
+            return !frame.intersects(scroller.contentView.bounds)
+        }
+
         /// A hosted row's own report of its height (it laid out again).
         fileprivate func measured(_ id: UUID, _ h: CGFloat) {
             guard let i = index[id], let cell = cells[id], let scroller else { return }
@@ -472,10 +621,13 @@ struct MessageTable: NSViewRepresentable {
             reportTotal()
         }
 
+        private var reportedAt: CFTimeInterval = 0
+
         private func reportTotal() {
             layoutOffsets()
             guard abs(rowsTotal - reportedTotal) > 0.25, let config else { return }
             reportedTotal = rowsTotal
+            reportedAt = CACurrentMediaTime()
             let total = rowsTotal
             #if DEBUG
             BenchCount.hit("tableHeightReport")
@@ -496,24 +648,26 @@ struct MessageTable: NSViewRepresentable {
                 if cell.generation != generation || heights[id] == nil { refresh(cell, id: id, native: native) }
                 return cell
             }
-            cells[id]?.removeFromSuperview()
+            cells[id]?.discard()
             let cell: Cell
             if let native {
                 cell = Cell(content: NativeMessageRow.RowView(frame: .zero))
                 cell.inset = config.sideInset
+                cell.trailingInset = config.trailingInset
                 cells[id] = cell
                 refresh(cell, id: id, native: native)
+                if MessageJumps.shared.flash?.turn == id { (cell.content as? NativeMessageRow.RowView)?.light() }
             } else {
                 let host = NSHostingView(rootView: root(id))
-                // Its own size is the content's (`fittingSize`, measured once
-                // here); later changes come from the root's geometry report.
-                host.sizingOptions = [.intrinsicContentSize]
                 host.safeAreaRegions = []
                 cell = Cell(content: host)
                 cell.inset = config.sideInset
+                cell.trailingInset = config.trailingInset
                 cells[id] = cell
                 cell.generation = generation
-                let h = host.fittingSize.height
+                cell.key = config.rowKey?(id)
+                cell.builtIn = pass ?? -1
+                let h = measure(host)
                 setHeight(id, h)
                 cell.contentHeight = h
             }
@@ -522,6 +676,16 @@ struct MessageTable: NSViewRepresentable {
             BenchCount.hit(native != nil ? "tableNativeBuilt" : "tableHostBuilt")
             #endif
             return cell
+        }
+
+        /// The row's height at the width its root is given. Only here does the
+        /// host keep constraints for its size: later changes come from the
+        /// root's geometry report, and constraints would bring the whole list
+        /// into Auto Layout.
+        private func measure(_ host: NSHostingView<AnyView>) -> CGFloat {
+            host.sizingOptions = [.intrinsicContentSize]
+            defer { host.sizingOptions = [] }
+            return host.fittingSize.height
         }
 
         private func root(_ id: UUID) -> AnyView {
@@ -542,15 +706,15 @@ struct MessageTable: NSViewRepresentable {
 
         private func refresh(_ cell: Cell, id: UUID, native: NativeMessageRow.Content?) {
             cell.generation = generation
+            cell.key = config?.rowKey?(id)
             if let native, let view = cell.content as? NativeMessageRow.RowView, let config {
                 let search = config.search
                 let highlight = search.matchSet.contains(id) ? search.query : ""
                 view.menuEntries = native.menu
-                view.reactions = native.reactions
-                view.onQuickReact = native.onQuickReact
                 let open = environment.openURL
                 view.openURL = { open($0) }
-                view.inputs = NativeMessageRow.inputs(native, highlight: highlight, environment: environment)
+                view.show(NativeMessageRow.inputs(native, highlight: highlight, environment: environment),
+                          footer: native.footer, environment: environment)
                 let h = view.plan(for: contentWidth)?.rowHeight ?? 0
                 setHeight(id, h)
                 cell.contentHeight = h
@@ -559,7 +723,7 @@ struct MessageTable: NSViewRepresentable {
                 let root = root(id)
                 withTransaction(transaction) { host.rootView = root }
                 if heights[id] == nil {
-                    let h = host.fittingSize.height
+                    let h = measure(host)
                     setHeight(id, h)
                     cell.contentHeight = h
                     cell.needsLayout = true
@@ -578,13 +742,14 @@ struct MessageTable: NSViewRepresentable {
                 let id = ids[i]
                 guard let cell = cells[id] else { continue }
                 if nativeOnly && !cell.isNative { continue }
+                if !nativeOnly, cell.generation == generation, heights[id] != nil { continue }
                 let native = config.native(id)
                 let above = rowRect(i).maxY <= clip.minY + shift
                 let before = contentHeight(id)
                 if cell.isNative != (native != nil) {
                     // The message changed kind (the newest is now an older
                     // one): a new view for its row.
-                    cell.removeFromSuperview()
+                    cell.discard()
                     cells[id] = nil
                     _ = self.cell(for: id)
                     changed = true
@@ -605,9 +770,13 @@ struct MessageTable: NSViewRepresentable {
         /// screen; rows above the viewport that change height move the offset.
         private func prepare(live: Bool) {
             guard let scroller, !ids.isEmpty, contentWidth > 0 else { return }
-            let unit = max(scroller.contentView.bounds.height, 300)
-            let reach = live ? Self.liveReach : 0.5
-            var hostedBuilt = 0
+            let unit = max(scroller.contentView.bounds.height, Self.leastScreen)
+            let reach = live ? Self.liveReach : max(0.5, scrolled ? 0 : (config?.opensWith ?? 0) / unit)
+            passes += 1
+            pass = live ? passes : nil
+            defer { pass = nil }
+            // A row waiting to join the list takes this frame's turn.
+            var hostedBuilt = live && cells.contains(where: { $0.value.superview == nil && !$0.value.isNative }) ? 1 : 0
             // Second pass covers only the viewport: if height deltas shifted
             // unbuilt rows into view, none are left blank on screen.
             for pass in 0..<2 {
@@ -641,35 +810,60 @@ struct MessageTable: NSViewRepresentable {
             }
         }
 
-        /// At rest: build the rows within `idleReach` screens, two a step, and
-        /// let the views of rows past `keepReach` go.
+        /// At rest: build the rows within `idleReach` screens, two native ones or
+        /// one SwiftUI one a step, and let the views of rows past `keepReach` go.
         private func scheduleIdle() {
+            // Redraws must not keep putting the first steps off. They start
+            // once the panel's opening is over.
+            if !scrolled, config?.opensWith ?? 0 > 0, let idleWork, !idleWork.isCancelled, idlePending { return }
             idleWork?.cancel()
+            idlePending = true
             let work = DispatchWorkItem { [weak self] in self?.idleStep() }
             idleWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + (scrolled || config?.opensWith ?? 0 == 0 ? 0.2 : 0.45), execute: work)
         }
 
+        private var idlePending = false
+
         private func idleStep() {
+            idlePending = false
             guard let scroller, controller?.isLiveScrolling != true, contentWidth > 0, !ids.isEmpty else { return }
+            // Rows off screen wait for the panel's motion to end.
+            if PanelMotion.active { idleAgain(after: PanelMotion.remaining + 0.05); return }
             let clip = scroller.contentView.bounds
-            let unit = max(clip.height, 300)
-            let keep = rows(from: clip.minY - unit * Self.keepReach, to: clip.maxY + unit * Self.keepReach)
+            let unit = max(clip.height, Self.leastScreen)
+            let rest = max(unit * Self.idleReach, config?.restReach ?? 0)
+            let kept = max(unit * Self.keepReach, rest * 1.3)
+            let keep = rows(from: clip.minY - kept, to: clip.maxY + kept)
             for (id, cell) in cells {
                 if let i = index[id], !keep.contains(i) {
-                    cell.removeFromSuperview()
+                    cell.discard()
                     cells[id] = nil
                 }
             }
+            // A SwiftUI row built in one step joins the list in the next, as
+            // while scrolling: the next stroke can begin between two steps.
+            if cells.contains(where: { $0.value.superview == nil }) {
+                applyLayout()
+                idleAgain()
+                return
+            }
             let center = clip.midY
-            let pending = rows(from: clip.minY - unit * Self.idleReach, to: clip.maxY + unit * Self.idleReach)
+            let pending = rows(from: clip.minY - rest, to: clip.maxY + rest)
                 .filter { cells[ids[$0]] == nil || heights[ids[$0]] == nil }
                 .sorted { abs(rowRect($0).midY - center) < abs(rowRect($1).midY - center) }
-            guard !pending.isEmpty else { return }
+            guard !pending.isEmpty else { reportTotal(); return }
             var shift: CGFloat = 0
             var progressed = false
-            for i in pending.prefix(2) {
+            passes += 1
+            // Before the first stroke nothing moves: a row is built and joins
+            // the list in one step, to be ready sooner.
+            pass = scrolled ? passes : nil
+            defer { pass = nil }
+            for (n, i) in pending.prefix(2).enumerated() {
                 let id = ids[i]
+                let hosted = config?.native(id) == nil
+                if n > 0, hosted { break }
                 let rect = rowRect(i)
                 let visibleTop = clip.minY + shift
                 let before = contentHeight(id)
@@ -677,13 +871,21 @@ struct MessageTable: NSViewRepresentable {
                 if cells[id] != nil && heights[id] != nil { progressed = true }
                 let delta = contentHeight(id) - before
                 if abs(delta) > 0.25, rect.maxY <= visibleTop { shift += delta }
+                if hosted { break }
             }
-            guard progressed else { return }
+            guard progressed else { reportTotal(); return }
             applyLayout(shift: shift)
-            reportTotal()
+            // Each report redraws the page. These rows are off screen, so
+            // their heights go out together.
+            if CACurrentMediaTime() - reportedAt > 0.5 { reportTotal() }
+            idleAgain()
+        }
+
+        private func idleAgain(after delay: Double = 0.03) {
+            idlePending = true
             let work = DispatchWorkItem { [weak self] in self?.idleStep() }
             idleWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
 
         // MARK: Scrolling
@@ -715,7 +917,7 @@ struct MessageTable: NSViewRepresentable {
 
         @objc private func clipFrameChanged() {
             guard let scroller, let config else { return }
-            let width = max(0, scroller.contentView.bounds.width - config.sideInset * 2)
+            let width = max(0, scroller.contentView.bounds.width - config.sideInset * 2 - config.trailingInset)
             if abs(width - contentWidth) > 0.25 {
                 widthChanged(width)
                 refreshVisible(nativeOnly: false)
@@ -726,7 +928,12 @@ struct MessageTable: NSViewRepresentable {
             scheduleIdle()
         }
 
-        @objc private func liveBegan() { controller?.liveScroll(true); idleWork?.cancel() }
+        @objc private func liveBegan() {
+            scrolled = true
+            controller?.liveScroll(true)
+            idleWork?.cancel()
+            idlePending = false
+        }
         @objc private func liveEnded() { controller?.liveScroll(false); scheduleIdle() }
 
         /// The document's or the viewport's height changed: keep the end or

@@ -163,7 +163,7 @@ struct SettingsButton: View {
     private var foregroundColor: Color {
         switch variant {
         case .primary:
-            return Color.white
+            return Tokens.text1
         case .secondary:
             return hovering ? Tokens.text1 : Tokens.text1.opacity(0.92)
         case .outline:
@@ -259,7 +259,7 @@ struct SettingsBadge: View {
     private var fillColor: Color {
         switch variant {
         case .default:     return Tokens.prominentFill
-        case .secondary:   return Tokens.ink.opacity(0.07)
+        case .secondary:   return Tokens.lightWhite(dark: 0.07, light: 0.80)
         case .outline:     return Color.clear
         case .destructive: return Tokens.danger.opacity(0.10)
         case .accent:      return Tokens.accent.opacity(0.16)
@@ -767,6 +767,7 @@ struct SettingsTabs<Item: Hashable>: View {
     /// Off for a short fixed set beside a heading: the tabs take their own
     /// width instead of a horizontal scroll view's.
     var scrolls: Bool = true
+    var weight: Font.Weight = .medium
     /// Optional compact secondary label (such as a `connected/total` count)
     /// rendered beside the tab title.
     var badge: (Item) -> String? = { _ in nil }
@@ -779,7 +780,8 @@ struct SettingsTabs<Item: Hashable>: View {
             selection: selection,
             title: title,
             badge: badge,
-            onSelect: onSelect
+            onSelect: onSelect,
+            weight: weight
         )
         if scrolls {
             // The scroll view clips at its bounds, which cut the track's

@@ -486,7 +486,7 @@ struct LGEngineUniforms {
     var sat_curve_eBand_sh = SIMD4<Float>(1, 1.6, 0.35, 0)
     var glow = SIMD4<Float>(0, 0, 1, 0)
     var light = SIMD4<Float>(0, 0, 1, 0)
-    var extra = SIMD4<Float>(0, 0, 0, 0) // x = showBackOutside (1 = composite uBack outside lens)
+    var extra = SIMD4<Float>(0, 0, 0, 0) // x = showBackOutside (1 = composite uBack outside lens), y = least alpha of a clear body
 }
 
 // ============================================================================
@@ -744,7 +744,7 @@ struct LGEngineUniforms {
     float4 sat_curve_eBand_sh;   // x = uSaturation, y = uBendCurve, z = uEdgeBand, w = uBezelShine
     float4 glow;                 // uGlow (x, y, reach, strength)
     float4 light;                // uLight (x, y, radius, strength)
-    float4 extra;                // x = showBackOutside
+    float4 extra;                // x = showBackOutside, y = least body alpha
 };
 
 static inline float lgRoundRect(float2 p, float2 b, float r) {
@@ -1029,6 +1029,7 @@ fragment float4 liquidGlassEngineFragment(
         float lightFill = smoothstep(0.78, 0.96, cMin);
         float baseA = max(mix(0.42, 0.94, smoothstep(0.08, 0.32, chroma)), mix(0.42, 0.96, lightFill));
         bodyAlpha = clamp(baseA + edge * 0.18 + rimLine * 0.38 + lineAlpha * 0.28 + outLineMask * 0.70, 0.0, 1.0);
+        bodyAlpha = max(bodyAlpha, u.extra.y);
     }
     float4 glassOut = float4(clamp(glass, 0.0, 1.0) * bodyAlpha, bodyAlpha);
     float4 col = mix(outsideCol, glassOut, mask);
@@ -1325,8 +1326,31 @@ final class LiquidGlassSurfaceView: NSView {
     let mode: Mode
     private let metalLayer = CAMetalLayer()
     private var displayLink: CADisplayLink?
+    #if DEBUG
+    /// Ticks in place of the display link in a window on no display, where the
+    /// link never fires: the off-screen pictures (`OffscreenSettingsShot`).
+    private var offscreenTimer: Timer?
+    #endif
     private var lastTimestamp: CFTimeInterval = 0
     private var dirty = true
+    /// What the layer shows now. A frame equal to it is not drawn. Set only once
+    /// a frame has been handed to the GPU, so one that could not be drawn is retried.
+    private var shown: ShownFrame?
+    private var failedDraws = 0
+    private static let maxFailedDraws = 3
+    private var simWasMoving = false
+    /// `bg`/`fg` were uploaded and no frame has shown them yet.
+    private var canvasPending = false
+    /// The pixels last uploaded, kept only from frames drawn at rest.
+    private var uploadedCanvas: (bg: Data, fg: Data)?
+
+    private struct ShownFrame: Equatable {
+        var width: Int
+        var height: Int
+        var scale: CGFloat
+        /// The uniforms' bytes; empty when the control drew no glass.
+        var uniforms: Data
+    }
 
     private var devW = 0
     private var devH = 0
@@ -1409,15 +1433,21 @@ final class LiquidGlassSurfaceView: NSView {
         if window != nil {
             metalLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             metalLayer.frame = bounds
-            if bounds.width >= 2 && bounds.height >= 2 {
-                dirty = false
-                renderFrame()
-            } else {
-                invalidate()
-            }
+            shown = nil
+            renderNowIfReady()
         } else {
             stopLink()
         }
+    }
+
+    /// A new size is drawn on the next tick. `layout` cannot tell: AppKit has
+    /// already resized the backing layer by then, and the layer goes on showing
+    /// the picture of the old size. Not drawn here: a draw inside each size
+    /// change of an animation drops frames.
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = newSize != frame.size
+        super.setFrameSize(newSize)
+        if changed { invalidate() }
     }
 
     override func layout() {
@@ -1471,8 +1501,11 @@ final class LiquidGlassSurfaceView: NSView {
 
     func renderNowIfReady() {
         if window != nil && bounds.width >= 2 && bounds.height >= 2 {
-            dirty = false
-            renderFrame()
+            if renderFrame() {
+                dirty = false
+            } else {
+                invalidate()
+            }
         } else {
             invalidate()
         }
@@ -1485,9 +1518,24 @@ final class LiquidGlassSurfaceView: NSView {
 
     func wake() {
         guard window != nil else { return }
+        #if DEBUG
+        if window?.screen == nil {
+            guard offscreenTimer == nil else { return }
+            lastTimestamp = 0
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+                MainActor.assumeIsolated {
+                    guard let self else { return timer.invalidate() }
+                    self.tick(now: CACurrentMediaTime(), nominalDt: 1.0 / 60)
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            offscreenTimer = timer
+            return
+        }
+        #endif
         if displayLink == nil {
             let link = self.displayLink(target: self, selector: #selector(onTick(_:)))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            link.preferredFrameRateRange = .motion
             link.add(to: .main, forMode: .common)
             displayLink = link
             lastTimestamp = 0
@@ -1497,6 +1545,10 @@ final class LiquidGlassSurfaceView: NSView {
     private func stopLink() {
         displayLink?.invalidate()
         displayLink = nil
+        #if DEBUG
+        offscreenTimer?.invalidate()
+        offscreenTimer = nil
+        #endif
         lastTimestamp = 0
     }
 
@@ -1518,6 +1570,7 @@ final class LiquidGlassSurfaceView: NSView {
         fgCtx = fc
         fgTex = ft
         canvasTexturesValid = false
+        uploadedCanvas = nil
         metalLayer.drawableSize = CGSize(width: w, height: h)
         metalLayer.contentsScale = scale
         return true
@@ -1530,7 +1583,10 @@ final class LiquidGlassSurfaceView: NSView {
 
     @objc private func onTick(_ link: CADisplayLink) {
         let now = link.timestamp
-        let nominalDt = link.targetTimestamp > now ? min(link.targetTimestamp - now, 1.0 / 60.0) : (1.0 / 120.0)
+        tick(now: now, nominalDt: link.targetTimestamp > now ? min(link.targetTimestamp - now, 1.0 / 60.0) : (1.0 / 120.0))
+    }
+
+    private func tick(now: CFTimeInterval, nominalDt: Double) {
         let dt = lastTimestamp > 0 ? min(now - lastTimestamp, 1.0 / 30.0) : nominalDt
         lastTimestamp = now
 
@@ -1560,23 +1616,40 @@ final class LiquidGlassSurfaceView: NSView {
         let mixMoving = pointerMix != mixTarget
         let needsDraw = dirty || simMoving || mixMoving || (pointerMix != mixBefore) || lightMoving
 
+        // Only the light moves on the other frames, and it is all uniforms.
+        let canvasMoving = simMoving || simWasMoving
+        simWasMoving = simMoving
+
         if needsDraw {
-            dirty = false
-            renderFrame()
+            if renderFrame(canvasMayDiffer: dirty || canvasMoving || reduced, inMotion: canvasMoving) {
+                dirty = false
+                failedDraws = 0
+            } else {
+                dirty = true
+                failedDraws += 1
+            }
         }
 
-        if !simMoving && !mixMoving && !lightMoving && !dirty {
+        // After a few failures it sleeps still dirty; the next wake draws it.
+        let gaveUp = failedDraws >= Self.maxFailedDraws
+        if !simMoving && !mixMoving && !lightMoving && (!dirty || gaveUp) {
+            failedDraws = 0
             stopLink()
         }
     }
 
-    private func renderFrame() {
+    /// Draws the current state unless the layer already shows it. False when it
+    /// could not be drawn.
+    /// - Parameters:
+    ///   - canvasMayDiffer: false when nothing `bg`/`fg` are drawn from has changed.
+    ///   - inMotion: the canvas changes every frame, so it is uploaded without comparing.
+    private func renderFrame(canvasMayDiffer: Bool = true, inMotion: Bool = false) -> Bool {
         let sizePt = bounds.size
-        guard sizePt.width >= 2, sizePt.height >= 2 else { return }
+        guard sizePt.width >= 2, sizePt.height >= 2 else { return false }
         let scale = min(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0, 2.0)
         guard let queue = LiquidGlassMetalContext.shared.commandQueue,
               let sampler = LiquidGlassMetalContext.shared.sampler,
-              let emptyTex = LiquidGlassMetalContext.shared.emptyTexture else { return }
+              let emptyTex = LiquidGlassMetalContext.shared.emptyTexture else { return false }
 
         let w = max(2, Int(round(sizePt.width * scale)))
         let h = max(2, Int(round(sizePt.height * scale)))
@@ -1589,7 +1662,7 @@ final class LiquidGlassSurfaceView: NSView {
                 metalLayer.contentsScale = scale
             }
         } else {
-            guard ensureTextures(sizePt: sizePt, scale: scale) else { return }
+            guard ensureTextures(sizePt: sizePt, scale: scale) else { return false }
         }
 
         let isDark = isDarkAppearance
@@ -1601,7 +1674,7 @@ final class LiquidGlassSurfaceView: NSView {
         } else if let predicate = shouldRedrawCanvasTextures {
             redrawCanvas = !canvasTexturesValid || predicate(isDark, sizePt)
         } else {
-            redrawCanvas = true
+            redrawCanvas = !canvasTexturesValid || canvasMayDiffer
         }
 
         if redrawCanvas, let bgCtx, let fgCtx {
@@ -1617,9 +1690,9 @@ final class LiquidGlassSurfaceView: NSView {
             }
         }
 
-        // Provide a dummy tiny 1x1 context only if a non-canvas control's closure expects one
-        let activeBgCtx = bgCtx ?? Self.scratchContext
-        let activeFgCtx = fgCtx ?? Self.scratchContext
+        // The closure still draws when the textures are kept; that goes to a 1x1 context.
+        let activeBgCtx = redrawCanvas ? (bgCtx ?? Self.scratchContext) : Self.scratchContext
+        let activeFgCtx = redrawCanvas ? (fgCtx ?? Self.scratchContext) : Self.scratchContext
 
         var controlUniforms: LGControlUniforms?
         var engineUniforms: LGEngineUniforms?
@@ -1710,20 +1783,33 @@ final class LiquidGlassSurfaceView: NSView {
         if redrawCanvas, let bgCtx, let fgCtx, let bgTex, let fgTex {
             bgCtx.restoreGState()
             fgCtx.restoreGState()
-            if let bgData = bgCtx.data {
-                bgTex.replace(region: MTLRegionMake2D(0, 0, devW, devH), mipmapLevel: 0, withBytes: bgData, bytesPerRow: devW * 4)
-            }
-            if let fgData = fgCtx.data {
-                fgTex.replace(region: MTLRegionMake2D(0, 0, devW, devH), mipmapLevel: 0, withBytes: fgData, bytesPerRow: devW * 4)
+            let bytes = devW * 4 * devH
+            if let bgData = bgCtx.data, let fgData = fgCtx.data,
+               inMotion || !canvasTexturesValid || !matchesUploaded(bg: bgData, fg: fgData, count: bytes) {
+                let region = MTLRegionMake2D(0, 0, devW, devH)
+                bgTex.replace(region: region, mipmapLevel: 0, withBytes: bgData, bytesPerRow: devW * 4)
+                fgTex.replace(region: region, mipmapLevel: 0, withBytes: fgData, bytesPerRow: devW * 4)
+                uploadedCanvas = inMotion ? nil : (Data(bytes: bgData, count: bytes), Data(bytes: fgData, count: bytes))
+                canvasPending = true
             }
             canvasTexturesValid = true
         }
 
-        guard let drawable = metalLayer.nextDrawable(),
-              let cmd = queue.makeCommandBuffer() else { return }
+        var uniforms = Data()
+        if let controlUniforms {
+            uniforms = withUnsafeBytes(of: controlUniforms) { Data($0) }
+        } else if let engineUniforms {
+            uniforms = withUnsafeBytes(of: engineUniforms) { Data($0) }
+        }
+        let frame = ShownFrame(width: w, height: h, scale: scale, uniforms: uniforms)
+        // Without uniforms nothing samples the canvas.
+        if frame == shown && (!canvasPending || uniforms.isEmpty) { return true }
 
-        // Generate mipmaps only when `bgTex` was actually updated this frame
-        if redrawCanvas, let bgTex, let blit = cmd.makeBlitCommandEncoder() {
+        guard let drawable = metalLayer.nextDrawable(),
+              let cmd = queue.makeCommandBuffer() else { return false }
+
+        // Generate mipmaps only when `bgTex` was updated since the last frame shown
+        if canvasPending, let bgTex, let blit = cmd.makeBlitCommandEncoder() {
             blit.generateMipmaps(for: bgTex)
             blit.endEncoding()
         }
@@ -1756,6 +1842,15 @@ final class LiquidGlassSurfaceView: NSView {
 
         cmd.present(drawable)
         cmd.commit()
+        shown = frame
+        canvasPending = false
+        return true
+    }
+
+    private func matchesUploaded(bg: UnsafeMutableRawPointer, fg: UnsafeMutableRawPointer, count: Int) -> Bool {
+        guard let uploadedCanvas, uploadedCanvas.bg.count == count, uploadedCanvas.fg.count == count else { return false }
+        return uploadedCanvas.bg.withUnsafeBytes { memcmp($0.baseAddress!, bg, count) == 0 }
+            && uploadedCanvas.fg.withUnsafeBytes { memcmp($0.baseAddress!, fg, count) == 0 }
     }
 
     private static let scratchContext: CGContext = {

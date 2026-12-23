@@ -98,6 +98,10 @@ enum OwnDecisionModel {
         DecisionModel.current == .jevKey ? await TypeSafeJevClient.checkLink(address)
             : await DecisionEndpointClient.checkLink(address)
     }
+    /// Only Jev answers this; with another endpoint `StatusWords` picks itself.
+    static func statusWord(message: String, step: String) async -> NoNoAccount.StatusWordPick? {
+        DecisionModel.current == .jevKey ? await TypeSafeJevClient.statusWord(message: message, step: step) : nil
+    }
     /// Only Jev answers this; with another endpoint `mac_control` hands the
     /// step back to the main model.
     static func locate(_ q: MacControlLocate.Question) async -> NoNoAccount.LocateVerdict? {
@@ -347,6 +351,49 @@ enum TypeSafeJevClient {
               let p = ((answers["continues"] as? [String: Any])?["noul"] as? NSNumber)?.doubleValue
         else { return nil }
         return NoNoAccount.FollowUpVerdict(verdict: p >= 0.5 ? "suggest" : "skip", probability: p)
+    }
+
+    /// `backend/src/statusword.ts`, word for word.
+    private static let statusInstructions = "An assistant is working on `message`, which someone just sent it. `step` is what it is doing at this moment, and is empty when it has not started a step yet. Pick the short status that best fits: judge by `step` when there is one, and by what `message` asks for otherwise. The text may be in any language."
+
+    private static let statusCriteria: [String: String] = [
+        "greeting": "A greeting, thanks, small talk, or a goodbye.",
+        "comforting": "The person shares bad news, stress, or a feeling, and wants to be heard.",
+        "thinking": "A question to think about or explain, with no closer word in this list.",
+        "ideas": "Coming up with ideas, names, or suggestions.",
+        "searching": "Looking something up on the web or on social networks.",
+        "reading": "Reading a page, a document, or results that were found.",
+        "comparing": "Comparing options, or helping to choose or buy something.",
+        "checking": "Verifying a fact, a claim, a status, or whether something is right.",
+        "calculating": "Numbers: arithmetic, conversions, prices, money, or statistics.",
+        "planning": "Making a plan, a list of steps, a trip, or a schedule for later.",
+        "schedule": "The person's calendar, reminders, to-dos, or a date or time.",
+        "writing": "Writing something new: an email, a message, a post, or a document.",
+        "editing": "Rewriting, shortening, or correcting text that already exists.",
+        "translating": "Translating, or a question about a word or a language.",
+        "summarizing": "Summing up something long, or pulling out what matters.",
+        "coding": "Writing code, a script, or a command, or running one.",
+        "debugging": "Finding out why something is broken or behaves in an unexpected way.",
+        "files": "Finding or handling files, folders, photos, notes, or the clipboard.",
+        "mail": "Reading or handling the person's mail or messages.",
+        "recalling": "Looking back at earlier conversations or what is remembered about the person.",
+        "saving": "Saving, noting down, or setting something: a note, a reminder, a memory, a setting.",
+        "operating": "Acting in an app or a browser: opening, clicking, filling in, sending.",
+        "looking": "Looking at an image, a screenshot, or what is on the screen.",
+        "weather": "The weather, or whether to bring an umbrella or dress warmly.",
+        "travel": "Routes, directions, distances, transport, or places to go.",
+        "food": "Food, cooking, or where to eat.",
+        "fun": "Music, films, games, sports, books, or a joke.",
+    ]
+
+    static func statusWord(message: String, step: String) async -> NoNoAccount.StatusWordPick? {
+        let questions: [String: Any] = ["status": ["type": "choice", "instructions": statusInstructions,
+                                                   "criteria": statusCriteria]]
+        guard let answers = await ask(surface: "statusword", state: ["message": message, "step": step],
+                                      questions: questions, timeout: 3),
+              let choice = (answers["status"] as? [String: Any])?["choice"] as? String,
+              statusCriteria[choice] != nil else { return nil }
+        return NoNoAccount.StatusWordPick(word: choice)
     }
 
     private static let contextInstructions = "`new_message` is the newest message a person sent to their assistant. `EXCHANGE` is one earlier exchange from the same conversation. Decide whether `EXCHANGE` is needed to understand what `new_message` asks: what it refers to, compares, narrows down, or continues. The text may be in any language."

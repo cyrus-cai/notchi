@@ -77,6 +77,12 @@ final class NotchScrollController {
     }
     fileprivate var observers: [ObjectIdentifier: Observer] = [:]
 
+    /// The whole of row `id` is on screen, clear of the insets.
+    func shows(_ id: AnyHashable, top: CGFloat, bottom: CGFloat) -> Bool {
+        guard let shown = geometry, let frame = frameProvider?(id) else { return false }
+        return frame.minY >= shown.offset + top - 1 && frame.maxY <= shown.offset + shown.viewport - bottom + 1
+    }
+
     /// Builds the row `id` of the `VirtualStack` holding it, and the rows
     /// around it, so a `scrollTo` it can land on its laid-out frame.
     func reveal(_ id: AnyHashable) {
@@ -137,9 +143,6 @@ final class NotchScrollController {
         let clip = sv.contentView
         let target = NSPoint(x: clip.bounds.minX, y: y.rounded(.toNearestOrEven))
         guard abs(clip.bounds.minY - target.y) > 0.25 else { return }
-        if target.y < 40, clip.bounds.minY > 300 {
-            ScrollJumpLog.write("setOffset to \(Int(target.y)) from \(Int(clip.bounds.minY))", stack: true)
-        }
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.3
@@ -159,6 +162,16 @@ final class NotchScrollController {
         openedAtEnd = false
         holdsAbove = false
         isLiveScrolling = false
+    }
+
+    /// The list is gone. Its callbacks hold the page that holds this
+    /// controller: kept, they would keep every closed page alive.
+    func detach(_ sv: NSScrollView) {
+        guard scrollView === sv else { return }
+        scrollView = nil
+        anchors = [:]
+        frameProvider = nil
+        suppressesEndSnap = nil
     }
 
     func liveScroll(_ live: Bool) {
@@ -205,6 +218,50 @@ extension View {
     func notchScrollAnchor<ID: Hashable>(_ id: ID) -> some View {
         modifier(NotchScrollAnchor(id: AnyHashable(id)))
     }
+}
+
+/// Behind a view in a list AppKit scrolls: where the viewport's top is in the
+/// view's own coordinates, and the view's height, on every scroll
+/// (`GeometryProxy.bounds(of: .scrollView)` is nil in such a list).
+struct ListTopReader: NSViewRepresentable {
+    var changed: (_ top: CGFloat, _ height: CGFloat) -> Void
+
+    final class Reader: NSView {
+        var changed: ((CGFloat, CGFloat) -> Void)?
+        private weak var clip: NSClipView?
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            clip = window == nil ? nil : enclosingScrollView?.contentView
+            guard let clip else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(moved),
+                                                   name: NSView.boundsDidChangeNotification, object: clip)
+            DispatchQueue.main.async { [weak self] in self?.moved() }
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            DispatchQueue.main.async { [weak self] in self?.moved() }
+        }
+
+        @objc private func moved() {
+            guard let clip else { return }
+            changed?(convert(clip.bounds, from: clip).minY, bounds.height)
+        }
+
+        deinit { NotificationCenter.default.removeObserver(self) }
+    }
+
+    func makeNSView(context: Context) -> Reader {
+        let view = Reader(frame: .zero)
+        view.changed = changed
+        return view
+    }
+
+    func updateNSView(_ view: Reader, context: Context) { view.changed = changed }
 }
 
 enum AppKitScrollSpace {
@@ -404,6 +461,11 @@ struct AppKitScrollView<Content: View>: NSViewRepresentable {
         // inside the list too.
         withTransaction(context.transaction) { coordinator.box.view = view }
         coordinator.layout()
+    }
+
+    /// As `MessageTable.sizeThatFits`: no Auto Layout pass over the content.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Scroller, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
 
     static func dismantleNSView(_ scroll: Scroller, coordinator: Coordinator) {

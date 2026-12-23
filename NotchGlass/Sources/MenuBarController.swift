@@ -49,8 +49,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         var isRequired: () -> Bool
     }
 
+    private enum ImageState: Equatable {
+        case staticMark
+        case staticFace
+        case blankFace
+    }
+
     private var statusItem: NSStatusItem?
     private let actions: Actions
+    /// Cached static icons so `apply()` / `stopAnimation()` never re-renders or
+    /// re-assigns `button.image` when the displayed style hasn't changed.
+    private static let staticMarkIcon = statusIcon(.mark)
+    private static let staticFaceIcon = statusIcon(.face)
+    private var appliedImageState: ImageState?
     /// The mood of the work running now, nil when idle. With the face style
     /// the eyes play it, the same forms the resting notch's NotchiMark plays.
     private var workMood: NotchiMark.Mood?
@@ -75,6 +86,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var lastClickAt: TimeInterval?
     /// Watches presses on the screen's top pixel row (`topEdgePress`).
     private var topEdgeMonitor: Any?
+    /// Pauses the 20 Hz eye animation while the menu bar icon is occluded/hidden.
+    private var occlusionObserver: NSObjectProtocol?
 
     init(actions: Actions) {
         self.actions = actions
@@ -98,12 +111,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if MenuBarIconVisibility.current == .shown || actions.isForceTouchDisabled()
             || actions.isRequired() {
             install()
-            statusItem?.button?.image = eyesLayer == nil
-                ? Self.statusIcon(MenuBarIconStyle.current) : Self.blankFaceIcon
+            if eyesLayer == nil {
+                setButtonImage(MenuBarIconStyle.current == .face ? .staticFace : .staticMark)
+            } else {
+                setButtonImage(.blankFace)
+            }
         } else {
             remove()
         }
         updateAnimation()
+    }
+
+    private func setButtonImage(_ state: ImageState) {
+        guard appliedImageState != state, let button = statusItem?.button else { return }
+        appliedImageState = state
+        switch state {
+        case .staticMark: button.image = Self.staticMarkIcon
+        case .staticFace: button.image = Self.staticFaceIcon
+        case .blankFace:  button.image = Self.blankFaceIcon
+        }
     }
 
     /// Called whenever the notch's work changes: a round or an agent run
@@ -115,9 +141,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func updateAnimation() {
+        let windowVisible = statusItem?.button?.window.map {
+            $0.isVisible && $0.occlusionState.contains(.visible)
+        } ?? false
         let canAnimate = statusItem != nil
             && MenuBarIconStyle.current == .face
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && windowVisible
         if canAnimate && workMood != nil {
             guard displayLink == nil, let button = statusItem?.button else { return }
             let link = button.displayLink(target: self, selector: #selector(tick))
@@ -140,7 +170,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         displayLink = nil
         lastBlobs = nil
         removeEyesLayer()
-        statusItem?.button?.image = Self.statusIcon(MenuBarIconStyle.current)
+        setButtonImage(MenuBarIconStyle.current == .face ? .staticFace : .staticMark)
     }
 
     @objc private func tick() {
@@ -161,7 +191,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if eyesLayer == nil {
             button.wantsLayer = true
             guard let host = button.layer else { return }
-            button.image = Self.blankFaceIcon
+            setButtonImage(.blankFace)
             let tint = CALayer()
             let mask = CALayer()
             let size = Self.faceSize
@@ -204,7 +234,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            button.image = Self.statusIcon(MenuBarIconStyle.current)
             button.imagePosition = .imageOnly
             button.toolTip = "Notchi"
             button.setAccessibilityLabel("Notchi")
@@ -213,6 +242,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
         statusItem = item
+        setButtonImage(MenuBarIconStyle.current == .face ? .staticFace : .staticMark)
+        if let window = item.button?.window {
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateAnimation() }
+            }
+        }
         topEdgeMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] event in
@@ -222,11 +259,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func remove() {
         guard let item = statusItem else { return }
+        if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+        occlusionObserver = nil
         if let topEdgeMonitor { NSEvent.removeMonitor(topEdgeMonitor) }
         topEdgeMonitor = nil
         removeEyesLayer()
         NSStatusBar.system.removeStatusItem(item)
         statusItem = nil
+        appliedImageState = nil
     }
 
     /// The app icon's mark, drawn at menu-bar size — the glyph alone, without the

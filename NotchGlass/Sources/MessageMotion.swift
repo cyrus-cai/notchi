@@ -55,10 +55,6 @@ enum MessageMotion {
     static let reactionFly = Timing(curve: .linear, duration: 0.3)
     static let emojiHover = Timing(curve: .sineInOut, duration: 0.2)
     static let emojiHoverScale: CGFloat = 1.24
-    static let pillToggle = Timing(curve: .sineInOut, duration: 0.12)
-    /// Shorter than Telegram's 0.3s, by choice.
-    static let pillShowDelay: TimeInterval = 0.18
-    static let pillHideDelay: TimeInterval = 0.3
 
     /// The gap a deleted message leaves, closing.
     static func collapse(height: CGFloat) -> Timing {
@@ -123,6 +119,9 @@ final class MotionAnchors {
         list.removeAll { $0.view == nil || $0.view === view }
         entries[key] = list.isEmpty ? nil : list
     }
+
+    /// Every view for `key`.
+    func views(_ key: Key) -> [NSView] { (entries[key] ?? []).compactMap(\.view) }
 
     /// The view for `key` in `window`, or in any window on screen.
     func view(_ key: Key, in window: NSWindow? = nil) -> NSView? {
@@ -256,6 +255,7 @@ extension EnvironmentValues {
 struct MessageFlightRow: ViewModifier {
     let turnID: UUID
     @ObservedObject private var pacer = MessageArrivalPacer.shared
+    @ObservedObject private var jumps = MessageJumps.shared
     @Environment(\.flightWindow) private var window
 
     init(turnID: UUID) { self.turnID = turnID }
@@ -264,6 +264,8 @@ struct MessageFlightRow: ViewModifier {
         let flying = pacer.isFlying(turnID, in: window)
         content
             .environment(\.flightTarget, flying ? turnID : nil)
+            .environment(\.messageID, turnID)
+            .environment(\.messageFlash, jumps.flash.flatMap { $0.turn == turnID ? $0.token : nil })
             .background(MotionAnchor(key: .row(turnID)))
             .opacity(flying ? 0 : 1)
     }

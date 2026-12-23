@@ -98,6 +98,7 @@ final class ThreadTrajectory: @unchecked Sendable {
             if entry.kind == "session" {
                 // The new session starts with its own system prompt.
                 self.lastSystem[thread] = nil
+                self.lastSession[thread] = (entry.key, false)
             }
             if entry.kind == "system" {
                 let hash = (entry.text ?? "").hashValue ^ (entry.privateSpans ?? []).hashValue
@@ -132,6 +133,36 @@ final class ThreadTrajectory: @unchecked Sendable {
         }
     }
 
+    /// The tool calls of `thread` that finished in a time span, each with its
+    /// result. Read line by line and off the queue: a record can be 48 MB, and
+    /// a line still being written only fails to decode.
+    func finishedCalls(thread: UUID, since: Date, until: Date) -> [(call: ToolInvocation, at: Date)] {
+        var asked: [String: Call] = [:]
+        var out: [(call: ToolInvocation, at: Date)] = []
+        for url in [oldFile(thread), file(thread)].compactMap({ $0 }) {
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { continue }
+            for line in data.split(separator: 0x0A) {
+                autoreleasepool {
+                    guard line.range(of: Data(#""calls":[{"#.utf8)) != nil
+                            || line.range(of: Data(#""kind":"results""#.utf8)) != nil,
+                          let entry = try? Self.decoder.decode(Entry.self, from: Data(line)),
+                          entry.context != true else { return }
+                    for call in entry.calls ?? [] { asked[call.id] = call }
+                    for result in entry.results ?? [] {
+                        guard let call = asked.removeValue(forKey: result.callID),
+                              entry.at >= since, entry.at < until else { continue }
+                        let input = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any]
+                        var finished = ToolInvocation(id: call.id, name: call.name, input: input ?? [:])
+                        finished.result = String(result.text.prefix(200))
+                        finished.isError = result.isError
+                        out.append((finished, entry.at))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     /// The current session of `thread`: the entries from its last "session"
     /// entry on, with that session's id and start. A record with no session
     /// entry is one session from its first entry.
@@ -161,15 +192,29 @@ final class ThreadTrajectory: @unchecked Sendable {
 
     func sessionState(thread: UUID, key: String) -> SessionState {
         queue.sync {
-            guard let url = file(thread), let data = try? Data(contentsOf: url) else { return .none }
-            let lines = data.split(separator: 0x0A)
-            let marker = Data(#""kind":"session""#.utf8)
-            guard let start = lines.lastIndex(where: { $0.range(of: marker) != nil }),
-                  let session = try? Self.decoder.decode(Entry.self, from: Data(lines[start])),
-                  session.key == key else { return .none }
-            let end = Data(#""kind":"end""#.utf8)
-            return lines[(start + 1)...].contains { $0.range(of: end) != nil } ? .ended : .open
+            let last = lastSession[thread] ?? readLastSession(thread)
+            lastSession[thread] = last
+            guard last.key == key else { return .none }
+            return last.ended ? .ended : .open
         }
+    }
+
+    /// The last session of each thread, read from its file once and then kept
+    /// as entries are written. A loop asks for it twice a round on the main
+    /// thread, and splitting a 33 MB record for each answer held the app for
+    /// 0.3 to 0.6 s.
+    private var lastSession: [UUID: (key: String?, ended: Bool)] = [:]
+
+    private func readLastSession(_ thread: UUID) -> (key: String?, ended: Bool) {
+        guard let url = file(thread),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let marker = data.range(of: Data(#""kind":"session""#.utf8), options: .backwards)
+        else { return (nil, false) }
+        let start = data[..<marker.lowerBound].lastIndex(of: 0x0A).map { $0 + 1 } ?? data.startIndex
+        let end = data[marker.upperBound...].firstIndex(of: 0x0A) ?? data.endIndex
+        let session = try? Self.decoder.decode(Entry.self, from: Data(data[start..<end]))
+        let ended = data.range(of: Data(#""kind":"end""#.utf8), options: .backwards, in: end..<data.endIndex) != nil
+        return (session?.key, ended)
     }
 
     /// True when the last session of `thread` has `key` and has no "end"
@@ -185,6 +230,7 @@ final class ThreadTrajectory: @unchecked Sendable {
     func recordEnd(thread: UUID, answer: String) {
         let entry = Entry(kind: "end", at: Date(), text: answer)
         queue.sync {
+            lastSession[thread]?.ended = true
             guard let url = file(thread), var line = try? Self.encoder.encode(entry) else { return }
             line.append(0x0A)
             if let handle = try? FileHandle(forWritingTo: url) {
@@ -727,13 +773,9 @@ extension ThreadTrajectory {
     /// The tool steps of `thread`'s last round: from the last question that is
     /// not itself a resume, so a round resumed twice keeps the steps of both runs.
     private func resumeSteps(thread: UUID) -> [ResumeStep] {
-        let all = entries(for: thread)
-        guard let start = all.lastIndex(where: { entry in
-            entry.kind == "user" && entry.injected != true && entry.context != true
-                && !(entry.text ?? "").hasPrefix(Self.resumePrefix)
-        }) else { return [] }
+        guard let round = lastRound(of: thread) else { return [] }
         var steps: [ResumeStep] = []
-        for entry in all[(start + 1)...] {
+        for entry in round {
             switch entry.kind {
             case "agent":
                 guard let calls = entry.calls, !calls.isEmpty else { continue }
@@ -748,6 +790,30 @@ extension ThreadTrajectory {
         return steps
     }
 
+    /// The entries after that question. Read from the end of the record, so
+    /// only the round itself is decoded, not every round before it.
+    private func lastRound(of thread: UUID) -> [Entry]? {
+        queue.sync {
+            var round: [Entry] = []
+            for url in [file(thread), oldFile(thread)].compactMap({ $0 }) {
+                guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { continue }
+                var end = data.endIndex
+                while end > data.startIndex {
+                    let start = data[..<end].lastIndex(of: 0x0A).map { $0 + 1 } ?? data.startIndex
+                    if start < end, let entry = try? Self.decoder.decode(Entry.self, from: Data(data[start..<end])) {
+                        if entry.kind == "user", entry.injected != true, entry.context != true,
+                           !(entry.text ?? "").hasPrefix(Self.resumePrefix) {
+                            return round.reversed()
+                        }
+                        round.append(entry)
+                    }
+                    end = start > data.startIndex ? start - 1 : data.startIndex
+                }
+            }
+            return nil
+        }
+    }
+
     /// Blocks the harness appends to a tool's result: the browser guide on
     /// the run's first browser call and the round facts after each round.
     static let appendedBlockHeads = ["\n\n[How to work a site", "\n\n[Harness note"]
@@ -760,14 +826,20 @@ extension ThreadTrajectory {
         return cut.map { String(text[..<$0]) } ?? text
     }
 
+    /// What a resumed round continues from: `resumeReplay` and `resumeDigest`,
+    /// from one read of the record.
+    func resume(thread: UUID) -> (replay: [AgentMessage], digest: String?) {
+        let steps = resumeSteps(thread: thread)
+        return (resumeReplay(steps), resumeDigest(steps))
+    }
+
     /// The steps of the resumed round older than the ones `resumeReplay`
     /// replays, one line per call: the tool, the start of its arguments, and
     /// the start and end of its result. Nil when every step is replayed.
     /// Until 2026-12-06 those steps were left out: round 38 of the make.fun
     /// loop restarted 17 times after 199 calls, and each run saw only the
     /// last 30 and repeated the listing and kit downloads.
-    func resumeDigest(thread: UUID) -> String? {
-        let steps = resumeSteps(thread: thread)
+    private func resumeDigest(_ steps: [ResumeStep]) -> String? {
         guard steps.count > Self.replayStepLimit else { return nil }
         func flat(_ text: String) -> String {
             text.replacingOccurrences(of: "\n", with: " ⏎ ")
@@ -802,8 +874,7 @@ extension ThreadTrajectory {
     /// quit: each call with its recorded result, and a call with no recorded
     /// result answered with a note that its outcome is unknown. Empty when the
     /// record has no steps.
-    func resumeReplay(thread: UUID) -> [AgentMessage] {
-        let steps = resumeSteps(thread: thread)
+    private func resumeReplay(_ steps: [ResumeStep]) -> [AgentMessage] {
         var out: [AgentMessage] = []
         for step in steps.suffix(Self.replayStepLimit) {
             let calls = step.calls.map { call -> ToolInvocation in

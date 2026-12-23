@@ -131,6 +131,29 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.78",
+            date: "2026-12-23",
+            features: [
+                "Give Notchi a custom name and avatar from the sidebar, synced to its Signal chat and saved Telegram avatar.",
+                "Redesigned sidebar with Activity, Approvals, and Tools tabs to track scheduled runs, past confirmations, sensitive actions, and Notchi's email, pages, and logins.",
+                "Click any quoted reply to jump to and highlight the original message, click ↓ to return where you left off, or press ⌘⇧L to quote selected text.",
+                "Added connectors for Microsoft Word, Excel, PowerPoint, OneNote, Microsoft To Do, LinkedIn, and one-click Trip.com search for hotels and trains.",
+                "Settings → Proactive now breaks down today's token usage by source.",
+            ],
+            improvements: [
+                "Long conversations automatically summarize older history and stop re-uploading older images, speeding up replies and cutting token usage while keeping full history searchable.",
+                "Opening multiple links in one step now loads pages in parallel in the cloud browser.",
+                "Switching from the menu bar card to the Notchi window transitions smoothly, opens in your current Space, and stays alongside other apps in Stage Manager.",
+                "Notchi keeps your Mac from idle-sleeping while answering, and records when each memory note was written.",
+                "Smoother scrolling in notch mode and lower idle GPU and memory usage across the app.",
+            ],
+            fixes: [
+                "Fixed replies failing after Mac sleep or brief overnight wakes by waiting for wake instead of burning retry attempts.",
+                "Fixed opening the menu bar card or notch unexpectedly pulling the Notchi window in front of the app you were using.",
+                "Fixed the initial progress line occasionally referencing an earlier topic when you send a bare link.",
+            ]
+        ),
+        Entry(
             version: "0.9.77",
             date: "2026-12-22",
             headline: "Notchi now has themes inspired by perfume.",

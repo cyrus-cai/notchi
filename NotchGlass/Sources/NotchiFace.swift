@@ -108,3 +108,83 @@ struct NotchiFace: View {
         blink = 1
     }
 }
+
+// MARK: - The user's own picture
+
+/// The picture the user gave the bot, in place of the two eyes wherever the
+/// bot has an avatar: the sidebar, its Signal chat and the picture saved for
+/// Telegram. The eyes in the notch and the menu bar show what is running and
+/// stay the eyes.
+@MainActor
+final class BotAvatar: ObservableObject {
+    static let shared = BotAvatar()
+
+    /// Square, `side` pixels. Nil is the eyes.
+    @Published private(set) var image: CGImage?
+    /// Names the picture's file; empty is the eyes.
+    private(set) var id: String
+
+    private static let key = "botAvatar"
+    private static let side = 640
+
+    private init() {
+        id = UserDefaults.standard.string(forKey: Self.key) ?? "" // internal-state: the picture's file name
+        if !id.isEmpty, let url = Self.file(id) { image = Self.square(url) }
+        // The file is gone: the eyes again.
+        if image == nil { id = "" }
+    }
+
+    private static func file(_ id: String) -> URL? {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        else { return nil }
+        let folder = dir.appendingPathComponent("Notchi", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent("bot-avatar-\(id).png")
+    }
+
+    /// Takes a copy of the picture at `url`, so the original can move or go.
+    /// False when it is not a picture or cannot be saved.
+    @discardableResult
+    func set(from url: URL, tellsSignal: Bool = true) -> Bool {
+        let new = UUID().uuidString
+        guard let picture = Self.square(url), let target = Self.file(new),
+              let data = NSBitmapImageRep(cgImage: picture).representation(using: .png, properties: [:]),
+              (try? data.write(to: target, options: .atomic)) != nil
+        else { return false }
+        change(to: new, picture, tellsSignal: tellsSignal)
+        return true
+    }
+
+    func restoreStandard(tellsSignal: Bool = true) {
+        guard !id.isEmpty else { return }
+        change(to: "", nil, tellsSignal: tellsSignal)
+    }
+
+    private func change(to new: String, _ picture: CGImage?, tellsSignal: Bool) {
+        if !id.isEmpty, let old = Self.file(id) { try? FileManager.default.removeItem(at: old) }
+        id = new
+        image = picture
+        UserDefaults.standard.set(new, forKey: Self.key) // internal-state: the picture's file name
+        if tellsSignal { Task { await SignalBridge.shared.botAvatarChanged() } }
+    }
+
+    /// The middle square of a picture, upright, at most `side` pixels.
+    private static func square(_ url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = info[kCGImagePropertyPixelWidth] as? Double, let h = info[kCGImagePropertyPixelHeight] as? Double,
+              min(w, h) > 0
+        else { return nil }
+        // The limit is on the longer edge; the shorter one is to reach `side`.
+        let longest = min(max(w, h), (Double(side) * max(w, h) / min(w, h)).rounded(.up), 8192)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: longest,
+        ]
+        guard let whole = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let edge = min(whole.width, whole.height)
+        return whole.cropping(to: CGRect(x: (whole.width - edge) / 2, y: (whole.height - edge) / 2,
+                                         width: edge, height: edge))
+    }
+}

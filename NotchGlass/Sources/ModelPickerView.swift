@@ -1193,7 +1193,7 @@ final class ModelDetailPanel {
     /// swallowed for its lifetime so they don't end tracking; `nil` for the
     /// custom SwiftUI menus, which receive the click themselves.
     private weak var trackedMenu: NSMenu?
-    private var ticker: Timer?
+    private var ticker: ThreadPullDisplayLink?
     /// Long enough to read as movement, short enough that a fast scan down the
     /// menu never waits on it — a new row retargets mid-flight anyway.
     private static let travel: CFTimeInterval = 0.34
@@ -1293,26 +1293,30 @@ final class ModelDetailPanel {
 
     /// The card sits beside a tracking `NSMenu`, whose nested event loop never gives
     /// SwiftUI's animation pass a turn — the same reason `render()` lays out by
-    /// hand. So the travel is stepped from a timer scheduled in the common run loop
+    /// hand. So the travel is stepped from a display link in the common run loop
     /// modes (`NSEventTrackingRunLoopMode` is one), and every frame is pushed into
     /// the hosting view explicitly.
     private func startTicker() {
         guard ticker == nil else { return }
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            self?.tick()
+        let point = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
+        ticker = MainActor.assumeIsolated {
+            ThreadPullDisplayLink(screen: screen) { [weak self] now in
+                guard let self else { return false }
+                self.tick(at: now)
+                return self.ticker != nil
+            }
         }
-        RunLoop.main.add(t, forMode: .common)
-        ticker = t
     }
 
     private func stopTicker() {
-        ticker?.invalidate()
+        MainActor.assumeIsolated { ticker?.invalidate() }
         ticker = nil
     }
 
-    private func tick() {
+    private func tick(at now: CFTimeInterval) {
         guard model != nil else { stopTicker(); return }
-        let t = min(1, max(0, (CACurrentMediaTime() - travelStart) / Self.travel))
+        let t = min(1, max(0, (now - travelStart) / Self.travel))
         // Ease out cubic: leaves at speed, settles without overshoot. A spring
         // would carry a meter past its own end cap and the gauge past 100, which
         // at this size reads as a glitch rather than as bounce.

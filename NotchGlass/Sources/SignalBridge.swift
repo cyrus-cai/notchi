@@ -723,6 +723,8 @@ final class SignalBridge: ObservableObject {
         // can explicitly tear down / rebuild the Signal receive WebSocket via
         // `unsubscribeReceive` + `subscribeReceive` whenever a proxy or wake
         // leaves the stream silently stuck.
+        await ShellEnvironment.ready()
+        guard !Task.isCancelled else { return }
         let proxy = ProxyConfig.resolved()
         activeProxyURL = proxy?.url
         let p = Self.makeSignalProcess(cli, ["jsonRpc", "--receive-mode=manual"], proxy: proxy)
@@ -1109,9 +1111,10 @@ final class SignalBridge: ObservableObject {
 
         var params: [String: Any] = [
             "account": account,
-            "name": "Notchi",
+            "name": BotName.current,
             "description": L("telegram.description") + Self.chatMarker,
         ]
+        let avatarID = BotAvatar.shared.id
         let avatarURL = renderNotchiAvatarFile()
         if let avatarURL { params["avatar"] = avatarURL.path }
         Self.log("ensureGroup: creating a new chat (forceCreate=\(forceCreate))")
@@ -1120,9 +1123,10 @@ final class SignalBridge: ObservableObject {
         if let result = created["result"] as? [String: Any],
            let groupID = result["groupId"] as? String, !groupID.isEmpty {
             notchiGroupID = groupID
+            writtenChatName = params["name"] as? String ?? BotName.standard
             knownChats.insert(groupID)
             if case .failed = state { state = .connected(account: account) }
-            UserDefaults.standard.set(Self.currentAvatarVersion, forKey: Self.avatarVersionKey) // internal-state: avatar render version
+            avatarWritten(avatarID)
             if !forceCreate {
                 // Send a short connected message so the new chat immediately appears
                 // in Signal's conversation list on the phone.
@@ -1149,14 +1153,41 @@ final class SignalBridge: ObservableObject {
             ], timeoutSeconds: 30)
             Self.log("ensureGroup: marked \(id) ok=\(resp["error"] == nil)")
         }
-        if (group["name"] as? String) == "Notchi",
-           UserDefaults.standard.integer(forKey: Self.avatarVersionKey) < Self.currentAvatarVersion { // internal-state: avatar render version
+        await syncChatName(id, group)
+        if [BotName.standard, writtenChatName].contains(group["name"] as? String ?? ""),
+           avatarIsStale {
             await refreshGroupAvatar(groupID: id)
         }
         if case .failed = state { state = .connected(account: account) }
         if announce {
             _ = await sendNoteToSelf(L("telegram.paired"))
         }
+    }
+
+    /// The name this app last gave the chat. A chat with another name was
+    /// renamed by the user in Signal and keeps that name.
+    private var writtenChatName: String {
+        get { UserDefaults.standard.string(forKey: "SignalChatWrittenName") ?? BotName.standard } // internal-state: last name written to the Signal chat
+        set { UserDefaults.standard.set(newValue, forKey: "SignalChatWrittenName") } // internal-state: last name written to the Signal chat
+    }
+
+    /// Gives the chat the bot's current name.
+    private func syncChatName(_ id: String, _ group: [String: Any]) async {
+        let name = BotName.current
+        guard let account, name != writtenChatName,
+              (group["name"] as? String) == writtenChatName else { return }
+        let resp = await rpc("updateGroup", ["account": account, "groupId": id, "name": name], timeoutSeconds: 30)
+        if resp["error"] == nil { writtenChatName = name }
+        Self.log("syncChatName: ok=\(resp["error"] == nil)")
+    }
+
+    /// The bot was renamed. When Signal is off, `adoptChat` does this on the
+    /// next connect.
+    func botNameChanged() async {
+        guard case .connected = state, let account, let id = notchiGroupID else { return }
+        let listed = await rpc("listGroups", ["account": account], timeoutSeconds: 30)
+        guard let group = (listed["result"] as? [[String: Any]])?.first(where: { Self.groupID($0) == id }) else { return }
+        await syncChatName(id, group)
     }
 
     /// Whether a message in group `gid` is for Notchi. A Notchi chat other
@@ -1195,7 +1226,28 @@ final class SignalBridge: ObservableObject {
         isActiveSolo(g) && (g["name"] as? String) == "Notchi"
     }
 
+    /// The picture this app last gave the chat; empty is the eyes.
+    private static let writtenAvatarKey = "SignalChatWrittenAvatar"
+
+    private var avatarIsStale: Bool {
+        UserDefaults.standard.integer(forKey: Self.avatarVersionKey) < Self.currentAvatarVersion // internal-state: avatar render version
+            || (UserDefaults.standard.string(forKey: Self.writtenAvatarKey) ?? "") != BotAvatar.shared.id // internal-state: last picture written to the Signal chat
+    }
+
+    private func avatarWritten(_ id: String) {
+        UserDefaults.standard.set(Self.currentAvatarVersion, forKey: Self.avatarVersionKey) // internal-state: avatar render version
+        UserDefaults.standard.set(id, forKey: Self.writtenAvatarKey) // internal-state: last picture written to the Signal chat
+    }
+
+    /// The bot got another picture. When Signal is off, `adoptChat` does this
+    /// on the next connect.
+    func botAvatarChanged() async {
+        guard case .connected = state, let id = notchiGroupID, avatarIsStale else { return }
+        await refreshGroupAvatar(groupID: id)
+    }
+
     private func refreshGroupAvatar(groupID: String) async {
+        let avatarID = BotAvatar.shared.id
         guard let account, !account.isEmpty, let avatarURL = renderNotchiAvatarFile() else { return }
         defer { try? FileManager.default.removeItem(at: avatarURL) }
         let resp = await rpc("updateGroup", [
@@ -1203,20 +1255,23 @@ final class SignalBridge: ObservableObject {
             "groupId": groupID,
             "avatar": avatarURL.path,
         ], timeoutSeconds: 30)
-        if resp["error"] == nil {
-            UserDefaults.standard.set(Self.currentAvatarVersion, forKey: Self.avatarVersionKey) // internal-state: avatar render version
-        }
+        if resp["error"] == nil { avatarWritten(avatarID) }
     }
 
-    /// Renders Notchi's two-eyes mark (`NotchiMarkEyes`) on a black background
+    /// Renders the user's picture, or the two-eyes mark (`NotchiMarkEyes`) on black,
     /// as a 320×320 JPEG for the Signal avatar. Forces dark appearance so
     /// `NotchiMarkPose.ink` is always crisp white regardless of macOS Light Mode.
     private func renderNotchiAvatarFile() -> URL? {
         let side: CGFloat = 320
         let renderer = ImageRenderer(content:
             ZStack {
-                Color.black
-                NotchiMarkEyes(pose: NotchiMarkPose(), eyeHeight: 105)
+                if let picture = BotAvatar.shared.image {
+                    Color.white
+                    Image(decorative: picture, scale: 1).resizable().scaledToFill()
+                } else {
+                    Color.black
+                    NotchiMarkEyes(pose: NotchiMarkPose(), eyeHeight: 105)
+                }
             }
             .frame(width: side, height: side)
             .environment(\.colorScheme, .dark))

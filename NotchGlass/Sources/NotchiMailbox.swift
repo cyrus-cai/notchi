@@ -24,7 +24,7 @@ final class NotchiMailbox: ObservableObject {
     @Published private(set) var status: Status?
     @Published private(set) var busy = false
     @Published private(set) var error: String?
-    /// The newest messages, for the Email strip on the Threads page.
+    /// The newest messages, for the sidebar's Identity tab.
     @Published private(set) var inbox: [InboxItem] = []
     private var messageCache: [String: Message] = [:]
 
@@ -52,7 +52,7 @@ final class NotchiMailbox: ObservableObject {
     nonisolated static let defaultDomain = "nonobot.app"
 
     private static let statusKey = "NotchiMailboxStatus"
-    /// The last inbox listing, so the Threads page draws it at once, as
+    /// The last inbox listing, so the sidebar draws it at once, as
     /// Pages does with `notchi.pages.cache.v1`.
     private static let inboxKey = "NotchiMailboxInbox"
 
@@ -509,103 +509,6 @@ struct MailboxTool: NotchTool {
             items = []
         }
         return items.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-    }
-}
-
-/// A compact email card used in the Threads sidebar horizontal strip so a
-/// single message doesn't stretch across the full drawer width.
-struct MailboxCompactCard: View {
-    let item: NotchiMailbox.InboxItem
-    let dateLabel: String
-    let onOpen: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
-
-    private var senderName: String {
-        item.from.name.isEmpty ? item.from.address : item.from.name
-    }
-
-    private var subjectText: String {
-        item.subject.isEmpty ? item.from.address : item.subject
-    }
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        let isDark = colorScheme == .dark
-
-        Button(action: onOpen) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(subjectText)
-                    .sfFont(Tokens.TypeSize.meta, weight: .medium)
-                    .foregroundStyle(Tokens.text1)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(senderName)
-                        .sfFont(Tokens.TypeSize.caption, weight: .regular)
-                        .foregroundStyle(Tokens.text3)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 4)
-                    Text(dateLabel)
-                        .font(.sf(Tokens.TypeSize.caption).monospacedDigit())
-                        .foregroundStyle(Tokens.text4)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-            }
-            .frame(width: 184, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background {
-                shape
-                    .fill(.clear)
-                    .nativeGlass(
-                        in: shape,
-                        tintOpacity: GlassMaterial.bakedTint,
-                        tint: isDark ? .black : .white,
-                        frosted: !isDark
-                    )
-                    .overlay(
-                        shape.fill(
-                            isDark
-                                ? AppearanceStore.shared.palette.dark(0.125, 0.125, 0.132).opacity(isHovered ? 0.56 : 0.42)
-                                : Color.white.opacity(isHovered ? 0.72 : 0.56)
-                        )
-                    )
-                    .overlay(
-                        shape.fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(isDark ? 0.07 : 0.32),
-                                    Color.white.opacity(0.0)
-                                ],
-                                startPoint: .top,
-                                endPoint: .center
-                            )
-                        )
-                    )
-                    .overlay(
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: isDark
-                                    ? [Color.white.opacity(isHovered ? 0.30 : 0.22), Color.white.opacity(0.08)]
-                                    : [Color.white.opacity(0.85), Color.black.opacity(0.08)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.65
-                        )
-                    )
-                    .shadow(color: .black.opacity(isDark ? 0.18 : 0.05), radius: 6, y: 2)
-            }
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .exemptsDoubleClickPin()
-        .onHover { isHovered = $0 }
-        .animation(.easeOut(duration: Tokens.rowFade), value: isHovered)
     }
 }
 

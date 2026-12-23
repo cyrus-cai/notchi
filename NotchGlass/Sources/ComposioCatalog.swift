@@ -292,7 +292,7 @@ struct ComposioRouterTool: NotchTool {
             MCPConnector.find(tool.server)?.title.lowercased() == wanted
         }?.value
         guard let tool else {
-            return "Error: no connected app \(raw). Connected: \(apps.joined(separator: ", "))."
+            return "Error: \(raw) is not connected right now. Connected: \(apps.joined(separator: ", "))."
         }
         var rest = input
         rest.removeValue(forKey: "app")
@@ -316,7 +316,9 @@ enum ComposioRouter {
 
     /// `tools` with each Composio meta tool merged across apps, and the new
     /// name of every MCP tool that was merged.
-    static func merge(_ tools: [NotchTool]) -> (tools: [NotchTool], rename: [String: String]) {
+    /// `pending` names the Composio apps that are set up but not ready, so the
+    /// tools read the same while an app reconnects.
+    static func merge(_ tools: [NotchTool], pending: [String] = []) -> (tools: [NotchTool], rename: [String: String]) {
         var groups: [String: [MCPTool]] = [:]
         var rename: [String: String] = [:]
         for case let tool as MCPTool in tools {
@@ -331,15 +333,16 @@ enum ComposioRouter {
             guard let routed = rename[tool.name] else { out.append(tool); continue }
             guard placed.insert(routed).inserted, let members = groups[routed],
                   let first = members.first else { continue }
-            out.append(router(routed, members: members, first: first))
+            out.append(router(routed, members: members, first: first, pending: pending))
         }
         return (out, rename)
     }
 
-    private static func router(_ name: String, members: [MCPTool], first: MCPTool) -> ComposioRouterTool {
+    private static func router(_ name: String, members: [MCPTool], first: MCPTool,
+                               pending: [String]) -> ComposioRouterTool {
         var routes: [String: MCPTool] = [:]
         for tool in members where routes[tool.server] == nil { routes[tool.server] = tool }
-        let apps = routes.keys.sorted()
+        let apps = Set(routes.keys).union(pending).sorted()
         let named = apps.map { id in MCPConnector.find(id).map { "\(id) (\($0.title))" } ?? id }
         var text = first.info.description.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { text = first.info.title ?? first.info.name }

@@ -95,7 +95,16 @@ struct ReadCalendarTool: NotchTool {
             : "\(PersonalDataFormat.day(start)) to \(PersonalDataFormat.day(end.addingTimeInterval(-1)))"
         guard !events.isEmpty else { return "No events \(query == nil ? "" : "matching that ")on \(range)." }
 
+        // On 2026-12-22 a check asked about the user's January trip read
+        // 2026-01-04 to 2026-01-05, a year gone, found last year's 9C8570
+        // flight, and asked the user twice which of two return flights was
+        // right. The dates carried the year; nothing said it was past.
+        let today = cal.startOfDay(for: Date())
         var lines = ["Events, \(range) (local time):"]
+        if end <= today {
+            lines[0] = "Events, \(range) (local time). This range is in the past: today is "
+                + "\(PersonalDataFormat.day(today)), so these already happened:"
+        }
         var currentDay = ""
         for event in events.prefix(200) {
             let day = PersonalDataFormat.day(event.startDate)
@@ -108,6 +117,7 @@ struct ReadCalendarTool: NotchTool {
             var line = "- \(when) \(event.title ?? "(no title)")"
             if let location = event.location, !location.isEmpty { line += " · \(location)" }
             if let calendar = event.calendar?.title { line += " [\(calendar)]" }
+            if let written = event.creationDate { line += " " + WrittenDates.stamp(written) }
             if let id = event.eventIdentifier { line += " · id \(id)" }
             lines.append(line)
         }
@@ -207,6 +217,7 @@ struct ReadRemindersTool: NotchTool {
                 if date < now { line += " (overdue)" }
             }
             if let list = r.calendar?.title { line += " [\(list)]" }
+            if let written = r.creationDate { line += " " + WrittenDates.stamp(written) }
             line += " · id \(r.calendarItemIdentifier)"
             lines.append(line)
         }

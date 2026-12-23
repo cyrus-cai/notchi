@@ -1153,6 +1153,14 @@ struct HistorySearchField: NSViewRepresentable {
     var focusTrigger: Bool = false
     /// Return in the field. Nil leaves Return to the field.
     var onSubmit: (() -> Void)? = nil
+    /// Esc in the field. Nil leaves Esc to the window.
+    var onCancel: (() -> Void)? = nil
+    /// The caret left the field.
+    var onEnd: (() -> Void)? = nil
+    var color: Color = Tokens.text2
+    var alignment: NSTextAlignment = .natural
+    /// Taking focus selects the text, for a value to be replaced.
+    var selectsAll = false
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -1197,16 +1205,21 @@ struct HistorySearchField: NSViewRepresentable {
         // PromptField's latch so we don't fight the field editor on every render.
         let coord = context.coordinator
         if focusTrigger {
-            if !coord.didFocus, field.window != nil, field.currentEditor() == nil {
+            if !coord.didFocus, field.currentEditor() == nil {
                 coord.didFocus = true
                 DispatchQueue.main.async { [weak field] in
                     guard let field, field.currentEditor() == nil else { return }
-                    field.window?.makeFirstResponder(field)
+                    // A field made with the trigger already on joins its window
+                    // after this update, so the window is looked up here.
+                    guard let window = field.window else { coord.didFocus = false; return }
+                    window.makeFirstResponder(field)
                     if let editor = field.currentEditor() {
                         // Collapse the auto-select-all that `becomeFirstResponder`
                         // does, so a re-focus drops a caret at the end instead of
                         // highlighting the whole field (see PromptField for why).
-                        editor.selectedRange = NSRange(location: editor.string.count, length: 0)
+                        if !coord.parent.selectsAll {
+                            editor.selectedRange = NSRange(location: editor.string.count, length: 0)
+                        }
                         PromptField.disableEditorMagic(editor)
                     }
                 }
@@ -1219,13 +1232,17 @@ struct HistorySearchField: NSViewRepresentable {
     private func applyStyle(to field: NSTextField) {
         let wantFont = NSFont.systemFont(ofSize: fontSize)
         if field.font != wantFont { field.font = wantFont }
-        let wantText = NSColor(Tokens.text2)
+        let wantText = NSColor(color)
         if field.textColor != wantText { field.textColor = wantText }
+        if field.alignment != alignment { field.alignment = alignment }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = alignment
         let wantPlaceholder = NSAttributedString(
             string: placeholder,
             attributes: [
                 .foregroundColor: NSColor(Tokens.text4),
                 .font: wantFont,
+                .paragraphStyle: paragraph,
             ]
         )
         if field.placeholderAttributedString != wantPlaceholder {
@@ -1248,6 +1265,11 @@ struct HistorySearchField: NSViewRepresentable {
 
         func control(_ control: NSControl, textView: NSTextView,
                      doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)),
+               !textView.hasMarkedText(), let cancel = parent.onCancel {
+                cancel()
+                return true
+            }
             guard commandSelector == #selector(NSResponder.insertNewline(_:)),
                   !textView.hasMarkedText(), let submit = parent.onSubmit else { return false }
             submit()
@@ -1279,6 +1301,7 @@ struct HistorySearchField: NSViewRepresentable {
             }
             editor = nil
             ((note.object as? NSTextField)?.window as? NotchPanel)?.endFieldEditing()
+            parent.onEnd?()
         }
 
         /// The field editor this coordinator is currently watching for marked text.
@@ -1913,7 +1936,7 @@ struct ComposeImagesAttachedLine: View {
                         .frame(width: 26, height: 24)
                         .background(
                             RoundedRectangle.inset
-                                .fill(Tokens.ink.opacity(0.06))
+                                .fill(Tokens.wellFill)
                         )
                         .overlay(
                             RoundedRectangle.inset
@@ -2104,6 +2127,12 @@ struct GlassSegmentCluster: View {
     /// Bare cluster only: the glyphs rest at `text2` instead of `text3`,
     /// for a cluster over a busy backdrop (the menu bar chat's header).
     var restsBright: Bool = false
+
+    /// The glass pill's width, for a view that has to stay clear of it.
+    static func width(segments: Int, chip: CGFloat = 26) -> CGFloat {
+        // The row's own inset, then `LiquidGlassButtonGroup`'s 3 on each side.
+        chip * CGFloat(segments) + (segments > 1 ? 8 : 0) + 6
+    }
 
     // Fixed clusters keep their index identity. A cluster with conditional
     // segments can supply semantic ids so removing a neighbour does not make
@@ -3209,21 +3238,130 @@ private struct ConfirmDialogPressStyle: ButtonStyle {
 }
 
 /// The pending indicator used while the AI works before any text arrives:
-/// Notchi's mark in its waiting mood. `dot` keeps the old three-dot call
-/// sites' sizing — the eye is 1.4× the old dot — and `spacing` is unused.
+/// three dots that brighten one after the other.
 struct ThinkingDots: View {
-    var dot: CGFloat = 6
-    var spacing: CGFloat = 7
     var minHeight: CGFloat = 22
 
     var body: some View {
-        NotchiMark(mood: .waiting, eyeHeight: dot * 1.4, dim: 0.62)
+        TypingDots(dot: 7, gap: 3)
             .frame(minHeight: minHeight)
     }
 }
 
-/// The mark beside the wait word: Notchi's eyes (`NotchiMark`) in the mood
-/// for what the round is doing.
+/// The three dots beside an answer's wait line, in the line's gutter.
+struct WaitDots: View {
+    static let width: CGFloat = 25
+    static let height: CGFloat = 20
+
+    var body: some View {
+        TypingDots(dot: 6.5, gap: 2.5)
+            .frame(width: Self.width, height: Self.height)
+    }
+}
+
+/// Three dots that brighten, grow and rise one after the other, a slow wave.
+/// Core Animation runs them, so they cost the main thread nothing while an answer streams.
+struct TypingDots: View {
+    let dot: CGFloat
+    let gap: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        TypingDotsLayers(dot: dot, gap: gap, still: reduceMotion, dark: colorScheme == .dark)
+            .frame(width: dot * 3 + gap * 2, height: dot)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct TypingDotsLayers: NSViewRepresentable {
+    let dot: CGFloat
+    let gap: CGFloat
+    let still: Bool
+    let dark: Bool
+
+    func makeNSView(context: Context) -> DotsView { DotsView() }
+    func updateNSView(_ view: DotsView, context: Context) {
+        view.show(dot: dot, gap: gap, still: still, dark: dark)
+    }
+
+    final class DotsView: NSView {
+        /// One dot's rise and fall.
+        private static let period: CFTimeInterval = 2
+        /// How far each dot runs behind the one before it.
+        private static let lag: CFTimeInterval = 0.28
+        private static let low: Float = 0.32
+        private let dots = (0..<3).map { _ in CALayer() }
+        private var still = false
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            dots.forEach { layer?.addSublayer($0) }
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func show(dot: CGFloat, gap: CGFloat, still: Bool, dark: Bool) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            (NSAppearance(named: dark ? .darkAqua : .aqua) ?? effectiveAppearance).performAsCurrentDrawingAppearance {
+                let ink = NSColor(Tokens.text2).cgColor
+                for (i, layer) in dots.enumerated() {
+                    layer.frame = CGRect(x: CGFloat(i) * (dot + gap), y: 0, width: dot, height: dot)
+                    layer.cornerRadius = dot / 2
+                    layer.backgroundColor = ink
+                }
+            }
+            CATransaction.commit()
+            self.still = still
+            play()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            play()
+        }
+
+        private func play() {
+            guard window != nil, !still else {
+                dots.forEach { $0.removeAllAnimations(); $0.opacity = still ? 0.7 : Self.low }
+                return
+            }
+            // On one clock, so dots that replace others carry on in step.
+            let now = CACurrentMediaTime()
+            let start = now - now.truncatingRemainder(dividingBy: Self.period) - Self.period
+            for (i, layer) in dots.enumerated() where layer.animation(forKey: "typing") == nil {
+                layer.opacity = Self.low
+                func swing(_ keyPath: String, _ from: Any, _ to: Any) -> CABasicAnimation {
+                    let a = CABasicAnimation(keyPath: keyPath)
+                    a.fromValue = from
+                    a.toValue = to
+                    a.duration = Self.period / 2
+                    a.autoreverses = true
+                    a.repeatCount = .infinity
+                    a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    return a
+                }
+                let a = CAAnimationGroup()
+                a.animations = [swing("opacity", Self.low, 0.95),
+                                swing("transform.scale", 0.88, 1),
+                                swing("transform.translation.y", 0, 1.5)]
+                a.duration = Self.period
+                a.beginTime = start + Double(i) * Self.lag
+                a.repeatCount = .infinity
+                a.isRemovedOnCompletion = false
+                layer.add(a, forKey: "typing")
+            }
+        }
+    }
+}
+
+/// Notchi's eyes (`NotchiMark`) in the mood for what a round is doing. An
+/// answer's own wait line has `WaitDots` instead.
 ///
 /// Which mood shows is SEMANTIC, decided where the activity originates (the
 /// agent harness knows which tool it just launched — see
@@ -3378,7 +3516,7 @@ struct CrossfadeText: View {
 
 /// One frozen pose of the dissolve — the transition interpolates between the
 /// `active` (fully out / not yet in) and `identity` (at rest) poses.
-private struct DissolvePhase: ViewModifier {
+struct DissolvePhase: ViewModifier {
     var opacity: Double
     var blur: CGFloat
     var y: CGFloat
@@ -3390,43 +3528,48 @@ private struct DissolvePhase: ViewModifier {
     }
 }
 
-/// The slow highlight that sweeps across the wait line while the AI works — the
-/// shared visual convention for "generating right now" (ChatGPT's thinking label,
-/// Claude Code's spinner text, Gemini's status lines all carry one). Deliberately
-/// the most restrained cut: a soft white gleam over the existing grey, clipped to
-/// the glyphs themselves — no colour shift, no underlying band. One pass takes
-/// 2.6s (the ChatGPT/Claude ballpark); the band starts and ends fully off the
-/// text, so the loop restart is invisible. Static under Reduce Motion.
+/// The slow light that crosses the wait line while the AI works. The words rest
+/// a little faded, and a wide band with soft edges brings them to their full
+/// ink as it passes. It only changes how strongly the text's own colour shows,
+/// so it looks the same on light and dark glass and never whites out a letter.
+/// The band starts and ends fully off the text, so the loop restart is
+/// invisible. Static under Reduce Motion.
 struct WaitShimmer: ViewModifier {
     var active: Bool = true
 
-    /// Horizontal position of the gleam band, in multiples of the text width:
-    /// −0.7 parks it fully off the left edge, 1.25 fully off the right.
-    @State private var phase: CGFloat = -0.7
+    /// 0 parks the band fully off the left edge, 1 fully off the right.
+    @State private var phase: CGFloat = 0
+
+    /// How strongly the words show away from the band.
+    private static let rest: Double = 0.55
+    /// The band's width, as a share of the text's.
+    private static let band: CGFloat = 0.8
+    /// A raised cosine: no corner at the band's middle or at its edges.
+    private static let falloff = Gradient(stops: (0...12).map { i in
+        let x = Double(i) / 12
+        return .init(color: .black.opacity((1 - cos(2 * .pi * x)) / 2), location: x)
+    })
 
     func body(content: Content) -> some View {
         if active {
             content
-                .overlay(
+                .mask {
                     GeometryReader { geo in
-                        LinearGradient(
-                            gradient: Gradient(stops: [
-                                .init(color: .clear, location: 0),
-                                .init(color: .white.opacity(0.75), location: 0.5),
-                                .init(color: .clear, location: 1),
-                            ]),
-                            startPoint: .leading, endPoint: .trailing
-                        )
-                        .frame(width: max(geo.size.width * 0.45, 36))
-                        .offset(x: geo.size.width * phase)
+                        let width = max(geo.size.width * Self.band, 60)
+                        ZStack(alignment: .leading) {
+                            Rectangle().fill(.black.opacity(Self.rest))
+                            LinearGradient(gradient: Self.falloff, startPoint: .leading, endPoint: .trailing)
+                                .frame(width: width)
+                                .offset(x: -width + (geo.size.width + width) * phase)
+                        }
                     }
-                    .mask(content)
-                    .allowsHitTesting(false)
-                )
+                    // Room for what a glyph draws past its line box.
+                    .padding(-4)
+                }
                 .onAppear {
-                    phase = -0.7
-                    withAnimation(.linear(duration: 2.6).repeatForever(autoreverses: false)) {
-                        phase = 1.25
+                    phase = 0
+                    withAnimation(.linear(duration: 4.8).repeatForever(autoreverses: false)) {
+                        phase = 1
                     }
                 }
         } else {
@@ -3471,6 +3614,42 @@ struct WaitElapsedSuffix: View {
     }
 
     var body: some View { EmptyView() }
+}
+
+/// Sleeps once until `progressAnchor + threshold` instead of polling at 1 Hz
+/// with a `TimelineView`, keeping SwiftUI body evaluations at zero during waits.
+private struct WaitRowStallAware<Content: View>: View {
+    let progressAnchor: Date
+    let threshold: TimeInterval
+    let line: String
+    let activity: String?
+    let onStop: () -> Void
+    @ViewBuilder let content: (String, (() -> Void)?) -> Content
+
+    @State private var stalled = false
+
+    private var isStalled: Bool {
+        stalled || Date().timeIntervalSince(progressAnchor) >= threshold
+    }
+
+    var body: some View {
+        let nowStalled = isStalled
+        let shownLine = (nowStalled && (activity == nil || line == L("agent.activity.thinking")))
+            ? L("agent.activity.stillThinking") : line
+        content(shownLine, nowStalled ? onStop : nil)
+            .task(id: progressAnchor) {
+                let remaining = threshold - Date().timeIntervalSince(progressAnchor)
+                if remaining <= 0 {
+                    stalled = true
+                    return
+                }
+                stalled = false
+                try? await Task.sleep(for: .seconds(remaining))
+                if !Task.isCancelled {
+                    stalled = true
+                }
+            }
+    }
 }
 
 /// Quiet inline "Stop" escape hatch shown at the tail of a wait row only after
@@ -3820,7 +3999,7 @@ struct AssistantTurnView: View {
     /// settled anchor left indented by a gutter nothing occupies reads as
     /// misaligned against the answer right under it. The width interpolates, so
     /// the headline travels to the answer's left edge instead of jumping there.
-    private static let waitOrbSize: CGFloat = 20
+    private static let waitOrbSize: CGFloat = WaitDots.width
     /// Gap between that gutter and the headline; closes with it.
     private static let waitOrbGap: CGFloat = 8
 
@@ -3864,7 +4043,7 @@ struct AssistantTurnView: View {
     /// The reading block's working headline uses the same inset, so "Searching…"
     /// and "Reading 6 results…" put the orb in the same place.
     private var waitOrbInset: CGFloat {
-        ChatBubbleChrome.verticalPad + (Self.lineHeight(cardFont) - Self.waitOrbSize) / 2
+        ChatBubbleChrome.verticalPad + (Self.lineHeight(cardFont) - WaitDots.height) / 2
     }
 
     /// The answer card's text size: one step under the surface's reading size.
@@ -4027,7 +4206,7 @@ struct AssistantTurnView: View {
     /// identically and hand off without a visual seam.
     private func waitRow(_ line: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            ThinkingOrb(state: orbState)
+            WaitDots()
                 .centeredOnTextGlyphs(fontSize: waitFont)
             // Word and timer sit on ONE shared baseline. Centering them (the
             // HStack default) doesn't align text of two different sizes: the
@@ -4036,11 +4215,14 @@ struct AssistantTurnView: View {
             // same baseline, optically centred on the glyphs.
             if let stop = onStopStalled, !waitingOnBackgroundJob,
                let progressAnchor = lastProgressAt ?? thinkingSince {
-                TimelineView(.periodic(from: progressAnchor, by: 1)) { context in
-                    let stalled = context.date.timeIntervalSince(progressAnchor) >= Self.stallThreshold
-                    let shownLine = (stalled && (activity == nil || line == L("agent.activity.thinking")))
-                        ? L("agent.activity.stillThinking") : line
-                    waitLineContent(shownLine, stalledStop: stalled ? stop : nil)
+                WaitRowStallAware(
+                    progressAnchor: progressAnchor,
+                    threshold: Self.stallThreshold,
+                    line: line,
+                    activity: activity,
+                    onStop: stop
+                ) { shownLine, stalledStop in
+                    waitLineContent(shownLine, stalledStop: stalledStop)
                 }
             } else {
                 waitLineContent(line, stalledStop: nil)
@@ -4098,14 +4280,14 @@ struct AssistantTurnView: View {
                         // guide still reads the orb's real height at width 0.
                         Group {
                             if working {
-                                ThinkingOrb(state: orbState)
+                                WaitDots()
                                     .transition(.opacity)
                             }
                         }
                             // Removing the orb stops its TimelineView after the fade;
                             // a zero-width transparent orb still keeps animating and
                             // can leak a clipped dot below the settled headline.
-                            .frame(height: Self.waitOrbSize)
+                            .frame(height: WaitDots.height)
                             .frame(width: working ? Self.waitOrbSize : 0, alignment: .leading)
                             .clipped()
                             .opacity(working ? 1 : 0)
@@ -4296,13 +4478,12 @@ struct AssistantTurnView: View {
                            chrome: true,
                            bare: leadIsTableOnly,
                            flat: flat,
-                           timestamp: streaming ? nil : sentAt,
-                           quickReactions: reactions(on: "lead"),
-                           onQuickReact: streaming ? nil : onToggleReaction.map { t in { t($0, "lead", layout.lead) } }) {
+                           timestamp: streaming ? nil : sentAt) {
                     cardContent
                 }
                     .liquidGlassContextMenu(entries: { answerTurnEntries(segment: "lead", excerpt: layout.lead) },
                                             fallback: { answerTurnMenu })
+                    .modifier(BubblePart { MarkdownParser.plainText(layout.lead) })
                     .transition(Self.leaving)
                 reactionChips(on: "lead", excerpt: layout.lead, process: true)
             }
@@ -4315,9 +4496,7 @@ struct AssistantTurnView: View {
                 switch item.segment {
                 case .link(let url, let label):
                     let title = cardTitle(url, label: label)
-                    LinkCardView(url: url, title: title, timestamp: streaming ? nil : sentAt,
-                                 quickReactions: reactions(on: item.id),
-                                 onQuickReact: streaming ? nil : onToggleReaction.map { t in { t($0, item.id, title ?? url.absoluteString) } })
+                    LinkCardView(url: url, title: title, timestamp: streaming ? nil : sentAt)
                         .liquidGlassContextMenu(
                             entries: {
                                 answerTurnEntries(
@@ -4328,6 +4507,7 @@ struct AssistantTurnView: View {
                             },
                             fallback: { answerTurnMenu(content: .link(url: url, title: title)) }
                         )
+                        .modifier(BubblePart { [title, url.absoluteString].compactMap { $0 }.joined(separator: "\n") })
                         .transition(Self.landing)
                     reactionChips(on: item.id, excerpt: title ?? url.absoluteString)
                 case .text(let body):
@@ -4335,9 +4515,7 @@ struct AssistantTurnView: View {
                     AnswerCard(idealAtLeast: FractionWidthLayout.minimumLineWidth(body, fontSize: cardFont),
                                bare: MarkdownParser.isTableOnly(body) && !attachHere,
                                flat: flat,
-                               timestamp: streaming ? nil : sentAt,
-                               quickReactions: reactions(on: item.id),
-                               onQuickReact: streaming ? nil : onToggleReaction.map { t in { t($0, item.id, body) } }) {
+                               timestamp: streaming ? nil : sentAt) {
                         if attachHere {
                             VStack(alignment: .leading, spacing: 10) {
                                 MarkdownBlocks(source: body, baseFont: cardFont, color: color,
@@ -4355,6 +4533,7 @@ struct AssistantTurnView: View {
                     }
                     .liquidGlassContextMenu(entries: { answerTurnEntries(segment: item.id, excerpt: body) },
                                             fallback: { answerTurnMenu })
+                    .modifier(BubblePart { MarkdownParser.plainText(body) })
                     .transition(Self.landing)
                     reactionChips(on: item.id, excerpt: body)
                 case .media(let body):
@@ -4363,11 +4542,6 @@ struct AssistantTurnView: View {
                     FractionWidthLayout(fraction: cardWidthFraction) {
                         MarkdownBlocks(source: body, baseFont: cardFont, color: color,
                                        hoverTimestamp: (!flat && !streaming) ? sentAt : nil)
-                            .modifier(BubbleQuickReactions(
-                                selected: reactions(on: item.id),
-                                onToggle: streaming ? nil : onToggleReaction.map { t in { t($0, item.id, "[image]") } },
-                                enabled: !flat
-                            ))
                     }
                     .liquidGlassContextMenu(entries: { answerTurnEntries(segment: item.id, excerpt: "[image]",
                                                                          content: bubbleContent) },
@@ -4377,9 +4551,7 @@ struct AssistantTurnView: View {
                 }
             }
             if hasTaskLinks && allRestLanded && !lastRestIsText {
-                AnswerCard(flat: flat,
-                           quickReactions: reactions(on: "tasks"),
-                           onQuickReact: streaming ? nil : onToggleReaction.map { t in { t($0, "tasks", renderedText) } }) {
+                AnswerCard(flat: flat) {
                     taskLinksFooter
                 }
                 .liquidGlassContextMenu(entries: { answerTurnEntries(segment: "tasks", excerpt: renderedText) },
@@ -4542,19 +4714,7 @@ struct AssistantTurnView: View {
     private var cardContent: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let replyQuote, !replyQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(replyQuote.split(whereSeparator: \.isNewline).joined(separator: " "))
-                    .sfFont(cardFont - 1, weight: .regular)
-                    .tracking(-0.1)
-                    .foregroundStyle(Tokens.text3)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.leading, 11)
-                    .overlay(alignment: .leading) {
-                        Capsule(style: .continuous)
-                            .fill(Tokens.text4.opacity(0.8))
-                            .frame(width: 2)
-                            .padding(.vertical, 2)
-                    }
+                MessageQuoteLine(quote: replyQuote, font: cardFont - 1)
                     .padding(.bottom, 2)
             }
             if !agentTrail.isEmpty {
@@ -5051,9 +5211,9 @@ struct ReactionChips: View {
 
         var reactorLabel: String {
             switch (mine, byNotchi) {
-            case (true, true): return "You and Notchi"
+            case (true, true): return "You and \(BotName.current)"
             case (true, false): return "You"
-            case (false, true): return "Notchi"
+            case (false, true): return BotName.current
             case (false, false): return ""
             }
         }
@@ -5133,7 +5293,7 @@ private struct ReactionChip: View {
                 if !shown.reactorLabel.isEmpty {
                     Text(shown.reactorLabel)
                         .sfFont(Tokens.TypeSize.meta, weight: .regular)
-                        .foregroundStyle(Tokens.text3)
+                        .foregroundStyle(Tokens.text1)
                         .lineLimit(1)
                         .fixedSize()
                         .offset(x: -closed)
@@ -5430,10 +5590,6 @@ struct AnswerCard<Content: View>: View {
     var flat: Bool = false
     /// Quiet hover timestamp shown beside the bubble's bottom-right corner.
     var timestamp: Date? = nil
-    /// Reactions currently selected by the user on this bubble.
-    var quickReactions: [String] = []
-    /// Toggle a reaction from the top-right hover quick-react pill.
-    var onQuickReact: ((String) -> Void)? = nil
     @ViewBuilder let content: Content
     @State private var cardHeight: CGFloat = 0
     @Environment(\.cardWidthFraction) private var widthFraction
@@ -5476,9 +5632,9 @@ struct AnswerCard<Content: View>: View {
                 .padding(.leading, pad && !chrome ? ChatBubbleChrome.horizontalPad : 0)
                 .padding(.horizontal, pad ? ChatBubbleChrome.glassHorizontalPad : 0)
                 .padding(.vertical, pad ? ChatBubbleChrome.glassVerticalPad : 0)
+                .background { if pad { MessageFlashFill(radius: radius) } }
                 .modifier(OptionalSmokedGlass(radius: radius, on: showsGlass))
                 .contentShape(shape)
-                .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact, enabled: visible && !flat))
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     cardHeight = $0
                 }
@@ -5500,13 +5656,13 @@ struct AnswerCard<Content: View>: View {
                 .environment(\.answerCardInnerMetrics, innerMetrics)
                 .padding(.horizontal, pad ? ChatBubbleChrome.horizontalPad : 0)
                 .padding(.vertical, pad ? ChatBubbleChrome.verticalPad : 0)
+                .background { if pad { MessageFlashFill(radius: radius) } }
                 .background {
                     AnswerBubbleBackground(shape: shape, on: pad)
                         .opacity(chrome && pad ? 1 : 0)
                         .animation(.easeOut(duration: 0.2), value: chrome)
                 }
                 .contentShape(shape)
-                .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact, enabled: visible && !flat))
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     cardHeight = $0
                 }
@@ -5616,57 +5772,6 @@ struct BubbleHoverTimestamp: ViewModifier {
 
     private func timestampPill(for label: String) -> some View {
         TimestampPill(label: label)
-    }
-}
-
-/// Hover-revealed Liquid Glass pill (`QuickReactionPill`) at the top-right
-/// corner of a message bubble, offering the first three reactions (`👌`, `❌`, `❓`).
-struct BubbleQuickReactions: ViewModifier {
-    let selected: [String]
-    let onToggle: ((String) -> Void)?
-    var enabled: Bool = true
-    @Environment(\.ownMessagesTrailing) private var ownTrailing
-    @State private var shown = false
-    @State private var hover = QuickPillHover()
-
-    private func track(_ phase: HoverPhase) {
-        guard onToggle != nil, enabled else {
-            hover.reset()
-            if shown { shown = false }
-            return
-        }
-        hover.changed = { value in
-            withAnimation(MessageMotion.pillToggle.animation) { shown = value }
-        }
-        if case .active = phase { hover.moved() } else { hover.left() }
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .onContinuousHover { track($0) }
-            .overlay(alignment: .topTrailing) {
-                if let onToggle, shown, enabled {
-                    let pill = QuickReactionPill(selected: selected, pick: onToggle) { over in
-                        if over { hover.moved() } else { hover.left() }
-                    }
-                    Group {
-                        if ownTrailing {
-                            pill
-                        } else {
-                            ViewThatFits(in: .horizontal) {
-                                pill
-                                pill.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                    .offset(x: -6, y: -6)
-                    // Going, it only fades.
-                    .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.5)),
-                                            removal: .opacity))
-                }
-            }
-            .zIndex(shown ? 20 : 0)
-            .onDisappear { hover.reset(); shown = false }
     }
 }
 
@@ -7978,7 +8083,7 @@ struct MarkdownBlockRow: View, Equatable {
             }
 
         case .bullet(let text, let indent):
-            listRow(text: text, indent: indent) {
+            listRow(text: text, indent: indent, markerColumn: 8) {
                 markerText(bulletGlyph(for: indent))
             }
 
@@ -8082,15 +8187,17 @@ struct MarkdownBlockRow: View, Equatable {
     }
 
     /// A list item: a fixed-width gutter holds the marker so wrapped lines hang
-    /// neatly under the text, not under the bullet. `indent` steps the whole row
+    /// neatly under the text, not under the bullet. The marker starts at the
+    /// paragraph's left edge. `indent` steps the whole row
     /// right for nested items; `textOpacity` lets done tasks read as settled.
     private func listRow<Marker: View>(text: String,
                                        indent: Int = 0,
+                                       markerColumn: CGFloat = 16,
                                        textOpacity: Double = 1,
                                        @ViewBuilder marker: () -> Marker) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             marker()
-                .frame(minWidth: 16, alignment: .trailing)
+                .frame(minWidth: markerColumn, alignment: .leading)
             Group {
                 if native {
                     MessageText(raw: text, size: baseFont, tracking: -0.05, lineSpacing: baseFont * 0.5,
@@ -8192,7 +8299,7 @@ private struct MarkdownTableView: View {
         }
         .background(
             RoundedRectangle.control
-                .fill(Tokens.ink.opacity(0.04))
+                .fill(Tokens.wellFill)
         )
         .overlay(
             RoundedRectangle.control
@@ -8313,7 +8420,7 @@ private struct MarkdownTableView: View {
                 // Painted translucent circle rather than `.glassCapsule` (`.glassEffect`):
                 // tables live inside a `.scrollEdgeFade`-masked ScrollView over the panel's
                 // own Liquid Glass, where nested backdrop glass stalls WindowServer on scroll.
-                .background(Circle().fill(Tokens.ink.opacity(0.10)))
+                .background(Circle().fill(Tokens.recessFillLit))
                 .overlay(Circle().strokeBorder(Tokens.ink.opacity(0.16), lineWidth: 0.5))
                 .contentShape(Circle())
         }
@@ -8595,7 +8702,7 @@ private struct MediaLoadingPlaceholder: View {
 
     var body: some View {
         RoundedRectangle.control
-            .fill(onDesktop ? Color.clear : Tokens.ink.opacity(0.04))
+            .fill(onDesktop ? Color.clear : Tokens.wellFill)
             .frame(height: 120)
             .overlay(ProgressView().controlSize(.small).tint(Tokens.ink.opacity(0.4)))
             .overlay(
@@ -8644,7 +8751,7 @@ struct MediaLinkChip: View {
                     Color.clear.smokedGlass(radius: 16)
                 } else {
                     Capsule(style: .continuous)
-                        .fill(Tokens.ink.opacity(0.05))
+                        .fill(Tokens.wellFill)
                         .overlay(Capsule(style: .continuous).strokeBorder(Tokens.hairline, lineWidth: 0.5))
                 }
             }
@@ -8736,7 +8843,7 @@ private struct AnswerImageView: View {
                 if let knownSize {
                     let ratio = knownSize.width / max(knownSize.height, 1)
                     RoundedRectangle.control
-                        .fill(onDesktop ? Color.clear : Tokens.ink.opacity(0.04))
+                        .fill(onDesktop ? Color.clear : Tokens.wellFill)
                         .aspectRatio(ratio, contentMode: .fit)
                         .frame(maxWidth: min(knownSize.width, Self.heightCap * ratio))
                         .modifier(OptionalSmokedGlass(radius: Tokens.Radius.control, on: onDesktop))
@@ -8801,7 +8908,7 @@ private struct AnswerPDFView: View {
                     }
                     .background(
                         RoundedRectangle.control
-                            .fill(onDesktop ? Color.clear : Tokens.ink.opacity(0.04))
+                            .fill(onDesktop ? Color.clear : Tokens.wellFill)
                     )
                     .clipShape(RoundedRectangle.control)
                     .overlay(
@@ -8860,6 +8967,7 @@ struct CodeBlockView: View {
     var copyText: String? = nil
 
     @Environment(\.stickyScrollTopInset) private var stickyTopInset
+    @Environment(\.notchScrollController) private var list
     @Environment(\.answerCardInnerMetrics) private var enclosingMetrics
     @Environment(\.textScale) private var textScale
 
@@ -8966,7 +9074,7 @@ struct CodeBlockView: View {
             .padding(.vertical, 8)
             .background(
                 shape
-                    .fill(Tokens.ink.opacity(0.06))
+                    .fill(Tokens.wellFill)
             )
             .overlay(
                 shape
@@ -8990,7 +9098,17 @@ struct CodeBlockView: View {
             // the same value, so a long thread's other blocks stay put while one
             // scrolls past (a GeometryReader here rebuilt every block's button
             // on every frame).
-            .onGeometryChange(for: CGFloat.self) { stickyOffset(in: $0) } action: { stickyY = $0 }
+            .onGeometryChange(for: CGFloat.self) { stickyOffset(in: $0) } action: { if list == nil { stickyY = $0 } }
+            .background {
+                // In a list AppKit scrolls (the notch's thread) SwiftUI knows
+                // of no scroll view.
+                if list != nil, stickyTopInset > 0 {
+                    ListTopReader { top, height in
+                        let y = stickyOffset(top: top, height: height)
+                        if y != stickyY { stickyY = y }
+                    }
+                }
+            }
             .onHover { hovering = $0 }
     }
 
@@ -9071,8 +9189,12 @@ struct CodeBlockView: View {
     /// the hidden height probes, the blur overlay copies.
     private func stickyOffset(in geo: GeometryProxy) -> CGFloat {
         guard let visible = geo.bounds(of: .scrollView) else { return 0 }
-        let travel = max(geo.size.height - Self.side - Self.inset * 2, 0)
-        return min(max(visible.minY + stickyTopInset, 0), travel)
+        return stickyOffset(top: visible.minY, height: geo.size.height)
+    }
+
+    private func stickyOffset(top: CGFloat, height: CGFloat) -> CGFloat {
+        let travel = max(height - Self.side - Self.inset * 2, 0)
+        return min(max(top + stickyTopInset, 0), travel)
     }
 }
 
@@ -9432,10 +9554,6 @@ struct SavedTurnImages: View {
     let files: [String]
     /// The right-click menu for one image, given its file URL. Nil: no menu.
     var menu: ((URL) -> [LGDropdownEntry])? = nil
-    /// Reactions currently selected by the user on this turn.
-    var quickReactions: [String] = []
-    /// Toggle a reaction from the top-right hover quick-react pill.
-    var onQuickReact: ((String) -> Void)? = nil
 
     /// A task can carry up to `NotchModel.agentImageLimit` (20) images. At this
     /// size the grid shows four and counts the rest on the last tile.
@@ -9465,7 +9583,6 @@ struct SavedTurnImages: View {
                 .modifier(OptionalContextMenu(entries: menu.map { menu in
                     { menu(NotchModel.historyImageURL(file)) }
                 }))
-                .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact))
                 .overlay(alignment: .bottomTrailing) {
                     if let overflow, overflow.index == offset {
                         Text("+\(overflow.count)")
@@ -9767,7 +9884,7 @@ struct ThinkingFoldRow: View {
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     if live, showsOrb {
-                        ThinkingOrb(state: .composing)
+                        WaitDots()
                             .centeredOnTextGlyphs(fontSize: font)
                     }
                     if let headerPreview, !expanded {

@@ -43,6 +43,8 @@ struct NoNoRequestContext: Sendable {
     static let naming = "naming"
     /// Background titling of a conversation thread.
     static let title = "title"
+    /// Background summary of the main thread's older messages (`ThreadDigest`).
+    static let digest = "digest"
     /// Background prediction of the user's next question in a thread.
     static let suggest = "suggest"
     /// The one-time read of past conversations for facts to remember.
@@ -821,6 +823,26 @@ final class NoNoAccount: ObservableObject {
                                              authorized: true) else { return nil }
         request.timeoutInterval = 4
         return try? await jev("followup") { try await send(request) as FollowUpVerdict }
+    }
+
+    // MARK: - Status word
+
+    /// Which short status fits what the bot is doing (`POST /v1/statusword`):
+    /// a name in `StatusWords.all`.
+    struct StatusWordPick: Decodable, Equatable {
+        var word: String
+    }
+
+    /// Ask Jev for the status word for `step` of the answer to `message`. Nil
+    /// on any failure, and with a custom decision endpoint. The caller must
+    /// have run `ClipPrivacy` first.
+    func statusWord(message: String, step: String) async -> StatusWordPick? {
+        if DecisionModel.usesOwn { return await OwnDecisionModel.statusWord(message: message, step: step) }
+        guard DecisionModel.usesGateway, hasToken else { return nil }
+        guard var request = try? jsonRequest("/statusword", body: ["text": message, "step": step],
+                                             authorized: true) else { return nil }
+        request.timeoutInterval = 3
+        return try? await jev("statusword") { try await send(request) as StatusWordPick }
     }
 
     // MARK: - Context pick

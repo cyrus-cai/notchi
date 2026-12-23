@@ -145,11 +145,7 @@ final class UpdaterService: ObservableObject {
         guard manualCheck != .checking, phase != .updating else { return }
         manualCheck = .checking
         Task {
-            // Keep the spinner up for a beat even on a cached/instant response,
-            // so the check reads as an action that happened rather than a flash.
-            async let minDwell: () = Self.sleep(nanoseconds: 650_000_000)
             let release = try? await Self.fetchLatest()
-            await minDwell
             // A real update superseding the check mid-flight wins.
             guard phase != .updating else { manualCheck = .idle; return }
             guard let release else {
@@ -176,12 +172,6 @@ final class UpdaterService: ObservableObject {
     /// short delay so the reassurance shows, then quietly recedes.
     func clearManualConfirmation() {
         if manualCheck == .upToDate { manualCheck = .idle }
-    }
-
-    /// Non-throwing sleep — swallows the cancellation error so callers can
-    /// `await` it as plain `Void` (used to floor the manual-check spinner time).
-    private static func sleep(nanoseconds: UInt64) async {
-        try? await Task.sleep(nanoseconds: nanoseconds)
     }
 
     #if DEBUG

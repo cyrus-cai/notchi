@@ -33,11 +33,19 @@ struct NativeMessageRow: NSViewRepresentable {
         let font: CGFloat
         let color: Color
         let sentAt: Date?
-        /// Pulled 2 pt up under the question before it (`ChatRow.tightTop`).
+        /// Pulled up under the question before it: 2 pt (`ChatRow.tightTop`), 8
+        /// in the notch.
         let tightTop: Bool
         let menu: () -> [LGDropdownEntry]
-        var reactions: [String] = []
-        var onQuickReact: ((String) -> Void)? = nil
+        /// Under a question: its reactions and channel mark, a SwiftUI view.
+        var footer: Footer? = nil
+    }
+
+    struct Footer {
+        /// What `view` draws and acts on; a new one draws it again.
+        var key: [String]
+        var gap: CGFloat
+        var view: () -> AnyView
     }
 
     let content: Content
@@ -48,6 +56,7 @@ struct NativeMessageRow: NSViewRepresentable {
     @Environment(\.cardWidthFraction) private var fraction
     @Environment(\.ownMessagesTrailing) private var trailing
     @Environment(\.chatGlassStatic) private var backdrop
+    @Environment(\.chatBubbleGlass) private var glass
     @Environment(\.openURL) private var openURL
 
     /// Everything the drawing depends on.
@@ -64,6 +73,7 @@ struct NativeMessageRow: NSViewRepresentable {
         var trailing: Bool
         var backdrop: ChatGlassStatic
         var look: AppearanceStore.Look = AppearanceStore.shared.look
+        var footer: [String]?
     }
 
     /// The inputs of `content` in `environment`, for a row outside SwiftUI
@@ -72,29 +82,30 @@ struct NativeMessageRow: NSViewRepresentable {
         Inputs(kind: content.kind, font: content.font, color: content.color, sentAt: content.sentAt,
                tightTop: content.tightTop, highlight: highlight, scale: env.textScale, scheme: env.colorScheme,
                fraction: env.cardWidthFraction, trailing: env.ownMessagesTrailing,
-               backdrop: env.chatGlassStatic ?? .window)
+               backdrop: env.chatBubbleGlass ? env.chatGlassStatic ?? .window : .panel, footer: content.footer?.key)
     }
 
     private var inputs: Inputs {
         Inputs(kind: content.kind, font: content.font, color: content.color, sentAt: content.sentAt,
                tightTop: content.tightTop, highlight: highlight, scale: scale, scheme: scheme,
-               fraction: fraction, trailing: trailing, backdrop: backdrop ?? .window)
+               fraction: fraction, trailing: trailing, backdrop: glass ? backdrop ?? .window : .panel,
+               footer: content.footer?.key)
     }
 
     func makeNSView(context: Context) -> RowView { RowView(frame: .zero) }
 
     func updateNSView(_ view: RowView, context: Context) {
         view.menuEntries = content.menu
-        view.reactions = content.reactions
-        view.onQuickReact = content.onQuickReact
         let open = context.environment.openURL
         view.openURL = { open($0) }
-        view.inputs = inputs
+        view.show(inputs, footer: content.footer, environment: context.environment)
     }
+
+    static func dismantleNSView(_ view: RowView, coordinator: ()) { view.release() }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: RowView, context: Context) -> CGSize? {
         let width = proposal.width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 400
-        nsView.inputs = inputs
+        nsView.show(inputs, footer: content.footer, environment: context.environment)
         guard let plan = nsView.plan(for: width) else { return nil }
         return CGSize(width: width, height: plan.rowHeight)
     }
@@ -128,8 +139,7 @@ struct NativeMessageRow: NSViewRepresentable {
         var marker: (raw: String, style: MessageTextStyle)?
         /// The text's leading offset in the content column.
         var inset: CGFloat = 0
-        /// The marker's column, for a list item.
-        var markerColumn: CGFloat = 0
+        /// The marker's leading offset, for a nested list item.
         var indent: CGFloat = 0
         var quote = false
         var divider = false
@@ -155,8 +165,15 @@ struct NativeMessageRow: NSViewRepresentable {
                          monospacedDigits: monospacedDigits)
     }
 
-    private static let hPad = ChatBubbleChrome.glassHorizontalPad
-    private static let vPad = ChatBubbleChrome.glassVerticalPad
+    /// The bubble's padding and corner: a glass bubble's, or the panel's in
+    /// the notch.
+    private static func pads(_ inputs: Inputs) -> (h: CGFloat, v: CGFloat) {
+        inputs.backdrop == .panel ? (ChatBubbleChrome.horizontalPad, ChatBubbleChrome.verticalPad)
+            : (ChatBubbleChrome.glassHorizontalPad, ChatBubbleChrome.glassVerticalPad)
+    }
+    private static func radius(_ inputs: Inputs, height: CGFloat) -> CGFloat {
+        inputs.backdrop == .panel ? ChatBubbleChrome.radius(forHeight: height) : ChatBubbleChrome.glassRadius(forHeight: height)
+    }
     /// `MarkdownBlocks`' spacing between blocks.
     private static let blockGap: CGFloat = 8
 
@@ -164,6 +181,7 @@ struct NativeMessageRow: NSViewRepresentable {
                                    width: CGFloat) -> Plan {
         let f = inputs.font
         let cache = MessageTextCache.shared
+        let (hPad, vPad) = pads(inputs)
         let color = inputs.color
         // `MarkdownBlockRow`'s styles, block by block.
         var specs: [Spec] = []
@@ -178,20 +196,23 @@ struct NativeMessageRow: NSViewRepresentable {
                                                      lineSpacing: 0, color: color))))
             case .bullet(let text, let indent), .ordered(_, let text, let indent):
                 let mark: String
+                let minColumn: CGFloat
                 if case .ordered(let number, _, _) = block {
                     mark = "\(number)."
+                    minColumn = 16
                 } else {
+                    minColumn = 8
                     mark = indent == 0 ? "•" : indent == 1 ? "◦" : "▪"
                 }
                 let markerStyle = style(inputs, size: f, weight: .medium, tracking: 0, lineSpacing: 0,
                                         color: color.opacity(0.7), plain: true, monospacedDigits: true)
                 let markerWidth = cache.size(mark, markerStyle, width: MessageTextCache.unconstrained).width
-                let column = max(16, markerWidth)
+                let column = max(minColumn, markerWidth)
                 let lead = CGFloat(indent) * 16
                 specs.append(Spec(text: (text, style(inputs, size: f, tracking: -0.05, lineSpacing: f * 0.5,
                                                      color: color.opacity(1))),
                                   marker: (mark, markerStyle),
-                                  inset: lead + column + 8, markerColumn: column, indent: lead))
+                                  inset: lead + column + 8, indent: lead))
             case .quote(let text):
                 specs.append(Spec(text: (text, style(inputs, size: f, tracking: -0.05, lineSpacing: f * 0.45,
                                                      color: color.opacity(0.8))),
@@ -235,7 +256,7 @@ struct NativeMessageRow: NSViewRepresentable {
             if let marker = spec.marker {
                 let markerSize = cache.size(marker.raw, marker.style, width: MessageTextCache.unconstrained)
                 texts.append(Piece(raw: marker.raw, style: marker.style,
-                                   frame: CGRect(x: hPad + spec.indent + spec.markerColumn - markerSize.width, y: top,
+                                   frame: CGRect(x: hPad + spec.indent, y: top,
                                                  width: markerSize.width, height: markerSize.height),
                                    width: MessageTextCache.unconstrained, selectable: false))
             }
@@ -249,7 +270,7 @@ struct NativeMessageRow: NSViewRepresentable {
         let height = y + vPad
         return Plan(rowHeight: height,
                     bubble: CGRect(x: 0, y: 0, width: bubbleWidth, height: height),
-                    radius: ChatBubbleChrome.glassRadius(forHeight: height),
+                    radius: radius(inputs, height: height),
                     tint: nil, texts: texts, bars: bars,
                     barColor: NSColor(color.opacity(0.25)), dividers: dividers)
     }
@@ -258,6 +279,7 @@ struct NativeMessageRow: NSViewRepresentable {
                                      width: CGFloat) -> Plan {
         let f = inputs.font
         let cache = MessageTextCache.shared
+        let (hPad, vPad) = pads(inputs)
         // `UserQuestionBubble.questionText`, folded at six lines.
         let st = style(inputs, size: f, weight: .medium, tracking: -0.05, lineSpacing: f * 0.6,
                        color: inputs.color, plain: true, maxLines: 6)
@@ -268,10 +290,10 @@ struct NativeMessageRow: NSViewRepresentable {
         let size = cache.size(text, st, width: textWidth)
         let height = size.height + vPad * 2
         let x = inputs.trailing ? width - bubbleWidth : 0
-        let top: CGFloat = inputs.tightTop ? -2 : 0
+        let top: CGFloat = inputs.tightTop ? (inputs.backdrop == .panel ? -8 : -2) : 0
         return Plan(rowHeight: height + top,
                     bubble: CGRect(x: x, y: top, width: bubbleWidth, height: height),
-                    radius: ChatBubbleChrome.glassRadius(forHeight: height), tint: tint,
+                    radius: radius(inputs, height: height), tint: tint,
                     texts: [Piece(raw: text, style: st,
                                   frame: CGRect(x: x + hPad, y: top + vPad, width: textWidth, height: size.height),
                                   width: textWidth, selectable: true)],
@@ -289,23 +311,48 @@ struct NativeMessageRow: NSViewRepresentable {
             }
         }
         var menuEntries: (() -> [LGDropdownEntry])?
-        var reactions: [String] = []
-        var onQuickReact: ((String) -> Void)? {
-            didSet {
-                if onQuickReact == nil { pillHover.reset(); hideQuickPill(immediate: true) }
-                updateTrackingAreas()
-            }
-        }
         var openURL: ((URL) -> Void)?
+
+        /// The footer's view and its size, measured when it is made or changes.
+        private var footerHost: NSHostingView<AnyView>?
+        private var footerSize: CGSize = .zero
+        private var footerGap: CGFloat = 0
+
+        func show(_ new: Inputs, footer: Footer?, environment: EnvironmentValues) {
+            guard new != inputs else { return }
+            if let footer {
+                let root = AnyView(footer.view().fixedSize().environment(\.self, environment))
+                let host: NSHostingView<AnyView>
+                if let footerHost {
+                    footerHost.rootView = root
+                    host = footerHost
+                } else {
+                    host = NSHostingView(rootView: root)
+                    host.safeAreaRegions = []
+                    host.wantsLayer = true
+                    host.layer?.masksToBounds = false
+                    footerHost = host
+                }
+                host.sizingOptions = [.intrinsicContentSize]
+                footerSize = host.fittingSize
+                host.sizingOptions = []
+                footerGap = footer.gap
+                if host.superview == nil { addSubview(host) }
+            } else {
+                footerHost?.removeFromSuperview()
+                footerHost = nil
+                footerSize = .zero
+            }
+            inputs = new
+        }
 
         private var plans: [CGFloat: Plan] = [:]
         private var shown: Plan?
         private let glass = StaticGlassSnapshot.LayerView(frame: .zero)
         private var textViews: [MessageLayoutTextView] = []
         private var lineLayers: [CALayer] = []
+        private var flash: CALayer?
         private var hoverTrackingArea: NSTrackingArea?
-        private var quickPillHost: NSHostingView<AnyView>?
-        private let pillHover = QuickPillHover()
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -322,7 +369,8 @@ struct NativeMessageRow: NSViewRepresentable {
             guard let inputs else { return nil }
             let key = (width * 2).rounded() / 2
             if let hit = plans[key] { return hit }
-            let made = NativeMessageRow.plan(inputs, width: key)
+            var made = NativeMessageRow.plan(inputs, width: key)
+            if footerHost != nil { made.rowHeight += footerGap + footerSize.height }
             if plans.count > 4 { plans.removeAll() }
             plans[key] = made
             return made
@@ -334,6 +382,11 @@ struct NativeMessageRow: NSViewRepresentable {
             glass.frame = plan.bubble
             glass.inputs = .init(radius: plan.radius, tint: plan.tint, backdrop: inputs.backdrop, scheme: inputs.scheme,
                                  look: inputs.look)
+            if let footerHost {
+                footerHost.frame = CGRect(x: inputs.trailing ? plan.bubble.maxX - footerSize.width : plan.bubble.minX,
+                                          y: plan.bubble.maxY + footerGap,
+                                          width: footerSize.width, height: footerSize.height)
+            }
             guard plan != shown else { return }
             shown = plan
             // Text views, reused in order.
@@ -343,7 +396,11 @@ struct NativeMessageRow: NSViewRepresentable {
                 addSubview(view)
                 textViews.append(view)
             }
-            while textViews.count > plan.texts.count { textViews.removeLast().removeFromSuperview() }
+            while textViews.count > plan.texts.count {
+                let view = textViews.removeLast()
+                view.removeFromSuperview()
+                view.release()
+            }
             for (view, piece) in zip(textViews, plan.texts) {
                 view.frame = piece.frame
                 view.isSelectable = piece.selectable
@@ -368,21 +425,41 @@ struct NativeMessageRow: NSViewRepresentable {
                 lineLayers.append(line)
             }
             updateTrackingAreas()
-            if pillHover.shown, let host = quickPillHost, !host.isHidden {
-                host.frame = pillFrame(for: plan.bubble, size: host.fittingSize)
-            }
         }
 
-        // MARK: Hover quick-react pill
-
-        private func pillFrame(for bubble: CGRect, size: CGSize) -> CGRect {
-            let trailing = inputs?.trailing ?? false
-            let rawX = trailing
-                ? bubble.maxX - size.width - 6
-                : max(bubble.minX, bubble.maxX - size.width - 6)
-            let x = max(0, min(rawX, max(0, bounds.width - size.width)))
-            return CGRect(x: x, y: bubble.minY - 6, width: size.width, height: size.height)
+        /// The message a jump landed on: as `MessageFlashFill`.
+        func light() {
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+            guard let bubble = shown?.bubble, let radius = shown?.radius, let layer, let under = glass.layer else { return }
+            flash?.removeFromSuperlayer()
+            let light = CALayer()
+            light.frame = bubble
+            light.cornerRadius = radius
+            light.cornerCurve = .continuous
+            light.backgroundColor = NSColor(NotchModel.Panel.chat.intentTint)
+                .withAlphaComponent(MessageMotion.highlightOpacity).cgColor
+            light.opacity = 0
+            layer.insertSublayer(light, above: under)
+            flash = light
+            let rise = MessageMotion.highlightIn.duration, total = rise + MessageMotion.highlightOut.duration
+            let a = CAKeyframeAnimation(keyPath: "opacity")
+            a.values = [0, 1, 0]
+            a.keyTimes = [0, NSNumber(value: rise / total), 1]
+            a.duration = total
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { light.removeFromSuperlayer() }
+            light.add(a, forKey: "light")
+            CATransaction.commit()
         }
+
+        /// The row is going away: its text layouts go back to the cache.
+        func release() {
+            textViews.forEach { $0.release() }
+            shown = nil
+        }
+
+        // MARK: Pointer
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
@@ -390,11 +467,9 @@ struct NativeMessageRow: NSViewRepresentable {
                 removeTrackingArea(existing)
                 hoverTrackingArea = nil
             }
-            guard let bubble = shown?.bubble, onQuickReact != nil else { return }
-            let pillSize = quickPillHost?.fittingSize ?? CGSize(width: 78, height: 28)
-            let trackRect = bubble.union(pillFrame(for: bubble, size: pillSize))
+            guard let bubble = shown?.bubble else { return }
             let area = NSTrackingArea(
-                rect: trackRect,
+                rect: bubble,
                 options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways],
                 owner: self,
                 userInfo: nil
@@ -410,15 +485,10 @@ struct NativeMessageRow: NSViewRepresentable {
             return hit === self || hit.isDescendant(of: self)
         }
 
-        private func updateHover(with event: NSEvent) {
-            if isTopmost(at: event.locationInWindow) {
-                trackPill()
-                pillHover.moved()
-                if NSCursor.current == NSCursor.iBeam || NSCursor.current == NSCursor.iBeamCursorForVerticalLayout {
-                    NSCursor.arrow.set()
-                }
-            } else {
-                pillHover.left()
+        private func keepArrow(with event: NSEvent) {
+            guard isTopmost(at: event.locationInWindow) else { return }
+            if NSCursor.current == NSCursor.iBeam || NSCursor.current == NSCursor.iBeamCursorForVerticalLayout {
+                NSCursor.arrow.set()
             }
         }
 
@@ -429,103 +499,24 @@ struct NativeMessageRow: NSViewRepresentable {
         }
 
         override func cursorUpdate(with event: NSEvent) {
-            guard isTopmost(at: event.locationInWindow) else { return }
-            if NSCursor.current == NSCursor.iBeam || NSCursor.current == NSCursor.iBeamCursorForVerticalLayout {
-                NSCursor.arrow.set()
-            }
+            keepArrow(with: event)
         }
 
         override func mouseEntered(with event: NSEvent) {
-            updateHover(with: event)
+            keepArrow(with: event)
         }
 
         override func mouseMoved(with event: NSEvent) {
-            updateHover(with: event)
-        }
-
-        override func mouseExited(with event: NSEvent) {
-            pillHover.left()
-        }
-
-        private func trackPill() {
-            guard pillHover.changed == nil else { return }
-            pillHover.changed = { [weak self] shown in
-                if shown { self?.showQuickPill() } else { self?.hideQuickPill() }
-            }
-        }
-
-        private func showQuickPill() {
-            guard let onQuickReact, let bubble = shown?.bubble else { return }
-            let scheme = inputs?.scheme ?? .light
-            let root = AnyView(
-                QuickReactionPill(selected: reactions, pick: onQuickReact)
-                    .environment(\.colorScheme, scheme)
-            )
-            let host: NSHostingView<AnyView>
-            if let existing = quickPillHost {
-                existing.rootView = root
-                host = existing
-            } else {
-                let made = NSHostingView(rootView: root)
-                made.wantsLayer = true
-                made.layer?.masksToBounds = false
-                made.alphaValue = 0
-                addSubview(made)
-                quickPillHost = made
-                host = made
-            }
-            let size = host.fittingSize
-            host.frame = pillFrame(for: bubble, size: size)
-            host.isHidden = false
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = MessageMotion.pillToggle.duration
-                ctx.timingFunction = Self.sineInOut
-                host.animator().alphaValue = 1
-            }
-            // Out of half its size, around its middle. Going, it only fades.
-            let steps = 16
-            let grow = CAKeyframeAnimation(keyPath: "transform")
-            grow.values = (0...steps).map { i in
-                let k = 0.5 + 0.5 * MessageMotion.pillToggle.curve.value(Double(i) / Double(steps))
-                var m = CATransform3DMakeTranslation(size.width / 2, size.height / 2, 0)
-                m = CATransform3DScale(m, k, k, 1)
-                return CATransform3DTranslate(m, -size.width / 2, -size.height / 2, 0)
-            }
-            grow.duration = MessageMotion.pillToggle.duration
-            host.layer?.add(grow, forKey: "pillGrow")
-        }
-
-        private static let sineInOut = CAMediaTimingFunction(controlPoints: 0.37, 0, 0.63, 1)
-
-        private func hideQuickPill(immediate: Bool = false) {
-            guard let host = quickPillHost else { return }
-            if immediate {
-                host.alphaValue = 0
-                host.isHidden = true
-                return
-            }
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = MessageMotion.pillToggle.duration
-                ctx.timingFunction = Self.sineInOut
-                host.animator().alphaValue = 0
-            }, completionHandler: { [weak self, weak host] in
-                Task { @MainActor in
-                    guard let self, let host, !self.pillHover.shown else { return }
-                    host.isHidden = true
-                }
-            })
+            keepArrow(with: event)
         }
 
         // MARK: Hit testing and the menu
 
-        /// Only the bubble (and its hover quick-react pill) is the row's: the
-        /// gap beside it belongs to the list (its menu, its scroll).
+        /// Only the bubble is the row's: the gap beside it belongs to the
+        /// list (its menu, its scroll).
         override func hitTest(_ point: NSPoint) -> NSView? {
             let local = convert(point, from: superview)
-            if let host = quickPillHost, !host.isHidden, host.alphaValue > 0.01,
-               host.frame.contains(local) {
-                return host.hitTest(local) ?? host
-            }
+            if let footerHost, footerHost.frame.contains(local) { return footerHost.hitTest(local) }
             guard let bubble = shown?.bubble else { return nil }
             guard bubble.contains(local) else { return nil }
             return super.hitTest(point) ?? self
@@ -555,6 +546,16 @@ final class MessageLayoutTextView: NSTextView, NSTextViewDelegate, MessageSelect
     var onLink: ((URL) -> Void)?
     private var shownKey = ""
     private var shownWidth: CGFloat = -1
+    private var held: MessageTextLayout?
+
+    /// The view is going away: its layout goes back to the cache.
+    func release() {
+        guard let held else { return }
+        self.held = nil
+        shownKey = ""
+        shownWidth = -1
+        MessageTextCache.shared.giveBack(held)
+    }
 
     init() {
         let container = NSTextContainer(size: .zero)
@@ -592,7 +593,9 @@ final class MessageLayoutTextView: NSTextView, NSTextViewDelegate, MessageSelect
     func show(_ raw: String, _ style: MessageTextStyle, width: CGFloat) {
         let key = style.key(raw)
         guard key != shownKey || abs(width - shownWidth) > 0.25 else { return }
+        release()
         let layout = MessageTextCache.shared.take(raw, style, width: width)
+        held = layout
         shownKey = key
         shownWidth = width
         textContainer?.textView = nil

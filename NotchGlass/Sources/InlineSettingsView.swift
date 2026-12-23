@@ -1223,7 +1223,7 @@ struct InlineSettingsView: View {
                 return ["shortcuts.summon", "shortcuts.card", "shortcuts.screenshotGlobal",
                         "shortcuts.send", "shortcuts.cycleIntent", "shortcuts.recall",
                         "shortcuts.slash", "shortcuts.copyAnswer", "shortcuts.pin",
-                        "shortcuts.newChat", "shortcuts.picker"]
+                        "shortcuts.quote", "shortcuts.newChat", "shortcuts.picker"]
             case .channels:
                 return ["telegram.title", "signal.title"]
             case .privacy:
@@ -1352,7 +1352,8 @@ struct InlineSettingsView: View {
             for locale in locales {
                 let table = Strings.table(for: locale)
                 for key in keys {
-                    guard let value = table[key], !value.isEmpty else { continue }
+                    guard let entry = table[key], !entry.isEmpty else { continue }
+                    let value = BotName.fill(entry, with: BotName.standard)
                     if result[key]?.contains(value) != true {
                         result[key, default: []].append(value)
                     }
@@ -1488,6 +1489,8 @@ struct InlineSettingsView: View {
                 return ["copy", "clipboard", "复制回答"]
             case "shortcuts.pin":
                 return ["pin", "sticky", "keep open", "置顶", "固定"]
+            case "shortcuts.quote":
+                return ["quote", "reply", "selection", "引用", "选中"]
             case "shortcuts.newChat":
                 return ["new", "clear", "reset", "fresh", "新对话", "新建"]
             case "shortcuts.picker":
@@ -7950,7 +7953,7 @@ struct InlineSettingsView: View {
         .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Tokens.ink.opacity(0.05))
+                .fill(Tokens.wellFill)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(Tokens.ink.opacity(0.08), lineWidth: 1)
@@ -8034,7 +8037,14 @@ struct InlineSettingsView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             if hasData {
-                SettingInfo(L("proactive.usage.sentence", "\(proactiveUsage.proactiveRuns)", sharePctText))
+                HStack(alignment: .center, spacing: 4) {
+                    Text(L("proactive.usage.sentence", "\(proactiveUsage.proactiveRuns)", sharePctText))
+                        .modifier(SettingsTypeFont(size: SettingsType.description))
+                        .foregroundStyle(Tokens.text3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    SettingInfoPopover { TokenBreakdown(usage: proactiveUsage) }
+                    Spacer(minLength: 0)
+                }
             } else {
                 SettingInfo(proactive.level.dailyRuns > 0
                             ? L("proactive.usage.typical.\(proactive.level.rawValue)")
@@ -9075,7 +9085,8 @@ struct InlineSettingsView: View {
         )
     }
 
-    /// Saves Notchi's two eyes (`NotchiMarkEyes`, the resting notch's face)
+    /// Saves the user's own picture of the bot as one square JPEG. Without one,
+    /// saves Notchi's two eyes (`NotchiMarkEyes`, the resting notch's face)
     /// as two 640pt square JPEGs in Downloads — light eyes on black, and the
     /// same inverted — and shows them in Finder. Sized so Telegram's circular
     /// crop keeps both eyes whole.
@@ -9083,12 +9094,20 @@ struct InlineSettingsView: View {
         guard let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         else { return }
         var saved: [URL] = []
-        for (name, light) in [("Notchi Bot Dark.jpg", false), ("Notchi Bot Light.jpg", true)] {
+        let picture = BotAvatar.shared.image
+        let files = picture == nil ? [("Notchi Bot Dark.jpg", false), ("Notchi Bot Light.jpg", true)]
+            : [("Notchi Bot.jpg", false)]
+        for (name, light) in files {
             let side: CGFloat = 640
             let renderer = ImageRenderer(content:
                 ZStack {
-                    Color.black
-                    NotchiMarkEyes(pose: NotchiMarkPose(), eyeHeight: 210)
+                    if let picture {
+                        Color.white
+                        Image(decorative: picture, scale: 1).resizable().scaledToFill()
+                    } else {
+                        Color.black
+                        NotchiMarkEyes(pose: NotchiMarkPose(), eyeHeight: 210)
+                    }
                 }
                 .frame(width: side, height: side)
                 .modifier(InvertIf(on: light)))
@@ -10892,7 +10911,7 @@ struct InlineSettingsView: View {
             }
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Tokens.ink.opacity(0.04))
+                    .fill(Tokens.wellFill)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -11540,7 +11559,8 @@ struct InlineSettingsView: View {
             .frame(minWidth: 24, minHeight: 22)
             .background(
                 Capsule(style: .continuous)
-                    .fill(Tokens.ink.opacity(readOnly ? 0.025 : 0.07))
+                    .fill(readOnly ? Tokens.lightWhite(dark: 0.025, light: 0.35)
+                          : Tokens.lightWhite(dark: 0.07, light: 0.80))
             )
             .overlay(
                 Capsule(style: .continuous)
@@ -12154,7 +12174,7 @@ struct InlineSettingsView: View {
                 Capsule(style: .continuous).fill(gift
                                ? Tokens.adaptive(dark: NSColor(red: 0.42, green: 0.22, blue: 0.24, alpha: 0.55),
                                                  light: NSColor(red: 0.97, green: 0.88, blue: 0.89, alpha: 1))
-                               : Tokens.ink.opacity(0.06)))
+                               : Tokens.lightWhite(dark: 0.06, light: 0.80)))
     }
 
     private func refreshBalances() async {
@@ -13423,6 +13443,82 @@ struct SettingInfoPopover<Content: View>: View {
     }
 }
 
+/// Today's tokens by source: a segmented bar and one row per source, largest
+/// first. Proactive wears the accent, the rest are steps of ink.
+struct TokenBreakdown: View {
+    let usage: RequestAudit.ProactiveUsageSummary
+
+    private static let barWidth: CGFloat = 276
+    private static let barGap: CGFloat = 1.5
+    private static let minSegment: CGFloat = 2
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(L("proactive.usage.breakdown.title"))
+                    .font(.sf(Tokens.TypeSize.label, weight: .medium))
+                Spacer(minLength: 12)
+                Text(StatsFormat.compact(usage.totalTokens))
+                    .font(.sf(Tokens.TypeSize.label))
+                    .monospacedDigit()
+            }
+            .foregroundStyle(Tokens.text1)
+
+            bar
+
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                ForEach(Array(usage.sources.enumerated()), id: \.element.id) { index, item in
+                    GridRow {
+                        HStack(spacing: 8) {
+                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                .fill(tint(item.source, at: index))
+                                .frame(width: 9, height: 9)
+                            Text(L("proactive.usage.source.\(item.source.rawValue)"))
+                                .foregroundStyle(item.source == .proactive ? Tokens.text1 : Tokens.text2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(StatsFormat.compact(item.tokens))
+                            .monospacedDigit()
+                            .foregroundStyle(Tokens.text3)
+                            .gridColumnAlignment(.trailing)
+                        Text(StatsFormat.percent(item.share))
+                            .monospacedDigit()
+                            .foregroundStyle(Tokens.text1)
+                            .gridColumnAlignment(.trailing)
+                    }
+                    .font(.sf(Tokens.TypeSize.meta))
+                    .lineLimit(1)
+                }
+            }
+        }
+        .frame(width: Self.barWidth)
+        .padding(.vertical, 3)
+    }
+
+    /// Fills the whole width: there is no limit to measure against.
+    private var bar: some View {
+        let count = CGFloat(usage.sources.count)
+        let room = Self.barWidth - Self.barGap * max(0, count - 1) - Self.minSegment * count
+        return HStack(spacing: Self.barGap) {
+            ForEach(Array(usage.sources.enumerated()), id: \.element.id) { index, item in
+                Rectangle()
+                    .fill(tint(item.source, at: index))
+                    .frame(width: Self.minSegment + room * item.share)
+            }
+        }
+        .frame(height: 6)
+        .clipShape(Capsule())
+        .accessibilityHidden(true)
+    }
+
+    private func tint(_ source: RequestAudit.UsageSource, at index: Int) -> Color {
+        guard source != .proactive else { return Tokens.accent }
+        let steps: [Double] = [0.62, 0.48, 0.36, 0.27, 0.20, 0.14]
+        let rank = usage.sources.prefix(index).filter { $0.source != .proactive }.count
+        return Tokens.ink.opacity(steps[min(rank, steps.count - 1)])
+    }
+}
+
 /// The balance card's ways into its sub-pages: underlined meta text, quiet
 /// ink that brightens to text1 on hover. `external` adds the outbound arrow
 /// used wherever a control leaves the app.
@@ -13888,6 +13984,11 @@ private struct PickerCard<Content: View>: View {
 
     static var thumbWidth: CGFloat { 84 }
     static var thumbHeight: CGFloat { 50 }
+    /// Darker in light mode, where the selected card is white on a light card
+    /// and the rim is what marks it (as on `AccentSwatch`).
+    private static var selectedRim: Color {
+        Tokens.adaptive(dark: .white.withAlphaComponent(0.28), light: NSColor(white: 0.16, alpha: 0.70))
+    }
 
     @State private var hovering = false
 
@@ -13902,10 +14003,12 @@ private struct PickerCard<Content: View>: View {
                         // (`.glassEffect`): this picker lives inside the masked
                         // Settings ScrollView over the panel's own Liquid Glass.
                         cardShape
-                            .fill(Tokens.ink.opacity(selected ? 0.14 : (hovering ? 0.075 : 0.04)))
+                            .fill(selected ? Tokens.lightWhite(dark: 0.14, light: 1)
+                                  : hovering ? Tokens.lightWhite(dark: 0.075, light: 0.80)
+                                  : Tokens.lightWhite(dark: 0.04, light: 0.45))
                             .overlay(
                                 cardShape.strokeBorder(
-                                    Tokens.ink.opacity(selected ? 0.28 : (hovering ? 0.18 : 0.09)),
+                                    selected ? Self.selectedRim : Tokens.ink.opacity(hovering ? 0.18 : 0.09),
                                     lineWidth: selected ? 1 : 0.5
                                 )
                             )

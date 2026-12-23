@@ -455,7 +455,7 @@ private final class LiquidGlassSweepOverlayView: NSView {
 
         startTime = CACurrentMediaTime()
         let link = self.displayLink(target: self, selector: #selector(tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.preferredFrameRateRange = .motion
         link.add(to: .main, forMode: .common)
         displayLink = link
     }

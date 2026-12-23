@@ -839,7 +839,12 @@ struct ToolRegistry: Sendable {
         }
         // A held-back tool called by name runs, and stays on the wire from
         // the next turn, so the call has a tool to match.
-        if let loadout, loadout.isHeld(call.name) { loadout.load([call.name]) }
+        if let loadout, loadout.held.contains(call.name) {
+            loadout.load([call.name])
+            // Each call counts as use, so an app in use stays on the wire.
+            let app = (call.input["app"] as? String).map { [ComposioRouter.appMarker + $0.lowercased()] } ?? []
+            loadout.onLoad?([call.name] + app)
+        }
         // Arguments that did not parse as JSON reach no tool. Running the tool on
         // an empty input makes it guess what was meant.
         if let unparsed = call.input[ToolArguments.unparsedKey] as? String {
@@ -1065,6 +1070,13 @@ struct AgentHarness {
     /// own first text, is the round's opening message; the other is dropped.
     /// Nil on the Mac, which shows its wait in the panel.
     var ackService: AIService?
+    /// The words the user sent this round, for that first line. The last user
+    /// message of the conversation is the wire text, which also carries the
+    /// harness's notes (earlier unprompted messages, the screen, the task
+    /// list). On 2026-12-22 12:54 the user sent only an x.com link, and the
+    /// first line, asked from that wire text, said "好，我去 keenable.ai/pricing
+    /// 看一下申请流程" after a note quoting a 10:52 message about Keenable.
+    var ackQuestion: String?
     /// The service the end-of-answer check (`replyIntent`) is asked from: does
     /// the reply that ends the run say something was done, or say it will be
     /// done now? Nil falls back to the lexical `ToolTrail.claimsDone`.
@@ -1203,7 +1215,7 @@ struct AgentHarness {
             rawOnText(chunk)
         }
         var ackTask: Task<Void, Never>?
-        if let ackService, let onLead, let question = Self.lastUserText(convo) {
+        if let ackService, let onLead, let question = ackQuestion ?? Self.lastUserText(convo), !question.isEmpty {
             ackTask = Task { @MainActor in
                 guard let line = await Self.quickAck(service: ackService, question: question),
                       !ack.spoke, !Task.isCancelled else { return }
@@ -1272,6 +1284,11 @@ struct AgentHarness {
         // Turns sent again after the connection dropped partway through them
         // (`midTurnDropRetries`).
         var midTurnDrops = 0
+        var sleepMark = SleepMark()
+        // Renewed on each step, so it outlasts a long run and not a step that
+        // waits for the user.
+        var awake: AnsweringAwake?
+        defer { withExtendedLifetime(awake) { awake = nil } }
         // One round to replace images that do not load (`brokenImagesNote`).
         var imageRetryDone = false
         // Set by that guard. The next turn must be a plain spoken answer, so it runs
@@ -1351,6 +1368,7 @@ struct AgentHarness {
         }
 
         while true {
+            awake = AnsweringAwake()
             try Task.checkCancellation()
             // Past the global cap, advertise no tools: the model is forced to answer
             // from what it has, guaranteeing a terminating turn.
@@ -1557,15 +1575,16 @@ struct AgentHarness {
                 // results are already in `convo`, so the turn is sent again:
                 // what it showed is taken back, nothing runs twice.
                 if !(error is CancellationError), StreamRetry.isRetryable(error),
-                   midTurnDrops < Self.midTurnDropRetries,
-                   shownThisTurn == 0 || onRetract != nil {
-                    midTurnDrops += 1
+                   shownThisTurn == 0 || onRetract != nil,
+                   let next = StreamRetry.nextAttempt(midTurnDrops, limit: Self.midTurnDropRetries,
+                                                      sleep: &sleepMark) {
+                    midTurnDrops = next
                     if shownThisTurn > 0 {
                         onRetract?(shownThisTurn)
                         if spokenText.count >= shownThisTurn { spokenText.removeLast(shownThisTurn) }
                     }
                     onActivity(nil, .composing)
-                    try await StreamRetry.waitBeforeRetry(midTurnDrops, after: error)
+                    try await StreamRetry.waitBeforeRetry(midTurnDrops, after: error, slept: sleepMark.slept)
                     continue
                 }
                 throw error
@@ -1910,6 +1929,12 @@ struct AgentHarness {
             }
             ranCalls += completed
             onTools?(completed)
+            // What touched private data or the outside without a card.
+            let uses = completed.flatMap { SensitiveUse.of($0) }
+            if !uses.isEmpty {
+                let thread = trajectoryThread
+                await MainActor.run { ApprovalLog.shared.record(uses: uses, threadID: thread) }
+            }
             // The same call failing the same way again: past the limit, the tool
             // leaves the wire for the rest of this answer, and the model is told
             // to say so. One iMessage request ran the same broken AppleScript 9
@@ -2208,11 +2233,31 @@ struct AgentHarness {
             // Shell commands run one after another in the order the model
             // wrote them, so one confirmation card is up at a time; the other
             // calls of the turn run beside them.
-            let isShell = { (call: ToolInvocation) in
-                call.name == RunShellTool.toolName || call.name == CloudMachineTool.toolName
+            // Cloud machine calls run in order too (a click follows its
+            // open), except when the step's cloud calls only open URLs
+            // (`CloudMachineTool.onlyOpens`): then all but the last open in
+            // tabs of their own, at most three at a time, beside the rest.
+            let cloud = calls.indices.filter { calls[$0].name == CloudMachineTool.toolName }
+            let aside = CloudMachineTool.onlyOpens(cloud.map { calls[$0].input }) ? Array(cloud.dropLast()) : []
+            let isShell = { (i: Int) in
+                (calls[i].name == RunShellTool.toolName || calls[i].name == CloudMachineTool.toolName)
+                    && !aside.contains(i)
             }
-            let shellIndices = calls.indices.filter { isShell(calls[$0]) }
+            let shellIndices = calls.indices.filter { isShell($0) }
             return await withTaskGroup(of: [(Int, ToolInvocation)].self) { group in
+                for lane in 0..<min(3, aside.count) {
+                    let indices = aside.indices.filter { $0 % 3 == lane }.map { aside[$0] }
+                    group.addTask {
+                        var done: [(Int, ToolInvocation)] = []
+                        for i in indices {
+                            let started = Date()
+                            var ran = await CloudMachineTool.$opensAside.withValue(true) { await registry.run(calls[i]) }
+                            ran.duration = Date().timeIntervalSince(started)
+                            done.append((i, ran))
+                        }
+                        return done
+                    }
+                }
                 if !shellIndices.isEmpty {
                     group.addTask {
                         var done: [(Int, ToolInvocation)] = []
@@ -2225,7 +2270,7 @@ struct AgentHarness {
                         return done
                     }
                 }
-                for (i, call) in calls.enumerated() where !isShell(call) {
+                for (i, call) in calls.enumerated() where !isShell(i) && !aside.contains(i) {
                     group.addTask {
                         let started = Date()
                         var ran = await registry.run(call)

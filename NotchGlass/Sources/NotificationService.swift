@@ -113,7 +113,8 @@ final class NotificationService: NSObject {
     ///     used as the banner title so the round number is the first line.
     ///   - silent: a loop's in-between rounds replace their banner without a sound.
     ///   - proactive: a message Notchi wrote on its own (a reminder, an event).
-    ///     No title, so the banner's first line is the app name.
+    ///     No title, so the banner's first line is the app name. macOS takes
+    ///     that from the bundle, so a renamed bot is the title instead.
     func postAnswerReady(threadID: UUID, title: String?, question: String,
                          answer: String? = nil,
                          subtitle: String? = nil, silent: Bool = false,
@@ -130,6 +131,7 @@ final class NotificationService: NSObject {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let asked = Self.oneLine(title?.isEmpty == false ? title! : question)
                 if proactive {
+                    if BotName.isCustom { content.title = BotName.current }
                     content.body = reply.isEmpty ? asked : reply
                 } else {
                     // Title: what was asked. Body: the reply.

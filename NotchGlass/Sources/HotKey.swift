@@ -2237,6 +2237,8 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
     case askScreen
     /// In-panel dictation toggle (`VoiceInput.shared.toggle(into:)`).
     case dictate
+    /// Quotes the text selected in a message in the next reply (`SelectionQuote`).
+    case quote
 
     var id: String { rawValue }
 
@@ -2256,6 +2258,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
         case .detach:      return L("shortcuts.detach")
         case .askScreen:   return L("shortcuts.askScreen")
         case .dictate:     return L("voice.dictate")
+        case .quote:       return L("shortcuts.quote")
         }
     }
 
@@ -2271,6 +2274,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
         case .detach:     return "detach"
         case .askScreen:  return "ask_screen"
         case .dictate:    return "dictate"
+        case .quote:      return "quote"
         }
     }
 
@@ -2290,6 +2294,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
             return NotchModel.screenAreaAskEnabled ? .askScreen : nil
         case "dictate", "voice", "voice_input", "mic":
             return .dictate
+        case "quote", "quote_selection": return .quote
         default: return nil
         }
     }
@@ -2311,6 +2316,9 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
                                  modifiers: UInt32(cmdKey) | UInt32(shiftKey))
         case .dictate:
             return ShortcutChord(keyCode: UInt32(kVK_ANSI_D), modifiers: UInt32(cmdKey))
+        case .quote:
+            return ShortcutChord(keyCode: UInt32(kVK_ANSI_L),
+                                 modifiers: UInt32(cmdKey) | UInt32(shiftKey))
         }
     }
 }
@@ -2523,6 +2531,7 @@ struct AppShortcutReference {
             Group(title: L("shortcuts.group.answer"), entries: [
                 editable(.pin),
                 Entry(L("shortcuts.pinGesture"), [L("result.pinGesture")]),
+                editable(.quote),
                 editable(.newChat),
                 Entry(L("shortcuts.back"), ["←"]),
             ]),

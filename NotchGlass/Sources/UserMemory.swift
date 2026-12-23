@@ -1,4 +1,64 @@
+import CryptoKit
 import Foundation
+
+/// The day each stored line was written, kept beside the text and shown to the
+/// model as a `[written …]` stamp, the way chat messages carry `[sent …]`. Keyed
+/// by a hash of the line, so a line moved to another file keeps its day and the
+/// ledger holds no copy of the text. Lines older than the ledger have no stamp.
+/// On 2026-12-23 a check read "今天 15:59 过期", written the day before about
+/// 12-25, as that day, and saved the mistake in its notes as a fact.
+struct WrittenDates: Sendable {
+    private var days: [String: Date] = [:]
+
+    init(data: Data?) {
+        if let data, let saved = try? JSONDecoder().decode([String: Date].self, from: data) { days = saved }
+    }
+
+    var data: Data? { try? JSONEncoder().encode(days) }
+
+    static func stamp(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Foundation.Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd (EEE)"
+        return "[written \(f.string(from: date))]"
+    }
+
+    /// `text` without stamps, for a model that copied them into what it saves.
+    static func stripped(_ text: String) -> String {
+        text.replacingOccurrences(of: #"[ \t]*\[written \d{4}-\d{2}-\d{2} \(\w+\)\]"#, with: "",
+                                  options: .regularExpression)
+    }
+
+    /// Lines of `text` that were not in `old` were written at `date`.
+    mutating func record(_ text: String, replacing old: String, at date: Date) {
+        let before = Set(Self.keys(old))
+        for key in Self.keys(text) where !before.contains(key) && days[key] == nil { days[key] = date }
+    }
+
+    /// Forgets lines that are not in `text`.
+    mutating func keepOnly(_ text: String) {
+        let present = Set(Self.keys(text))
+        days = days.filter { present.contains($0.key) }
+    }
+
+    func stamped(_ text: String) -> String {
+        text.components(separatedBy: "\n").map { line in
+            guard let key = Self.key(line), let date = days[key] else { return line }
+            return line + " " + Self.stamp(date)
+        }.joined(separator: "\n")
+    }
+
+    private static func keys(_ text: String) -> [String] {
+        text.components(separatedBy: "\n").compactMap(key)
+    }
+
+    /// Nil for blank lines and headings.
+    private static func key(_ line: String) -> String? {
+        let body = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.hasPrefix("#"), body.contains(where: \.isLetter) else { return nil }
+        return SHA256.hash(data: Data(body.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+}
 
 /// What Notchi remembers: a folder of Markdown files the model writes however
 /// it likes. There is no fixed format: it picks the file names, what goes in
@@ -62,8 +122,23 @@ final class UserMemory: ObservableObject {
         return dir
     }()
 
+    /// The day each line in the folder was written. Beside the folder, not in
+    /// it, where it would be a memory file.
+    private static let datesURL = folder.deletingLastPathComponent().appendingPathComponent("memory-dates.json")
+    private var dates = WrittenDates(data: try? Data(contentsOf: datesURL))
+
+    private func folderText() -> String {
+        fileURLs().compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+    }
+
+    private func saveDates() { try? dates.data?.write(to: Self.datesURL, options: .atomic) }
+
+    /// A file's text with each line's written day, for the model.
+    func readStamped(_ name: String) -> String? { read(name).map(dates.stamped) }
+
     private init() {
         migrateFactList()
+        dates.keepOnly(folderText())
         reload()
     }
 
@@ -200,6 +275,7 @@ final class UserMemory: ObservableObject {
     @discardableResult
     func write(_ name: String, content: String, ignoreFileLimit: Bool = false) -> String? {
         guard let url = url(name) else { return "Error: give a plain file name, e.g. \"projects.md\"." }
+        let content = WrittenDates.stripped(content)
         guard content.count <= Self.fileCharLimit else {
             return "Error: keep a file under \(Self.fileCharLimit) characters; split it into several files."
         }
@@ -207,6 +283,7 @@ final class UserMemory: ObservableObject {
         guard ignoreFileLimit || !isNew || fileURLs().count < Self.fileLimit else {
             return "Error: the folder holds \(Self.fileLimit) files; merge or delete some first."
         }
+        let before = folderText()
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
@@ -215,6 +292,8 @@ final class UserMemory: ObservableObject {
             return "Error: could not write \(relativeName(url))."
         }
         ownWrites[url.path] = Date()
+        dates.record(content, replacing: before, at: Date())
+        saveDates()
         reload()
         return nil
     }
@@ -249,6 +328,8 @@ final class UserMemory: ObservableObject {
         let items = (try? FileManager.default.contentsOfDirectory(at: Self.folder,
                                                                  includingPropertiesForKeys: nil)) ?? []
         for url in items { try? FileManager.default.removeItem(at: url) }
+        dates = WrittenDates(data: nil)
+        try? FileManager.default.removeItem(at: Self.datesURL)
         reload()
     }
 
@@ -299,7 +380,7 @@ final class UserMemory: ObservableObject {
         var out = ""
         var names: [String] = []
         for (url, text) in files {
-            let block = "\n## \(relativeName(url))\n\(text)"
+            let block = "\n## \(relativeName(url))\n\(dates.stamped(text))"
             if names.isEmpty, out.count + block.count <= 16_000 {
                 out += block
             } else {
@@ -307,7 +388,7 @@ final class UserMemory: ObservableObject {
             }
         }
         if !names.isEmpty { out += "\n\nOther files (not shown): " + names.joined(separator: ", ") }
-        return out.isEmpty ? "(empty)" : out.trimmingCharacters(in: .newlines)
+        return out.isEmpty ? "(empty)" : writtenTimeStance + "\n\n" + out.trimmingCharacters(in: .newlines)
     }
 
     /// Strong: digit runs of 5 or more (phone, ID, order numbers) and email
@@ -357,7 +438,7 @@ final class UserMemory: ObservableObject {
     /// lines, newest first, within a fixed budget.
     var promptList: String {
         if let cachedPromptList { return cachedPromptList }
-        let built = Self.buildPromptList(from: fileURLs(), folder: Self.folder)
+        let built = Self.buildPromptList(from: fileURLs(), folder: Self.folder, dates: dates)
         cachedPromptList = built
         return built
     }
@@ -368,9 +449,10 @@ final class UserMemory: ObservableObject {
     func loadPromptList() async -> String {
         if let cachedPromptList { return cachedPromptList }
         let folder = Self.folder
+        let dates = dates
         let built = await Task.detached(priority: .userInitiated) {
             let urls = Self.listFileURLs(in: folder)
-            return Self.buildPromptList(from: urls, folder: folder)
+            return Self.buildPromptList(from: urls, folder: folder, dates: dates)
         }.value
         cachedPromptList = built
         return built
@@ -401,7 +483,7 @@ final class UserMemory: ObservableObject {
         }
     }
 
-    private nonisolated static func buildPromptList(from urls: [URL], folder: URL) -> String {
+    private nonisolated static func buildPromptList(from urls: [URL], folder: URL, dates: WrittenDates) -> String {
         let root = folder.standardizedFileURL.path + "/"
         var out = ""
         for url in urls {
@@ -410,7 +492,7 @@ final class UserMemory: ObservableObject {
             let lines = allLines.prefix(Self.headLines)
             let path = url.standardizedFileURL.path
             let rel = path.hasPrefix(root) ? String(path.dropFirst(root.count)) : url.lastPathComponent
-            var block = "\n## \(rel)\n" + lines.joined(separator: "\n")
+            var block = "\n## \(rel)\n" + dates.stamped(lines.joined(separator: "\n"))
             if allLines.count > Self.headLines { block += "\n…" }
             if out.count + block.count > Self.promptCharLimit {
                 out += "\n(more files: call memory action=list)"
@@ -456,7 +538,7 @@ struct MemoryReadTool: NotchTool {
     func execute(_ input: [String: Any]) async throws -> String {
         let file = input["file"] as? String ?? ""
         return await MainActor.run {
-            guard let text = UserMemory.shared.read(file) else {
+            guard let text = UserMemory.shared.readStamped(file) else {
                 return "No file named \"\(file)\". Files:\n" + UserMemory.shared.list()
             }
             return (UserMemory.shared.changeFact(file).map { $0 + "\n\n" } ?? "") + text

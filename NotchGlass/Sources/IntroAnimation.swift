@@ -25,7 +25,7 @@ import SceneKit
 /// SceneKit as an implicit animation. In a borderless overlay window SceneKit's
 /// animation clock never advances (the symptom: a scene frozen on frame zero —
 /// model values set, presentation values never moving) and the view's own display
-/// link never fires, so a plain run-loop timer drives it and `sceneTime` is what
+/// link never fires, so the screen's display link drives it and `sceneTime` is what
 /// pushes each redraw. It also makes the whole run a pure function of elapsed
 /// time, so a skip can cut in anywhere.
 ///
@@ -117,7 +117,7 @@ final class IntroAnimation {
     private var audioPlayer: AVAudioPlayer?
     /// The cue fires exactly once, on the frame the emergence starts.
     private var chimed = false
-    private var ticker: Timer?
+    private var ticker: ThreadPullDisplayLink?
     private var startedAt: CFTimeInterval = 0
     /// How far above center the notch sits, in world units (set once, at build).
     private var notchY: CGFloat = 0
@@ -310,18 +310,18 @@ final class IntroAnimation {
     private func start() {
         apply(at: 0)
         startedAt = CACurrentMediaTime()
-        // A plain run-loop timer, not `NSView.displayLink` — the view's display
-        // link is never fired in this window (see the note on the type).
+        // The screen's display link, not `NSView.displayLink` — the view's is
+        // never fired in this window (see the note on the type).
         guard sceneView != nil else { finish(); return }
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+        ticker = ThreadPullDisplayLink(screen: window?.screen ?? NSScreen.main) { [weak self] now in
+            guard let self else { return false }
+            self.tick(at: now)
+            return !self.done
         }
-        RunLoop.main.add(timer, forMode: .common)
-        ticker = timer
     }
 
-    private func tick() {
-        let t = CACurrentMediaTime() - startedAt
+    private func tick(at now: CFTimeInterval) {
+        let t = max(0, now - startedAt)
         apply(at: min(t, T.end))
         // The veil has reached full strength: from here to the end nothing behind
         // it can be seen, so this is the moment the caller can rearrange what's on

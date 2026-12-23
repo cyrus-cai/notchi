@@ -316,6 +316,7 @@ final class ProactiveEngine: ObservableObject {
     private static let inboxKey = "proactive.inbox"
     private static let nextCheckKey = "proactive.nextCheck"
     private static let notesKey = "proactive.notes"
+    private static let notesDatesKey = "proactive.notesDates"
     private static let lastRunKey = "proactive.lastRun"
     private static let conversationReadKey = "proactive.conversationRead"
 
@@ -576,6 +577,13 @@ final class ProactiveEngine: ObservableObject {
         set { UserDefaults.standard.set(String(newValue.prefix(Self.notesLimit)), forKey: Self.notesKey) } // internal-state: proactive notes
     }
 
+    /// The day each line of `notes` was written. Lines carried over unchanged
+    /// keep theirs.
+    private var notesDates: WrittenDates {
+        get { WrittenDates(data: UserDefaults.standard.data(forKey: Self.notesDatesKey)) } // internal-state: proactive notes
+        set { UserDefaults.standard.set(newValue.data, forKey: Self.notesDatesKey) } // internal-state: proactive notes
+    }
+
     /// When the agent last ran.
     private var lastRun: Date? {
         get { UserDefaults.standard.object(forKey: Self.lastRunKey) as? Date } // internal-state: proactive engine state
@@ -777,7 +785,8 @@ final class ProactiveEngine: ObservableObject {
                 + loops.joined(separator: "\n") + "\n\n"
         }
 
-        context += "Your notes from your last check:\n" + (notes.isEmpty ? "(none yet)" : notes) + "\n\n"
+        context += "Your notes from your last check:\n"
+            + (notes.isEmpty ? "(none yet)" : notesDates.stamped(notes)) + "\n\n"
 
         let history = outcomeLines(now: now)
         if !history.isEmpty {
@@ -860,7 +869,12 @@ final class ProactiveEngine: ObservableObject {
             applyMemoryUpdates(parsed.memoryUpdates)
         }
         if let lines = parsed.notes {
-            notes = lines.joined(separator: "\n")
+            let old = notes
+            var dates = notesDates
+            notes = WrittenDates.stripped(lines.joined(separator: "\n"))
+            dates.record(notes, replacing: old, at: now)
+            dates.keepOnly(notes)
+            notesDates = dates
         }
         if let minutes = parsed.nextCheckMinutes {
             let wait = min(max(TimeInterval(minutes) * 60, Self.minNextCheck), Self.maxNextCheck)
@@ -1298,7 +1312,7 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
     let roleGuidance: String
     if level == .active {
         roleGuidance = """
-        You are Notchi, the user's proactive collaborator and thinking partner, on their \
+        You are \(BotName.persona), the user's proactive collaborator and thinking partner, on their \
         Mac. You don't just handle what they already asked—you help move their work and \
         life forward. You know them from your conversations with them, their memory files, \
         and the sources they enabled. You work on your own initiative between conversations \
@@ -1320,7 +1334,7 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
         """
     } else {
         roleGuidance = """
-        You are Notchi, the user's attentive secretary, on their Mac. What they care about \
+        You are \(BotName.persona), the user's attentive secretary, on their Mac. What they care about \
         is what you care about. You know them from your conversations with them, their \
         memory files, and the sources they enabled. You work on your own initiative \
         between conversations and check in on your own schedule. \(checking)
@@ -1355,6 +1369,8 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
     only active items), one line per matter. Your notes can be older than the conversation: \
     where the user has since answered, corrected or settled something, the user's word \
     stands. Take that matter out of your notes and do not raise it again.
+
+    \(writtenTimeStance)
 
     You also pick when to check again. You have a fixed number of checks per day. \
     New items that look urgent wake you early.

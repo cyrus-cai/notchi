@@ -60,6 +60,8 @@
 		A1000F54 /* TelegramChannelTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000F55 /* TelegramChannelTools.swift */; };
 		A1000F9C /* ChannelLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000F9D /* ChannelLedger.swift */; };
 		A1000C51 /* NotchiSourceTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000C52 /* NotchiSourceTool.swift */; };
+		A1005D03 /* NotchiSidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1005D04 /* NotchiSidebar.swift */; };
+		A1005D01 /* ApprovalLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1005D02 /* ApprovalLog.swift */; };
 		A1000A0D /* MailService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A0E /* MailService.swift */; };
 		A1000EE0 /* OCRService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000EE1 /* OCRService.swift */; };
 		A1000B71 /* OutlookServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000B72 /* OutlookServer.swift */; };
@@ -106,6 +108,7 @@
 		A1000FA0 /* SheetTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000FA1 /* SheetTools.swift */; };
 		A1000FA2 /* ComposioCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000FA3 /* ComposioCatalog.swift */; };
 		A1000FA4 /* BackgroundJobs.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000FA5 /* BackgroundJobs.swift */; };
+		D16E57A1 /* ThreadDigest.swift in Sources */ = {isa = PBXBuildFile; fileRef = D16E57A2 /* ThreadDigest.swift */; };
 		A1000FA6 /* TaskState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000FA7 /* TaskState.swift */; };
 		A1000EB0 /* MCPService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000EB1 /* MCPService.swift */; };
 		A10000C0 /* OnboardingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000C1 /* OnboardingService.swift */; };
@@ -124,6 +127,7 @@
 		A1MM0001 /* MessageMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1MM0002 /* MessageMotion.swift */; };
 		A1RM0001 /* ReactionMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1RM0002 /* ReactionMotion.swift */; };
 		A1MD0001 /* MessageDissolve.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1MD0002 /* MessageDissolve.swift */; };
+		A1MN0A01 /* MessageNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1MN0A02 /* MessageNavigation.swift */; };
 		A1SB0001 /* ScrollBench.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1SB0002 /* ScrollBench.swift */; };
 		A1AK0001 /* AppKitScroll.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1AK0002 /* AppKitScroll.swift */; };
 		A1MT0001 /* MessageText.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1MT0002 /* MessageText.swift */; };
@@ -168,6 +172,8 @@
 		A1000F55 /* TelegramChannelTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelegramChannelTools.swift; sourceTree = "<group>"; };
 		A1000F9D /* ChannelLedger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelLedger.swift; sourceTree = "<group>"; };
 		A1000C52 /* NotchiSourceTool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchiSourceTool.swift; sourceTree = "<group>"; };
+		A1005D04 /* NotchiSidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchiSidebar.swift; sourceTree = "<group>"; };
+		A1005D02 /* ApprovalLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalLog.swift; sourceTree = "<group>"; };
 		A1000A0E /* MailService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailService.swift; sourceTree = "<group>"; };
 		A1000EE1 /* OCRService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OCRService.swift; sourceTree = "<group>"; };
 		A1000B72 /* OutlookServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutlookServer.swift; sourceTree = "<group>"; };
@@ -214,6 +220,7 @@
 		A1000FA1 /* SheetTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SheetTools.swift; sourceTree = "<group>"; };
 		A1000FA3 /* ComposioCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposioCatalog.swift; sourceTree = "<group>"; };
 		A1000FA5 /* BackgroundJobs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundJobs.swift; sourceTree = "<group>"; };
+		D16E57A2 /* ThreadDigest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadDigest.swift; sourceTree = "<group>"; };
 		A1000FA7 /* TaskState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskState.swift; sourceTree = "<group>"; };
 		A1000EB1 /* MCPService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPService.swift; sourceTree = "<group>"; };
 		A10000C1 /* OnboardingService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingService.swift; sourceTree = "<group>"; };
@@ -232,6 +239,7 @@
 		A1MM0002 /* MessageMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageMotion.swift; sourceTree = "<group>"; };
 		A1RM0002 /* ReactionMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReactionMotion.swift; sourceTree = "<group>"; };
 		A1MD0002 /* MessageDissolve.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageDissolve.swift; sourceTree = "<group>"; };
+		A1MN0A02 /* MessageNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageNavigation.swift; sourceTree = "<group>"; };
 		A1SB0002 /* ScrollBench.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollBench.swift; sourceTree = "<group>"; };
 		A1AK0002 /* AppKitScroll.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppKitScroll.swift; sourceTree = "<group>"; };
 		A1MT0002 /* MessageText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageText.swift; sourceTree = "<group>"; };
@@ -329,6 +337,8 @@
 				A1000F55 /* TelegramChannelTools.swift */,
 				A1000F9D /* ChannelLedger.swift */,
 				A1000C52 /* NotchiSourceTool.swift */,
+				A1005D04 /* NotchiSidebar.swift */,
+				A1005D02 /* ApprovalLog.swift */,
 				A1000A0E /* MailService.swift */,
 				A1000EE1 /* OCRService.swift */,
 				A1000B72 /* OutlookServer.swift */,
@@ -374,6 +384,7 @@
 				A1000FA1 /* SheetTools.swift */,
 				A1000FA3 /* ComposioCatalog.swift */,
 				A1000FA5 /* BackgroundJobs.swift */,
+				D16E57A2 /* ThreadDigest.swift */,
 				A1000FA7 /* TaskState.swift */,
 				A1000EB1 /* MCPService.swift */,
 				A10000C1 /* OnboardingService.swift */,
@@ -392,6 +403,7 @@
 				A1MM0002 /* MessageMotion.swift */,
 				A1RM0002 /* ReactionMotion.swift */,
 				A1MD0002 /* MessageDissolve.swift */,
+				A1MN0A02 /* MessageNavigation.swift */,
 				A1SB0002 /* ScrollBench.swift */,
 				A1AK0002 /* AppKitScroll.swift */,
 				A1MT0002 /* MessageText.swift */,
@@ -552,6 +564,8 @@
 				A1000F54 /* TelegramChannelTools.swift in Sources */,
 				A1000F9C /* ChannelLedger.swift in Sources */,
 				A1000C51 /* NotchiSourceTool.swift in Sources */,
+				A1005D03 /* NotchiSidebar.swift in Sources */,
+				A1005D01 /* ApprovalLog.swift in Sources */,
 				A1000A0D /* MailService.swift in Sources */,
 				A1000EE0 /* OCRService.swift in Sources */,
 				A1000B71 /* OutlookServer.swift in Sources */,
@@ -597,6 +611,7 @@
 				A1000FA0 /* SheetTools.swift in Sources */,
 				A1000FA2 /* ComposioCatalog.swift in Sources */,
 				A1000FA4 /* BackgroundJobs.swift in Sources */,
+				D16E57A1 /* ThreadDigest.swift in Sources */,
 				A1000FA6 /* TaskState.swift in Sources */,
 				A1000EB0 /* MCPService.swift in Sources */,
 				A10000C0 /* OnboardingService.swift in Sources */,
@@ -615,6 +630,7 @@
 				A1MM0001 /* MessageMotion.swift in Sources */,
 				A1RM0001 /* ReactionMotion.swift in Sources */,
 				A1MD0001 /* MessageDissolve.swift in Sources */,
+				A1MN0A01 /* MessageNavigation.swift in Sources */,
 				A1SB0001 /* ScrollBench.swift in Sources */,
 				A1AK0001 /* AppKitScroll.swift in Sources */,
 				A1MT0001 /* MessageText.swift in Sources */,
@@ -725,7 +741,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.77;
+				MARKETING_VERSION = 0.9.78;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -748,7 +764,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.77;
+				MARKETING_VERSION = 0.9.78;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;

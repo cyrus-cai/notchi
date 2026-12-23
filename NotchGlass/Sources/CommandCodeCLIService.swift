@@ -905,6 +905,7 @@ struct CommandCodeCLIService: AIService {
                                          uniquingKeysWith: { a, _ in a })
                 var emittedAny = false
                 var attempt = 0
+                var sleepMark = SleepMark()
                 var sendMessages = wireMessages
                 // The harness's effort for this round (`ReasoningEffortHint`), when
                 // the model takes it. The CLI sends it as `params.reasoning_effort`.
@@ -1066,10 +1067,10 @@ struct CommandCodeCLIService: AIService {
                         return
                     } catch {
                         let error: Error = watchdog?.stall ?? error
-                        if !emittedAny, attempt < StreamRetry.maxRetries,
-                           StreamRetry.isRetryable(error) {
-                            attempt += 1
-                            do { try await StreamRetry.waitBeforeRetry(attempt, after: error) }
+                        if !emittedAny, StreamRetry.isRetryable(error),
+                           let next = StreamRetry.nextAttempt(attempt, sleep: &sleepMark) {
+                            attempt = next
+                            do { try await StreamRetry.waitBeforeRetry(attempt, after: error, slept: sleepMark.slept) }
                             catch {
                                 audit.finish(.failed, error: error,
                                              status: (error as? OpenAICompatAIService.ServiceError)?.httpStatus)

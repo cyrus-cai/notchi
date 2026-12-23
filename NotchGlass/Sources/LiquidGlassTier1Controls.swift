@@ -654,6 +654,8 @@ struct LiquidGlassTabs<Item: Hashable>: View {
     var rowHeight: CGFloat = 28
     /// Lays out the options with no glass (a hidden copy that only holds the size).
     var staticOnly = false
+    /// One weight for every option, selected or not.
+    var weight: Font.Weight = .medium
 
     // Verbatim constants from glass-lens.tsx
     private static var optionUnits: Double { 80 }
@@ -989,7 +991,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                     Text(title(item))
                         // One weight for every option (glass-tabs.tsx `font-semibold`): a weight that changed with the
                         // selection re-laid the options out mid-slide, moving the lens's target and redrawing its texture.
-                        .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                        .font(.sf(Tokens.TypeSize.meta, weight: weight))
                         .foregroundStyle(
                             active
                                 ? (sim.glassTraveling ? Tokens.text3 : Tokens.text1)
@@ -1164,7 +1166,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
 
                             let unselectedColor = isDark ? NSColor(white: 1, alpha: 0.55) : NSColor(white: 0, alpha: 0.55)
                             let selectedColor = isDark ? NSColor.white : NSColor.black
-                            let font = NSFont.systemFont(ofSize: Tokens.TypeSize.meta, weight: .medium)
+                            let font = NSFont.systemFont(ofSize: Tokens.TypeSize.meta, weight: weight == .regular ? .regular : .medium)
                             let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: Tokens.TypeSize.caption, weight: .medium)
 
                             for (i, box) in s.boxes.enumerated() where i < s.titles.count {

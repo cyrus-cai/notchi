@@ -412,6 +412,8 @@ final class RequestAudit: @unchecked Sendable {
         /// Proactive checks (agent runs), not model requests: one check makes
         /// a request per tool round.
         let proactiveRuns: Int
+        /// Tokens by source, largest first. Adds up to `totalTokens`.
+        var sources: [UsageShare] = []
         /// Share (0...1) of total tokens spent on proactive runs, or `nil` when
         /// there is no proactive (or total) token data recorded in that window.
         var share: Double? {
@@ -420,13 +422,46 @@ final class RequestAudit: @unchecked Sendable {
         }
     }
 
+    /// What the tokens were spent on, as the usage breakdown groups it.
+    enum UsageSource: String, CaseIterable, Sendable {
+        case chats, proactive, copy, suggest, memory, upkeep, other
+
+        init(surface: String) {
+            switch surface {
+            case NoNoRequestContext.ask, NoNoRequestContext.shortcut, NoNoRequestContext.forceTouch,
+                 NoNoRequestContext.window, NoNoRequestContext.telegram, NoNoRequestContext.signal,
+                 NoNoRequestContext.feishu, NoNoRequestContext.task:
+                self = .chats
+            case "proactive": self = .proactive
+            case "copy": self = .copy
+            case NoNoRequestContext.suggest: self = .suggest
+            case NoNoRequestContext.memory: self = .memory
+            case NoNoRequestContext.title, NoNoRequestContext.naming, "reply-check", "ack":
+                self = .upkeep
+            default: self = .other
+            }
+        }
+    }
+
+    struct UsageShare: Equatable, Identifiable, Sendable {
+        let source: UsageSource
+        let tokens: Int
+        /// 0...1 of the day's tokens.
+        let share: Double
+        var id: UsageSource { source }
+    }
+
     // MARK: - Daily usage ledger
 
     /// Per-day token totals and proactive check counts, kept apart from the
     /// 1,000-record log. That log fills in about a day on a busy Mac, so a
     /// 7-day figure read from it covered far less than 7 days.
-    /// `day -> ["total": tokens, "proactive": tokens, "runs": checks]`.
+    /// `day -> ["total": tokens, "proactive": tokens, "runs": checks,
+    /// "by.<surface>": tokens]`. Proactive has only its own key.
     private static let ledgerKey = "requestAudit.usageByDay"
+    private static let surfacePrefix = "by."
+    /// Set once the ledger holds per-surface counts.
+    private static let ledgerSurfacesKey = "requestAudit.usageBySurface"
     private static let ledgerDays = 8
 
     private static let dayFormatter: DateFormatter = {
@@ -442,9 +477,28 @@ final class RequestAudit: @unchecked Sendable {
     /// Called on `writes`.
     private func loadLedger(seedingRunsBefore cutoff: Date = .distantFuture) -> [String: [String: Int]] {
         if let ledger = UserDefaults.standard.dictionary(forKey: Self.ledgerKey) as? [String: [String: Int]] { // internal-state: usage ledger
-            return ledger
+            guard !UserDefaults.standard.bool(forKey: Self.ledgerSurfacesKey) else { return ledger } // internal-state: usage ledger
+            return addSurfaces(to: ledger)
         }
         return seedLedger(runsBefore: cutoff)
+    }
+
+    /// A ledger from before per-surface counts: take them from the records the
+    /// log still holds. What the log no longer has is reported as `other`.
+    private func addSurfaces(to ledger: [String: [String: Int]]) -> [String: [String: Int]] {
+        var logged: [String: [String: Int]] = [:]
+        for entry in loadFromDisk() {
+            Self.add(entry, to: &logged)
+        }
+        var ledger = ledger
+        for (day, row) in logged where ledger[day] != nil {
+            for (key, tokens) in row where key.hasPrefix(Self.surfacePrefix) {
+                ledger[day]?[key] = tokens
+            }
+        }
+        UserDefaults.standard.set(ledger, forKey: Self.ledgerKey) // internal-state: usage ledger
+        UserDefaults.standard.set(true, forKey: Self.ledgerSurfacesKey) // internal-state: usage ledger
+        return ledger
     }
 
     /// First run with the ledger: start it from the records the log still
@@ -473,6 +527,8 @@ final class RequestAudit: @unchecked Sendable {
         ledger[key, default: [:]]["total", default: 0] += effectiveTokens
         if entry.surface == "proactive" {
             ledger[key, default: [:]]["proactive", default: 0] += effectiveTokens
+        } else if let surface = entry.surface, !surface.isEmpty {
+            ledger[key, default: [:]][surfacePrefix + surface, default: 0] += effectiveTokens
         }
     }
 
@@ -481,6 +537,7 @@ final class RequestAudit: @unchecked Sendable {
         let oldest = Self.dayKey(now.addingTimeInterval(-Double(Self.ledgerDays) * 24 * 60 * 60))
         let kept = ledger.filter { $0.key >= oldest }
         UserDefaults.standard.set(kept, forKey: Self.ledgerKey) // internal-state: usage ledger
+        UserDefaults.standard.set(true, forKey: Self.ledgerSurfacesKey) // internal-state: usage ledger
     }
 
     fileprivate func addToLedger(_ entry: Entry) {
@@ -504,12 +561,25 @@ final class RequestAudit: @unchecked Sendable {
         let ledger = writes.sync { loadLedger() }
         let oldest = Self.dayKey(now.addingTimeInterval(-Double(days - 1) * 24 * 60 * 60))
         var total = 0, proactive = 0, runs = 0
+        var bySource: [UsageSource: Int] = [:]
         for (day, row) in ledger where day >= oldest {
             total += row["total"] ?? 0
             proactive += row["proactive"] ?? 0
             runs += row["runs"] ?? 0
+            for (key, tokens) in row where key.hasPrefix(Self.surfacePrefix) {
+                let source = UsageSource(surface: String(key.dropFirst(Self.surfacePrefix.count)))
+                bySource[source, default: 0] += tokens
+            }
         }
-        return ProactiveUsageSummary(proactiveTokens: proactive, totalTokens: total, proactiveRuns: runs)
+        bySource[.proactive] = proactive
+        // Requests with no surface, and days the log no longer covered.
+        bySource[.other, default: 0] += max(0, total - bySource.values.reduce(0, +))
+        let sources = UsageSource.allCases.compactMap { source -> UsageShare? in
+            guard total > 0, let tokens = bySource[source], tokens > 0 else { return nil }
+            return UsageShare(source: source, tokens: tokens, share: Double(tokens) / Double(total))
+        }.sorted { $0.tokens > $1.tokens }
+        return ProactiveUsageSummary(proactiveTokens: proactive, totalTokens: total,
+                                     proactiveRuns: runs, sources: sources)
     }
 
     /// Share (0...1) of model tokens spent on proactive runs over the last

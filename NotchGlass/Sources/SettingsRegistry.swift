@@ -226,7 +226,7 @@ private struct ActionShortcutSetting: AppSetting {
     let id = "action_shortcut"
     let section: AppSettingsSection = .shortcuts
     let titleKey = "shortcuts.title"
-    let hint: String? = "scope required: pin, new_chat, filter, picker, or detach; value is chord (e.g. command+shift+c) or default"
+    let hint: String? = "scope required: pin, new_chat, filter, picker, detach, dictate, or quote; value is chord (e.g. command+shift+c) or default"
     let kind: AppSettingKind = .chord
     let defaultsKeys: [String] = ["appShortcuts"]
 
@@ -247,7 +247,7 @@ private struct ActionShortcutSetting: AppSetting {
     ) throws -> PreparedAppSetting {
         guard let scope, let action = AppShortcutAction.parse(scope) else {
             throw AppSettingValidationError.message(
-                "action_shortcut requires scope=pin, new_chat, filter, picker, or detach.")
+                "action_shortcut requires scope=pin, new_chat, filter, picker, detach, dictate, or quote.")
         }
         let dedup = "\(id)[\(action.token)]"
         if ["default", "reset", "restore"].contains(SettingsRegistry.token(value)) {
@@ -552,6 +552,25 @@ enum SettingsRegistry {
     /// and `action: "update"`.
     static let all: [any AppSetting] = [
         // MARK: General
+        ScalarAppSetting(
+            id: "bot_name",
+            section: .general,
+            titleKey: "general.botName",
+            hint: "your own name, what the user calls you, up to \(BotName.maxLength) characters (empty restores Notchi)",
+            kind: .text,
+            defaultsKeys: ["botName"],
+            read: { _ in BotName.current },
+            prepare: { value, _ in
+                let name = BotName.cleaned(value)
+                return PreparedAppSetting(
+                    id: "bot_name",
+                    summary: changeSentence(L("general.botName"), name),
+                    isNoOp: name == BotName.current
+                ) {
+                    BotName.set(name)
+                }
+            }
+        ),
         ScalarAppSetting(
             id: "app_language",
             section: .general,

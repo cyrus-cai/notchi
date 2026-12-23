@@ -536,22 +536,15 @@ struct LinkCardView: View {
     var large: Bool
     /// Quiet hover timestamp shown beside the card's bottom-right corner.
     var timestamp: Date? = nil
-    /// Reactions currently selected by the user on this card.
-    var quickReactions: [String] = []
-    /// Toggle a reaction from the top-right hover quick-react pill.
-    var onQuickReact: ((String) -> Void)? = nil
 
     @State private var details: LinkCardStore.CardDetails?
     @State private var cardHeight: CGFloat = 0
 
-    init(url: URL, title: String?, large: Bool = false, timestamp: Date? = nil,
-         quickReactions: [String] = [], onQuickReact: ((String) -> Void)? = nil) {
+    init(url: URL, title: String?, large: Bool = false, timestamp: Date? = nil) {
         self.url = url
         self.title = title
         self.large = large
         self.timestamp = timestamp
-        self.quickReactions = quickReactions
-        self.onQuickReact = onQuickReact
         _details = State(initialValue: LinkCardStore.cachedDetails(url: url, title: title, large: large))
     }
 
@@ -560,13 +553,11 @@ struct LinkCardView: View {
 
     var body: some View {
         if let settings = SystemSettingsLink.parse(url) {
-            SystemSettingsCard(settings: settings, quickReactions: quickReactions, onQuickReact: onQuickReact)
+            SystemSettingsCard(settings: settings)
         } else if let slug = PagesService.slug(from: url) {
-            NotchiPageCard(url: url, slug: slug, fallbackTitle: title, timestamp: timestamp,
-                           quickReactions: quickReactions, onQuickReact: onQuickReact)
+            NotchiPageCard(url: url, slug: slug, fallbackTitle: title, timestamp: timestamp)
         } else if Self.isNotchiHome(url) {
-            NotchiShareCard(url: url, timestamp: timestamp, includesContextMenu: false,
-                            quickReactions: quickReactions, onQuickReact: onQuickReact)
+            NotchiShareCard(url: url, timestamp: timestamp, includesContextMenu: false)
         } else {
             standardCard
         }
@@ -649,7 +640,7 @@ struct LinkCardView: View {
                         } else {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(Tokens.ink.opacity(0.06))
+                                    .fill(Tokens.wellFill)
                                 Image(systemName: "globe")
                                     .sfFont(Tokens.TypeSize.form, weight: .regular)
                                     .foregroundStyle(Tokens.text4)
@@ -667,13 +658,13 @@ struct LinkCardView: View {
                         AnswerBubbleBackground(shape: shape)
                     }
                 }
+                .overlay(MessageFlashFill(radius: radius))
                 .contentShape(shape)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
                     if abs(cardHeight - h) > 0.5 { cardHeight = h }
                 }
             }
             .buttonStyle(PlatePressStyle())
-            .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact))
             .transition(.opacity)
         }
         .task(id: "\(large)\u{1e}\(url.absoluteString)\u{1e}\(title ?? "")") {
@@ -800,8 +791,6 @@ struct SystemSettingsLink: Equatable {
 /// an answer includes a whitelisted `x-apple.systempreferences:` link.
 private struct SystemSettingsCard: View {
     let settings: SystemSettingsLink
-    var quickReactions: [String] = []
-    var onQuickReact: ((String) -> Void)? = nil
 
     @Environment(\.cardWidthFraction) private var cardWidthFraction
     @Environment(\.chatBubbleGlass) private var onDesktop
@@ -849,13 +838,13 @@ private struct SystemSettingsCard: View {
                         AnswerBubbleBackground(shape: shape)
                     }
                 }
+                .overlay(MessageFlashFill(radius: radius))
                 .contentShape(shape)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
                     if abs(cardHeight - h) > 0.5 { cardHeight = h }
                 }
             }
             .buttonStyle(PlatePressStyle()).exemptsDoubleClickPin()
-            .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact))
             .transition(.opacity)
         }
         .task(id: settings.url) {
@@ -881,8 +870,6 @@ private struct NotchiPageCard: View {
     let slug: String
     let fallbackTitle: String?
     let timestamp: Date?
-    var quickReactions: [String] = []
-    var onQuickReact: ((String) -> Void)? = nil
 
     @ObservedObject private var pages = PagesService.shared
     @Environment(\.cardWidthFraction) private var cardWidthFraction
@@ -945,13 +932,13 @@ private struct NotchiPageCard: View {
                         AnswerBubbleBackground(shape: shape)
                     }
                 }
+                .overlay(MessageFlashFill(radius: radius))
                 .contentShape(shape)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
                     if abs(cardHeight - h) > 0.5 { cardHeight = h }
                 }
             }
             .buttonStyle(PlatePressStyle())
-            .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact))
             .transition(.opacity)
         }
         .task(id: slug) {
@@ -974,8 +961,6 @@ struct NotchiShareCard: View {
     /// Disable when wrapped by a parent message context menu (e.g. `AssistantTurnView`)
     /// so the inner right-click catcher does not swallow Quote / Reactions / Delete.
     var includesContextMenu: Bool = true
-    var quickReactions: [String] = []
-    var onQuickReact: ((String) -> Void)? = nil
 
     @Environment(\.cardWidthFraction) private var cardWidthFraction
     @State private var hovering = false
@@ -994,11 +979,9 @@ struct NotchiShareCard: View {
     var body: some View {
         if fillWidth {
             cardButton
-                .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact))
         } else {
             FractionWidthLayout(fraction: cardWidthFraction, hugs: true) {
                 cardButton
-                    .modifier(BubbleQuickReactions(selected: quickReactions, onToggle: onQuickReact))
             }
         }
     }

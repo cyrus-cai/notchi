@@ -374,6 +374,13 @@ final class ClickOpenProbe {
     private func write(_ line: String) {
         log.info("\(line, privacy: .public)")
         guard let fileURL, let data = (line + "\n").data(using: .utf8) else { return }
+        // Off the main thread: the probe times clicks and must not slow them.
+        Self.writes.async { Self.append(data, to: fileURL) }
+    }
+
+    private static let writes = DispatchQueue(label: "com.notchglass.click-open-trace", qos: .utility)
+
+    private nonisolated static func append(_ data: Data, to fileURL: URL) {
         if let handle = try? FileHandle(forWritingTo: fileURL) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()
@@ -387,11 +394,12 @@ final class ClickOpenProbe {
     private static func pt(_ value: CGFloat?) -> String {
         value.map { String(format: "%.0f", $0) } ?? "?"
     }
-    private static func stamp(_ date: Date) -> String {
+    private static let stampFormat: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
-        return f.string(from: date)
-    }
+        return f
+    }()
+    private static func stamp(_ date: Date) -> String { stampFormat.string(from: date) }
 }
 
 // MARK: - Client UI & Animation Performance Monitor

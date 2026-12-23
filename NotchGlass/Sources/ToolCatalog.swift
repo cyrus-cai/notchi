@@ -459,6 +459,8 @@ struct ConnectedApp: Sendable {
     /// What the app connects to, in one line: the devices a smart-home app
     /// last listed (`ConnectorReach`), or the connector's summary.
     var reach: String? = nil
+    /// Why the app cannot be used now; nil when it is ready.
+    var unavailable: String? = nil
 
     /// The same app with its tools under their merged names
     /// (`ComposioRouter.merge`).
@@ -469,7 +471,7 @@ struct ConnectedApp: Sendable {
             return list.map { map[$0] ?? $0 }.filter { seen.insert($0).inserted }
         }
         return ConnectedApp(title: title, tools: names(tools), defaults: names(defaults),
-                            server: server, reach: reach)
+                            server: server, reach: reach, unavailable: unavailable)
     }
 }
 
@@ -544,6 +546,9 @@ struct LoadToolsTool: NotchTool {
         if let wanted = input["app"] as? String {
             guard let app = apps.first(where: { $0.title.caseInsensitiveCompare(wanted) == .orderedSame }) else {
                 return "Error: no connected app named \(wanted). Connected: \(apps.map(\.title).joined(separator: ", "))."
+            }
+            if let reason = app.unavailable {
+                return "Error: \(app.title) is unavailable now (\(reason)). Tell the user; do not reach its data another way."
             }
             appTitle = app.title
             let picks = app.defaults.isEmpty && app.tools.count <= 10 ? app.tools : app.defaults

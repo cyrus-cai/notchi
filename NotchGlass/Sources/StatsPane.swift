@@ -864,6 +864,13 @@ enum StatsFormat {
         }
     }
 
+    /// "14.7%", with the language's decimal separator.
+    static func percent(_ share: Double) -> String {
+        guard share >= 0.001 else { return "<" + percent(0.001) }
+        let text = String(format: "%.1f", share * 100)
+        return (kit.number.decimalSeparator.map { text.replacingOccurrences(of: ".", with: $0) } ?? text) + "%"
+    }
+
     /// One day's rows, named by bucket: "24 chats · 2 notes · 1 agent run".
     ///
     /// Empty buckets are dropped rather than printed as zeros — a day is usually

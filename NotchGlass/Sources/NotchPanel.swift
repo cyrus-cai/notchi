@@ -280,7 +280,7 @@ final class NotchPanel: NSPanel {
 /// view the last press landed in, and ⌘C copies from that view unless an
 /// editable field has a selection of its own.
 enum SelectableTextCopy {
-    private static weak var lastPressed: NSView?
+    fileprivate static weak var lastPressed: NSView?
 
     /// Call from `sendEvent` for every event.
     static func note(_ event: NSEvent, in window: NSWindow) {
@@ -437,6 +437,22 @@ enum SelectionQuote {
         menuSelection = pressedView.flatMap { selectedText(in: $0) }
     }
 
+    /// The Quote shortcut: quotes the text selected in `window`. The composer
+    /// may hold the focus, so it reads the message text the last press landed
+    /// in, as ⌘C does. False when nothing is selected or there is no thread.
+    static func quoteSelection(in window: NSWindow) -> Bool {
+        guard let view = SelectableTextCopy.lastPressed, view.window === window,
+              let handler = handler(for: window),
+              let text = selectedText(in: view) else { return false }
+        handler(text)
+        return true
+    }
+
+    private static func handler(for window: NSWindow) -> ((String) -> Void)? {
+        if let target = window as? SelectionQuoteTarget { return target.onQuoteSelection }
+        return fallback?()
+    }
+
     private static func installIfNeeded() {
         guard !installed else { return }
         installed = true
@@ -479,8 +495,7 @@ enum SelectionQuote {
               !menu.items.contains(where: { $0.representedObject as? String == itemTag })
         else { return }
         trimTextMenu(menu)
-        guard let handler = (window as? SelectionQuoteTarget)?.onQuoteSelection
-                ?? (window is SelectionQuoteTarget ? nil : fallback?()),
+        guard let handler = handler(for: window),
               let text = selectedText(in: view) else { return }
         let item = NSMenuItem(title: L("message.quote"),
                               action: #selector(QuoteAction.run(_:)), keyEquivalent: "")

@@ -316,6 +316,12 @@ struct PanelKeyHandler {
             VoiceInput.shared.toggle(into: model)
             return true
         }
+        // ⌘⇧L quotes the selected message text in the next reply.
+        if AppShortcutStore.matches(.quote, event: event),
+           !model.showSettings, !model.showWhatsNew, !model.showHistory,
+           let window = NSApp.keyWindow, SelectionQuote.quoteSelection(in: window) {
+            return true
+        }
         // ⌘P (and ⌘D) pins/unpins the panel — the keyboard twin of the pin
         // button, which the result header, the idle prompt and the Settings
         // header all carry. Pinned → the panel stays open when the pointer
@@ -327,6 +333,15 @@ struct PanelKeyHandler {
             }
             return true
         }
+        // ⌘↑ / ⌘↓ on an empty field move the reply to an older or newer message.
+        if event.keyCode == 126 || event.keyCode == 125,
+           event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+           !model.showSettings, !model.showWhatsNew, !model.showHistory,
+           model.agentDetailTaskID == nil, !model.hasText, !model.guideLocksInput {
+            if withAnimation(.spring(response: 0.34, dampingFraction: 0.82), {
+                model.stepReply(event.keyCode == 126 ? -1 : 1)
+            }) { return true }
+        }
         // ← / → walk an opened image's pile (see `ImageLightbox`). Consumed
         // only while one is open, so the arrows stay the field editor's
         // everywhere else.
@@ -336,6 +351,8 @@ struct PanelKeyHandler {
         // first (one step "out"); only a second Esc closes the whole panel.
         // Mid-request the first Esc stops the reply (below).
         if event.keyCode == 53 {
+            // The bot's name is being typed → Esc drops the edit.
+            if BotNameEditor.cancel() { return true }
             // An opened image is the topmost thing on the glass → first Esc
             // just puts it back down, before any panel-level step-out.
             if ImageLightboxCenter.shared.dismiss(in: event.window) { return true }
@@ -381,6 +398,14 @@ struct PanelKeyHandler {
                     _ = AgentTaskManager.shared.cancel(taskID: id)
                     return true
                 }
+            }
+            // A reply or an edit on the composer → first Esc drops it.
+            if !model.showSettings, !model.showWhatsNew, !model.showHistory,
+               model.activeEditOriginal != nil || model.activeReplyQuote != nil {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                    if model.activeEditOriginal != nil { model.cancelEdit() } else { model.cancelReply() }
+                }
+                return true
             }
             // Settings open → first Esc folds back to the prompt, not a full
             // close (mirrors the recent-list step-out below). A pushed

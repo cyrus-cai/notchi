@@ -220,9 +220,9 @@ struct MacControlTool: VisualTool {
             switch try await ask(.grant(app: display)) {
             case .allowed: break
             case .declined:
-                return "The user chose Cancel on “Let Notchi control \(display)?”. Nothing was done. Do not try again; tell the user the step to take there."
+                return "The user chose Cancel on “Let \(BotName.current) control \(display)?”. Nothing was done. Do not try again; tell the user the step to take there."
             case .unanswered:
-                return "The user did not answer “Let Notchi control \(display)?”. Nothing was done. Ask the user in your reply whether to go on."
+                return "The user did not answer “Let \(BotName.current) control \(display)?”. Nothing was done. Ask the user in your reply whether to go on."
             }
             MacControlSession.shared.grant(bundle)
         }

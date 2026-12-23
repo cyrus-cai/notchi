@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 
 // MARK: - Message text laid out ahead of time, drawn by AppKit
@@ -39,8 +40,13 @@ struct MessageTextStyle: Hashable {
     var maxLines: Int = 0
     var monospacedDigits: Bool = false
 
+    /// A digest, not the text itself: the caches and the views keep thousands
+    /// of keys, and each would be another copy of its paragraph.
     func key(_ raw: String) -> String {
-        "\(size)|\(weight.rawValue)|\(tracking)|\(lineSpacing)|\(color)|\(linkColor)|\(highlight)|\(plain)|\(maxLines)|\(monospacedDigits)|\(raw)"
+        var hash = SHA256()
+        hash.update(data: Data("\(size)|\(weight.rawValue)|\(tracking)|\(lineSpacing)|\(color)|\(linkColor)|\(highlight)|\(plain)|\(maxLines)|\(monospacedDigits)|".utf8))
+        hash.update(data: Data(raw.utf8))
+        return Data(hash.finalize().prefix(16)).base64EncodedString()
     }
 }
 
@@ -57,6 +63,8 @@ final class MessageTextLayout {
     let width: CGFloat
     /// The width its lines use and its height, rounded up to whole points.
     let size: CGSize
+    /// Its place in the cache, for `MessageTextCache.giveBack`.
+    fileprivate(set) var entry: NSString?
 
     init(_ text: NSAttributedString, width: CGFloat, maxLines: Int = 0) {
         storage = NSTextStorage(attributedString: text)
@@ -86,10 +94,15 @@ final class MessageTextCache: @unchecked Sendable {
     private let sizes = NSCache<NSString, NSValue>()
     /// Layouts not yet taken. A layout belongs to one text view once taken.
     private let spare = NSCache<NSString, MessageTextLayout>()
+    /// Layouts a view holds now, so `prefetch` does not build them a second
+    /// time. Guarded by `lock`.
+    private let taken = NSMapTable<NSString, MessageTextLayout>.strongToWeakObjects()
     private let queue = DispatchQueue(label: "notch.message-text", qos: .userInitiated)
     /// Content keys `prefetch` has laid out, to tell a miss on a key it never
     /// saw from a miss on its width (bench counts).
+    #if DEBUG
     private var prefetchedKeys = Set<String>()
+    #endif
 
     private func countMiss(_ key: String) {
         #if DEBUG
@@ -112,6 +125,38 @@ final class MessageTextCache: @unchecked Sendable {
     /// Paragraphs `prefetch` lays out at most, newest first. Each may keep
     /// two layouts (its own width and the column's).
     static let prefetchLimit = 700
+
+    /// As many while the reader is at the end: a few screens up. The rest are
+    /// laid out once they scroll away from it.
+    static let prefetchAtEnd = 150
+
+    /// Drops the layouts no view holds (`ChatMemory`). The sizes stay, and the
+    /// next `prefetch` builds the layouts again.
+    func releaseSpare() {
+        spare.removeAllObjects()
+        lock.lock()
+        // Entries whose layout is gone.
+        for entry in taken.keyEnumerator().allObjects.compactMap({ $0 as? NSString })
+        where taken.object(forKey: entry) == nil {
+            taken.removeObject(forKey: entry)
+        }
+        #if DEBUG
+        prefetchedKeys = []
+        #endif
+        lock.unlock()
+    }
+
+    private func note(taken layout: MessageTextLayout, _ entry: NSString) {
+        lock.lock(); taken.setObject(layout, forKey: entry); lock.unlock()
+    }
+
+    /// The size is known and its layout exists, spare or in a view.
+    private func isBuilt(_ entry: NSString) -> Bool {
+        guard sizes.object(forKey: entry) != nil else { return false }
+        if spare.object(forKey: entry) != nil { return true }
+        lock.lock(); defer { lock.unlock() }
+        return taken.object(forKey: entry) != nil
+    }
 
     /// The width an unconstrained layout uses (`Text`'s ideal width).
     static let unconstrained: CGFloat = 100_000
@@ -164,6 +209,8 @@ final class MessageTextCache: @unchecked Sendable {
         let entry = Self.entry(key, fitsUnconstrained(key, width) ? Self.unconstrained : width)
         if let hit = spare.object(forKey: entry) {
             spare.removeObject(forKey: entry)
+            hit.entry = entry
+            note(taken: hit, entry)
             #if DEBUG
             BenchCount.hit("textLayoutTaken")
             #endif
@@ -175,7 +222,21 @@ final class MessageTextCache: @unchecked Sendable {
         #endif
         let layout = MessageTextLayout(MessageTextAttributes.make(display, style), width: width, maxLines: style.maxLines)
         sizes.setObject(NSValue(size: layout.size), forKey: entry)
+        layout.entry = entry
+        note(taken: layout, entry)
         return layout
+    }
+
+    /// A view that is going away returns its layout, so the row built when
+    /// the reader scrolls back only draws it. Telegram's row items keep their
+    /// text layouts for as long as the message is in the list; here a taken
+    /// layout went with its view and was built again on the main thread.
+    @MainActor func giveBack(_ layout: MessageTextLayout) {
+        guard let entry = layout.entry else { return }
+        layout.container.textView = nil
+        spare.setObject(layout, forKey: entry)
+        lock.lock(); taken.removeObject(forKey: entry); lock.unlock()
+        ChatMemory.shared.cached()
     }
 
     func noteWidth(_ width: CGFloat, size: CGFloat) {
@@ -195,11 +256,12 @@ final class MessageTextCache: @unchecked Sendable {
     /// last used for their text size, so their rows find them done.
     /// `inset`: how much narrower than the column this paragraph is laid out
     /// (a list item's marker and indent, a quote's bar).
-    func prefetch(_ paragraphs: [(String, MessageTextStyle)], insets: [CGFloat] = []) {
+    func prefetch(_ paragraphs: [(String, MessageTextStyle)], insets: [CGFloat] = [],
+                  limit: Int = MessageTextCache.prefetchLimit) {
         lock.lock(); let widths = columnWidth; lock.unlock()
         // The newest paragraphs only, as many as the spare layouts hold: more
         // would push the newest out of the cache before they are drawn.
-        let jobs = paragraphs.prefix(Self.prefetchLimit).enumerated()
+        let jobs = paragraphs.prefix(limit).enumerated()
             .compactMap { i, job in
                 widths[job.1.size].map { (Self.layoutText(for: job.0, maxLines: job.1.maxLines), job.1, $0.width - (i < insets.count ? insets[i] : 0)) }
             }
@@ -207,26 +269,79 @@ final class MessageTextCache: @unchecked Sendable {
         queue.async { [self] in
             for (raw, style, width) in jobs {
                 let key = style.key(raw)
+                #if DEBUG
                 lock.lock(); prefetchedKeys.insert(key); lock.unlock()
-                let text = MessageTextAttributes.make(raw, style)
+                #endif
+                lazy var text = MessageTextAttributes.make(raw, style)
                 // First at no width limit: a bubble that hugs its text asks
                 // for that size (`FractionWidthLayout`), and a paragraph that
                 // fits the column is drawn from this layout as it is.
                 let ideal = Self.entry(key, Self.unconstrained)
-                if sizes.object(forKey: ideal) == nil {
+                if !isBuilt(ideal), sizes.object(forKey: ideal) == nil || fitsUnconstrained(key, width) {
                     let layout = MessageTextLayout(text, width: Self.unconstrained, maxLines: style.maxLines)
                     sizes.setObject(NSValue(size: layout.size), forKey: ideal)
-                    spare.setObject(layout, forKey: ideal)
+                    // One wider than the column only gives its size: the row
+                    // is drawn from the layout at the column's width.
+                    if fitsUnconstrained(key, width) { spare.setObject(layout, forKey: ideal) }
                 }
                 guard !fitsUnconstrained(key, width) else { continue }
                 let entry = Self.entry(key, width)
-                if sizes.object(forKey: entry) == nil {
+                if !isBuilt(entry) {
                     let layout = MessageTextLayout(text, width: width, maxLines: style.maxLines)
                     sizes.setObject(NSValue(size: layout.size), forKey: entry)
                     spare.setObject(layout, forKey: entry)
                 }
             }
         }
+    }
+}
+
+/// What the chat keeps ready for a scroll, dropped once no message list has
+/// been on screen for a minute, or when the system runs short of memory. Rows
+/// already built keep what they show, so the next open draws at once.
+@MainActor final class ChatMemory {
+    static let shared = ChatMemory()
+
+    private static let rest: TimeInterval = 60
+    /// The lists on screen. Weak, and their windows are asked: a view torn
+    /// down with its window gets no `onDisappear`.
+    private let shown = NSHashTable<MessagesScrollRef>.weakObjects()
+    private var isShown: Bool { shown.allObjects.contains { $0.view?.window?.isVisible == true } }
+    private var pending: DispatchWorkItem?
+    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+
+    private init() {
+        pressure.setEventHandler { MainActor.assumeIsolated { ChatMemory.shared.release() } }
+        pressure.activate()
+    }
+
+    /// A message list came on screen or left it.
+    func list(_ list: MessagesScrollRef, shown isShown: Bool) {
+        if isShown {
+            shown.add(list)
+            pending?.cancel()
+            pending = nil
+        } else {
+            shown.remove(list)
+            cached()
+        }
+    }
+
+    /// Something was cached; with no list on screen it goes after the rest.
+    func cached() {
+        guard pending == nil, !isShown else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            pending = nil
+            if !isShown { release() }
+        }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.rest, execute: work)
+    }
+
+    private func release() {
+        MessageTextCache.shared.releaseSpare()
+        NotchModel.releaseIdleCaches()
     }
 }
 
@@ -394,6 +509,16 @@ struct MessageTextRepresentable: NSViewRepresentable {
         weak var owner: Coordinator?
         private(set) var layoutWidth: CGFloat = -1
         private var layoutKey = ""
+        private var held: MessageTextLayout?
+
+        /// The view is going away: its layout goes back to the cache.
+        func release() {
+            guard let held else { return }
+            self.held = nil
+            layoutKey = ""
+            layoutWidth = -1
+            MessageTextCache.shared.giveBack(held)
+        }
 
         override var isFlipped: Bool { true }
         override var acceptsFirstResponder: Bool { true }
@@ -418,7 +543,9 @@ struct MessageTextRepresentable: NSViewRepresentable {
             guard let owner, let style = owner.style else { return }
             let key = style.key(owner.raw)
             guard key != layoutKey || abs(width - layoutWidth) > 0.25 else { return }
+            release()
             let layout = MessageTextCache.shared.take(owner.raw, style, width: width)
+            held = layout
             layoutKey = key
             layoutWidth = width
             // The whole stack is the layout's: detach the old container,
@@ -509,6 +636,8 @@ struct MessageTextRepresentable: NSViewRepresentable {
         if let width = coordinator.width { view.adopt(width: width) }
     }
 
+    static func dismantleNSView(_ view: TextView, coordinator: Coordinator) { view.release() }
+
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: TextView, context: Context) -> CGSize? {
         let style = style
         let proposed = proposal.width ?? .infinity
@@ -531,7 +660,8 @@ extension MessageTextCache {
     /// styles, so the rows a scroll brings into view find their text done.
     /// Only once a list has laid out text of that size (its width is known).
     func prefetchMarkdown(_ sources: [String], baseFont: CGFloat, scale: CGFloat,
-                          color: Color = Tokens.text1, highlight: String = "") {
+                          color: Color = Tokens.text1, highlight: String = "",
+                          limit: Int = MessageTextCache.prefetchLimit) {
         guard !sources.isEmpty else { return }
         DispatchQueue.global(qos: .utility).async { [self] in
             func style(_ size: CGFloat, weight: NSFont.Weight = .regular, tracking: CGFloat,
@@ -542,8 +672,8 @@ extension MessageTextCache {
             }
             var jobs: [(String, MessageTextStyle)] = []
             // Narrower than the column by the row's own furniture
-            // (`MarkdownBlockRow`): a list item's 16 pt marker, 8 pt gap and
-            // 16 pt per level, a quote's 13 pt bar.
+            // (`MarkdownBlockRow`): a list item's marker (8 pt for a
+            // bullet, 16 pt for a number or checkbox), 8 pt gap and 16 pt per level, a quote's 13 pt bar.
             var insets: [CGFloat] = []
             for source in sources {
                 for block in MarkdownParser.parseCached(source) {
@@ -559,7 +689,11 @@ extension MessageTextCache {
                         jobs.append((text, style(baseFont, tracking: -0.05, lineSpacing: baseFont * 0.45,
                                                  color: color.opacity(0.8))))
                         insets.append(13)
-                    case .bullet(let text, let indent), .ordered(_, let text, let indent):
+                    case .bullet(let text, let indent):
+                        jobs.append((text, style(baseFont, tracking: -0.05, lineSpacing: baseFont * 0.5,
+                                                 color: color.opacity(1))))
+                        insets.append(16 + CGFloat(indent) * 16)
+                    case .ordered(_, let text, let indent):
                         jobs.append((text, style(baseFont, tracking: -0.05, lineSpacing: baseFont * 0.5,
                                                  color: color.opacity(1))))
                         insets.append(24 + CGFloat(indent) * 16)
@@ -572,7 +706,7 @@ extension MessageTextCache {
                     }
                 }
             }
-            prefetch(jobs, insets: insets)
+            prefetch(jobs, insets: insets, limit: limit)
         }
     }
 }

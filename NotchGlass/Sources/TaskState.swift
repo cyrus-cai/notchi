@@ -406,15 +406,24 @@ enum ThreadApps {
     /// Marks a built-in held tool among the recorded MCP servers.
     private static let builtinMarker = "tool:"
 
+    /// When each entry was last loaded or called, per thread.
+    private static let usedKey = "threadLoadedAppsUsed"
+    /// How long an app stays on the wire of a thread that keeps only recent ones.
+    private static let recentWindow: TimeInterval = 6 * 3600
+
     /// The MCP servers this thread loaded apps from.
-    static func servers(_ thread: UUID) -> Set<String> {
-        entries(thread).filter { !$0.hasPrefix(builtinMarker) }
+    static func servers(_ thread: UUID, recentOnly: Bool = false) -> Set<String> {
+        entries(thread, recentOnly: recentOnly).filter { !$0.hasPrefix(builtinMarker) }
     }
 
     /// Servers, and built-in held tools under `builtinMarker`.
-    private static func entries(_ thread: UUID) -> Set<String> {
+    private static func entries(_ thread: UUID, recentOnly: Bool = false) -> Set<String> {
         let all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
-        return Set(all[thread.uuidString] ?? [])
+        let loaded = Set(all[thread.uuidString] ?? [])
+        guard recentOnly else { return loaded }
+        let used = (UserDefaults.standard.dictionary(forKey: usedKey) as? [String: [String: Double]])?[thread.uuidString] ?? [:] // internal-state: when each app was last used
+        let cutoff = Date().timeIntervalSince1970 - recentWindow
+        return loaded.filter { (used[$0] ?? 0) > cutoff }
     }
 
     /// For one round's registry: the held tools to put on the wire at once,
@@ -422,9 +431,10 @@ enum ThreadApps {
     /// `rename` maps a merged Composio tool to its wire name
     /// (`ComposioRouter.merge`); those apps are recorded through the
     /// `ComposioRouter.appMarker` names `load_tools(app:)` reports.
-    static func loadout(thread: UUID, mcpTools: [NotchTool], rename: [String: String] = [:])
+    static func loadout(thread: UUID, mcpTools: [NotchTool], rename: [String: String] = [:],
+                        recentOnly: Bool = false)
         -> (preload: [String], record: @Sendable ([String]) -> Void) {
-        let known = entries(thread)
+        let known = entries(thread, recentOnly: recentOnly)
         var serverOf: [String: String] = [:]
         var preload: [String] = []
         for case let tool as MCPTool in mcpTools {
@@ -465,6 +475,10 @@ enum ThreadApps {
         var all = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
         let merged = Set(all[thread.uuidString] ?? []).union(new)
         all[thread.uuidString] = merged.sorted()
-        UserDefaults.standard.set(all, forKey: key)
+        UserDefaults.standard.set(all, forKey: key) // internal-state: apps each thread has loaded
+        var used = UserDefaults.standard.dictionary(forKey: usedKey) as? [String: [String: Double]] ?? [:] // internal-state: when each app was last used
+        let now = Date().timeIntervalSince1970
+        for entry in new { used[thread.uuidString, default: [:]][entry] = now }
+        UserDefaults.standard.set(used, forKey: usedKey) // internal-state: when each app was last used
     }
 }

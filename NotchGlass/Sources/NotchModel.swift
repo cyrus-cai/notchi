@@ -99,6 +99,10 @@ extension NotchModel {
     /// When the user last sent a message of their own in any thread
     /// (`HistoryTurnStore.lastUserMessageAt`).
     nonisolated static var lastUserMessageAt: Date? { HistoryTurnStore.lastUserMessageAt }
+
+    /// Reads a thread's messages into the cache, so the next use on the main
+    /// thread does not wait for the file. Call it off the main thread.
+    nonisolated static func readAhead(_ thread: UUID) { _ = HistoryTurnStore.load(id: thread) }
 }
 
 private enum HistoryTurnStore {
@@ -250,6 +254,7 @@ private enum HistoryTurnStore {
 
     nonisolated static func delete(ids: [UUID]) {
         guard !ids.isEmpty else { return }
+        ThreadDigestStore.delete(ids)
         for id in ids {
             cache.removeObject(forKey: id.uuidString as NSString)
         }
@@ -693,7 +698,7 @@ final class NotchModel: ObservableObject {
                 "Settings → Audit lists every request I send: the model, where it was sent, how long it took, and the tokens it used. The record stays on this Mac.": "welcome.b.audit",
             ]
             for key in keys {
-                if let en = Strings.en[key] { map[en] = key }
+                if let en = Strings.en[key] { map[BotName.fill(en, with: BotName.standard)] = key }
             }
             return map
         }()
@@ -1259,6 +1264,7 @@ final class NotchModel: ObservableObject {
     @Published var open = false {
         didSet {
             if open != oldValue {
+                PanelMotion.begin()
                 ClickOpenProbe.shared.note("open=\(open)")
                 noteLicenseThanks(open: open)
                 syncClipboardSenseTimer()
@@ -1279,7 +1285,9 @@ final class NotchModel: ObservableObject {
     /// `open` and the content shrinks into the notch with the retracting shell.
     /// `open` stays true through this beat, so window key-handoff and the expanded
     /// geometry hold until the real close lands.
-    @Published var closing = false
+    @Published var closing = false {
+        didSet { if closing { PanelMotion.begin() } }
+    }
     /// Which screen's island is unfurled. With one panel per display sharing this
     /// model, `open` alone would unfurl every screen at once — views gate on
     /// `isOpen(on:)` so only the hovered screen expands while the others keep
@@ -1439,7 +1447,7 @@ final class NotchModel: ObservableObject {
     /// resumed first-round task stays linked to the `TaskLinkLine` in main chat.
     private var nextSubmitKeepThreadID = false
     /// Tool steps the next submit's round replays after its question: a task
-    /// resumed after a quit (`ThreadTrajectory.resumeReplay`). Consumed by that submit.
+    /// resumed after a quit (`ThreadTrajectory.resume`). Consumed by that submit.
     private var nextSubmitReplay: [AgentMessage] = []
     /// A line prepended to the next submit's last user message for the model
     /// only — a resumed task's restart note and replay digest. The user sees
@@ -1471,7 +1479,9 @@ final class NotchModel: ObservableObject {
     /// opening or closing a sub-thread / routines drawer never invalidates
     /// `ContentView`, `NotchBody`, or the main thread's turn list.
     final class SidePageStore: ObservableObject {
-        @Published var isOpen = false
+        @Published var isOpen = false {
+            didSet { if isOpen != oldValue { MainActor.assumeIsolated { PanelMotion.begin(0.5) } } }
+        }
         @Published var tab: SidePageTab = .copies
         /// Which sub-thread is currently open in the right-side drawer.
         /// Nil shows the sub-thread list; non-nil shows that sub-thread's conversation.
@@ -3168,6 +3178,11 @@ final class NotchModel: ObservableObject {
                 + ".] Silence from the user is not a question for you to raise: a loop keeps running "
                 + "until the user stops or changes it, and they do that by saying so. What to report and "
                 + "when to stay silent comes from your task text and the user's words; follow them.\n\n"
+            out += "[What those reports told the user, oldest first. The user has these already: "
+                + "an item in them is news again only when something about it changed, and then say what changed.]\n"
+                + context.recentReports.suffix(40).map {
+                    "[\(taskIndexFormatter.string(from: $0.at))] " + reportDigest($0.text)
+                }.joined(separator: "\n") + "\n\n"
         }
         if !context.unseenRounds.isEmpty {
             let times = context.unseenRounds.suffix(6).map { taskIndexFormatter.string(from: $0) }
@@ -3177,6 +3192,21 @@ final class NotchModel: ObservableObject {
                 + "the user, so anything you asked in those rounds the user has not seen.]\n\n"
         }
         return out
+    }
+
+    /// One earlier report for a loop round's preface: its first 240
+    /// characters on one line, then every link it gave, so the round can tell
+    /// an item it already reported by its link as well as by its words.
+    static func reportDigest(_ text: String) -> String {
+        let flat = text.split(whereSeparator: \.isNewline).joined(separator: " / ")
+        var line = flat.count > 240 ? String(flat.prefix(240)) + "…" : flat
+        let links = (try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue))?
+            .matches(in: text, range: NSRange(text.startIndex..., in: text))
+            .compactMap { $0.url?.absoluteString } ?? []
+        var seen = Set<String>()
+        let unique = links.filter { seen.insert($0).inserted && !line.contains($0) }
+        if !unique.isEmpty { line += " [links: " + unique.prefix(6).joined(separator: " ") + "]" }
+        return line
     }
 
     /// This loop thread's answers after its newest line in the main thread:
@@ -5231,22 +5261,23 @@ final class NotchModel: ObservableObject {
 
     /// Confirmation card for claiming a permanent Notchi email address in chat.
     func confirmMailboxClaim(answerID: UUID, address: String) async throws -> Bool {
+        let bot = BotName.current
         let (question, cancel, claim): (String, String, String)
         switch Localization.shared.language.resolved {
         case .zhHans:
-            (question, cancel, claim) = ("为 Notchi 申请专属邮箱 \(address)？\n申请后地址不可更改。", "取消", "申请")
+            (question, cancel, claim) = ("为 \(bot) 申请专属邮箱 \(address)？\n申请后地址不可更改。", "取消", "申请")
         case .zhHant:
-            (question, cancel, claim) = ("為 Notchi 申請專屬信箱 \(address)？\n申請後地址不可更改。", "取消", "申請")
+            (question, cancel, claim) = ("為 \(bot) 申請專屬信箱 \(address)？\n申請後地址不可更改。", "取消", "申請")
         case .ja:
-            (question, cancel, claim) = ("Notchi の専用メールアドレス \(address) を取得しますか？\n一度設定すると変更できません。", "キャンセル", "取得")
+            (question, cancel, claim) = ("\(bot) の専用メールアドレス \(address) を取得しますか？\n一度設定すると変更できません。", "キャンセル", "取得")
         case .ko:
-            (question, cancel, claim) = ("Notchi 전용 이메일 \(address)을(를) 신청할까요?\n한 번 설정하면 변경할 수 없습니다.", "취소", "신청")
+            (question, cancel, claim) = ("\(bot) 전용 이메일 \(address)을(를) 신청할까요?\n한 번 설정하면 변경할 수 없습니다.", "취소", "신청")
         case .fr:
-            (question, cancel, claim) = ("Réserver l’adresse \(address) pour Notchi ?\nElle ne pourra plus être modifiée.", "Annuler", "Réserver")
+            (question, cancel, claim) = ("Réserver l’adresse \(address) pour \(bot) ?\nElle ne pourra plus être modifiée.", "Annuler", "Réserver")
         case .es:
-            (question, cancel, claim) = ("¿Reclamar \(address) para Notchi?\nEsta dirección no se podrá cambiar después.", "Cancelar", "Reclamar")
+            (question, cancel, claim) = ("¿Reclamar \(address) para \(bot)?\nEsta dirección no se podrá cambiar después.", "Cancelar", "Reclamar")
         case .en:
-            (question, cancel, claim) = ("Claim \(address) for Notchi?\nThis address can’t be changed later.", "Cancel", "Claim")
+            (question, cancel, claim) = ("Claim \(address) for \(bot)?\nThis address can’t be changed later.", "Cancel", "Claim")
         }
         let choice = try await awaitUserChoice(
             answerID: answerID,
@@ -5258,22 +5289,23 @@ final class NotchModel: ObservableObject {
 
     /// Confirmation card for turning on an already-claimed Notchi email address.
     func confirmMailboxEnable(answerID: UUID, address: String) async throws -> Bool {
+        let bot = BotName.current
         let (question, cancel, enable): (String, String, String)
         switch Localization.shared.language.resolved {
         case .zhHans:
-            (question, cancel, enable) = ("开启 Notchi 的专属邮箱 \(address)？", "取消", "开启")
+            (question, cancel, enable) = ("开启 \(bot) 的专属邮箱 \(address)？", "取消", "开启")
         case .zhHant:
-            (question, cancel, enable) = ("開啟 Notchi 的專屬信箱 \(address)？", "取消", "開啟")
+            (question, cancel, enable) = ("開啟 \(bot) 的專屬信箱 \(address)？", "取消", "開啟")
         case .ja:
-            (question, cancel, enable) = ("Notchi の専用メールアドレス \(address) をオンにしますか？", "キャンセル", "オンにする")
+            (question, cancel, enable) = ("\(bot) の専用メールアドレス \(address) をオンにしますか？", "キャンセル", "オンにする")
         case .ko:
-            (question, cancel, enable) = ("Notchi 전용 이메일 \(address)을(를) 켤까요?", "취소", "켜기")
+            (question, cancel, enable) = ("\(bot) 전용 이메일 \(address)을(를) 켤까요?", "취소", "켜기")
         case .fr:
-            (question, cancel, enable) = ("Activer l’adresse e-mail de Notchi (\(address)) ?", "Annuler", "Activer")
+            (question, cancel, enable) = ("Activer l’adresse e-mail de \(bot) (\(address)) ?", "Annuler", "Activer")
         case .es:
-            (question, cancel, enable) = ("¿Activar el correo de Notchi (\(address))?", "Cancelar", "Activar")
+            (question, cancel, enable) = ("¿Activar el correo de \(bot) (\(address))?", "Cancelar", "Activar")
         case .en:
-            (question, cancel, enable) = ("Turn on Notchi’s email address (\(address))?", "Cancel", "Turn on")
+            (question, cancel, enable) = ("Turn on \(bot)’s email address (\(address))?", "Cancel", "Turn on")
         }
         let choice = try await awaitUserChoice(
             answerID: answerID,
@@ -5555,7 +5587,13 @@ final class NotchModel: ObservableObject {
     /// continuation and does nothing.
     private func resolveUserQuestion(_ questionID: UUID, with result: Result<String, Error>) {
         guard let cont = userChoiceContinuations.removeValue(forKey: questionID) else { return }
-        let answerID = pendingUserQuestions.first(where: { $0.id == questionID })?.answerID
+        let question = pendingUserQuestions.first(where: { $0.id == questionID })
+        let answerID = question?.answerID
+        if let question, case .success(let text) = result {
+            ApprovalLog.shared.record(question, result: text, threadID: inFlightRounds.first(where: {
+                $0.answerID == question.answerID
+            })?.threadID)
+        }
         pendingUserQuestions.removeAll { $0.id == questionID }
         unfoldedQuestions.remove(questionID)
         if let answerID {
@@ -6313,6 +6351,7 @@ final class NotchModel: ObservableObject {
     init(ai: AIService = StubAIService()) {
         self.ai = ai
         RestingResult.shared.model = self
+        MessageJumps.shared.openQuote = { [weak self] in self?.openQuotedMessage($0, from: $1) }
         loadHistoryAsync()
         startClipboardSense()
         ProactiveEngine.shared.start(model: self)
@@ -7370,7 +7409,7 @@ final class NotchModel: ObservableObject {
             item.t = Date()
         } else {
             item = HistoryItem(q: "", a: note.text, t: Date(), turns: [note])
-            item.title = "Notchi"
+            item.title = BotName.current
             item.mainThread = unifiedThreadsEnabled
         }
         history.insert(item, at: 0)
@@ -7433,7 +7472,7 @@ final class NotchModel: ObservableObject {
             item.t = Date()
         } else {
             item = HistoryItem(q: "", a: note.text, t: Date(), turns: [note])
-            item.title = "Notchi"
+            item.title = BotName.current
             item.mainThread = unifiedThreadsEnabled
         }
         history.insert(item, at: 0)
@@ -7919,6 +7958,7 @@ final class NotchModel: ObservableObject {
         get { threadPulling ? threadPullLive.progress : nil }
         set {
             if let newValue {
+                PanelMotion.begin(0.2)
                 threadPullLive.progress = newValue
                 if !threadPulling { threadPulling = true }
             } else {
@@ -7984,10 +8024,6 @@ final class NotchModel: ObservableObject {
     /// The main thread's result page scroller, reported by NotchBody while the
     /// long layout is mounted. A collapse starts only from its bottom.
     weak var threadScrollView: NSScrollView?
-    /// Whether the result page's window ends before the thread's newest turn
-    /// (after ⌘F jumped far up), so the bottom of its scroller is not the
-    /// bottom of the thread.
-    var threadWindowStopsShort = false
 
     /// The idle prompt + bucket row's height at rest, kept across panel
     /// closes: a collapse can start on a panel that opened straight onto the
@@ -8094,8 +8130,7 @@ final class NotchModel: ObservableObject {
     private var threadScrolledToBottom: Bool {
         guard let scroll = threadScrollView, scroll.window != nil,
               let document = scroll.documentView else { return true }
-        return !threadWindowStopsShort
-            && scroll.contentView.bounds.maxY >= document.frame.height - 12
+        return scroll.contentView.bounds.maxY >= document.frame.height - 12
     }
 
     /// Scroll events reach the pull through one app-wide monitor, installed at
@@ -9354,6 +9389,40 @@ final class NotchModel: ObservableObject {
     /// card show. Not a real display ID.
     static let workspaceDisplay: CGDirectDisplayID = .max - 2
 
+    #if DEBUG
+    /// The key of the parked island `IslandMotionBench` opens and closes. It is
+    /// on no screen, so an open there leaves the user's islands at rest.
+    static let benchDisplay: CGDirectDisplayID = .max - 3
+
+    /// The user's parked page and draft, held while the bench runs.
+    private struct BenchSaved { let session: ParkedSession?; let draft: String; let height: CGFloat }
+    private static var benchSaved: BenchSaved?
+
+    func benchBegin() {
+        Self.benchSaved = BenchSaved(session: parkedSession, draft: savedIdleDraft, height: lastMeasuredAnswerHeight)
+        parkedSession = nil
+        savedIdleDraft = ""
+    }
+
+    func benchEnd() {
+        guard let saved = Self.benchSaved else { return }
+        Self.benchSaved = nil
+        parkedSession = saved.session
+        savedIdleDraft = saved.draft
+        lastMeasuredAnswerHeight = saved.height
+    }
+
+    /// The next open starts on the idle page.
+    func benchForgetPage() { parkedSession = nil }
+
+    /// The upward swipe that folds the main thread back into the peek, whole.
+    func benchCollapse() -> Bool {
+        guard beginThreadCollapse() else { return false }
+        settleThreadPull(open: false, velocity: 0)
+        return true
+    }
+    #endif
+
     /// The Notchi window is on screen. Kept by `WorkspaceWindowController`.
     @Published var workspaceShown = false
 
@@ -10103,6 +10172,8 @@ final class NotchModel: ObservableObject {
     var onCardFlight: ((Bool) -> Void)?
     private var cardFlight: DispatchWorkItem?
     static let cardFlightDuration: TimeInterval = 0.28
+    /// The card's blur and fade when the Notchi window takes its conversation.
+    static let cardDissolveDuration: TimeInterval = 0.24
 
     /// Start the card's flight, or swallow a repeat close during one. False when
     /// the close should run now: no card is open, Reduce Motion is on, or the
@@ -10114,6 +10185,7 @@ final class NotchModel: ObservableObject {
         cancelLeaveWatch()
         closing = false
         cardFlyingOut = true
+        PanelMotion.begin()
         let flight = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.cardFlight = nil
@@ -10912,6 +10984,19 @@ final class NotchModel: ObservableObject {
         }
     }
 
+    /// A click on the bot's face in the sidebar: a picture for it.
+    func pickBotAvatar() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.image]
+        panel.message = L("side.avatar.pick")
+        panel.directoryURL = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+        runAttachPanel(panel) { urls in
+            guard let url = urls.first else { return }
+            if !BotAvatar.shared.set(from: url) { NSSound.beep() }
+        }
+    }
+
     private func runAttachPanel(_ panel: NSOpenPanel, then done: @escaping ([URL]) -> Void) {
         isFolderPickerOpen = true
         NSApp.activate(ignoringOtherApps: true)
@@ -11013,9 +11098,12 @@ final class NotchModel: ObservableObject {
 
         let hiddenWindows = hideVisibleWindows ? Self.windowsToHideForScreenshot() : []
         let previousKey = restoreKeyWindow ?? NSApp.keyWindow
-        for window in hiddenWindows {
-            window.orderOut(nil)
-        }
+        // The Notchi window behind another app turns transparent where it is:
+        // ordered out, it could only come back in front of that app.
+        let fadedWindows = hiddenWindows.filter { $0 is WorkspaceNSWindow && !NSApp.isActive }
+        let removedWindows = hiddenWindows.filter { !fadedWindows.contains($0) }
+        for window in fadedWindows { window.alphaValue = 0 }
+        for window in removedWindows { window.orderOut(nil) }
 
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("notchi-area-\(UUID().uuidString).png")
@@ -11070,11 +11158,10 @@ final class NotchModel: ObservableObject {
             await MainActor.run { [validImage, text] in
                 self.screenAreaCaptureRunning = false
                 self.isScreenCaptureOpen = false
-                for window in hiddenWindows {
-                    window.orderFrontRegardless()
-                }
-                if let previousKey, hiddenWindows.contains(where: { $0 === previousKey }) {
-                    NSApp.activate(ignoringOtherApps: true)
+                for window in fadedWindows { window.alphaValue = 1 }
+                for window in removedWindows { window.orderFrontRegardless() }
+                if let previousKey, removedWindows.contains(where: { $0 === previousKey }) {
+                    NSApp.activate(for: previousKey)
                     previousKey.makeKeyAndOrderFront(nil)
                 }
                 completion(validImage, text, capturePoint)
@@ -11376,7 +11463,7 @@ final class NotchModel: ObservableObject {
                     done([], [DroppedFile(name: L("screenArea.name"), text: fallbackText)])
                 }
                 if let window {
-                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.activate(for: window)
                     window.makeKeyAndOrderFront(nil)
                 }
             }
@@ -12311,9 +12398,12 @@ final class NotchModel: ObservableObject {
     /// merged. Only this wire copy is filtered; the visible thread keeps every turn.
     /// Also trims the oldest turns past `wireContextCharBudget` — see there.
     private nonisolated static func wireContext(from turns: [Turn], excluding answerID: UUID,
-                                                loopRound: Bool = false, withImages: Bool = true)
+                                                loopRound: Bool = false, withImages: Bool = true,
+                                                digest: ThreadDigest? = nil)
         -> (messages: [ChatMessage], keptFrom: Int)
     {
+        // With a summary of the older messages, only what came after it goes.
+        let summarized = digest.flatMap { digestEnd($0, in: turns) }
         let stampFormatter = DateFormatter()
         stampFormatter.locale = Foundation.Locale(identifier: "en_US_POSIX")
         stampFormatter.dateFormat = "yyyy-MM-dd (EEE) HH:mm"
@@ -12344,7 +12434,7 @@ final class NotchModel: ObservableObject {
         }
         // An error card is carried by its question's mark; an empty bubble
         // shows nothing.
-        let wirable = turns.reversed().lazy.filter { turn in
+        let wirable = turns[(summarized ?? 0)...].reversed().lazy.filter { turn in
             if turn.id == answerID { return false }
             // A link line to a sub-thread is for the user to open; the model
             // has the task list.
@@ -12366,7 +12456,9 @@ final class NotchModel: ObservableObject {
         // token Command Code thread missed the cache on every question and took
         // 30 to 48 s a step, against 4 to 11 s when the prefix matched.
         var kept = Array(wirable.reversed())
-        let sizes = kept.map { $0.text.utf16.count }
+        // Counts what goes with a message too (tool steps, screen, stamps): on
+        // 2026-12-23 they made a 48,000-character history 90,000 on the wire.
+        let sizes = kept.map(wireSize)
         let total = sizes.reduce(0, +)
         if total > wireContextCharBudget, !kept.isEmpty {
             let overflow = total - wireContextCharBudget
@@ -12408,13 +12500,18 @@ final class NotchModel: ObservableObject {
         // An answer ahead of the first user message (its question fell before
         // the sitting) goes the same way: it cannot open the conversation.
         var pendingProactive: [String] = []
+        if summarized != nil, let digest { pendingProactive.append(digest.note) }
         var seenUser = false
         let lastUserID = kept.last(where: { $0.role == "user" })?.id
         // A picture goes with the user message it was sent with, read from the
-        // history image store, for the newest `wireImageTurnLimit` user messages
-        // that carry one. Older pictures stay as their saved path note.
+        // history image store, while that message is among the newest
+        // `wireImageTurnLimit` user messages. After that its path note stays, and
+        // the model opens it again with `ocr` look=true when a question needs it.
+        // Until 2026-12-23 the newest three pictures went with every request
+        // however old they were: about 470 KB a step, 12 to 92 s of upload
+        // through a proxy before the gateway had the request.
         let imageTurnIDs: Set<UUID> = withImages
-            ? Set(kept.reversed().filter { $0.role == "user" && !$0.imageFiles.isEmpty }
+            ? Set(kept.reversed().filter { $0.role == "user" && !$0.isLocal && !$0.hidesUserBubble }
                 .prefix(wireImageTurnLimit).map(\.id))
             : []
         for turn in kept {
@@ -12471,7 +12568,11 @@ final class NotchModel: ObservableObject {
             }
             if turn.role == "user", let note = imageLocationNote(turn.imageFiles) { text += note }
             if turn.role == "user" {
-                if let front = turn.frontApp {
+                if let front = turn.frontApp, turn.id != lastUserID {
+                    // What was on screen matters for the newest message; an
+                    // older one keeps the app's name.
+                    text = "[in front: \(frontAppName(front))]\n" + text
+                } else if let front = turn.frontApp {
                     text = "[The user's screen when they sent this: in front \(front). \"This\", \"here\" and a "
                         + "screenshot they attach refer to what is on screen, the app in front first, unless they "
                         + "name another app.]\n" + text
@@ -12516,6 +12617,86 @@ final class NotchModel: ObservableObject {
         return (messages, keptFrom)
     }
 
+    /// The app's name from `FrontAppTracker.describeDesktop`'s line.
+    nonisolated static func frontAppName(_ front: String) -> String {
+        let end = [", window “", "; also visible"].compactMap { front.range(of: $0)?.lowerBound }.min()
+        return String(front[..<(end ?? front.endIndex)])
+    }
+
+    /// Characters a message puts on the wire, with its notes.
+    private nonisolated static func wireSize(_ turn: Turn) -> Int {
+        turn.text.utf16.count + turn.toolTrail.reduce(0) { $0 + $1.utf16.count + 1 }
+            + (turn.role == "user" ? 80 : turn.proactive ? 160 : 0)
+    }
+
+    private nonisolated static func digestFingerprint(_ turns: ArraySlice<Turn>) -> String {
+        ThreadDigest.fingerprint(turns.map { ($0.id, $0.text.utf16.count) })
+    }
+
+    /// The index after the last message `digest` covers; nil when the thread
+    /// no longer holds the messages it was written from.
+    private nonisolated static func digestEnd(_ digest: ThreadDigest, in turns: [Turn]) -> Int? {
+        guard let last = turns.firstIndex(where: { $0.id == digest.through }),
+              digestFingerprint(turns[...last]) == digest.fingerprint else { return nil }
+        return last + 1
+    }
+
+    /// Threads whose summary is being written.
+    private static var digesting = Set<UUID>()
+
+    /// Summarize the main thread's older messages once enough new ones have
+    /// built up (`ThreadDigest`). Runs after a round, on the background model.
+    /// Until it lands, or if it fails, rounds send the messages themselves.
+    private func updateDigest(_ thread: [Turn], threadID: UUID, service: AIService) {
+        guard !(service is StubAIService), !CustomProvider.isSimple(service),
+              !Self.digesting.contains(threadID) else { return }
+        let side = backgroundService(service)
+        Self.digesting.insert(threadID)
+        Task { [weak self] in
+            defer { Self.digesting.remove(threadID) }
+            let plan = await Task.detached(priority: .utility) { () -> (prompt: String, through: UUID, print: String)? in
+                let stored = ThreadDigestStore.load(threadID)
+                let start = stored.flatMap { Self.digestEnd($0, in: thread) } ?? 0
+                let open = Array(thread[start...])
+                let sizes = open.map {
+                    ThreadDigest.tokens($0.text) + ThreadDigest.tokens($0.toolTrail.joined(separator: "\n")) + 25
+                }
+                let starts = open.indices.filter { open[$0].role == "user" && !open[$0].isLocal && !open[$0].hidesUserBubble }
+                guard let cut = ThreadDigest.cut(sizes: sizes, starts: starts) else { return nil }
+                let older = Array(open[..<cut])
+                guard let last = older.last, !older.contains(where: \.streaming) else { return nil }
+                let wire = Self.wireContext(from: older, excluding: UUID(), withImages: false).messages
+                guard !wire.isEmpty else { return nil }
+                let body = wire.map { ($0.role == "user" ? "User: " : "Assistant: ") + $0.content }
+                    .joined(separator: "\n\n")
+                    // `wireContext` puts an answer's tool steps on the message after it.
+                    + (last.toolTrail.isEmpty ? "" : "\n\nTools run for that answer:\n" + last.toolTrail.joined(separator: "\n"))
+                let current = start > 0 ? stored?.text ?? "" : ""
+                return ((current.isEmpty ? "" : "Current summary:\n\(current)\n\n") + "Messages after it:\n\(body)",
+                        last.id, Self.digestFingerprint(thread[..<(start + cut)]))
+            }.value
+            guard let plan else { return }
+            var out = ""
+            do {
+                let chunks = NoNoRequestContext.$current.withValue(
+                    NoNoRequestContext(surface: NoNoRequestContext.digest)
+                ) {
+                    side.stream(system: ThreadDigest.systemPrompt,
+                                messages: [ChatMessage(role: "user", content: plan.prompt)])
+                }
+                for try await chunk in chunks { out += chunk }
+            } catch { return }
+            // A reply that is empty, cut off or too long is dropped; the next
+            // round tries again.
+            guard let text = ThreadDigest.parse(out), let self,
+                  let now = self.history.first(where: { $0.id == threadID })?.conversation else { return }
+            let digest = ThreadDigest(through: plan.through, fingerprint: plan.print, text: text)
+            // A message deleted while it was being written must not come back in it.
+            guard Self.digestEnd(digest, in: now) != nil else { return }
+            ThreadDigestStore.save(digest, thread: threadID)
+        }
+    }
+
     /// The wire text of a background report (`reportTaskInMainThread`, a
     /// failed loop round) once the round that answered it is over; nil for any
     /// other hidden turn, which keeps its text.
@@ -12557,8 +12738,8 @@ final class NotchModel: ObservableObject {
 
     /// The stored JPEGs of a ⌘↵ turn, ready for the wire. A file that is gone
     /// is skipped.
-    /// How many of the newest picture-carrying user messages send their pictures.
-    private nonisolated static let wireImageTurnLimit = 3
+    /// How many of the newest user messages send their pictures.
+    private nonisolated static let wireImageTurnLimit = 2
 
     private nonisolated static func turnWireImages(_ files: [String]) -> [ChatImage] {
         files.compactMap { name in
@@ -12590,7 +12771,8 @@ final class NotchModel: ObservableObject {
         if !savedDraft.isEmpty {
             text = savedDraft
         }
-        if open { requestInputFocus() }
+        // The Notchi window behind another app stays there: nobody asked for it.
+        if open, !holdsWorkspace || NSApp.isActive { requestInputFocus() }
     }
 
     func submit(hideUserBubble: Bool = false) {
@@ -12915,6 +13097,7 @@ final class NotchModel: ObservableObject {
         let buildWireAsync: @MainActor ([Turn]) async -> (messages: [ChatMessage], offWire: [HistoryItem]) = { [weak self] turnsIn in
             let suffix = computeWireSuffix()
             let withImages = self?.activeModelSupportsVision ?? false
+            let summarizes = onMainThread && loopRound == nil && !taskRound
             return await Task.detached(priority: .userInitiated) {
                 var wireTurns = turnsIn
                 if let loopID {
@@ -12924,7 +13107,8 @@ final class NotchModel: ObservableObject {
                     }
                 }
                 let wire = Self.wireContext(from: wireTurns, excluding: answerID,
-                                            loopRound: loopRound != nil, withImages: withImages)
+                                            loopRound: loopRound != nil, withImages: withImages,
+                                            digest: summarizes ? ThreadDigestStore.load(wireThreadID) : nil)
                 var context: [ChatMessage] = wire.messages
                 if let wirePrefix, let last = context.last, last.role == "user" {
                     var message = ChatMessage(role: last.role,
@@ -13395,7 +13579,7 @@ final class NotchModel: ObservableObject {
                     return (try? await self.awaitMessagesAccess(answerID: answerID)) ?? false
                 })
                 agentTools.append(ReadPhotosTool())
-                agentTools.append(OCRTool())
+                agentTools.append(OCRTool(canSee: self.activeModelSupportsVision))
                 agentTools.append(EditNoteTool())
                 // Read-only: the user's Calendar, Reminders and notes.
                 agentTools.append(ReadCalendarTool())
@@ -13532,7 +13716,10 @@ final class NotchModel: ObservableObject {
                 // A task, or a thread that used an app before, waits for the
                 // connectors it may need before the list is built. A plain
                 // question does not wait.
-                let threadServers = ThreadApps.servers(threadID)
+                // The main thread never ends, so only the apps used lately
+                // start on the wire there; the rest load again when needed.
+                let recentAppsOnly = onMainThread && !taskRound && loopRound == nil
+                let threadServers = ThreadApps.servers(threadID, recentOnly: recentAppsOnly)
                 if taskRound {
                     await MCPHub.shared.awaitStarting(nil, timeout: Self.connectorReadyWait)
                 } else if !threadServers.isEmpty {
@@ -13545,15 +13732,16 @@ final class NotchModel: ObservableObject {
                 // resumed after an update had loaded the app before they
                 // existed and never saw them (2026-12-03).
                 // Composio apps' meta tools go on the wire once for all apps.
-                let routed = ComposioRouter.merge(mcpTools)
+                let pendingApps = MCPHub.shared.pendingApps()
+                let routed = ComposioRouter.merge(mcpTools, pending: pendingApps.compactMap(\.server))
                 agentTools += routed.tools + SheetTools.companions(for: mcpTools)
                 let mcpHeld = Set(routed.tools.map(\.name))
-                let connectedApps = MCPHub.connectedApps(mcpTools).map { $0.renamed(routed.rename) }
+                let connectedApps = MCPHub.connectedApps(mcpTools).map { $0.renamed(routed.rename) } + pendingApps
                 // Apps this thread loaded in earlier rounds come with all their
                 // current tools from the first turn, so a resumed task sees a
                 // tool added since without loading the app again.
                 let threadAppTools = ThreadApps.loadout(thread: threadID, mcpTools: mcpTools,
-                                                        rename: routed.rename)
+                                                        rename: routed.rename, recentOnly: recentAppsOnly)
                 // Every provider starts a run with the same list, so a prompt
                 // cache that matches on a prefix keeps matching from one
                 // question to the next.
@@ -13584,7 +13772,14 @@ final class NotchModel: ObservableObject {
                                                     memories: memories,
                                                     provider: runProvider,
                                                     advertisedTools: advertised)
-                        + Self.unavailableAppsNote(unavailableApps)
+                // On the newest message, not in the system prompt: it changes
+                // with the connectors, and everything after a change misses the
+                // provider's prompt cache.
+                let unavailableNote = Self.unavailableAppsNote(unavailableApps)
+                if !simple, !unavailableNote.isEmpty, let last = context.last, last.role == "user" {
+                    context[context.count - 1] = ChatMessage(role: last.role, content: last.content + unavailableNote,
+                                                             images: last.images)
+                }
                 // An upgraded model still gets the tool harness below (search
                 // etc.), so the override rides both paths.
                 if let agent = askService as? AgentCapableService,
@@ -13612,11 +13807,12 @@ final class NotchModel: ObservableObject {
                     harness.trajectorySessionKey = sessionKey
                     var runReplay = replay
                     if resumesSession {
-                        runReplay = ThreadTrajectory.shared.resumeReplay(thread: threadID)
+                        let resumed = ThreadTrajectory.shared.resume(thread: threadID)
+                        runReplay = resumed.replay
                         var note = runReplay.isEmpty
                             ? "\(ThreadTrajectory.resumePrefix): check existing files or progress before continuing so you don't duplicate completed work.]"
                             : "\(ThreadTrajectory.resumePrefix): the steps this round already took follow. Continue from the last one; a step marked \"No result recorded\" may or may not have taken effect.]"
-                        if let digest = ThreadTrajectory.shared.resumeDigest(thread: threadID) {
+                        if let digest = resumed.digest {
                             note += "\n\n" + digest
                         }
                         if let last = context.last, last.role == "user" {
@@ -13661,6 +13857,7 @@ final class NotchModel: ObservableObject {
                         || nonoContext.surface == NoNoRequestContext.signal
                         || nonoContext.surface == NoNoRequestContext.feishu {
                         harness.ackService = askService
+                        harness.ackQuestion = typedLine
                     }
                     if taskRound {
                         TaskProposals.shared.resetStats(threadID)
@@ -14438,11 +14635,12 @@ final class NotchModel: ObservableObject {
                 // The steps the round took before the quit come back from its
                 // record (`ThreadTrajectory`), so it continues from the last
                 // one instead of starting over.
-                let replay = ThreadTrajectory.shared.resumeReplay(thread: entry.threadID)
+                let resumed = ThreadTrajectory.shared.resume(thread: entry.threadID)
+                let replay = resumed.replay
                 var resumeNote = replay.isEmpty
                     ? "\(ThreadTrajectory.resumePrefix): check existing files or progress before continuing so you don't duplicate completed work.]"
                     : "\(ThreadTrajectory.resumePrefix): the steps this round already took follow. Continue from the last one; a step marked \"No result recorded\" may or may not have taken effect.]"
-                if let digest = ThreadTrajectory.shared.resumeDigest(thread: entry.threadID) {
+                if let digest = resumed.digest {
                     resumeNote += "\n\n" + digest
                 }
                 var original = entry.question.hasPrefix(ThreadTrajectory.resumePrefix)
@@ -15188,6 +15386,8 @@ final class NotchModel: ObservableObject {
             return
         }
         Self.deleteHistoryImages(removed.imageFiles)
+        // A summary may quote the deleted message.
+        ThreadDigestStore.delete([threadID])
         if onScreen { turns = thread }
         detachedThreadStores[threadID]?.turns = thread
         if let h = history.firstIndex(where: { $0.id == threadID }) {
@@ -15219,6 +15419,14 @@ final class NotchModel: ObservableObject {
     /// A turn the thread views should scroll to ("Made 1 response"). Each
     /// view on screen that holds the turn scrolls to it.
     let jumpToTurn = PassthroughSubject<UUID, Never>()
+
+    /// The turns of the thread that has message `id`, wherever it is on screen.
+    func threadHolding(_ id: UUID) -> [Turn]? {
+        var threads = [turns]
+        if let peek = mainThreadPeek { threads.append(peek.live ?? peek.item.conversation) }
+        threads += detachedThreadStores.values.map(\.turns)
+        return threads.first { $0.contains { $0.id == id } }
+    }
 
     /// A thread's turns wherever they are held: on screen, in a detached
     /// window, or in its saved record.
@@ -15320,8 +15528,8 @@ final class NotchModel: ObservableObject {
         let memory: MemoryNote?
     }
 
-    private static let reactionDecisionPrompt = """
-    The user just reacted with an emoji to a message in an ongoing conversation with you (Notchi).
+    private static var reactionDecisionPrompt: String { """
+    The user just reacted with an emoji to a message in an ongoing conversation with you, \(BotName.persona).
     Decide how to respond based on the actual context and the emoji's meaning. Respond ONLY with a single JSON object (no markdown fences, no commentary):
 
     {
@@ -15351,7 +15559,7 @@ final class NotchModel: ObservableObject {
        - Set "memory" ONLY when the reaction reveals a durable preference, taste, or correction worth remembering across future conversations — especially on a dislike (👎) indicating what the user dislikes (style, topic, cadence, type of recommendation) or a clear positive preference.
        - Reuse an existing memory file from the list below when one fits (e.g., "preferences.md"); otherwise use "preferences.md".
        - Leave "memory": null for one-off situational reactions that are not long-term preferences.
-    """
+    """ }
 
     private func processPendingReactions(in threadID: UUID, baselineUserTurnID: UUID?) async {
         let events = pendingReactionEvents.removeValue(forKey: threadID) ?? []
@@ -16156,6 +16364,7 @@ final class NotchModel: ObservableObject {
         if !failed, !loopTurn, item.source == .ask {
             rememberFromRound(thread, threadID: threadID, service: service ?? ai)
         }
+        if !failed, item.mainThread { updateDigest(thread, threadID: threadID, service: service ?? ai) }
         // The copy thread keeps its fixed title.
         // A loop-born thread gets one title from its first round, so its row
         // does not show the loop's whole prompt.
@@ -16473,7 +16682,9 @@ final class NotchModel: ObservableObject {
             }
         }
         if !current.isEmpty { exchanges.append(current) }
-        exchanges = Array(exchanges.suffix(6))
+        // `/v1/contextpick` refuses an exchange over 800 characters, and several
+        // answers in a row add up to more.
+        exchanges = exchanges.suffix(6).map { String($0.prefix(800)) }
         let message = String(ask.prefix(800))
         let system = """
         You write the short first-person line an assistant says to the user \
@@ -17360,6 +17571,7 @@ final class NotchModel: ObservableObject {
             armAgentClearBeforeLoad()
         } else {
             armChatClearBeforeLoad(cutoff)
+            ApprovalLog.shared.clear(since: cutoff)
         }
 
         let doomed = history.filter {
@@ -17399,6 +17611,7 @@ final class NotchModel: ObservableObject {
         HistoryTurnStore.delete(ids: [id])
         history.removeAll { $0.id == id }
         saveHistory()
+        ApprovalLog.shared.forget(thread: id)
         ChatLoopManager.shared.forgetStopped(onThread: id)
         if AgentTaskManager.shared.tasks.first(where: { $0.id == id })?.loopActive != true {
             AgentTaskManager.shared.forgetStoppedLoop(taskID: id)
@@ -17480,7 +17693,7 @@ final class NotchModel: ObservableObject {
     nonisolated static func imageLocationNote(_ files: [String]) -> String? {
         guard !files.isEmpty else { return nil }
         let paths = files.map { "\"\(historyImageURL($0).path)\"" }.joined(separator: ", ")
-        return "\n\n[Attached image\(files.count == 1 ? "" : "s") saved on this Mac at \(paths); copy from there to save it elsewhere.]"
+        return "\n\n[Attached image\(files.count == 1 ? "" : "s") saved on this Mac at \(paths); copy from there to save it elsewhere, or call ocr with look=true to see it again.]"
     }
 
     /// Park one already-encoded JPEG in the store. Returns the filename to stamp on
@@ -17542,11 +17755,10 @@ final class NotchModel: ObservableObject {
         }
     }
 
-    /// Drops evictable in-memory image and transcript caches once the panel has
-    /// been resting quietly for a few seconds.
-    func releaseIdleCaches() {
+    /// Drops the decoded history images (`ChatMemory`). A view on screen keeps
+    /// its own; transcripts are released by `HistoryTurnStore` itself.
+    nonisolated static func releaseIdleCaches() {
         historyImageCache.removeAllObjects()
-        HistoryTurnStore.clearMemoryCache()
     }
 
     /// Sweep images no saved row references any more — the residue of a crash between
@@ -17641,6 +17853,7 @@ final class NotchModel: ObservableObject {
             // the row, a Clear that landed before the load) — sweep it.
             let referenced = Set(history.flatMap(\.imageFiles))
             let keptIDs = Set(history.map(\.id))
+            ApprovalLog.shared.readPastUses(threads: keptIDs)
             DispatchQueue.global(qos: .utility).async {
                 Self.pruneHistoryImages(keeping: referenced)
                 HistoryTurnStore.prune(keeping: keptIDs)
@@ -18027,9 +18240,15 @@ final class ThreadPullLive: ObservableObject {
     @Published var progress: CGFloat = 0
 }
 
-/// VSync-aligned frame driver for `NotchModel.settleThreadPull`. Replaces a
-/// free-running 1/120s `Timer` so spring frames align with ProMotion's 120Hz
-/// refresh cycle without phase judder.
+extension CAFrameRateRange {
+    /// Anything that moves: 120 Hz on ProMotion, the display's own rate elsewhere.
+    static let motion = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+}
+
+/// The app's frame driver for motion stepped on the main thread: one call per
+/// refresh of `screen`, with the frame's timestamp, until `onFrame` returns
+/// false. Use it instead of a repeating `Timer`, which drifts against the
+/// refresh: some frames get two steps and some none.
 @MainActor
 final class ThreadPullDisplayLink: NSObject {
     private var link: CADisplayLink?
@@ -18041,7 +18260,7 @@ final class ThreadPullDisplayLink: NSObject {
         super.init()
         if let screen {
             let link = screen.displayLink(target: self, selector: #selector(step(_:)))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+            link.preferredFrameRateRange = .motion
             link.add(to: .main, forMode: .common)
             self.link = link
         } else {
@@ -18213,10 +18432,10 @@ extension NotchModel {
     /// this round. Empty when every one is up.
     static func unavailableAppsNote(_ apps: [String]) -> String {
         guard !apps.isEmpty else { return "" }
-        return "\n\nConnected apps unavailable this round: " + apps.joined(separator: "; ")
+        return "\n\n[Harness note, not from the user: connected apps unavailable this round: " + apps.joined(separator: "; ")
             + ". Their tools are missing for that reason, not because the app is not set up. "
             + "Work that needs one of them waits: tell the user which app is down and why, "
-            + "and do not reach its data another way (shell, app files, a web page)."
+            + "and do not reach its data another way (shell, app files, a web page).]"
     }
 
     /// Wall-clock time one task round runs before it stops and reports
@@ -19357,7 +19576,11 @@ extension NotchModel {
         /// and whether the user quoted or reacted on each. On 2026-12-11
         /// Quest stopped a daily message nobody read and asked why; the xanllu
         /// loop's rounds had no way to know whether its reports were read.
-        var recentReports: [(at: Date, answered: Bool)] = []
+        /// `text` is the report as the user saw it: on 2026-12-22 the xanllu
+        /// loop reported Keenable's free search API at 10:52 and again at
+        /// 01:11 the next day, because a round sees only its task and the
+        /// previous round, not what it told the user before that.
+        var recentReports: [(at: Date, answered: Bool, text: String)] = []
         /// A loop's own rounds since its last line in the main thread whose
         /// output the secretary did not pass on. On 2026-12-16 the xanllu
         /// loop asked the user six times whether to change its frequency;
@@ -19411,7 +19634,8 @@ extension NotchModel {
             let quoted = !head.isEmpty && convo[(index + 1)...].contains {
                 $0.role == "user" && $0.text.contains("<quoted_message>") && $0.text.contains(head)
             }
-            out.recentReports.append((turn.sentAt ?? Date(), quoted || !turn.userReactions.isEmpty))
+            out.recentReports.append((turn.sentAt ?? Date(), quoted || !turn.userReactions.isEmpty,
+                                      turn.text.trimmingCharacters(in: .whitespacesAndNewlines)))
         }
         // A task with no report yet: from the link line its start put in the
         // main thread, so the secretary sees what the main conversation told
