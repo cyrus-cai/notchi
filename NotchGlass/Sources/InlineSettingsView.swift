@@ -801,6 +801,8 @@ struct InlineSettingsView: View {
     @ObservedObject private var signal = SignalBridge.shared
     @ObservedObject private var feishu = FeishuBridge.shared
     @ObservedObject private var mail = NotchiMailbox.shared
+    @ObservedObject private var phone = NotchiPhone.shared
+    @State private var phoneCopied = false
     @ObservedObject private var cloudAccount = CloudMachineAccount.shared
     @ObservedObject private var instaBox = InstaBoxAccount.shared
     @ObservedObject private var daytona = DaytonaAccount.shared
@@ -845,6 +847,7 @@ struct InlineSettingsView: View {
         case memoryForget(MemoryForgetTarget)
         /// A Copy history change that deletes saved copies.
         case clipboard(ClipboardConfirm)
+        case phoneRelease
         case signalForget
         case telegramForget
         case feishuForget
@@ -867,6 +870,10 @@ struct InlineSettingsView: View {
     private var telegramConfirmForget: Bool {
         get { modal == .telegramForget }
         nonmutating set { setModal(newValue ? .telegramForget : nil) { $0 == .telegramForget } }
+    }
+    private var phoneConfirmRelease: Bool {
+        get { modal == .phoneRelease }
+        nonmutating set { setModal(newValue ? .phoneRelease : nil) { $0 == .phoneRelease } }
     }
     private var signalConfirmForget: Bool {
         get { modal == .signalForget }
@@ -1203,7 +1210,7 @@ struct InlineSettingsView: View {
                         "decision.title", "search.backend", "ocr.service", "voice.service"]
             case .chat:
                 return ["general.customInstructions", "chat.suggestFollowUp", "proactive.title",
-                        "pages.title", "mail.title", "capture.sources", "general.copySense"]
+                        "pages.title", "mail.title", "phone.title", "capture.sources", "general.copySense"]
             case .memories:
                 return ["memory.toggle", "clipboardHistory.toggle",
                         "clipboardHistory.retention"]
@@ -1501,6 +1508,8 @@ struct InlineSettingsView: View {
                 return ["signal", "chat", "messenger"]
             case "mail.title":
                 return ["email", "mail", "address", "inbox", "邮件", "邮箱", "地址"]
+            case "phone.title":
+                return ["phone", "sms", "text", "number", "手机", "短信", "号码"]
             case "telegram.lid":
                 return ["awake", "caffeinate", "sleep", "clamshell", "closed", "防休眠", "合盖", "保持唤醒"]
             case "sidebar.audit":
@@ -2417,6 +2426,14 @@ struct InlineSettingsView: View {
                     cardDivider
                     mailSection
                         .searchTarget("mail.title", active: highlightedSearchKey)
+                        // Here, not on the phone row: that row is absent until
+                        // a refresh says numbers are offered.
+                        .task { await phone.refresh() }
+                    if phone.offered {
+                        cardDivider
+                        phoneSection
+                            .searchTarget("phone.title", active: highlightedSearchKey)
+                    }
                     if DebugFeatureFlags.cloudMachine {
                         cardDivider
                         cloudMachineSection
@@ -2901,6 +2918,8 @@ struct InlineSettingsView: View {
             var hits: [SettingsSearchHit] = []
             var seen = Set<String>()
             for key in s.searchKeys {
+                // The row is there only for accounts that can have a number.
+                if key == "phone.title", !phone.offered { continue }
                 let label = L(key)
                 guard label != key, label != s.title, !seen.contains(label) else { continue }
                 var aliases = Section.searchAliases(for: key)
@@ -3620,18 +3639,10 @@ struct InlineSettingsView: View {
     private var windowTitleRow: some View {
         HStack(spacing: 10) {
             if let parent = section.parent {
-                Button {
+                GlassBackButton(size: Self.windowTitleHeight,
+                                label: L("navigation.backTo", parent.title)) {
                     withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { section = parent }
-                } label: {
-                    Image(icon: "chevron.left")
-                        .sfFont(Tokens.TypeSize.label, weight: .semibold)
-                        .foregroundStyle(Tokens.text1)
-                        .frame(width: Self.windowTitleHeight, height: Self.windowTitleHeight)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text(L("navigation.backTo", parent.title)))
-                .glassCapsule(in: Capsule(style: .continuous), brighter: false)
             }
             StandaloneWindowTitle(text: section.title)
         }
@@ -4849,6 +4860,23 @@ struct InlineSettingsView: View {
                                 feishuAppSecret = ""
                                 feishu.forget(notify: true)
                             }
+                        }
+                    )
+                }
+            }
+        case .phoneRelease:
+            if let number = phone.status?.number {
+                ConfirmationDialogOverlay(onDismiss: { phoneConfirmRelease = false }) {
+                    SettingsAlertDialog(
+                        title: L("phone.release"),
+                        description: L("phone.release.confirm", number),
+                        confirmTitle: L("phone.release"),
+                        cancelTitle: L("clear.cancel"),
+                        destructive: true,
+                        onCancel: { phoneConfirmRelease = false },
+                        onConfirm: {
+                            phoneConfirmRelease = false
+                            Task { await phone.release() }
                         }
                     )
                 }
@@ -8585,6 +8613,52 @@ struct InlineSettingsView: View {
         }
     }
 
+    // MARK: - Phone
+
+    /// The account's own phone number (`NotchiPhone`), for the agent's `phone`
+    /// tool. Shown once the gateway offers numbers.
+    private var phoneSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            settingRow(label: L("phone.title"),
+                       info: phone.status?.number == nil ? L("phone.hint") : L("phone.ready"), aligned: true) {
+                if phone.busy {
+                    TelegramStepPill(title: L("telegram.checking"), action: nil)
+                } else if phone.status?.number == nil {
+                    TelegramStepPill(title: L("mail.claim")) { Task { await phone.claim() } }
+                }
+            }
+            if let number = phone.status?.number {
+                HStack(spacing: 8) {
+                    Text(number)
+                        .font(.sf(Tokens.TypeSize.meta))
+                        .foregroundStyle(Tokens.text2)
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    if !phone.busy {
+                        UnderlineLink(title: L("phone.release")) { phoneConfirmRelease = true }
+                    }
+                    TelegramStepPill(title: phoneCopied ? L("signal.copied") : L("mail.copy")) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(number, forType: .string)
+                        phoneCopied = true
+                        Task {
+                            try? await Task.sleep(nanoseconds: 1_600_000_000)
+                            phoneCopied = false
+                        }
+                    }
+                }
+                .padding(.top, -4)
+            }
+            if let error = phone.error {
+                Text(error)
+                    .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                    .foregroundStyle(Tokens.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     // MARK: - Signal Channel
 
     private var signalSection: some View {
@@ -10788,16 +10862,11 @@ struct InlineSettingsView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 0)
-                Button {
+                GlassIconButton(systemName: "xmark", help: L("detached.close"),
+                                size: Tokens.Control.inline,
+                                glyphSize: Tokens.TypeSize.badge) {
                     closePromptShortcutEditor(binding.id)
-                } label: {
-                    Image(icon: "xmark")
-                        .font(.sf(Tokens.TypeSize.badge, weight: .regular))
-                        .foregroundStyle(Tokens.text3)
-                        .frame(width: Tokens.Control.inline, height: Tokens.Control.inline)
                 }
-                .buttonStyle(ShortcutChipStyle())
-                .accessibilityLabel(L("detached.close"))
             }
             .padding(.bottom, 12)
 
@@ -12503,52 +12572,7 @@ struct InlineSettingsView: View {
     }
 
     private var licensesSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(L("about.music"))
-                .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                .foregroundStyle(Tokens.text1)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 12) {
-                aboutLink("classicals.de") {
-                    LinkGate.shared.open(URL(string: "https://www.classicals.de")!)
-                }
-                aboutLink("CC BY 4.0") {
-                    LinkGate.shared.open(URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
-                }
-            }
-
-            Text(L("about.thinkingOrbs"))
-                .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                .foregroundStyle(Tokens.text1)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 12) {
-                aboutLink("thinking-orbs") {
-                    LinkGate.shared.open(URL(string: "https://github.com/Jakubantalik/thinking-orbs")!)
-                }
-                aboutLink("MIT License") {
-                    LinkGate.shared.open(URL(string: "https://opensource.org/license/mit")!)
-                }
-            }
-
-            // The two answer-gallery interactions (the fanning image stack and
-            // the image modal it opens into) are ports of Interaction Kit's web
-            // components — the geometry, springs and thresholds are theirs.
-            Text(L("about.interactionKit"))
-                .font(.sf(Tokens.TypeSize.form, weight: .regular))
-                .foregroundStyle(Tokens.text1)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 12) {
-                aboutLink("Interaction Kit") {
-                    LinkGate.shared.open(URL(string: "https://interactionkit.org")!)
-                }
-                aboutLink("MIT License") {
-                    LinkGate.shared.open(URL(string: "https://opensource.org/license/mit")!)
-                }
-            }
-        }
+        AcknowledgementsList()
     }
 
     private enum AboutSocialKind {
@@ -13621,6 +13645,131 @@ private struct PrivacyLinkRow: View {
         .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.rowFade), value: hovering)
+    }
+}
+
+/// Settings → About → **Licenses**: what Notchi ships that others made, with the
+/// license text each one asks to travel with it. The list is
+/// `Acknowledgements.json`, written by `scripts/gen-acknowledgements.mjs`.
+private struct AcknowledgementsList: View {
+    private struct Credit: Decodable, Identifiable {
+        let group: String
+        let name: String
+        let author: String?
+        let use: String?
+        let url: String
+        let license: String?
+        let licenseURL: String?
+        let noteKey: String?
+        let text: String?
+        var id: String { name }
+    }
+
+    private static let groups: [(key: String, credits: [Credit])] = {
+        guard let url = Bundle.main.url(forResource: "Acknowledgements", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let all = try? JSONDecoder().decode([Credit].self, from: data) else { return [] }
+        var order: [String] = []
+        for credit in all where !order.contains(credit.group) { order.append(credit.group) }
+        return order.map { key in (key, all.filter { $0.group == key }) }
+    }()
+
+    /// One at a time: some license texts run to two hundred lines.
+    @State private var open: String?
+    @State private var hovered: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            ForEach(Self.groups, id: \.key) { group in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L("about.credits.\(group.key)"))
+                        .settingsHeading()
+                        .padding(.bottom, 2)
+                    ForEach(group.credits) { row($0) }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func row(_ credit: Credit) -> some View {
+        let lit = open == credit.id || hovered == credit.id
+        let binding = Binding<Bool>(
+            get: { open == credit.id },
+            set: { open = $0 ? credit.id : nil }
+        )
+        return LiquidGlassAccordion(variant: .tiles, horizontalPadding: SettingsMetrics.cardInset, isOpen: binding) {
+            HStack(spacing: 8) {
+                Image(icon: "chevron.right")
+                    .font(.sf(Tokens.TypeSize.badge, weight: .regular))
+                    .foregroundStyle(lit ? Tokens.text1 : Tokens.text3)
+                    .rotationEffect(.degrees(open == credit.id ? 90 : 0))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(credit.name)
+                            .modifier(SettingsTypeFont(size: SettingsType.label))
+                            .foregroundStyle(Tokens.text1)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let author = credit.author, author != credit.name {
+                            Text(author)
+                                .modifier(SettingsTypeFont(size: SettingsType.description))
+                                .foregroundStyle(Tokens.text3)
+                                .lineLimit(1)
+                        }
+                    }
+                    if let use = credit.use {
+                        Text(L("about.credit.\(use)"))
+                            .modifier(SettingsTypeFont(size: SettingsType.description))
+                            .foregroundStyle(Tokens.text2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 8)
+                if let license = credit.license {
+                    Text(license)
+                        .modifier(SettingsTypeFont(size: SettingsType.description))
+                        .foregroundStyle(Tokens.text3)
+                        .fixedSize()
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
+            .onHover { inside in
+                if inside { hovered = credit.id }
+                else if hovered == credit.id { hovered = nil }
+            }
+        } content: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 14) {
+                    link(credit.url.replacingOccurrences(of: "https://", with: ""), to: credit.url)
+                    if let license = credit.license, let address = credit.licenseURL { link(license, to: address) }
+                }
+                if let body = credit.noteKey.map({ L($0) }) ?? credit.text {
+                    Text(body)
+                        .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                        .lineSpacing(2)
+                        .foregroundStyle(Tokens.text2)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func link(_ title: String, to address: String) -> some View {
+        Button {
+            if let url = URL(string: address) { LinkGate.shared.open(url) }
+        } label: {
+            Text(title)
+                .font(.sf(Tokens.TypeSize.meta, weight: .regular))
+                .underline()
+                .foregroundStyle(Tokens.text1)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).exemptsDoubleClickPin()
     }
 }
 
@@ -14778,6 +14927,7 @@ private struct ThirdPartyConsentHostModifier: ViewModifier {
 /// a soft shadow. Shared by the pane's cards and the sidebar's group tracks.
 struct SettingsCardSurface<S: InsettableShape>: View {
     let shape: S
+    @Environment(\.inNotchiWindow) private var inWindow
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var look = AppearanceStore.shared
 
@@ -14790,6 +14940,17 @@ struct SettingsCardSurface<S: InsettableShape>: View {
     }
 
     var body: some View {
+        if colorScheme == .light, inWindow {
+            shape
+                .fill(Color(nsColor: look.palette.mist).opacity(0.9))
+                .overlay(shape.strokeBorder(Tokens.windowRim, lineWidth: 0.75))
+                .background(LightGlassShadow(shape: shape))
+        } else {
+            graded
+        }
+    }
+
+    private var graded: some View {
         shape
             .fill(fill)
             .overlay(

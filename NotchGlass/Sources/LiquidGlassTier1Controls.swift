@@ -23,11 +23,13 @@ private struct LiquidGlassCanvasHost: NSViewRepresentable {
 
     func makeNSView(context: Context) -> LiquidGlassSurfaceView {
         let view = LiquidGlassSurfaceView(mode: mode)
+        view.softensLight = context.environment.inNotchiWindow
         configure(view)
         return view
     }
 
     func updateNSView(_ nsView: LiquidGlassSurfaceView, context: Context) {
+        nsView.softensLight = context.environment.inNotchiWindow
         configure(nsView)
         nsView.invalidate()
     }
@@ -1109,8 +1111,13 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                         }
                         return moving || lit
                     }
-                    view.onDrawEngine = { [weak sim] bg, fg, tokens, isDark, sizePt in
-                        guard let s = sim, s.active, let target = s.target else { return nil }
+                    view.onDrawEngine = { [weak sim, weak view] bg, fg, tokens, isDark, sizePt in
+                        guard let s = sim, s.active, let target = s.target else {
+                            // A canvas cleared for this frame stays empty: paint it on the next one.
+                            if view?.redrawsCanvas == true { sim?.lastCanvasKey = "" }
+                            return nil
+                        }
+                        let repaint = view?.redrawsCanvas ?? true
                         if !s.glassMoving {
                             DispatchQueue.main.async {
                                 s.glassMoving = true
@@ -1135,7 +1142,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
 
                         let boxSig = s.boxes.map { "\(Int($0.x * 2)),\(Int($0.w * 2))" }.joined(separator: ";")
                         let canvasKey = "\(isDark)|\(Int(sizePt.width))x\(Int(sizePt.height))|\(s.titles.joined(separator: ","))|\(s.badges.map { $0 ?? "" }.joined(separator: ","))|\(boxSig)|\(s.rowImagesKey)|\(s.groupRects.count)"
-                        if canvasKey != s.lastCanvasKey && s.vertical {
+                        if repaint && s.vertical {
                             s.lastCanvasKey = canvasKey
                             // The column's track and each option's own pixels, unselected on `back` and
                             // selected on `front`, so an option half under the lens splits along its contour.
@@ -1154,7 +1161,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                                     NSGraphicsContext.restoreGraphicsState()
                                 }
                             }
-                        } else if canvasKey != s.lastCanvasKey {
+                        } else if repaint {
                             s.lastCanvasKey = canvasKey
                             // Paint track & option labels onto `back` (unselected) and `front` (selected)
                             // so labels half-covered by the lens split cleanly along the lens contour!

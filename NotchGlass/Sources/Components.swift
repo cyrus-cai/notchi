@@ -454,12 +454,14 @@ struct PromptField: NSViewRepresentable {
         }
 
         static func recycle(_ scroll: NSScrollView) {
-            guard spare.count < capacity,
-                  let tv = scroll.documentView as? PromptTextView else { return }
+            guard let tv = scroll.documentView as? PromptTextView else { return }
+            // Also from one not kept: they hold the page the field was on, and
+            // the window may still hold the field.
             tv.delegate = nil
             tv.onPasteImage = { false }
             tv.onInitialNoteTrigger = { _ in }
             tv.onCommandSubmit = { false }
+            guard spare.count < capacity else { return }
             tv.placeholder = ""
             if tv.hasMarkedText() {
                 tv.inputContext?.discardMarkedText()
@@ -1958,11 +1960,13 @@ struct ComposeImagesAttachedLine: View {
         guard let hostID = lightboxHostID, images.indices.contains(index) else { return }
         var refs: [AnswerImageRef] = []
         refs.reserveCapacity(images.count)
+        var seeds: [String: NSImage] = [:]
         for (i, image) in images.enumerated() {
             let url = "notch-memory://compose/\(hostID.uuidString)/\(i)"
-            AnswerMediaLoader.shared.seedImage(image, for: url)
+            seeds[url] = image
             refs.append(AnswerImageRef(alt: "", urlString: url))
         }
+        AnswerMediaLoader.shared.seedImages(seeds)
         ImageLightboxCenter.shared.present(.init(images: refs, index: index, host: hostID))
     }
 }
@@ -3537,8 +3541,10 @@ struct DissolvePhase: ViewModifier {
 struct WaitShimmer: ViewModifier {
     var active: Bool = true
 
-    /// 0 parks the band fully off the left edge, 1 fully off the right.
-    @State private var phase: CGFloat = 0
+    /// Whether the window can be seen. SwiftUI goes on stepping an endless
+    /// animation on the main thread in a closed one, and only taking the
+    /// animated view away stops it.
+    @State private var onScreen = false
 
     /// How strongly the words show away from the band.
     private static let rest: Double = 0.55
@@ -3558,22 +3564,37 @@ struct WaitShimmer: ViewModifier {
                         let width = max(geo.size.width * Self.band, 60)
                         ZStack(alignment: .leading) {
                             Rectangle().fill(.black.opacity(Self.rest))
-                            LinearGradient(gradient: Self.falloff, startPoint: .leading, endPoint: .trailing)
-                                .frame(width: width)
-                                .offset(x: -width + (geo.size.width + width) * phase)
+                            if onScreen {
+                                Band(width: width, travel: geo.size.width + width)
+                                    .transition(.identity)
+                            }
                         }
                     }
                     // Room for what a glyph draws past its line box.
                     .padding(-4)
                 }
+                .background(WindowVisibility(visible: $onScreen))
+        } else {
+            content
+        }
+    }
+
+    /// The band on its way across, again and again.
+    private struct Band: View {
+        let width: CGFloat
+        let travel: CGFloat
+        /// 0 parks the band fully off the left edge, 1 fully off the right.
+        @State private var phase: CGFloat = 0
+
+        var body: some View {
+            LinearGradient(gradient: WaitShimmer.falloff, startPoint: .leading, endPoint: .trailing)
+                .frame(width: width)
+                .offset(x: -width + travel * phase)
                 .onAppear {
-                    phase = 0
                     withAnimation(.linear(duration: 4.8).repeatForever(autoreverses: false)) {
                         phase = 1
                     }
                 }
-        } else {
-            content
         }
     }
 }
@@ -5015,11 +5036,11 @@ struct AssistantTurnView: View {
                         pb.setString(url.absoluteString, forType: .string)
                     }
                 ),
-                .item(
-                    title: "Open in Browser",
-                    systemImage: "safari",
-                    action: { LinkGate.shared.open(url) }
-                ),
+                url.isFileURL
+                    ? .item(title: L("memory.showInFinder"), systemImage: "folder",
+                            action: { NSWorkspace.shared.activateFileViewerSelecting([url]) })
+                    : .item(title: "Open in Browser", systemImage: "safari",
+                            action: { LinkGate.shared.open(url) }),
             ])
         case .image(let url):
             sections.append(ImageMenuActions.entries(for: url))
@@ -5120,8 +5141,14 @@ struct AssistantTurnView: View {
             } label: {
                 Label("Copy Link", systemImage: "doc.on.doc")
             }
-            Button { LinkGate.shared.open(url) } label: {
-                Label("Open in Browser", systemImage: "safari")
+            if url.isFileURL {
+                Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: {
+                    Label(L("memory.showInFinder"), systemImage: "folder")
+                }
+            } else {
+                Button { LinkGate.shared.open(url) } label: {
+                    Label("Open in Browser", systemImage: "safari")
+                }
             }
         case .image(let url):
             Button { ImageMenuActions.copy(url) } label: {
@@ -6275,7 +6302,7 @@ enum AnswerLinks {
     static let dateScheme = "notchi-date"
 
     private static let pathPattern = try? NSRegularExpression(
-        pattern: #"(?<![\w/.])(~|/(?:Users|Applications|Volumes|private|tmp|opt|Library))(/[^\s`'"<>()（）,，。；;、]+)+/?"#)
+        pattern: #"(?:(?<![\w/.])|(?<=file://))(~|/(?:Users|Applications|Volumes|private|tmp|opt|Library))(/[^\s`'"<>()（）,，。；;、]+)+/?"#)
     private static let dateDetector = try? NSDataDetector(
         types: NSTextCheckingResult.CheckingType.date.rawValue)
     /// Words that say a matched date carries a time of day.
@@ -8480,8 +8507,19 @@ final class AnswerMediaLoader {
 
     private enum Kind { case image, pdf }
 
+    /// By `memoryKey`, least recently used first in `order`. A decoded picture
+    /// is up to 10 MB, so the pictures are bounded by their bytes as well as
+    /// their number, and dropped when no message list has been on screen for a
+    /// while (`ChatMemory`): a view keeps its own, and the file is on disk.
     private var cache: [String: Outcome] = [:]
-    private var order: [String] = []   // insertion order, for eviction
+    private var order: [String] = []
+    private static let countCap = 64
+    private static let pixelByteCap = 64 * 1024 * 1024
+    /// The entry that answers for a bare reference, whatever its base.
+    private var aliases: [String: String] = [:]
+    /// The compose pictures the lightbox pages, which have no file yet: the
+    /// last set shown.
+    private var seeded: [String: NSImage] = [:]
     private var inflight: [String: Task<Outcome, Never>] = [:]
 
     /// More than this is a mistake to pull down for a chat answer.
@@ -8494,10 +8532,55 @@ final class AnswerMediaLoader {
         await outcome(for: urlString, as: .image, base: base)
     }
 
-    /// Park an already-decoded bitmap under a key the lightbox can page.
+    /// Park already-decoded bitmaps under keys the lightbox can page.
     /// Used by compose thumbnails, which have pixels but no file yet.
-    func seedImage(_ image: NSImage, for urlString: String) {
-        cache[urlString] = .image(image)
+    func seedImages(_ images: [String: NSImage]) { seeded = images }
+
+    /// Drops the decoded pictures. What failed is remembered.
+    func releaseIdle() {
+        for key in order { if case .failed? = cache[key] { continue } else { drop(key) } }
+        order.removeAll { cache[$0] == nil }
+        if !ImageLightboxCenter.shared.isPresented { seeded = [:] }
+    }
+
+    private func drop(_ key: String) {
+        cache[key] = nil
+        aliases = aliases.filter { $0.value != key }
+    }
+
+    private func lookup(_ urlString: String, base: URL?) -> Outcome? {
+        let own = memoryKey(urlString, base: base)
+        let key = cache[own] != nil ? own : aliases[urlString] ?? own
+        guard let found = cache[key] else { return seeded[urlString].map { .image($0) } }
+        if order.last != key, let at = order.firstIndex(of: key) {
+            order.remove(at: at)
+            order.append(key)
+        }
+        return found
+    }
+
+    private func keep(_ result: Outcome, key: String, urlString: String) {
+        cache[key] = result
+        aliases[urlString] = key
+        order.removeAll { $0 == key }
+        order.append(key)
+        var bytes = order.reduce(0) { $0 + (cache[$1].map(Self.pixelBytes) ?? 0) }
+        while order.count > 1, order.count > Self.countCap || bytes > Self.pixelByteCap {
+            let oldest = order.removeFirst()
+            bytes -= cache[oldest].map(Self.pixelBytes) ?? 0
+            drop(oldest)
+        }
+    }
+
+    private static func pixelBytes(_ outcome: Outcome) -> Int {
+        let image: NSImage
+        switch outcome {
+        case .image(let picture): image = picture
+        case .pdf(let preview): image = preview.firstPage
+        case .failed: return 0
+        }
+        guard let rep = image.representations.first else { return 0 }
+        return max(rep.pixelsWide, Int(image.size.width)) * max(rep.pixelsHigh, Int(image.size.height)) * 4
     }
 
     func pdf(for urlString: String, base: URL? = nil) async -> Outcome {
@@ -8528,7 +8611,7 @@ final class AnswerMediaLoader {
 
     /// What an earlier load of this reference produced, if it is still in memory.
     func cached(_ urlString: String, base: URL?) -> Outcome? {
-        cache[memoryKey(urlString, base: base)] ?? cache[urlString]
+        lookup(urlString, base: base)
     }
 
     /// Point sizes of images decoded before, by `durableName`, kept across
@@ -8574,20 +8657,15 @@ final class AnswerMediaLoader {
 
     private func outcome(for urlString: String, as kind: Kind, base: URL?) async -> Outcome {
         let key = memoryKey(urlString, base: base)
-        if let hit = cache[key] ?? cache[urlString] { return hit }
+        if let hit = lookup(urlString, base: base) { return hit }
         if let running = inflight[key] ?? inflight[urlString] { return await running.value }
         let task = Task { await Self.fetch(urlString, as: kind, base: base) }
         inflight[key] = task
         let result = await task.value
         inflight[key] = nil
-        cache[key] = result
-        cache[urlString] = result
+        keep(result, key: key, urlString: urlString)
         if case .image(let image) = result {
             rememberImageSize(image.size, urlString, base: base)
-        }
-        order.append(key)
-        if order.count > 64 {
-            cache.removeValue(forKey: order.removeFirst())
         }
         return result
     }
@@ -9475,25 +9553,42 @@ struct SavedImageThumb: View {
 private struct SavedImageTile: View {
     let file: String
     let corner: CGFloat
+    /// The picture this tile draws, kept past the cache's own life.
+    @State private var loaded: NSImage?
 
     var body: some View {
-        if let image = NotchModel.historyImage(named: file) {
-            let ratio: CGFloat = (image.size.width > 0 && image.size.height > 0)
-                ? min(max(image.size.height / image.size.width, 0.45), 1.1)
+        let image = loaded ?? NotchModel.cachedHistoryImage(named: file)
+        // The height is known before the picture is read, so nothing moves
+        // when it arrives.
+        if let size = image?.size ?? NotchModel.historyImageSize(named: file) {
+            let ratio: CGFloat = (size.width > 0 && size.height > 0)
+                ? min(max(size.height / size.width, 0.45), 1.1)
                 : 0.62
             Color.clear
                 .aspectRatio(1 / ratio, contentMode: .fit)
-                .overlay(
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                )
+                .overlay {
+                    if let image {
+                        Image(nsImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: corner, style: .continuous)
                         .strokeBorder(Tokens.ink.opacity(0.14), lineWidth: 1)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                .task(id: file) {
+                    let name = file
+                    if let cached = NotchModel.cachedHistoryImage(named: name) {
+                        loaded = cached
+                    } else {
+                        loaded = await Task.detached(priority: .userInitiated) {
+                            NotchModel.historyImage(named: name)
+                        }.value
+                    }
+                }
         }
     }
 }
@@ -11013,35 +11108,103 @@ extension View {
 // MARK: - The answer as an AppKit row
 
 extension AssistantTurnView {
-    /// The blocks of a settled answer that is one bubble of text and nothing
-    /// else, which `NativeMessageRow` draws; nil for any other answer.
-    var nativeBlocks: [MarkdownBlock]? {
+    /// The bubbles of a settled answer that is only text, which
+    /// `NativeMessageRow` draws; nil for any other answer. (An answer that
+    /// reports a sub-thread looks like any other: nothing here draws
+    /// `subThreadTitle`.)
+    var nativeParts: [NativeMessageRow.AnswerPart]? {
         guard !streaming, !isAgent, !flat, pendingQuestion == nil, agentTrail.isEmpty,
-              onContinue == nil, attachedTaskLinks.isEmpty, subThreadTitle == nil,
+              onContinue == nil, attachedTaskLinks.isEmpty,
               (replyQuote ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              InterruptedNotice.split(text).notice == nil,
-              !hasProcessChips,
-              reactions(on: "lead").isEmpty, notchiReactions(on: "lead").isEmpty
+              InterruptedNotice.split(text).notice == nil
         else { return nil }
         let layout = linkLayout
-        guard !layout.hasMore, hasLeadText else { return nil }
-        let blocks = MarkdownParser.parseCached(layout.lead)
-        guard !blocks.isEmpty, blocks.allSatisfy({ block in
-            switch block {
-            case .paragraph, .heading, .bullet, .ordered, .quote, .divider: return true
-            default: return false
+        guard hasLeadText else { return nil }
+        if layout.hasMore, let turnID {
+            // Bubbles still landing one at a time.
+            guard pacer.shown(turnID, total: layout.rest.count, streaming: false) == layout.rest.count,
+                  !pacer.typing(turnID) else { return nil }
+        }
+        var out: [NativeMessageRow.AnswerPart] = []
+        for (id, segment) in [("lead", .text(layout.lead))] + Self.keyed(layout.rest) {
+            let footer = footerKey(id)
+            switch segment {
+            case .text(let body):
+                let blocks = MarkdownParser.parseCached(body)
+                guard !blocks.isEmpty, blocks.allSatisfy(\.isPlainText) else { return nil }
+                out.append(.init(segment: id, blocks: blocks, source: body, footer: footer))
+            case .link(let url, let label):
+                out.append(.init(segment: id, blocks: [], source: cardTitle(url, label: label) ?? url.absoluteString,
+                                 link: .init(url: url, title: cardTitle(url, label: label)), footer: footer))
+            case .media:
+                return nil
             }
-        }) else { return nil }
-        return blocks
+        }
+        return out
     }
 
-    /// The first bubble's markdown (`linkLayout.lead`).
-    var nativeSource: String { linkLayout.lead }
     var nativeFont: CGFloat { cardFont }
     var nativeColor: Color { color }
 
-    /// The bubble's context menu, as the SwiftUI card builds it.
-    func nativeMenuEntries() -> [LGDropdownEntry] {
-        answerTurnEntries(segment: "lead", excerpt: linkLayout.lead)
+    /// What the chips under a bubble draw and act on; nil without chips.
+    private func footerKey(_ segment: String) -> [String]? {
+        let mine = reactions(on: segment), notchi = notchiReactions(on: segment)
+        let process = segment == "lead" && hasProcessChips
+        guard process || !mine.isEmpty || !notchi.isEmpty else { return nil }
+        return mine + ["|"] + notchi
+            + (process ? ["|"] + captures.map { "\($0.kind) \($0.link ?? "")" } + ["\(showsCloudMark)", "\(mailSetupAction != nil)"] : [])
+    }
+
+    /// One bubble's context menu, as its SwiftUI card builds it.
+    func nativeMenuEntries(for part: NativeMessageRow.AnswerPart) -> [LGDropdownEntry] {
+        answerTurnEntries(segment: part.segment, excerpt: part.source,
+                          content: part.link.map { .link(url: $0.url, title: $0.title) } ?? .text)
+    }
+
+    /// A link's card in a native row, without its menu: the row opens that.
+    func nativeCard(for part: NativeMessageRow.AnswerPart) -> AnyView {
+        guard let link = part.link, let turnID else { return AnyView(EmptyView()) }
+        return AnyView(LinkCardView(url: link.url, title: link.title, timestamp: sentAt)
+            .modifier(BubblePart { [link.title, link.url.absoluteString].compactMap { $0 }.joined(separator: "\n") })
+            .modifier(MessageLight(turnID: turnID)))
+    }
+
+    /// The chips under a bubble in a native row, 6 pt below it as in `body`.
+    func nativeChips(for part: NativeMessageRow.AnswerPart) -> AnyView {
+        AnyView(reactionChips(on: part.segment, excerpt: part.source, process: part.segment == "lead"))
+    }
+
+    #if DEBUG
+    /// Why the answer is not an AppKit row, for `scripts/scroll-bench.sh`.
+    var nativeRefusal: String {
+        var why = Set<String>()
+        if isAgent || !agentTrail.isEmpty { why.insert("agent") }
+        if onContinue != nil { why.insert("continue") }
+        if !attachedTaskLinks.isEmpty { why.insert("tasks") }
+        if !(replyQuote ?? "").isEmpty { why.insert("quote") }
+        let layout = linkLayout
+        if !hasLeadText { why.insert("noLead") }
+        var texts = [layout.lead]
+        for segment in layout.rest {
+            switch segment {
+            case .text(let body): texts.append(body)
+            case .link: break
+            case .media: why.insert("media")
+            }
+        }
+        for block in texts.flatMap(MarkdownParser.parseCached) where !block.isPlainText {
+            why.insert(String(String(describing: block).prefix { $0 != "(" }))
+        }
+        return why.sorted().joined(separator: "+")
+    }
+    #endif
+}
+
+private extension MarkdownBlock {
+    var isPlainText: Bool {
+        switch self {
+        case .paragraph, .heading, .bullet, .ordered, .quote, .divider: return true
+        default: return false
+        }
     }
 }

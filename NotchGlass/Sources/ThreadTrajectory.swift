@@ -768,7 +768,7 @@ extension ThreadTrajectory {
     /// The first words of `resumeDigest`.
     static let digestHead = "Earlier steps of this round, one line per call"
 
-    private typealias ResumeStep = (text: String, calls: [Call], results: [String: Result])
+    private typealias ResumeStep = (text: String, reasoning: String, calls: [Call], results: [String: Result])
 
     /// The tool steps of `thread`'s last round: from the last question that is
     /// not itself a resume, so a round resumed twice keeps the steps of both runs.
@@ -779,7 +779,7 @@ extension ThreadTrajectory {
             switch entry.kind {
             case "agent":
                 guard let calls = entry.calls, !calls.isEmpty else { continue }
-                steps.append((entry.text ?? "", calls, [:]))
+                steps.append((entry.text ?? "", entry.reasoning ?? "", calls, [:]))
             case "results":
                 guard !steps.isEmpty else { continue }
                 for result in entry.results ?? [] { steps[steps.count - 1].results[result.callID] = result }
@@ -789,6 +789,9 @@ extension ThreadTrajectory {
         }
         return steps
     }
+
+    /// The steps of `thread`'s round so far, for `TaskSupervisor`.
+    func roundEntries(thread: UUID) -> [Entry] { lastRound(of: thread) ?? [] }
 
     /// The entries after that question. Read from the end of the record, so
     /// only the round itself is decoded, not every round before it.
@@ -897,7 +900,8 @@ extension ThreadTrajectory {
                 }
                 return done
             }
-            out.append(AgentMessage(kind: .assistantToolCalls(text: step.text, calls: calls)))
+            out.append(AgentMessage(kind: .assistantToolCalls(text: step.text, calls: calls),
+                                    reasoning: step.reasoning))
             out.append(AgentMessage(kind: .toolResults(results)))
         }
         return out

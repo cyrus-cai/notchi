@@ -218,8 +218,8 @@ struct ProposalTool: NotchTool {
     Your milestone proposal for this background task. Call action=write once \
     you have inspected the files or data (within the first 1–3 steps, not \
     blindly), and again only when the plan genuinely changes: goal (one \
-    sentence), topics (3 to 5 short outcome-oriented lines the user sees at \
-    the top of this thread), and detail (for you only: approach, key \
+    sentence), topics (3 to 5 short outcome-oriented lines the user sees \
+    under this task in the main conversation, with a count of the ones met), and detail (for you only: approach, key \
     definitions/assumptions, boundaries). Call action=mark to update progress: \
     pass `updates` to mark several lines at once (e.g. finish one and activate \
     the next in a single call), or `line` + `state` for one line. Use \
@@ -323,58 +323,31 @@ struct ProposalTool: NotchTool {
     }
 }
 
-/// The task's proposal at the top of its sub-thread, as a compact checklist card: one
-/// short topic per line with a leading state mark. The first five show; the
-/// rest open with "Show N more".
-struct TaskProposalList: View {
-    @ObservedObject private var store = TaskProposals.shared
-    let target: UUID
-    @State private var expanded = false
-
-    private static let visible = 5
-
-    /// The smoked glass is dark in dark mode, so the text takes the panel's ink.
-    private var ink: Color { Tokens.ink }
+/// The task's plan under its line in the conversation (`TaskLinkLine`), once
+/// the user unfolds it: one topic per line with a leading state mark.
+struct TaskPlanList: View {
+    let lines: [TaskProposal.Line]
+    let ink: Color
 
     var body: some View {
-        if let proposal = store.proposal(target), !proposal.lines.isEmpty {
-            let shown = expanded ? proposal.lines : Array(proposal.lines.prefix(Self.visible))
-            let hidden = proposal.lines.count - shown.count
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(shown) { line in
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Image(icon: icon(line.state))
-                            .sfFont(Tokens.TypeSize.meta, weight: .regular)
-                            .foregroundStyle(color(line.state))
-                            .frame(width: 12)
-                        Text(line.text)
-                            .sfFont(Tokens.TypeSize.meta)
-                            .strikethrough(line.state == .met, color: ink.opacity(0.35))
-                            .foregroundStyle(ink.opacity(line.state == .met ? 0.40 : 0.74))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    .transition(.opacity)
-                }
-                if hidden > 0 {
-                    Button {
-                        withAnimation(.easeOut(duration: Tokens.hoverFade)) { expanded = true }
-                    } label: {
-                        Text(L("task.proposal.more", hidden))
-                            .sfFont(Tokens.TypeSize.meta)
-                            .foregroundStyle(ink.opacity(0.45))
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.leading, 19)
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(lines) { line in
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(icon: icon(line.state))
+                        .sfFont(Tokens.TypeSize.meta, weight: .regular)
+                        .foregroundStyle(color(line.state))
+                        .frame(width: 12)
+                    Text(line.text)
+                        .sfFont(Tokens.TypeSize.meta)
+                        .strikethrough(line.state == .met, color: ink.opacity(0.35))
+                        .foregroundStyle(ink.opacity(line.state == .met ? 0.40 : 0.74))
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background { Color.clear.smokedGlass(radius: 12) }
-            .padding(.horizontal, 8)   // the sub-thread head's inset
-            .animation(.easeOut(duration: Tokens.hoverFade), value: proposal)
         }
+        .animation(.easeOut(duration: Tokens.hoverFade), value: lines)
     }
 
     private func icon(_ state: TaskProposal.State) -> String {

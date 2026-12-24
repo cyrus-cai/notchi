@@ -13,10 +13,17 @@ final class WindowFlight: NSObject {
     private var to: NSPoint = .zero
     private var start: CFTimeInterval?
     private var link: CADisplayLink?
+    /// The speed this flight began with, over its whole duration, and the speed
+    /// it has now, in points a second. A flight turned back carries its speed over.
+    private var push: CGVector = .zero
+    private var velocity: CGVector = .zero
 
     func fly(_ window: NSWindow, to target: NSPoint, on screen: NSScreen?) {
+        let carried = link != nil && self.window === window ? velocity : .zero
         stop()
         guard let screen = screen ?? window.screen ?? NSScreen.main else { return }
+        push = CGVector(dx: carried.dx * NotchModel.cardFlightDuration,
+                        dy: carried.dy * NotchModel.cardFlightDuration)
         self.window = window
         from = window.frame.origin
         to = target
@@ -39,6 +46,7 @@ final class WindowFlight: NSObject {
         link?.invalidate()
         link = nil
         start = nil
+        velocity = .zero
     }
 
     @objc private func step(_ link: CADisplayLink) {
@@ -47,8 +55,14 @@ final class WindowFlight: NSObject {
         self.start = start
         let t = min(1, (link.targetTimestamp - start) / NotchModel.cardFlightDuration)
         let eased = t * t * (3 - 2 * t)
-        window.setFrameOrigin(NSPoint(x: from.x + (to.x - from.x) * eased,
-                                      y: from.y + (to.y - from.y) * eased))
+        // The Hermite curve that starts at `push` and ends at rest; from rest it is `eased`.
+        let carry = t * (1 - t) * (1 - t)
+        window.setFrameOrigin(NSPoint(x: from.x + (to.x - from.x) * eased + push.dx * carry,
+                                      y: from.y + (to.y - from.y) * eased + push.dy * carry))
+        let easedRate = 6 * t * (1 - t), carryRate = (1 - t) * (1 - 3 * t)
+        velocity = CGVector(
+            dx: ((to.x - from.x) * easedRate + push.dx * carryRate) / NotchModel.cardFlightDuration,
+            dy: ((to.y - from.y) * easedRate + push.dy * carryRate) / NotchModel.cardFlightDuration)
         if t >= 1 { stop() }
     }
 }

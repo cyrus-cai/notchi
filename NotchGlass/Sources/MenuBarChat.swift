@@ -12,7 +12,7 @@ import SwiftUI
 /// Agent compose draws here too, as the prompt alone. An agent task's detail
 /// page keeps the card's panel (see `takesOver`).
 struct MenuBarChat: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     let isOpen: Bool
     /// Where the chat is drawn. One list and one composer for both, so a
     /// message, a menu or a fix looks and works the same in each.
@@ -85,6 +85,9 @@ struct MenuBarChat: View {
     /// starts below the header row (10pt inset + 32pt chips), so the first
     /// message at the top of the list is clear of the chips.
     private static let headerRowBottom: CGFloat = 42
+    /// The bot's picture and name at the card's top left. Off for now; the notch
+    /// and the window still show theirs.
+    private static let showsIdentityChip = false
     private static let scrollEdgeFade: CGFloat = 22
     private static var scrollTopInset: CGFloat { headerRowBottom }
     /// Room under the last message while the messages scroll. None: the
@@ -202,6 +205,11 @@ struct MenuBarChat: View {
     /// When the card was last opened, so arrivals from while it was closed
     /// don't replay on unfold.
     @State private var openedAt: Date = .distantPast
+    /// The closed surface is not redrawn (`SurfaceSleep`).
+    @Environment(\.surfaceAsleep) private var asleep
+    /// A message older than this is not shown arriving: it came in before the
+    /// card or the window opened, or while it was asleep.
+    private var arrivalsFrom: Date { max(openedAt, scroll.wokeAt) }
     /// The header's side-page mark has its menu down.
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -228,11 +236,8 @@ struct MenuBarChat: View {
         // An agent task runs on its own, not in this thread, so the agent
         // prompt shows no messages above it.
         if model.agentComposeActive, !showsCopies { return [] }
-        if showsCopies { return thread.filter(\.isDrawn) }
-        return thread.filter { turn in
-            !(turn.role == "user" && turn.hidesUserBubble)
-                && !arrivalPacer.isHeld(turn.id)
-        }
+        if showsCopies { return thread.keeping(\.isDrawn) }
+        return VisibleThread.turns(of: thread).keeping { !arrivalPacer.isHeld($0.id) }
     }
 
     /// The thread ID currently displayed by `messages` — either the live
@@ -257,6 +262,7 @@ struct MenuBarChat: View {
 
     var body: some View {
         let _ = RenderCounter.tick("MenuBarChat.body")
+        let _ = scroll.follow(asleep: asleep)
         let turns = shownTurns
         VStack(alignment: .leading, spacing: 10) {
             if !turns.isEmpty {
@@ -269,10 +275,10 @@ struct MenuBarChat: View {
                     .overlay(alignment: .topLeading) {
                         CenteredHeaderRow(spacing: 6) {
                             HStack(spacing: 6) {
-                                // At the row's left end on this card; the notch
-                                // and the window center it. The window has it in
-                                // its titlebar.
-                                if !inWindow, !showsCopies, !model.threadSearchOpen {
+                                // Hidden on this card for now
+                                // (`showsIdentityChip`); the notch and the window
+                                // center it. The window has it in its titlebar.
+                                if Self.showsIdentityChip, !inWindow, !showsCopies, !model.threadSearchOpen {
                                     BotIdentityChip(status: model.headerStatus(in: thread))
                                 }
                                 // The computer pointers: blue for this Mac, green
@@ -751,9 +757,9 @@ struct MenuBarChat: View {
         // Box the thread and its lookup tables in a non-Equatable class so
         // SwiftUI's AttributeGraph does not deep-compare `[UUID: Turn]` inside
         // `MessageTable`'s closure capture boxes on every render.
-        let lookup = TurnTableLookup(thread: self.thread, turns: turns)
+        let lookup = TurnTableLookup.of(self.thread)
         let lastID = turns.last?.id
-        let grouped = Self.groupTaskLinks(in: turns[...])
+        let grouped = Self.groupings.value(for: turns) { Self.groupTaskLinks(in: $0[...]) }
         let shown = grouped.ids
         // Read once for the whole list, not once a row: the list runs
         // this closure for every built row on each change, and the
@@ -797,7 +803,7 @@ struct MenuBarChat: View {
         let nativeContent: (UUID) -> NativeMessageRow.Content? = { id in
             guard !Self.nativeRowsOff, id != lastID, let row = makeRow(id) else { return nil }
             let arriving = arrivalPacer.flyingUserMessage?.id == id
-                || (arrivalPacer.freshArrival(for: id).map { $0.arrivedAt >= openedAt } ?? false)
+                || (arrivalPacer.freshArrival(for: id).map { $0.arrivedAt >= arrivalsFrom } ?? false)
             return arriving ? nil : nativeRows.content(for: row)
         }
         let swiftUIRow: (UUID) -> AnyView = { id in
@@ -819,7 +825,7 @@ struct MenuBarChat: View {
             let freshTurnPush: Bool = {
                 guard let lastID, lastID != scroll.lastPushedTurnID,
                       let arrival = arrivalPacer.freshArrival(for: lastID),
-                      arrival.arrivedAt >= openedAt else { return false }
+                      arrival.arrivedAt >= arrivalsFrom else { return false }
                 return Date().timeIntervalSince(arrival.arrivedAt) < 0.6
             }()
             let pacerPush = Date() < scroll.pendingPushUntil
@@ -1022,10 +1028,8 @@ struct MenuBarChat: View {
             .onChange(of: turns.count) { _, _ in prefetchText(turns) }
             .onAppear { handleMessagesAppear(proxy, turns: turns) }
             .onChange(of: isOpen && windowShown, initial: true) { _, active in
-                ChatMemory.shared.list(scrollRef, shown: active)
                 if active { prefetchText(turns) }
             }
-            .onDisappear { ChatMemory.shared.list(scrollRef, shown: false) }
     }
 
     private func handleLastTurnChange(
@@ -1044,7 +1048,7 @@ struct MenuBarChat: View {
         if newBelow != 0 { newBelow = 0 }
         MessageJumps.shared.forgetReturns()
         let isFreshArrival = isOpen && !reduceMotion && (overflowLatched || inWindow)
-            && (newID.flatMap { arrivalPacer.freshArrival(for: $0) }.map { $0.arrivedAt >= openedAt } ?? false)
+            && (newID.flatMap { arrivalPacer.freshArrival(for: $0) }.map { $0.arrivedAt >= arrivalsFrom } ?? false)
         if isFreshArrival {
             scrollRef.armArrivalPush()
         }
@@ -1092,6 +1096,14 @@ struct MenuBarChat: View {
         proxy: NotchScrollController
     ) {
         guard !showsCopies, turns.contains(where: { $0.id == target }) else { return }
+        // A task's line is drawn in the bubble of the answer above it.
+        let host = Self.groupings.value(for: turns) { Self.groupTaskLinks(in: $0[...]) }
+            .attached.first { $0.value.contains { $0.id == target } }?.key
+        if let host {
+            handleJumpToTurn(host, turns: turns, proxy: proxy)
+            MessageJumps.shared.light(host)
+            return
+        }
         if proxy.shows(target, top: scrollTopInset, bottom: Self.bottomFade + Self.composerOverlap + tuckGain) { return }
         scroll.atBottom = false
         scroll.pinnedUntil = .distantPast
@@ -1204,6 +1216,7 @@ struct MenuBarChat: View {
         MessageTextCache.shared.prefetchMarkdown(Array(sources),
                                                  baseFont: Tokens.TypeSize.stepDown(Self.baseFont),
                                                  scale: textScale, limit: limit)
+        NotchModel.readHistoryImages(of: turns.suffix(80))
     }
 
     /// A message's height before it was ever built, from its length. Built
@@ -1211,14 +1224,19 @@ struct MenuBarChat: View {
     static func estimatedHeight(_ turn: NotchModel.Turn) -> CGFloat {
         // UTF-8 bytes, not characters: counting characters walks grapheme
         // breaks. A CJK character is three bytes and about two Latin widths.
-        var bytes = 0, breaks = 0
-        for byte in turn.text.utf8 {
-            bytes += 1
-            if byte == 10 { breaks += 1 }
-        }
+        let bytes = turn.text.utf8.count
+        // Every list that opens asks for the whole thread: its text is read
+        // once, not once an opening.
+        if let kept = estimates[turn.id], kept.bytes == bytes { return kept.height }
+        var text = turn.text
+        let breaks = text.withUTF8 { buffer in buffer.reduce(into: 0) { if $1 == 10 { $0 += 1 } } }
         let lines = bytes / 90 + breaks + 1
-        return min(40 + CGFloat(lines) * 20, 4000)
+        let height = min(40 + CGFloat(lines) * 20, 4000)
+        if estimates.count > 8000 { estimates.removeAll() }
+        estimates[turn.id] = (bytes, height)
+        return height
     }
+    private static var estimates: [UUID: (bytes: Int, height: CGFloat)] = [:]
 
     /// Messages that fit are not scrolled: the scroll view is disabled then,
     /// so an offset it was given would never be taken back, and the messages
@@ -1318,6 +1336,9 @@ struct MenuBarChat: View {
     /// The folded composer's height.
     static let tuckedHeight: CGFloat = 32
 
+    /// `groupTaskLinks` for the thread on screen.
+    private static let groupings = ThreadMemo<(ids: [UUID], attached: [UUID: [AttachedTaskLink]], tightTop: Set<UUID>)>()
+
     /// Attaches background-task link turns directly following an assistant
     /// message onto that message's bubble so they don't float bare over the
     /// desktop in menu mode. Also skips non-drawn turns (such as unstarted
@@ -1331,8 +1352,8 @@ struct MenuBarChat: View {
         var tightTop: Set<UUID> = []
         var lastHostID: UUID? = nil
         var previousWasUser = false
-        for turn in slice {
-            guard turn.isDrawn else { continue }
+        for i in slice.indices where slice[i].isDrawn {
+            let turn = slice[i]
             if let target = turn.threadLink, !turn.threadReport {
                 if let host = lastHostID {
                     attached[host, default: []].append(
@@ -1453,7 +1474,7 @@ extension MenuBarChat {
 /// A sub-thread's messages, drawn by the thread's own rows (`ChatRow`). The
 /// card's side page and the Notchi window's Threads column both show it.
 struct SubThreadMessages: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     let id: UUID
 
     var body: some View {
@@ -1502,21 +1523,26 @@ struct SubThreadMessages: View {
 /// AttributeGraph compares closure captures by reference instead of running
 /// `Dictionary<UUID, Turn>.==` across every turn on each render. By position,
 /// not by value: a second dictionary of turns was another copy of the thread.
+@MainActor
 private final class TurnTableLookup {
     let thread: [NotchModel.Turn]
-    private let turns: [NotchModel.Turn]
-    private let position: [UUID: Int]
     let index: [UUID: Int]
 
-    init(thread: [NotchModel.Turn], turns: [NotchModel.Turn]) {
+    init(thread: [NotchModel.Turn]) {
         self.thread = thread
-        self.turns = turns
-        self.position = Dictionary(turns.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
-        self.index = Dictionary(thread.enumerated().map { ($1.id, $0) },
-                                uniquingKeysWith: { _, b in b })
+        var index: [UUID: Int] = [:]
+        index.reserveCapacity(thread.count)
+        for i in thread.indices { index[thread[i].id] = i }
+        self.index = index
     }
 
-    func turn(_ id: UUID) -> NotchModel.Turn? { position[id].map { turns[$0] } }
+    private static let kept = ThreadMemo<TurnTableLookup>()
+    /// The tables of `thread`, one for all the surfaces that draw it.
+    static func of(_ thread: [NotchModel.Turn]) -> TurnTableLookup {
+        kept.value(for: thread) { TurnTableLookup(thread: $0) }
+    }
+
+    func turn(_ id: UUID) -> NotchModel.Turn? { index[id].map { thread[$0] } }
 }
 
 /// One message. Equatable on what it draws, so a model update elsewhere (the
@@ -1564,6 +1590,7 @@ private struct ChatRow: View, Equatable {
     var look = AppearanceStore.shared.look
     /// The user's own messages stand on the trailing side (the window).
     @Environment(\.ownMessagesTrailing) private var ownTrailing
+    @Environment(\.cardWidthFraction) private var cardWidthFraction
 
     static func == (a: ChatRow, b: ChatRow) -> Bool {
         a.turn == b.turn && a.onScreen == b.onScreen && a.live == b.live
@@ -1599,12 +1626,15 @@ private struct ChatRow: View, Equatable {
         } else if turn.role == "user" {
             VStack(alignment: ownTrailing ? .trailing : .leading, spacing: 5) {
                 if !turn.imageFiles.isEmpty {
-                    SavedTurnImages(files: turn.imageFiles, menu: { url in
-                        QuestionTurnMenu.entries(onReply: onReply, onDelete: onDelete,
-                                                 reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn),
-                                                 image: url, messageText: turn.displayText,
-                                                 sentAt: timestamp)
-                    })
+                    // As wide as a bubble gets, so they end where the composer does.
+                    FractionWidthLayout(fraction: cardWidthFraction, trailing: ownTrailing) {
+                        SavedTurnImages(files: turn.imageFiles, menu: { url in
+                            QuestionTurnMenu.entries(onReply: onReply, onDelete: onDelete,
+                                                     reactions: turn.messageReactions, onToggleReaction: ReactionChips.whole(onReact, turn),
+                                                     image: url, messageText: turn.displayText,
+                                                     sentAt: timestamp)
+                        })
+                    }
                 } else if turn.usedClipboard {
                     // The notch's line over a question asked with the clipboard.
                     Text(L("result.basedOnCopied"))
@@ -1697,7 +1727,7 @@ private struct ChatRow: View, Equatable {
     }
 
     /// This message as an AppKit row (`NativeMessageRow`): a settled answer
-    /// that is one bubble of text, or a plain question. Nil for every other
+    /// that is only bubbles of text, or a plain question. Nil for every other
     /// message, which the SwiftUI row draws.
     func nativeRow() -> NativeMessageRow.Content? {
         guard turn.threadLink == nil || turn.threadReport, turn.example == nil, !turn.licenseCard,
@@ -1717,7 +1747,7 @@ private struct ChatRow: View, Equatable {
             return .init(id: turn.id,
                          kind: .question(text: look.text, tint: look.tint),
                          font: look.font, color: Tokens.text2, sentAt: timestamp, tightTop: tightTop,
-                         menu: {
+                         menu: { _ in
                              QuestionTurnMenu.entries(onReply: row.onReply, onEdit: row.onEdit, onDelete: row.onDelete,
                                                       reactions: row.turn.messageReactions,
                                                       onToggleReaction: ReactionChips.whole(row.onReact, row.turn),
@@ -1734,16 +1764,22 @@ private struct ChatRow: View, Equatable {
         let subReportTitle = subReportTarget.flatMap { model.subThreadTitle(for: $0) }
         let view = assistantTurn(turn.displayText, pending: nil, subReportTarget: subReportTarget,
                                  subReportTitle: subReportTitle, withActions: false)
-        guard let blocks = view.nativeBlocks else { return nil }
+        guard let parts = view.nativeParts else {
+            #if DEBUG
+            BenchCount.hit("hosted:" + view.nativeRefusal)
+            #endif
+            return nil
+        }
         let row = self
-        let excerpt = view.nativeSource
         return .init(id: turn.id,
-                     kind: .answer(blocks: blocks, source: excerpt),
+                     kind: .answer(parts),
                      font: view.nativeFont, color: view.nativeColor, sentAt: timestamp, tightTop: false,
-                     menu: {
+                     menu: { bubble in
                          row.assistantTurn(row.turn.displayText, pending: nil, subReportTarget: subReportTarget,
-                                           subReportTitle: subReportTitle).nativeMenuEntries()
-                     })
+                                           subReportTitle: subReportTitle).nativeMenuEntries(for: parts[bubble])
+                     },
+                     card: { row.assistantTurn(row.turn.displayText, pending: nil, subReportTarget: subReportTarget, subReportTitle: subReportTitle).nativeCard(for: $0) },
+                     chips: { row.assistantTurn(row.turn.displayText, pending: nil, subReportTarget: subReportTarget, subReportTitle: subReportTitle).nativeChips(for: $0) })
     }
 
     /// The answer view for `text`: drawn by the row, and asked by
@@ -1835,8 +1871,11 @@ final class CardFold {
     func unfold(fromCurrent: Bool, reduceMotion: Bool) {
         guard let layer else { return }
         isFolding = false
-        let start = fromCurrent ? currentProgress(of: layer) : 0
-        guard start < 1 else { return }
+        let (start, speed) = fromCurrent ? current(on: layer) : (0, 0)
+        guard start != 1 || speed != 0 else {
+            layer.removeAnimation(forKey: Self.key)
+            return
+        }
         let omega = 2 * Double.pi / Self.response
         let zeta = Self.dampingFraction
         let damped = omega * (1 - zeta * zeta).squareRoot()
@@ -1844,10 +1883,12 @@ final class CardFold {
         let duration = log(1000) / (zeta * omega)
         var samples: [CGFloat] = []
         var t = 0.0
+        let left = Double(1 - start)
         while t < duration {
-            let spring = 1 - exp(-zeta * omega * t)
-                * (cos(damped * t) + zeta * omega / damped * sin(damped * t))
-            samples.append(start + (1 - start) * CGFloat(spring))
+            // Starts at the speed the fold had, so turning it back has no kink.
+            let gap = exp(-zeta * omega * t)
+                * (left * cos(damped * t) + (zeta * omega * left - Double(speed)) / damped * sin(damped * t))
+            samples.append(CGFloat(1 - gap))
             t += Self.frame
         }
         samples.append(1)
@@ -1858,7 +1899,7 @@ final class CardFold {
     func fold(duration: Double, reduceMotion: Bool) {
         guard let layer else { return }
         isFolding = true
-        let start = currentProgress(of: layer)
+        let (start, speed) = current(on: layer)
         let ease = CAMediaTimingFunction(name: .easeIn)
         var c1: [Float] = [0, 0], c2: [Float] = [0, 0]
         ease.getControlPoint(at: 1, values: &c1)
@@ -1867,7 +1908,9 @@ final class CardFold {
         let samples = (0...count).map { i -> CGFloat in
             let eased = Self.bezier(Double(i) / Double(count),
                                     Double(c1[0]), Double(c1[1]), Double(c2[0]), Double(c2[1]))
-            return start * CGFloat(1 - eased)
+            // Carries the unfold's speed over, down to none at the end.
+            let x = Double(i) / Double(count)
+            return start * CGFloat(1 - eased) + speed * CGFloat(duration * x * (1 - x) * (1 - x))
         }
         run(samples, duration: duration, on: layer, holds: true, reduceMotion: reduceMotion)
     }
@@ -1886,14 +1929,23 @@ final class CardFold {
 
     private var layer: CALayer? { anchor?.window?.contentView?.layer }
 
-    private func currentProgress(of layer: CALayer) -> CGFloat {
-        guard layer.animation(forKey: Self.key) != nil,
-              let shown = layer.presentation() else { return 1 }
-        // Opacity is `min(1, 1.6 p)`, so it gives p below 0.625; the y scale,
-        // `0.55 + 0.45 p`, gives it above (and under Reduce Motion is 1).
-        let opacity = CGFloat(shown.opacity)
-        if opacity < 1 { return opacity / 1.6 }
-        return min(1, max(0.625, (shown.transform.m22 - 0.55) / 0.45))
+    /// The samples of the motion running or held, spread evenly over `duration`.
+    private var running: (samples: [CGFloat], duration: Double)?
+
+    /// How far unfolded the card is on screen, and how fast that changes a second.
+    private func current(on layer: CALayer) -> (progress: CGFloat, speed: CGFloat) {
+        guard let running, running.samples.count > 1,
+              let group = layer.animation(forKey: Self.key) else { return (1, 0) }
+        // Core Animation fills in the start once the motion is on screen.
+        let elapsed = group.beginTime > 0
+            ? layer.convertTime(CACurrentMediaTime(), from: nil) - group.beginTime : 0
+        let last = running.samples.count - 1
+        let at = min(max(elapsed / running.duration, 0), 1) * Double(last)
+        let i = min(Int(at), last - 1)
+        let step = running.samples[i + 1] - running.samples[i]
+        let progress = running.samples[i] + step * CGFloat(at - Double(i))
+        let moving = at > 0 && at < Double(last)
+        return (progress, moving ? step * CGFloat(Double(last) / running.duration) : 0)
     }
 
     private func run(_ samples: [CGFloat], duration: Double, on layer: CALayer,
@@ -1931,6 +1983,7 @@ final class CardFold {
             group.isRemovedOnCompletion = false
         }
         layer.add(group, forKey: Self.key)
+        running = (samples, duration)
     }
 
     /// y of the cubic Bézier through (0,0), (x1,y1), (x2,y2), (1,1) at `x`.
@@ -2140,6 +2193,8 @@ final class MessagesScrollRef {
     /// farther than a screen away it starts one screen short. Rows built on
     /// the way change the end; it is read every frame.
     func glideToEnd() {
+        // The momentum's foretold steps would be added to the glide's own.
+        (view as? AppKitScrollView<EmptyView>.Scroller)?.endCoast()
         guard let view, let doc = view.documentView, doc.isFlipped else {
             scrollToEnd()
             return
@@ -2347,6 +2402,7 @@ final class MessagesScrollRef {
     /// Puts the list's end at the bottom of the scroll view now, in the
     /// layout pass that changed its height.
     func scrollToEnd() {
+        (view as? AppKitScrollView<EmptyView>.Scroller)?.endCoast()
         guard let view, let doc = view.documentView else { return }
         let clip = view.contentView
         let height = clip.bounds.height
@@ -2791,6 +2847,13 @@ final class ChatScrollEnd {
     /// the scroll callbacks hold a copy of the view from when they were
     /// installed, and a copy's `isOpen` does not change.
     var isOpen = false
+    /// When the surface last woke (`SurfaceSleep`).
+    private(set) var wokeAt = Date.distantPast
+    private var asleep = false
+    func follow(asleep: Bool) {
+        if self.asleep, !asleep { wokeAt = Date() }
+        self.asleep = asleep
+    }
     /// The last message, while it was an answer still streaming. When it
     /// settles, the growth that follows is its reveal (`revealUntil`).
     var streamingID: UUID?

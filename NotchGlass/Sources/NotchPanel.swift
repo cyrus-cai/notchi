@@ -527,10 +527,31 @@ enum SelectionQuote {
 
     private static let itemTag = "notchi.quoteSelection"
 
-    /// The selection, read through the Services path the text view already
-    /// answers ("Search With Google"), into a private pasteboard so the user's
-    /// clipboard is left alone.
+    /// The text selected in `view`, cut to the length a reply quote carries.
     private static func selectedText(in view: NSView) -> String? {
+        let selected = (view as? NSTextView).map { selection(in: $0) } ?? servicesSelection(in: view)
+        guard let raw = selected else { return nil }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let limit = NotchModel.replyQuoteLimit
+        return text.count > limit ? String(text.prefix(limit)) + "…" : text
+    }
+
+    /// A message's own text view. Read from its text: `NSTextView` writes its
+    /// selection only under the old `NSStringPboardType` name, so asking it for
+    /// `.string` as below always comes back empty.
+    private static func selection(in view: NSTextView) -> String? {
+        let text = view.string as NSString
+        let parts = view.selectedRanges.map(\.rangeValue)
+            .filter { $0.length > 0 && NSMaxRange($0) <= text.length }
+            .map { text.substring(with: $0) }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    /// SwiftUI's selectable text, which has no public selection: read through
+    /// the Services path it answers ("Search With Google"), into a private
+    /// pasteboard so the user's clipboard is left alone.
+    private static func servicesSelection(in view: NSView) -> String? {
         let selector = #selector(NSServicesMenuRequestor.writeSelection(to:types:))
         guard view.responds(to: selector),
               let imp = view.method(for: selector) else { return nil }
@@ -538,12 +559,8 @@ enum SelectionQuote {
         let write = unsafeBitCast(imp, to: Write.self)
         let board = NSPasteboard(name: NSPasteboard.Name("notchi.quoteSelection"))
         board.clearContents()
-        guard write(view, selector, board, [NSPasteboard.PasteboardType.string] as NSArray),
-              let raw = board.string(forType: .string) else { return nil }
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        let limit = NotchModel.replyQuoteLimit
-        return text.count > limit ? String(text.prefix(limit)) + "…" : text
+        guard write(view, selector, board, [NSPasteboard.PasteboardType.string] as NSArray) else { return nil }
+        return board.string(forType: .string)
     }
 
     private final class QuoteAction: NSObject {

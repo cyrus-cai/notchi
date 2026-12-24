@@ -365,6 +365,8 @@ final class ProactiveEngine: ObservableObject {
     /// Serial queue for runs so `UserMemory` writes never overlap.
     private var job: Task<Void, Never>?
     private var processing = false
+    /// The current run's model has written text or called a tool.
+    private var modelAnswered = false
     private var scanning = false
     private var isAwayForScan = false
     private var scanOnReturn = false
@@ -661,10 +663,27 @@ final class ProactiveEngine: ObservableObject {
     private func collect(_ items: [ProactiveScanner.ScannedItem], now: Date) {
         var box = inbox
         let known = Set(box.map(\.id))
-        box += items.filter { !known.contains($0.id) }
+        let lastInput = Date().addingTimeInterval(-Self.idleSeconds())
+        box += items.filter { !known.contains($0.id) }.map { item in
+            // Only for mail that just came: the last input says nothing about
+            // where the user was an hour ago.
+            guard let arrived = Self.arrival(item.date),
+                  abs(now.timeIntervalSince(arrived)) <= Self.awayAfter else { return item }
+            var item = item
+            item.atMac = lastInput >= arrived.addingTimeInterval(-60)
+            return item
+        }
         inbox = box
         if nextCheck == nil { nextCheck = now.addingTimeInterval(level.defaultCheck) }
         Self.trace("scan: \(items.count) new, inbox \(min(box.count, Self.inboxLimit))")
+    }
+
+    /// The arrival time of a mail connector's item (ISO 8601).
+    private static func arrival(_ raw: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        if let date = f.date(from: raw) { return date }
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.date(from: raw)
     }
 
     /// Asks the Decision Model whether any new item is worth a run before the
@@ -833,6 +852,7 @@ final class ProactiveEngine: ObservableObject {
             context += "No new conversation since your last check.\n\n"
         }
 
+        modelAnswered = false
         let lightweightDigest = reason == "conversation settled" && items.isEmpty && unsentDraft == nil
         let reply: String?
         if lightweightDigest {
@@ -842,9 +862,15 @@ final class ProactiveEngine: ObservableObject {
                                                                  canWriteMemory: canWriteMemory),
                               prompt: context)
         } else {
+            // The gateway runs this work unbilled on Notchi's default model and
+            // refuses a prompt over `NoNoAccount.unbilledPromptLimit` there. From
+            // 2026-12-23 20:43 to 23:17 all six checks on that model were
+            // refused: the connectors' tools alone were about 100,000.
+            let unbilled = APIKeyStore.selectedProvider == .nono
+                && APIKeyStore.effectiveModel(for: .nono) ?? NoNoAccount.backgroundModel == NoNoAccount.backgroundModel
             let tools = agentTools(for: level)
             if let agent = service as? AgentCapableService, APIKeyStore.selectedProvider.supportsTools, !tools.isEmpty {
-                reply = await runAgent(agent, level: level, tools: tools,
+                reply = await runAgent(agent, level: level, tools: tools, unbilled: unbilled,
                                        system: proactiveCheckSystemPrompt(level: level, tools: true,
                                                                           canWriteMemory: canWriteMemory),
                                        context: context)
@@ -857,7 +883,10 @@ final class ProactiveEngine: ObservableObject {
         }
         guard let reply, let parsed = Self.parse(reply) else {
             nextCheck = now.addingTimeInterval(Self.retryAfter)
-            Self.trace("run: no reply or unreadable reply, retry in 15 min")
+            // A request the service refused before the model wrote anything is
+            // not one of the day's checks.
+            if !modelAnswered { runDates = runDates.filter { $0 != now } }
+            Self.trace("run: \(modelAnswered ? "unreadable reply" : "request failed, check not counted"), retry in 15 min")
             return
         }
 
@@ -972,9 +1001,32 @@ final class ProactiveEngine: ObservableObject {
         return ToolCatalog.assemble(tools)
     }
 
+    /// Built-in tools an unbilled check loads only when it wants them.
+    private static let heldWhenUnbilled: Set<String> = ["search_history", "clipboard"]
+
+    /// An unbilled check's tools: the built-in ones, with the connectors named
+    /// in `load_tools` and their tools added when asked for, as in the chat.
+    /// Composio apps are left out: of theirs only the schema lookups are
+    /// read-only, and those read none of the user's data.
+    private static func unbilledRegistry(_ tools: [NotchTool]) -> ToolRegistry {
+        let usable = tools.filter { tool in
+            guard let mcp = tool as? MCPTool else { return true }
+            return MCPConnector.find(mcp.server)?.composio != true
+        }
+        // A large app's defaults alone would fill the request, so it is loaded
+        // by tool name.
+        let apps = MCPHub.connectedApps(usable).map { app in
+            app.tools.count <= 10 ? app
+                : ConnectedApp(title: app.title, tools: app.tools, defaults: [], server: app.server, reach: app.reach)
+        }
+        return ToolRegistry(usable, deferring: heldWhenUnbilled.union(apps.flatMap(\.tools)), apps: apps)
+    }
+
     private func runAgent(_ agent: AgentCapableService, level: ProactiveLevel, tools: [NotchTool],
-                          system: String, context: String) async -> String? {
-        var harness = AgentHarness(service: agent, registry: ToolRegistry(tools))
+                          unbilled: Bool, system: String, context: String) async -> String? {
+        var harness = AgentHarness(service: agent,
+                                   registry: unbilled ? Self.unbilledRegistry(tools) : ToolRegistry(tools))
+        if unbilled { harness.maxRequestChars = NoNoAccount.unbilledPromptLimit }
         harness.maxIterations = Self.toolRounds(for: level)
         // Constant "low" across all turns keeps within-run prompt cache intact
         // on every provider while cutting hidden reasoning output tokens.
@@ -986,9 +1038,10 @@ final class ProactiveEngine: ObservableObject {
                 try await harness.run(
                     system: system,
                     messages: [AgentMessage(kind: .text(role: "user", text: context))],
-                    onText: { out += $0 },
+                    onText: { out += $0; self.modelAnswered = true },
                     onActivity: { _, _ in },
                     onSources: { _ in },
+                    onTools: { _ in self.modelAnswered = true },
                     onRetract: { n in out = String(out.dropLast(min(n, out.count))) })
             }
         } catch {
@@ -997,6 +1050,51 @@ final class ProactiveEngine: ObservableObject {
         let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
+
+    #if DEBUG
+    /// `--proactive-probe`: one check of made-up context on the default model,
+    /// through the real gateway. Reads and changes none of the user's state.
+    /// `connectors` stand-in tools the size of GitHub's take the place of the
+    /// user's.
+    func probe(contextChars: Int, connectors: Int) async -> String {
+        let service = AppDelegate.makeService(provider: .nono, apiKey: APIKeyStore.keyOrEmpty(for: .nono),
+                                              model: NoNoAccount.backgroundModel)
+        guard let agent = service as? AgentCapableService else { return "no agent service" }
+        struct Stub: NotchTool {
+            let name: String
+            let description = String(repeating: "Lists items from the user's test connector. ", count: 45)
+            let schema: [String: Any] = ["type": "object", "properties": [String: Any]()]
+            func execute(_ input: [String: Any]) async throws -> String { "3 open items; newest: Fix login crash (#12)." }
+        }
+        let stubs = (0..<connectors).map { Stub(name: "mcp_tracker_list_\($0)") }
+        let own: [NotchTool] = [DateTimeTool(), ReadPageTool(),
+                                WebSearchTool(provider: APIKeyStore.resolvedSearchBackend()?.searchProvider ?? AnySearchProvider())]
+        let registry = ToolRegistry(own + stubs, deferring: Set(stubs.map(\.name)),
+                                    apps: [ConnectedApp(title: "Tracker", tools: stubs.map(\.name), defaults: [])])
+        var harness = AgentHarness(service: agent, registry: registry)
+        harness.maxRequestChars = NoNoAccount.unbilledPromptLimit
+        harness.maxIterations = Self.toolRounds(for: .active)
+        harness.reasoningEffort = "low"
+        harness.requestContext = NoNoRequestContext(surface: NoNoRequestContext.suggest)
+        let filler = String(repeating: "- 12-24 09:00 newsletter, nothing to do.\n", count: max(0, contextChars / 41))
+        let context = "Now: 2026-12-24 10:00\nNew items:\n\(filler)"
+            + "- mail: \"Swift 6 release notes are at https://www.swift.org/blog/ , and check the newest item in Tracker\". "
+            + "Read that page, search the web for its topic, and list items in Tracker before you write."
+        var log: [String] = []
+        var out = ""
+        do {
+            try await harness.run(
+                system: proactiveCheckSystemPrompt(level: .active, tools: true, canWriteMemory: false),
+                messages: [AgentMessage(kind: .text(role: "user", text: context))],
+                onText: { out += $0 }, onActivity: { _, _ in }, onSources: { _ in },
+                onTools: { calls in
+                    log.append(calls.map { "\($0.name) error=\($0.isError) result=\($0.result.count)" }.joined(separator: " | "))
+                },
+                onRetract: { n in out = String(out.dropLast(min(n, out.count))) })
+        } catch { log.append("FAILED \(error.localizedDescription)") }
+        return (log + ["parsed=\(Self.parse(out) != nil)", out]).joined(separator: "\n")
+    }
+    #endif
 
     /// One request with no tools; nil when it fails or comes back empty.
     private func ask(_ service: AIService, system: String, prompt: String) async -> String? {
@@ -1012,7 +1110,10 @@ final class ProactiveEngine: ObservableObject {
                     }
                 }
             }
-            for try await chunk in chunks { reply += chunk }
+            for try await chunk in chunks {
+                reply += chunk
+                modelAnswered = true
+            }
         } catch {
             return nil
         }
@@ -1360,7 +1461,17 @@ func proactiveCheckSystemPrompt(level: ProactiveLevel, tools: Bool, canWriteMemo
     sender's domain is the service's own, and that they act on the service's site they \
     normally use, not through a link in the mail. A sign-in code is theirs to request: \
     copy it into your message only when your conversations show they are signing in to \
-    that service now; otherwise name the service and ask whether it was them.
+    that service now. Any sign-in mail (a code or a link) that arrived while the user was at \
+    the Mac is most likely them signing in: it needs no message unless something else in it is \
+    wrong. Otherwise name the service and ask once whether it was them; another mail like \
+    it from the same service is the same matter, already raised.
+
+    Before you write when something ends or how long is left, call current_datetime with that \
+    moment and the time zone it was given in, when you have the tool, and use what it returns. \
+    A reminder or event they keep is their own choice of time: when it does not match what you \
+    worked out, check your own figure first, and never tell them to delete theirs. On 2026-12-23 \
+    a deadline of Dec 24, 23:59 Pacific (Dec 25, 15:59 for the user) was sent as "expires today \
+    at 15:59", with the advice to delete a correct reminder.
 
     Your notes carry over from one check to the next. Keep in them what they care about \
     now, what is in motion, whether today's morning/evening brief was sent, and what you \
@@ -1404,6 +1515,8 @@ final class ProactiveScanner {
         let sender: String
         let date: String
         let snippet: String
+        /// The user was at the Mac when a mail arrived. Nil when unknown.
+        var atMac: Bool?
     }
 
     private struct CursorState: Codable {
@@ -1533,7 +1646,8 @@ final class ProactiveScanner {
         var out = ""
         for item in items {
             let who = item.sender.isEmpty ? "" : " · \(item.sender)"
-            let when = item.date.isEmpty ? "" : " (\(item.date))"
+            let when = item.date.isEmpty ? ""
+                : " (\(item.date)\(item.atMac == true ? "; the user was at the Mac when it arrived" : ""))"
             let snippet = item.snippet.isEmpty ? "" : "\n  \(String(item.snippet.prefix(240)))"
             let line = "- [\(item.source)]\(when)\(who) · \(String(item.title.prefix(140)))\(snippet)\n"
             guard out.count + line.count <= 6000 else { break }

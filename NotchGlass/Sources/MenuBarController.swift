@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 import SwiftUI
 
@@ -47,12 +48,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         /// Island screen). That panel has no resting island to hover, so this
         /// item and the summon shortcut are the only ways to open it.
         var isRequired: () -> Bool
+        /// What the capsule shows, read four times a second while work runs.
+        var activity: () -> MenuBarActivity
     }
 
     private enum ImageState: Equatable {
         case staticMark
         case staticFace
         case blankFace
+        /// The user's own picture of the bot, by its `BotAvatar.id`.
+        case picture(String)
     }
 
     private var statusItem: NSStatusItem?
@@ -88,17 +93,82 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var topEdgeMonitor: Any?
     /// Pauses the 20 Hz eye animation while the menu bar icon is occluded/hidden.
     private var occlusionObserver: NSObjectProtocol?
+    /// Redraws the icon after the menu bar places or moves it, or the
+    /// displays change.
+    private var placementObserver: AnyCancellable?
+    /// Redraws the icon when the user changes or removes the bot's picture.
+    private var pictureObserver: AnyCancellable?
+
+    /// The open capsule, nil while the item is the icon alone.
+    private var capsule: MenuBarCapsuleView?
+    private var capsuleClosing = false
+    /// Work the capsule may show is running (`setBusy`).
+    private var busy = false
+    private var activityTimer: Timer?
+    private var lengthTimer: Timer?
+    /// When this stretch of activity began, when the current line came up,
+    /// when the capsule last changed width, and when the activity stopped.
+    private var activeSince: Date?
+    private var lineSince = Date.distantPast
+    private var widenedAt = Date.distantPast
+    private var quietSince: Date?
+    /// The text area's width now. It only grows while the capsule is open, so
+    /// the icons to the left do not move back and forth.
+    private var capsuleTextWidth: CGFloat = 0
+    /// The widest text area this run's menu bar has room for; nil until measured.
+    private var textLimit: CGFloat?
+    /// The capsule did not fit in the menu bar: it stays closed for this run.
+    private var capsuleBlocked = false
+    /// The resting item's window width, and its icon's center from the left.
+    private var restWidth: CGFloat = 36
+    private var restInset: CGFloat = 18
+    #if DEBUG
+    /// Stands in for the real activity (`OffscreenSettingsShot`, `capsule=`).
+    static weak var sampled: MenuBarController?
+    var sampleActivity: MenuBarActivity? { didSet { setBusy(sampleActivity != nil) } }
+    #endif
 
     init(actions: Actions) {
         self.actions = actions
         super.init()
+        #if DEBUG
+        Self.sampled = self
+        #endif
+        // `@Published` sends before the value is stored; the hop reads it after.
+        pictureObserver = BotAvatar.shared.$image.dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.apply() } }
+    }
+
+    /// A newly placed status item can show the 2x drawing scaled down on a 1x
+    /// display. A redraw after placement gives each display its own drawing,
+    /// which `pictureIcon` needs to center the picture at 1x.
+    private func redrawWhenPlaced(_ window: NSWindow) {
+        let center = NotificationCenter.default
+        placementObserver = Publishers.MergeMany(
+            center.publisher(for: NSWindow.didChangeOcclusionStateNotification, object: window),
+            center.publisher(for: NSWindow.didMoveNotification, object: window),
+            center.publisher(for: NSWindow.didChangeScreenNotification, object: window),
+            center.publisher(for: NSApplication.didChangeScreenParametersNotification)
+        )
+        .debounce(for: .seconds(0.7), scheduler: DispatchQueue.main)
+        .sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.statusItem?.button?.needsDisplay = true }
+        }
     }
 
     /// The status item's frame on screen, nil while it is not installed. The
     /// menu bar chat hangs under it.
     var statusItemFrame: NSRect? {
         guard let window = statusItem?.button?.window, window.isVisible else { return nil }
-        return window.frame
+        var frame = window.frame
+        // The card hangs under the resting icon: the capsule closes as the card
+        // opens, and the menu bar keeps the item's right edge in place.
+        if capsule != nil {
+            frame.origin.x = frame.maxX - restWidth
+            frame.size.width = restWidth
+        }
+        return frame
     }
 
     // MARK: - Presence
@@ -111,15 +181,23 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if MenuBarIconVisibility.current == .shown || actions.isForceTouchDisabled()
             || actions.isRequired() {
             install()
-            if eyesLayer == nil {
-                setButtonImage(MenuBarIconStyle.current == .face ? .staticFace : .staticMark)
-            } else {
-                setButtonImage(.blankFace)
-            }
+            showRestingIcon()
         } else {
             remove()
         }
         updateAnimation()
+    }
+
+    /// The icon while nothing moves: the user's own picture when there is one,
+    /// else the style's glyph.
+    private var restingImage: ImageState {
+        if BotAvatar.shared.image != nil { return .picture(BotAvatar.shared.id) }
+        return MenuBarIconStyle.current == .face ? .staticFace : .staticMark
+    }
+
+    private func showRestingIcon() {
+        setButtonImage(eyesLayer == nil && capsule == nil ? restingImage : .blankFace)
+        syncCapsuleIcon()
     }
 
     private func setButtonImage(_ state: ImageState) {
@@ -129,6 +207,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         case .staticMark: button.image = Self.staticMarkIcon
         case .staticFace: button.image = Self.staticFaceIcon
         case .blankFace:  button.image = Self.blankFaceIcon
+        case .picture:    button.image = BotAvatar.shared.image.map(Self.pictureIcon)
         }
     }
 
@@ -146,6 +225,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         } ?? false
         let canAnimate = statusItem != nil
             && MenuBarIconStyle.current == .face
+            && BotAvatar.shared.image == nil
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             && windowVisible
         if canAnimate && workMood != nil {
@@ -170,7 +250,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         displayLink = nil
         lastBlobs = nil
         removeEyesLayer()
-        setButtonImage(MenuBarIconStyle.current == .face ? .staticFace : .staticMark)
+        showRestingIcon()
     }
 
     @objc private func tick() {
@@ -195,17 +275,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             let tint = CALayer()
             let mask = CALayer()
             let size = Self.faceSize
-            tint.frame = CGRect(x: ((button.bounds.width - size.width) / 2).rounded(),
-                                y: ((button.bounds.height - size.height) / 2).rounded(),
-                                width: size.width, height: size.height)
-            tint.autoresizingMask = [.layerMinXMargin, .layerMaxXMargin,
-                                     .layerMinYMargin, .layerMaxYMargin]
+            tint.bounds = CGRect(origin: .zero, size: size)
+            tint.zPosition = 1
             mask.frame = tint.bounds
             tint.mask = mask
             host.addSublayer(tint)
             eyesLayer = tint
             eyesMask = mask
             eyesAppearance = nil
+            placeEyes()
+            syncCapsuleIcon()
         }
         guard let tint = eyesLayer, let mask = eyesMask else { return }
         let scale = button.window?.backingScaleFactor ?? 2
@@ -215,11 +294,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if appearance.name != eyesAppearance {
             eyesAppearance = appearance.name
             appearance.performAsCurrentDrawingAppearance {
-                tint.backgroundColor = NSColor.labelColor.cgColor
+                tint.backgroundColor = capsule == nil ? NSColor.labelColor.cgColor : MenuBarCapsuleView.ink
             }
         }
         mask.contentsScale = scale
         mask.contents = Self.faceMask(blobs, scale: scale)
+        CATransaction.commit()
+    }
+
+    /// Centers the eyes on the icon's place: the button's middle, or the
+    /// capsule's left end.
+    private func placeEyes() {
+        guard let tint = eyesLayer, let button = statusItem?.button else { return }
+        let size = Self.faceSize
+        let midX = capsule?.iconInset ?? button.bounds.midX
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tint.frame = CGRect(x: (midX - size.width / 2).rounded(),
+                            y: ((button.bounds.height - size.height) / 2).rounded(),
+                            width: size.width, height: size.height)
         CATransaction.commit()
     }
 
@@ -230,20 +323,240 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         eyesAppearance = nil
     }
 
+    // MARK: - Capsule
+
+    /// Whether work the capsule may show is running.
+    func setBusy(_ on: Bool) {
+        guard on != busy else { return }
+        busy = on
+        guard on else { return }
+        capsuleBlocked = false
+        textLimit = capsule == nil ? nil : textLimit
+        guard activityTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.readActivity() }
+        }
+        timer.tolerance = 0.05
+        RunLoop.main.add(timer, forMode: .common)
+        activityTimer = timer
+    }
+
+    private func readActivity() {
+        var activity = busy ? actions.activity() : .none
+        #if DEBUG
+        if let sampleActivity { activity = sampleActivity }
+        #endif
+        guard statusItem != nil, !capsuleBlocked else { activity = .covered; return settle(activity) }
+        let now = Date()
+        if capsule != nil, !capsuleClosing, now.timeIntervalSince(widenedAt) > MenuBarCapsuleView.motion + 0.6, !isItemVisible {
+            // The system hid the item because it no longer fits.
+            capsuleBlocked = true
+            return closeCapsule()
+        }
+        settle(activity)
+    }
+
+    private func settle(_ activity: MenuBarActivity) {
+        let now = Date()
+        let line: String, isQuestion: Bool
+        switch activity {
+        case .covered:
+            activeSince = nil
+            closeCapsule()
+            return endTimerIfIdle()
+        case .none:
+            // A short gap: the answer often writes a line and goes on to
+            // another tool.
+            let since = quietSince ?? now
+            quietSince = since
+            if capsule == nil || now.timeIntervalSince(since) >= (busy ? 1.5 : 0.6) {
+                activeSince = nil
+                closeCapsule()
+            }
+            return endTimerIfIdle()
+        case .step(let text): line = text; isQuestion = false
+        case .question(let text): line = text; isQuestion = true
+        }
+        quietSince = nil
+        let since = activeSince ?? now
+        activeSince = since
+        guard !capsuleClosing else { return }
+        if let capsule {
+            guard line != capsule.text, isQuestion || now.timeIntervalSince(lineSince) >= 1.5 else { return }
+            lineSince = now
+            widen(for: line)
+            capsule.show(line)
+        } else {
+            measureRoom()
+            guard now.timeIntervalSince(since) >= 1, let textLimit, isItemVisible else { return }
+            guard textLimit >= MenuBarCapsuleView.minTextWidth else { capsuleBlocked = true; return }
+            openCapsule(line)
+        }
+    }
+
+    private func endTimerIfIdle() {
+        guard !busy, capsule == nil else { return }
+        activityTimer?.invalidate()
+        activityTimer = nil
+        activeSince = nil
+        quietSince = nil
+        textLimit = nil
+        measuring = false
+    }
+
+    private var isItemVisible: Bool {
+        statusItem?.button?.window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
+    }
+
+    private var measuring = false
+
+    private func measureRoom() {
+        guard textLimit == nil, !measuring, let window = statusItem?.button?.window else { return }
+        measuring = true
+        MenuBarRoom.measure(own: window.frame) { [weak self] room in
+            guard let self, self.measuring else { return }
+            self.measuring = false
+            let most = MenuBarCapsuleView.maxTextWidth
+            guard let room else { self.textLimit = most; return }
+            // What the capsule adds to the resting item around the text. The
+            // system adds 10pt around an item of a set length.
+            let extra = MenuBarCapsuleView.length(textWidth: 0, iconInset: self.capsuleIconInset,
+                                                  iconHalf: self.capsuleIconHalf) + 10 - window.frame.width
+            self.textLimit = min(most, (room - extra).rounded(.down))
+        }
+    }
+
+    /// The moving eyes reach further to the side than a round picture.
+    private var capsuleIconHalf: CGFloat {
+        BotAvatar.shared.image == nil && MenuBarIconStyle.current == .face ? 13 : 11
+    }
+    /// From the button's left edge.
+    private var capsuleIconInset: CGFloat { capsuleIconHalf + MenuBarCapsuleView.sideMargin }
+    /// From the icon's place in the capsule to its resting place. The window
+    /// goes 5pt past the button once the item has a set length.
+    private var capsuleShift: CGFloat { restInset - 5 - capsuleIconInset }
+
+    private func openCapsule(_ line: String) {
+        guard let button = statusItem?.button, let window = button.window else { return }
+        restWidth = window.frame.width
+        restInset = button.convert(button.bounds, to: nil).midX
+        let view = MenuBarCapsuleView(frame: button.bounds)
+        view.autoresizingMask = [.width, .height]
+        capsule = view
+        view.iconHalf = capsuleIconHalf
+        view.iconInset = capsuleIconInset
+        capsuleTextWidth = 0
+        lineSince = Date()
+        button.wantsLayer = true
+        showRestingIcon()
+        widen(for: line)
+        view.frame = button.bounds
+        view.show(line)
+        button.addSubview(view)
+        placeEyes()
+        eyesAppearance = nil
+        view.open(shift: capsuleShift)
+        if let eyesLayer {
+            MenuBarCapsuleView.slide(eyesLayer, from: capsuleShift, to: 0, after: MenuBarCapsuleView.slideLag)
+        }
+    }
+
+    private func widen(for line: String) {
+        guard let capsule else { return }
+        let width = min(MenuBarCapsuleView.width(of: line), textLimit ?? MenuBarCapsuleView.maxTextWidth)
+        guard width > capsuleTextWidth else { return }
+        capsuleTextWidth = width
+        widenedAt = Date()
+        let length = MenuBarCapsuleView.length(textWidth: width, iconInset: capsule.iconInset,
+                                               iconHalf: capsule.iconHalf)
+        capsule.targetLength = length
+        setLength(to: length)
+    }
+
+    /// Moves the item's length to `target` in steps over
+    /// `MenuBarCapsuleView.motion`, so the items beside it start and stop slowly.
+    private func setLength(to target: CGFloat, then: (() -> Void)? = nil) {
+        lengthTimer?.invalidate()
+        lengthTimer = nil
+        guard let item = statusItem else { return }
+        // A set length adds 10pt around the button (`restWidth` is the window's).
+        let from = item.length > 0 ? item.length : restWidth - 10
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            item.length = target
+            then?()
+            return
+        }
+        let start = CACurrentMediaTime()
+        let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, let item = self.statusItem else { return timer.invalidate() }
+                let t = min(1, (CACurrentMediaTime() - start) / MenuBarCapsuleView.motion)
+                let next = (from + (target - from) * MenuBarCapsuleView.eased(t)).rounded()
+                if next != item.length { item.length = next }
+                guard t >= 1 else { return }
+                timer.invalidate()
+                self.lengthTimer = nil
+                then?()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        lengthTimer = timer
+    }
+
+    private func closeCapsule() {
+        guard let capsule, !capsuleClosing else { return }
+        capsuleClosing = true
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, isItemVisible else { return dropCapsule() }
+        capsule.close(shift: capsuleShift)
+        if let eyesLayer { MenuBarCapsuleView.slide(eyesLayer, from: 0, to: capsuleShift, after: 0) }
+        setLength(to: restWidth - 10) { [weak self] in self?.dropCapsule() }
+    }
+
+    private func dropCapsule() {
+        guard let capsule else { return }
+        lengthTimer?.invalidate()
+        lengthTimer = nil
+        capsule.removeFromSuperview()
+        self.capsule = nil
+        capsuleClosing = false
+        activeSince = nil
+        quietSince = nil
+        // The icons beside it may change before the next one opens.
+        textLimit = nil
+        statusItem?.length = NSStatusItem.variableLength
+        showRestingIcon()
+        eyesLayer?.removeAnimation(forKey: "slide")
+        eyesAppearance = nil
+        placeEyes()
+    }
+
+    /// The capsule draws the icon itself, except while the eyes move.
+    private func syncCapsuleIcon() {
+        guard let capsule else { return }
+        switch restingImage {
+        case .picture: capsule.icon = BotAvatar.shared.image.map(Self.pictureIcon)
+        case .staticMark: capsule.icon = Self.staticMarkIcon
+        default: capsule.icon = Self.staticFaceIcon
+        }
+        capsule.showsIcon = eyesLayer == nil
+    }
+
     private func install() {
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.imagePosition = .imageOnly
-            button.toolTip = "Notchi"
+            // On a 24pt menu bar the picture's glow is cut, not the picture shrunk.
+            button.imageScaling = .scaleNone
             button.setAccessibilityLabel("Notchi")
             button.target = self
             button.action = #selector(statusItemClicked)
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
         statusItem = item
-        setButtonImage(MenuBarIconStyle.current == .face ? .staticFace : .staticMark)
+        setButtonImage(restingImage)
         if let window = item.button?.window {
+            redrawWhenPlaced(window)
             occlusionObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
             ) { [weak self] _ in
@@ -263,9 +576,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         occlusionObserver = nil
         if let topEdgeMonitor { NSEvent.removeMonitor(topEdgeMonitor) }
         topEdgeMonitor = nil
+        dropCapsule()
         removeEyesLayer()
         NSStatusBar.system.removeStatusItem(item)
         statusItem = nil
+        placementObserver = nil
         appliedImageState = nil
     }
 
@@ -334,6 +649,41 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             return true
         }
         icon.isTemplate = true
+        return icon
+    }
+
+    /// The user's own picture as an 18pt circle, in its own colors (not a
+    /// template), with a soft glow around it: white on a dark menu bar, a gray
+    /// shade on a light one, where white would not show.
+    static func pictureIcon(_ picture: CGImage) -> NSImage {
+        let icon = NSImage(size: NSSize(width: 26, height: 26), flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            // On a 1x display AppKit rounds the button's half-point offset up,
+            // which puts the picture 1px above the other menu bar icons.
+            if abs(ctx.userSpaceToDeviceSpaceTransform.d) < 1.5 { ctx.translateBy(x: 0, y: -1) }
+            let radius: CGFloat = 9
+            let dark = NSAppearance.currentDrawing()
+                .bestMatch(from: [.aqua, .darkAqua, .vibrantLight, .vibrantDark])
+                .map { $0 == .darkAqua || $0 == .vibrantDark } ?? true
+            let color = dark ? NSColor.white : NSColor.black
+            let strength: CGFloat = dark ? 0.45 : 0.24
+            let stops: [(at: CGFloat, alpha: CGFloat)] = [(0, 1), (0.25, 0.56), (0.5, 0.25), (0.75, 0.06), (1, 0)]
+            if let glow = CGGradient(
+                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colors: stops.map { color.withAlphaComponent($0.alpha * strength).cgColor } as CFArray,
+                locations: stops.map(\.at)) {
+                let center = CGPoint(x: rect.midX, y: rect.midY)
+                ctx.drawRadialGradient(glow, startCenter: center, startRadius: radius - 0.5,
+                                       endCenter: center, endRadius: radius + 3, options: [])
+            }
+            let circle = rect.insetBy(dx: rect.width / 2 - radius, dy: rect.height / 2 - radius)
+            ctx.interpolationQuality = .high
+            ctx.addEllipse(in: circle)
+            ctx.clip()
+            ctx.draw(picture, in: circle)
+            return true
+        }
+        icon.isTemplate = false
         return icon
     }
 
@@ -565,7 +915,8 @@ enum MenuBarIconVisibility: String, CaseIterable, Identifiable {
 }
 
 /// What the menu bar icon draws. It follows the app icon (`AppIconStyle`):
-/// the face's two eyes for Eyes, the mark for the others.
+/// the face's two eyes for Eyes, the mark for the others. The user's own
+/// picture of the bot (`BotAvatar`) replaces either.
 enum MenuBarIconStyle {
     case mark
     case face

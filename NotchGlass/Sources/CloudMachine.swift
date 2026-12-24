@@ -1952,7 +1952,7 @@ struct CloudMachineTool: NotchTool {
                                                   "type", "key", "scroll", "back", "show_element"]],
             "url": ["type": "string", "description": "action=browse: the page to open."],
             "index": ["type": "integer",
-                      "description": "click, fill, select, scroll, show_element: the element's number in the latest page state."],
+                      "description": "click, fill, select, show_element: the element's number in the latest page state. scroll: only to move the list or panel that element is in; leave it out to move the page."],
             "fields": ["type": "array",
                        "items": ["type": "object",
                                  "properties": ["index": ["type": "integer"], "text": ["type": "string"]],
@@ -2028,8 +2028,8 @@ struct CloudMachineTool: NotchTool {
     is done. Open a page once: to see more of it use page_state find=<words> or scroll, or read the saved \
     result file named in the earlier result. Never use a search engine in this browser.
     - Several pages you only need to read (profiles, posts, listings): send their browse calls together \
-    in one step, with nothing else from this tool in it. They open at the same time; you can go on working \
-    only in the last one.
+    in one step, with nothing else from this tool in it. They open at the same time. All but the last \
+    come back whole, and their tabs are closed; you can go on working only in the last one.
     - Fill the user's own details (name, ID or passport number, birthday, address, phone, email) from \
     memory, their files and their photos without asking; ask only for a detail found nowhere. A site that \
     wants a new password: credentials action=generate makes one and returns a {{cred:…}} reference; fill \
@@ -4577,9 +4577,15 @@ async function pickTarget() {
 // number is never reused by another page in the same browser session. On
 // 2026-11-30 a model clicked 508 and 68 taken from earlier pages; a new page
 // that reused those numbers would have pressed something else without a word.
-const SNAPSHOT = String.raw`((base) => {
+//
+// Lists what lies from one screen above to two screens below the visible part,
+// or with `whole` everything in the document. `whole` is for a page whose tab
+// closes after this read: nothing can be scrolled or searched there later. On
+// 2026-12-23 12:42 an x.com article opened aside came back with 3,718
+// characters not listed, and it was opened a second time to read them.
+const SNAPSHOT = String.raw`((base, whole) => {
   const W = window;
-  const TEXT_MAX = 1500;
+  const TEXT_MAX = whole ? 100000 : 1500;
   if (!W.__notchiNext) {
     let max = 0;
     document.querySelectorAll('[data-notchi]').forEach((e) => { max = Math.max(max, +e.dataset.notchi || 0); });
@@ -4588,6 +4594,7 @@ const SNAPSHOT = String.raw`((base) => {
   W.__notchiDesc = W.__notchiDesc || {};
   const out = [];
   const vh = innerHeight, vw = innerWidth;
+  const above = whole ? -Infinity : -vh, under = whole ? Infinity : 2 * vh;
   const INTERACTIVE = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[role=searchbox],[contenteditable=""],[contenteditable=true],[onclick],[tabindex]:not([tabindex="-1"]),iframe,label[for]';
   const visible = (el, r) => {
     if (r.width < 1 && r.height < 1) return false;
@@ -4638,13 +4645,13 @@ const SNAPSHOT = String.raw`((base) => {
         // A paragraph is listed whole up to TEXT_MAX characters. On 2026-12-20
         // 12:37 every paragraph of an x.com article was cut at 200 characters
         // mid-word, and the answer said the article had only half loaded.
-        const whole = clean(node.textContent, 100000);
-        const text = whole.length > TEXT_MAX ? whole.slice(0, TEXT_MAX) + '…' : whole;
+        const full = clean(node.textContent, 100000);
+        const text = full.length > TEXT_MAX ? full.slice(0, TEXT_MAX) + '…' : full;
         if (!text || text === lastText) continue;
         const r = p.getBoundingClientRect();
         if (!visible(p, r)) continue;
-        if (r.top + dy > 2 * vh) { below += whole.length; continue; }
-        if (r.bottom + dy < -vh) continue;
+        if (r.top + dy > under) { below += full.length; continue; }
+        if (r.bottom + dy < above) continue;
         const inter = p.closest(INTERACTIVE);
         if (inter && seenInteractive.has(inter)) continue;
         lastText = text;
@@ -4665,7 +4672,7 @@ const SNAPSHOT = String.raw`((base) => {
         shown = !!box && visible(box, box.getBoundingClientRect());
       }
       if (!shown) continue;
-      if (r.bottom + dy < -vh || r.top + dy > 2 * vh) continue;
+      if (r.bottom + dy < above || r.top + dy > under) continue;
       if (role === 'label' && el.control) continue;
       if (!el.dataset.notchi) el.dataset.notchi = String(W.__notchiNext++);
       W.__notchiDesc[el.dataset.notchi] = { tag: el.tagName.toLowerCase(),
@@ -4719,7 +4726,7 @@ const SNAPSHOT = String.raw`((base) => {
   }).map((o) => o.line);
   const sy = Math.round(scrollY), total = Math.round(document.documentElement.scrollHeight);
   const head = 'Page: ' + document.title + '\nURL: ' + location.href
-    + (total > vh + 10 ? '\nScrolled ' + sy + ' of ' + Math.max(0, total - vh) + ' px' : '')
+    + (!whole && total > vh + 10 ? '\nScrolled ' + sy + ' of ' + Math.max(0, total - vh) + ' px' : '')
     + (below > 200 ? '\nNot listed: about ' + below + ' characters of text further down. find=<words> searches '
       + 'all of it; action=scroll lists it.' : '');
   const focus = document.activeElement && document.activeElement !== document.body
@@ -4827,6 +4834,54 @@ const LOCATE = String.raw`((n, scroll) => {
   return { x, y, w: r.width, h: r.height, tag, type, role: el.getAttribute('role') || '',
            checked, value: 'value' in el ? String(el.value) : (el.isContentEditable ? el.innerText : null),
            name: (el.getAttribute('aria-label') || el.innerText || el.value || '').trim().slice(0, 60) };
+})`;
+
+// Scrolls one screen and returns what moved and by how much. The element that
+// scrolls is found here, not assumed: with a number, the nearest ancestor of
+// that element with something to scroll (the element included); without one,
+// the page, or the largest scrolling panel when the page itself does not move,
+// as in apps whose content scrolls inside a fixed frame. On 2026-12-23 12:42
+// scroll index=433, a Close button, called scrollBy on the button, moved
+// nothing and returned "Scrolled down."; the model gave up on the article.
+const SCROLL = String.raw`((n, dir) => {
+  const el = n === null ? null : ${ELEMENT}(n);
+  if (n !== null && !el) return null;
+  const rootOf = (d) => d.scrollingElement || d.documentElement;
+  const range = (e) => Math.max(0, e.scrollHeight - e.clientHeight);
+  const isRoot = (e) => e === rootOf(e.ownerDocument);
+  const scrolls = (e) => range(e) > 4 && e.clientHeight > 0
+    && (isRoot(e) || /^(auto|scroll|overlay)$/.test(getComputedStyle(e).overflowY));
+  const parentOf = (e) => e.parentElement || (e.getRootNode().host) || e.ownerDocument.defaultView?.frameElement || null;
+  const move = (e) => {
+    const before = e.scrollTop;
+    e.scrollBy({ top: dir * e.clientHeight * 0.9, behavior: 'instant' });
+    return { moved: Math.round(e.scrollTop - before), at: Math.round(e.scrollTop), max: range(e),
+             page: e === rootOf(document) };
+  };
+  if (el) {
+    for (let e = el; e; e = parentOf(e)) if (scrolls(e)) return move(e);
+  }
+  const page = rootOf(document);
+  const first = scrolls(page) ? move(page) : { moved: 0, at: 0, max: 0, page: true };
+  if (first.moved || el) return first;
+  let best = null, size = 0;
+  const scan = (root, x0, y0, x1, y1) => {
+    for (const e of root.querySelectorAll('*')) {
+      if (e.shadowRoot) scan(e.shadowRoot, x0, y0, x1, y1);
+      const r = e.getBoundingClientRect();
+      const w = Math.min(r.right + x0, x1) - Math.max(r.left + x0, 0);
+      const h = Math.min(r.bottom + y0, y1) - Math.max(r.top + y0, 0);
+      if (w <= 0 || h <= 0) continue;
+      if (e.tagName === 'IFRAME') {
+        try { if (e.contentDocument) scan(e.contentDocument, x0 + r.left, y0 + r.top, x1, y1); } catch {}
+      }
+      if (e === page || !scrolls(e) || getComputedStyle(e).visibility === 'hidden') continue;
+      const left = dir > 0 ? range(e) - e.scrollTop : e.scrollTop;
+      if (left > 1 && w * h > size) { best = e; size = w * h; }
+    }
+  };
+  scan(document, 0, 0, innerWidth, innerHeight);
+  return best && size > innerWidth * innerHeight * 0.1 ? move(best) : first;
 })`;
 
 // The option whose words match `want` in the drawn list that drop-down `n`
@@ -4982,6 +5037,22 @@ class Browser {
     return box;
   }
 
+  async scroll(index, dir) {
+    const n = index === undefined ? 'null' : JSON.stringify(String(index));
+    const s = await this.eval(`${SCROLL}(${n}, ${dir})`);
+    if (!s) await this.locate(index, false);
+    const what = s.page ? 'The page' : 'The panel';
+    if (s.moved) {
+      return `Scrolled ${dir < 0 ? 'up' : 'down'} ${Math.abs(s.moved)} px. ${what} is at ${s.at} of ${s.max} px.`;
+    }
+    if (s.max <= 4) return 'Nothing moved: there is nothing to scroll here. Do not scroll again.';
+    const end = dir > 0 ? s.at >= s.max - 2 : s.at <= 2;
+    return end
+      ? `Nothing moved: ${what.toLowerCase()} is already at its ${dir > 0 ? 'bottom' : 'top'}. Do not scroll further this way.`
+      : `Nothing moved: ${what.toLowerCase()} is at ${s.at} of ${s.max} px and does not scroll now, probably because `
+        + 'something open on top of it holds it. Close that first, or read the text with page_state find=<words>.';
+  }
+
   async mouse(x, y, count = 1) {
     await this.page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
     await this.page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: count });
@@ -5020,10 +5091,10 @@ class Browser {
     }
   }
 
-  async snapshot() {
+  async snapshot(whole = false) {
     let base = 1;
     try { base = +fs.readFileSync(NEXT_FILE, 'utf8') || 1; } catch {}
-    const state = await this.eval(`${SNAPSHOT}(${base})`);
+    const state = await this.eval(`${SNAPSHOT}(${base}, ${whole})`);
     try {
       const next = await this.eval('window.__notchiNext', 3000);
       if (next > base) fs.writeFileSync(NEXT_FILE, String(next));
@@ -5389,7 +5460,9 @@ async function run() {
         lines.push(`Opened ${job.url}.`);
         if (aside) {
           lines.push('It opened in a tab of its own, at the same time as the other pages of this step, and '
-            + 'the tab is closed now. To click, type or scroll on this page, browse it again.');
+            + 'the tab is closed now, so its elements have no numbers. '
+            + (job.find ? 'find searched everything the page had loaded. ' : 'Everything the page had loaded is listed here. ')
+            + 'Browse it again only to click or type on it' + (job.find ? ', or to read the rest.' : '.'));
         }
         break;
       }
@@ -5433,13 +5506,7 @@ async function run() {
       case 'key': await b.combo(job.key || 'Enter'); lines.push(`Pressed ${job.key}.`); break;
       case 'back': await b.eval('history.back()'); lines.push('Went back.'); settleMs = 8000; break;
       case 'scroll': {
-        const dir = job.direction === 'up' ? -1 : 1;
-        if (job.index !== undefined) {
-          await b.eval(`(() => { const e = ${ELEMENT}(${JSON.stringify(String(job.index))}); e && e.scrollBy(0, ${dir} * e.clientHeight * 0.9); })()`);
-        } else {
-          await b.eval(`scrollBy(0, ${dir} * innerHeight * 0.9)`);
-        }
-        lines.push(`Scrolled ${job.direction || 'down'}.`);
+        lines.push(await b.scroll(job.index, job.direction === 'up' ? -1 : 1));
         settleMs = 300;
         break;
       }
@@ -5513,7 +5580,7 @@ async function run() {
     mark('wall');
   }
 
-  state = await b.snapshot();
+  state = await b.snapshot(aside);
   mark('snapshot');
 
   // A bot check on the page. The cloud browser does not pass these, and on
@@ -5569,6 +5636,8 @@ async function run() {
         + `Its words may differ from yours (another language, a number without a label). The page is `
         + `loaded: do not open it again to look for these words.\n${state}`;
   }
+  // The tab is about to close, so a number from it could press nothing.
+  if (aside) state = state.replace(/^((?:! )?\[)\d+ /gm, '$1');
   } catch (e) {
     state = '';
     const done = performed && job.op !== 'state' && job.op !== 'snap';
@@ -5953,6 +6022,9 @@ private struct CloudPointer: View {
     let busy: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
+    /// It breathes only where it can be seen: SwiftUI steps the animation on
+    /// the main thread in a closed window too.
+    @State private var onScreen = false
     private static let green = Image(nsImage: MacControlPointerArt.monitor(.cloud))
     private static let red = Image(nsImage: MacControlPointerArt.monitor(.cloudFailed))
 
@@ -5960,7 +6032,7 @@ private struct CloudPointer: View {
 
     private var inUse: Bool { status == .connected && busy }
     private var pulseMode: PulseMode {
-        guard !reduceMotion else { return .off }
+        guard !reduceMotion, onScreen else { return .off }
         if status == .connecting { return .connecting }
         if inUse { return .inUse }
         return .off
@@ -5980,6 +6052,7 @@ private struct CloudPointer: View {
             .resizable()
             .opacity(opacity)
             .frame(width: size.width * scale, height: size.height * scale)
+            .background(WindowVisibility(visible: $onScreen))
             .onAppear { syncPulse() }
             .onChange(of: pulseMode) { _, _ in syncPulse() }
     }

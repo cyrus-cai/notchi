@@ -6,18 +6,18 @@ import os
 /// The content that lives inside the glass, below the constant black notch zone.
 /// Switches between idle / load / result exactly like the prototype's modes.
 struct NotchBody: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     /// The conversation store, observed SEPARATELY from the model: `turns` no
     /// longer publishes through `model.objectWillChange` (see `ConversationStore`),
     /// so this wrapper is what re-evaluates this body as an answer streams in.
     /// Reads stay `model.turns` — the model forwards to the same store.
-    @ObservedObject private var conversation: ConversationStore
+    @SurfaceObserved private var conversation: ConversationStore
     /// Self-update state — read here only to badge the settings gear with a dot
     /// when a newer release is available (the action itself lives in settings).
     @ObservedObject private var updater = UpdaterService.shared
     /// The agent-Codex run (XII: agent-to-Codex) — observed so the idle
     /// view's task card tracks progress live and flips to the result on finish.
-    @ObservedObject private var agentManager = AgentTaskManager.shared
+    @SurfaceObserved private var agentManager = AgentTaskManager.shared
     /// Past the trial with no license the prompt takes no input and the bucket
     /// row carries a License chip (`licenseCue`).
     @ObservedObject private var license = NotchiLicense.shared
@@ -267,11 +267,11 @@ struct NotchBody: View {
 
     init(model: NotchModel, composerOnly: Bool = false, showsBottomRow: Bool = true,
          composerHasMore: Bool = true) {
-        self.model = model
+        _model = SurfaceObserved(wrappedValue: model)
         self.composerOnly = composerOnly
         self.showsBottomRow = showsBottomRow
         self.composerHasMore = composerHasMore
-        _conversation = ObservedObject(wrappedValue: model.conversation)
+        _conversation = SurfaceObserved(wrappedValue: model.conversation)
         _inputHeight = State(initialValue: PromptField.lineHeight(
             for: (composerOnly ? MenuBarChat.answerFont : NotchBody.idleFontSize)
                 * AppearanceStore.shared.textScale))
@@ -545,7 +545,7 @@ struct NotchBody: View {
         let store = ConversationStore()
         store.turns = model.turns.isEmpty
             ? model.mainThreadPeek.map { $0.live ?? $0.item.conversation } ?? [] : model.turns
-        body._conversation = ObservedObject(wrappedValue: store)
+        body._conversation = SurfaceObserved(wrappedValue: store)
         benchStore = store
         let size = NSSize(width: body.resultStackWidth, height: body.clippedAnswerMaxHeight + body.resultHeaderReach)
         return (AnyView(body.frame(width: size.width, height: size.height).environment(\.colorScheme, .dark)), size)
@@ -766,7 +766,25 @@ struct NotchBody: View {
         .onAppear {
             if model.open {
                 refocusInput()
+                if !composerOnly { prepareThread() }
             }
+        }
+    }
+
+    /// The panel has opened: the newest answers' text is laid out in the
+    /// background, and the pictures sent with recent messages are read, so a
+    /// pull into the thread only draws them. The card does the same for its
+    /// list (`MenuBarChat.prefetchText`).
+    private func prepareThread() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.remaining) {
+            guard model.open else { return }
+            let peek = model.turns.isEmpty ? model.mainThreadPeek : nil
+            let turns = model.turns.isEmpty ? peek?.live ?? peek?.item.conversation ?? [] : model.turns
+            let recent = turns.suffix(80)
+            let answers = recent.reversed().lazy.filter { $0.role == "assistant" && !$0.streaming }.map(\.displayText)
+            MessageTextCache.shared.prefetchMarkdown(Array(answers), baseFont: Tokens.TypeSize.stepDown(Tokens.TypeSize.reading),
+                                                     scale: textScale, limit: MessageTextCache.prefetchAtEnd)
+            NotchModel.readHistoryImages(of: recent)
         }
     }
 
@@ -1056,7 +1074,7 @@ struct NotchBody: View {
 /// (`NotchModel.quickReplies`), under that answer once its last bubble has
 /// landed. Drawn like `WelcomeGuideChoices`.
 private struct QuickReplyChoices: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     let answerID: UUID
     let replies: [String]
     @ObservedObject private var pacer = BubblePacer.shared
@@ -1133,9 +1151,9 @@ private struct QuickReplyChoices: View {
     /// stack, falls back to the cached measurement for this exact thread or a
     /// synchronous estimate so frame 0 never targets a 0pt viewport.
     private func revealTargets(for thread: [NotchModel.Turn], itemID: UUID) -> ThreadRevealTargets {
-        let drawn = thread.filter(\.isDrawn)
+        let drawn = DrawnThread.facts(of: thread)
         let drawnCount = drawn.count
-        let shownPartial = Self.revealTurns(of: thread).count < drawnCount
+        let shownPartial = drawn.reveal.count < drawnCount
         let effectiveHeight: CGFloat
         let effectivePartial: Bool
         if revealThreadHeight > 0 {
@@ -1144,8 +1162,8 @@ private struct QuickReplyChoices: View {
         } else if let cache = model.mainThreadRevealCache,
                   cache.itemID == itemID,
                   cache.drawnCount == drawnCount,
-                  cache.lastTurnID == drawn.last?.id,
-                  cache.lastTurnLength == (drawn.last?.text.count ?? 0),
+                  cache.lastTurnID == drawn.lastID,
+                  cache.lastTurnLength == drawn.lastLength,
                   abs(cache.width - resultStackWidth) < 0.5 {
             effectiveHeight = cache.height
             effectivePartial = cache.partial || shownPartial
@@ -1182,9 +1200,9 @@ private struct QuickReplyChoices: View {
         // and answer from the round's mirror.
         let thread = model.threadPullSubmitting ? model.turns : (live ?? item.conversation)
         let resting = live.map { turns in
-            Array(turns.filter { $0.isDrawn || $0.id == answer.id }.suffix(2))
+            Array(turns.reversed().lazy.filter { $0.isDrawn || $0.id == answer.id }.prefix(2).reversed())
         } ?? [answer]
-        let shown = pulling ? Self.revealTurns(of: thread) : resting
+        let shown = pulling ? DrawnThread.facts(of: thread).reveal : resting
         let targets = revealTargets(for: thread, itemID: item.id)
         // The three drawn parts are frozen on their data (`RevealStill`): the
         // reveal re-runs its layout every animation frame, and without the
@@ -1237,9 +1255,8 @@ private struct QuickReplyChoices: View {
     /// the pull hands over to mounts in the same layout.
     private func revealThread(_ turns: [NotchModel.Turn], in thread: [NotchModel.Turn],
                               itemID: UUID, measures: Bool) -> some View {
-        let drawnThread = thread.filter(\.isDrawn)
-        let drawnCount = drawnThread.count
-        let lastTurn = drawnThread.last
+        let drawn = DrawnThread.facts(of: thread)
+        let drawnCount = drawn.count
         let partial = turns.count < drawnCount
         let stackWidth = resultStackWidth
         let record = { (height: CGFloat) in
@@ -1251,8 +1268,8 @@ private struct QuickReplyChoices: View {
             model.mainThreadRevealCache = NotchModel.MainThreadRevealCache(
                 itemID: itemID,
                 drawnCount: drawnCount,
-                lastTurnID: lastTurn?.id,
-                lastTurnLength: lastTurn?.text.count ?? 0,
+                lastTurnID: drawn.lastID,
+                lastTurnLength: drawn.lastLength,
                 width: stackWidth,
                 height: height,
                 partial: partial
@@ -1283,16 +1300,14 @@ private struct QuickReplyChoices: View {
     /// Building 10 turns / 3000 chars of offscreen markdown + LinkCards on the
     /// first frame of `beginThreadCollapse()` stalled the main thread for ~0.5s
     /// even though everything above the top ~343pt is clipped out of sight.
-    private static func revealTurns(of thread: [NotchModel.Turn]) -> [NotchModel.Turn] {
-        let visible = thread.filter(\.isDrawn)
-        guard !visible.isEmpty else { return [] }
-        var start = visible.endIndex
+    fileprivate static func revealTurns(of thread: [NotchModel.Turn]) -> [NotchModel.Turn] {
+        // Newest first, and no further than the budget: the rest of the
+        // thread is not copied.
+        var picked: [Int] = []
         var estimatedHeight: CGFloat = 0
-        var count = 0
-        while start > 0 {
-            start -= 1
-            count += 1
-            let turn = visible[start]
+        for i in thread.indices.reversed() where thread[i].isDrawn {
+            picked.append(i)
+            let turn = thread[i]
             let charBudget = turn.role == "user"
                 ? min(turn.text.count, foldedQuestionCharacters) : turn.text.count
             // Conservative lower-bound height per turn: bubble chrome + spacing (~48pt),
@@ -1300,9 +1315,37 @@ private struct QuickReplyChoices: View {
             let lines = CGFloat(max(1, (charBudget + 27) / 28))
             let hasLink = turn.text.contains("http://") || turn.text.contains("https://")
             estimatedHeight += 36 + lines * 18 + (hasLink ? 64 : 0)
-            if count >= 8 || estimatedHeight >= 540 { break }
+            if picked.count >= 8 || estimatedHeight >= 540 { break }
         }
-        return Array(visible[start...])
+        return picked.reversed().map { thread[$0] }
+    }
+
+    /// What the reveal reads off the drawn turns of a thread. It runs on every
+    /// redraw of the open prompt, and used to copy the thread three times.
+    @MainActor
+    fileprivate enum DrawnThread {
+        struct Facts {
+            var count = 0
+            var lastID: UUID?
+            var lastLength = 0
+            var reveal: [NotchModel.Turn] = []
+        }
+        private static let kept = ThreadMemo<Facts>()
+
+        static func facts(of thread: [NotchModel.Turn]) -> Facts {
+            kept.value(for: thread) { thread in
+                var facts = Facts()
+                for i in thread.indices where thread[i].isDrawn {
+                    facts.count += 1
+                    facts.lastID = thread[i].id
+                }
+                if let last = thread.indices.last(where: { thread[$0].isDrawn }) {
+                    facts.lastLength = thread[last].text.count
+                }
+                facts.reveal = NotchBody.revealTurns(of: thread)
+                return facts
+            }
+        }
     }
 
     /// The pull follows the fingers point for point: the distance that reaches
@@ -3126,6 +3169,7 @@ private struct QuickReplyChoices: View {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text(L("loop.waiting",
                                LoopInterval.countdown(next.timeIntervalSince(context.date))))
+                            .monospacedDigit()
                     }
                 } else {
                     Text(L("agent.followUp.placeholder"))
@@ -5429,16 +5473,15 @@ private struct QuickReplyChoices: View {
         // Also seed the main-thread reveal cache so the next pull starts
         // with this thread's exact measured height on frame 0.
         if model.mainThreadPeek?.item.id == model.threadHistoryID {
-            let drawn = model.turns.filter(\.isDrawn)
-            let shownCount = Self.revealTurns(of: model.turns).count
+            let drawn = DrawnThread.facts(of: model.turns)
             model.mainThreadRevealCache = NotchModel.MainThreadRevealCache(
                 itemID: model.threadHistoryID,
                 drawnCount: drawn.count,
-                lastTurnID: drawn.last?.id,
-                lastTurnLength: drawn.last?.text.count ?? 0,
+                lastTurnID: drawn.lastID,
+                lastTurnLength: drawn.lastLength,
                 width: resultStackWidth,
                 height: height,
-                partial: shownCount < drawn.count
+                partial: drawn.reveal.count < drawn.count
             )
         }
     }
@@ -5450,7 +5493,7 @@ private struct QuickReplyChoices: View {
         if let segments = loopSegments {
             loopConversation(segments)
         } else {
-            let visible = conversation.drawnTurns.filter { !arrivalPacer.isHeld($0.id) }
+            let visible = conversation.drawnTurns.keeping { !arrivalPacer.isHeld($0.id) }
             ForEach(visible[mountedStart(of: visible)...]) { turn in
                 threadRow(turn)
                     .transition(.identity)
@@ -6052,7 +6095,7 @@ private struct QuickReplyChoices: View {
     /// the first line rests clear of it and dissolves behind it. The bottom
     /// inset is the runway behind the floating follow-up input.
     private var clippedConversation: some View {
-        let turns = conversation.drawnTurns.filter { !arrivalPacer.isHeld($0.id) }
+        let turns = conversation.drawnTurns.keeping { !arrivalPacer.isHeld($0.id) }
         let endings = threadEndings
         let store = conversation
         let turnByID: (UUID) -> NotchModel.Turn? = { id in store.index(of: id).map { store.turns[$0] } }
@@ -6100,7 +6143,10 @@ private struct QuickReplyChoices: View {
                 // bottom before an upward swipe folds it into the peek.
                 model.threadScrollView = view
             },
-            scrollViewClosed: { [threadScroll] in threadScroll.closed($0) })
+            scrollViewClosed: { [threadScroll, nativeThreadRows] in
+                threadScroll.closed($0)
+                nativeThreadRows.forget()
+            })
             // Sticky affordances inside the thread (a code block's copy button)
             // park below the floating header block instead of at the bare viewport
             // top, where the header and its dissolve would swallow them.
@@ -6535,7 +6581,7 @@ private struct QuickReplyChoices: View {
                 let marked = hasQuestionFooter(turn)
                 return .init(id: turn.id, kind: .question(text: look.text, tint: look.tint), font: look.font,
                              color: Tokens.text2, sentAt: context.time, tightTop: key.tight,
-                             menu: {
+                             menu: { _ in
                                  // Read when it opens: Edit is offered or not by the thread's state.
                                  let now = turnContext(turn, thread: nil, threadID: nil)
                                  return QuestionTurnMenu.entries(onReply: now.onReply, onEdit: now.onEdit, onDelete: now.onDelete,
@@ -6550,18 +6596,29 @@ private struct QuickReplyChoices: View {
             }
             guard turn.role == "assistant" else { return nil }
             let view = answerView(turn.displayText, turn: turn, live: true, peek: false, context: context, pending: nil)
-            guard let blocks = view.nativeBlocks else { return nil }
-            let excerpt = view.nativeSource
-            return .init(id: turn.id, kind: .answer(blocks: blocks, source: excerpt), font: view.nativeFont,
+            guard let parts = view.nativeParts else {
+                #if DEBUG
+                BenchCount.hit("hosted:" + view.nativeRefusal)
+                #endif
+                return nil
+            }
+            return .init(id: turn.id, kind: .answer(parts), font: view.nativeFont,
                          color: view.nativeColor, sentAt: context.time, tightTop: false,
-                         menu: {
+                         menu: { bubble in
                              answerView(turn.displayText, turn: turn, live: true, peek: false,
-                                        context: turnContext(turn, thread: nil, threadID: nil), pending: nil).nativeMenuEntries()
-                         })
+                                        context: turnContext(turn, thread: nil, threadID: nil), pending: nil).nativeMenuEntries(for: parts[bubble])
+                         },
+                         card: { answerView(turn.displayText, turn: turn, live: true, peek: false,
+                                             context: turnContext(turn, thread: nil, threadID: nil), pending: nil).nativeCard(for: $0) },
+                         chips: { answerView(turn.displayText, turn: turn, live: true, peek: false,
+                                             context: turnContext(turn, thread: nil, threadID: nil), pending: nil).nativeChips(for: $0) })
         }
     }
 
-    /// What `nativeThreadRow` made of each turn, until the turn changes.
+    /// What `nativeThreadRow` made of each turn, until the turn changes. The
+    /// rows' menus hold the page, whose state holds this: the list empties it
+    /// when it goes (`forget`). Without that every page the notch ever opened
+    /// stayed in memory, with its rows and its copy of the thread.
     private final class NativeThreadRows {
         struct Key: Equatable {
             let turn: NotchModel.Turn
@@ -6580,6 +6637,8 @@ private struct QuickReplyChoices: View {
             entries[id] = (key, content)
             return content
         }
+
+        func forget() { entries.removeAll() }
     }
 
     private func hasQuestionFooter(_ turn: NotchModel.Turn) -> Bool {
@@ -6743,7 +6802,7 @@ private struct QuickReplyChoices: View {
                 Image(icon: "bubble.left")
                     .sfFont(Tokens.TypeSize.meta, weight: .medium)
             }
-        ], glass: false)
+        ])
     }
 
     /// The tear-off drag: raw translation goes to the model, which arms the
@@ -7499,6 +7558,7 @@ private struct QuickReplyChoices: View {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     Text(L("loop.waiting",
                            LoopInterval.countdown(next.timeIntervalSince(context.date))))
+                        .monospacedDigit()
                 }
             } else if loopThreadOnScreen {
                 Text(L("loop.followUp"))
@@ -7960,7 +8020,7 @@ extension NotchModel.HistoryItem.Source {
 /// on it to clear the filter and show everything again. Brightens on hover like
 /// every other glass chip.
 private struct ActiveFilterChip: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     var source: NotchModel.HistoryItem.Source
 
     @State private var hovering = false
@@ -8148,26 +8208,48 @@ private struct CopyMarkLine: View {
         .accessibilityLabel(mark.summary)
     }
 }
-/// A link line to a background task the round started: `SubThreadLinkLine`,
-/// matching the sidebar's status — "Running" while working, a dotted
-/// circle while its loop is active, and a check once done.
+/// The line of a background task the round started: its title, how many of its
+/// plan's topics are met, and its status. A tap unfolds the plan in place; it
+/// starts folded. A one-off task has no page of its own. A line without a plan
+/// opens its thread only when a loop runs there, where its switch is.
 struct TaskLinkLine: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     @ObservedObject private var chatLoops = ChatLoopManager.shared
+    @ObservedObject private var proposals = TaskProposals.shared
     let target: UUID
     let title: String
     var inBubble: Bool = false
+    @State private var unfolded = false
+    @State private var hovering = false
+    @Environment(\.chatBubbleGlass) private var onDesktop
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var ink: Color {
+        onDesktop && colorScheme == .dark ? Color(white: 0.16) : Tokens.ink
+    }
 
     var body: some View {
         let running = model.isTaskRunning(target)
-        let active = running || chatLoops.hasActiveLoop(onThread: target)
-        let incomplete = !active && model.isTaskIncomplete(target)
+        let looping = chatLoops.hasActiveLoop(onThread: target)
+        let incomplete = !running && !looping && model.isTaskIncomplete(target)
+        let plan = proposals.proposal(target)?.lines ?? []
+        let action: (() -> Void)? = !plan.isEmpty ? { toggle() } : looping ? { openThread() } : nil
+        let head = TaskLineHead(title: title, plan: plan, running: running, looping: looping,
+                                incomplete: incomplete, unfolded: unfolded, hovering: hovering, ink: ink)
         VStack(alignment: .leading, spacing: 6) {
-            SubThreadLinkLine(title: title, running: running, active: active, incomplete: incomplete,
-                              inBubble: inBubble) {
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                    _ = model.openSubThread(target)
+            if let action {
+                Button(action: action) {
+                    head
                 }
+                .buttonStyle(.plain).exemptsDoubleClickPin()
+                .onHover { hovering = $0 }
+            } else {
+                head
+            }
+            if unfolded, !plan.isEmpty {
+                TaskPlanList(lines: plan, ink: ink)
+                    .padding(.leading, 19)   // under the title, past the branch
+                    .transition(.opacity)
             }
             // A task asking the user (an app to control, a key that may
             // send) asks here, in the main thread, not in its own thread.
@@ -8178,83 +8260,94 @@ struct TaskLinkLine: View {
                 .transition(.opacity)
             }
         }
+        .padding(.leading, inBubble ? 0 : 16)
+        .padding(.vertical, inBubble ? 1 : 2)
+        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         .animation(.easeInOut(duration: 0.2), value: model.taskPendingQuestion(target))
+    }
+
+    private func toggle() {
+        withAnimation(.easeInOut(duration: 0.2)) { unfolded.toggle() }
+    }
+
+    private func openThread() {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            _ = model.openSubThread(target)
+        }
     }
 }
 
-/// Where a round was filed in a sub-thread: a soft curved branch connector,
-/// thread icon, title, and status mark. Opens the sub-thread drawer.
-struct SubThreadLinkLine: View {
-    /// The sub-thread's title, optionally followed by a newline and subtitle.
+/// The task line itself: branch, title, count of met topics, status, chevron.
+struct TaskLineHead: View {
     let title: String
-    var running: Bool = false
-    var active: Bool = false
-    var incomplete: Bool = false
-    var inBubble: Bool = false
-    let open: () -> Void
-    @Environment(\.chatBubbleGlass) private var onDesktop
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var hovering = false
-
-    private var ink: Color {
-        onDesktop && colorScheme == .dark ? Color(white: 0.16) : Tokens.ink
-    }
+    let plan: [TaskProposal.Line]
+    var running = false
+    var looping = false
+    var incomplete = false
+    var unfolded = false
+    var hovering = false
+    let ink: Color
 
     var body: some View {
         let parts = title.split(separator: "\n", maxSplits: 1).map(String.init)
-        let text1 = ink.opacity(0.96)
-        let text2 = ink.opacity(0.74)
-        let text3 = ink.opacity(0.55)
-        let text4 = ink.opacity(0.40)
+        let quiet = ink.opacity(hovering ? 0.55 : 0.40)
+        let met = plan.filter { $0.state == .met }.count
+        let done = !running && !looping && !incomplete
+        return HStack(alignment: .center, spacing: 8) {
+            Path { path in
+                path.move(to: CGPoint(x: 1, y: 0))
+                path.addQuadCurve(to: CGPoint(x: 11, y: 10), control: CGPoint(x: 1, y: 10))
+            }
+            .stroke(ink.opacity(hovering ? 0.41 : 0.22),
+                    style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
+            .frame(width: 11, height: 10)
+            .offset(y: -3)
 
-        Button(action: open) {
-            HStack(alignment: .center, spacing: 8) {
-                Path { path in
-                    path.move(to: CGPoint(x: 1, y: 0))
-                    path.addQuadCurve(to: CGPoint(x: 11, y: 10), control: CGPoint(x: 1, y: 10))
-                }
-                .stroke(hovering ? text3.opacity(0.75) : text4.opacity(0.55),
-                        style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
-                .frame(width: 11, height: 10)
-                .offset(y: -3)
-
-                HStack(spacing: 6) {
-                    Text(parts.first ?? title)
-                        .sfFont(Tokens.TypeSize.label, weight: .regular)
+            HStack(spacing: 6) {
+                Text(parts.first ?? title)
+                    .sfFont(Tokens.TypeSize.label, weight: .regular)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+                if parts.count > 1 {
+                    Text(parts[1])
+                        .sfFont(Tokens.TypeSize.meta)
+                        .foregroundStyle(ink.opacity(0.40))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .layoutPriority(1)
-                    if parts.count > 1 {
-                        Text(parts[1])
-                            .sfFont(Tokens.TypeSize.meta)
-                            .foregroundStyle(text4)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    if running {
-                        // The mark's working pose stands in for the "Running" tag.
-                        ThinkingOrb(state: .working, size: 16)
-                            .accessibilityLabel(L("task.running"))
-                    } else {
-                        Text(L(active ? "subThread.status.scheduled"
-                               : incomplete ? "subThread.status.stopped"
-                               : "subThread.status.done"))
-                            .sfFont(Tokens.TypeSize.meta)
-                            .foregroundStyle(hovering ? text3 : text4)
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
                 }
-                .foregroundStyle(hovering ? text1 : text3)
+                // A finished task reads "Done", whatever it left unmarked.
+                if !plan.isEmpty, !done {
+                    Text(L("task.progress", met, plan.count))
+                        .sfFont(Tokens.TypeSize.meta).monospacedDigit()
+                        .foregroundStyle(quiet)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                if running {
+                    // The mark's working pose stands in for the "Running" tag.
+                    ThinkingOrb(state: .working, size: 16)
+                        .accessibilityLabel(L("task.running"))
+                } else {
+                    Text(L(looping ? "subThread.status.scheduled"
+                           : incomplete ? "subThread.status.stopped"
+                           : "subThread.status.done"))
+                        .sfFont(Tokens.TypeSize.meta)
+                        .foregroundStyle(quiet)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                if !plan.isEmpty {
+                    Image(icon: "chevron.down")
+                        .sfFont(Tokens.TypeSize.meta)
+                        .foregroundStyle(quiet)
+                        .rotationEffect(.degrees(unfolded ? 180 : 0))
+                        .accessibilityHidden(true)
+                }
             }
-            .contentShape(Rectangle())
+            .foregroundStyle(ink.opacity(hovering ? 0.96 : 0.55))
         }
-        .buttonStyle(.plain).exemptsDoubleClickPin()
-        .padding(.leading, inBubble ? 0 : 16)
-        .padding(.vertical, inBubble ? 1 : 2)
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-        .accessibilityLabel(title)
+        .contentShape(Rectangle())
     }
 }
 
@@ -9664,7 +9757,11 @@ struct MenuCardWindow: ViewModifier {
         content.background(
             MenuCardHost(open: open, centered: centered, upperLeading: upperLeading,
                          lowerTrailing: lowerTrailing, trailing: trailing, grows: grows,
-                         light: light, onDismiss: onDismiss, card: card())
+                         light: light, onDismiss: onDismiss,
+                         // Built only for an open menu: `apply` reads no card
+                         // from a closed one, and the model menu's rows were
+                         // worked out on every redraw of the prompt.
+                         card: open ? card() : AnyView(EmptyView()))
         )
     }
 }
@@ -10391,7 +10488,7 @@ private final class MenuCardAnchorView: NSView {
 /// The card itself knows nothing about where it is drawn — `MenuCardWindow` puts it
 /// in its own window.
 struct SlashCommandMenu: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
 
     /// The chord that runs a row, when it has one. Only prompt shortcuts do — a
     /// `/` destination is a mode, not a globally bound key. Its name and its chord
@@ -10483,7 +10580,7 @@ struct SlashCommandMenu: View {
 /// One click switches Chat ⇄ Agent; the word itself is the current destination,
 /// "Chat" for the Ask destination.
 private struct UnifiedComposeModeControl: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     @State private var hovering = false
 
     /// Shared with the model name beside it, one step under the pill's label.
@@ -10546,7 +10643,7 @@ private struct UnifiedComposeModeControl: View {
 /// of a gate because arming is inert — it only unfurls the chips row; a run
 /// still needs a folder, a typed task, and an explicit Enter.
 private struct BucketTogglePill: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
 
     /// The pill's whole geometry, as five constants: the mark's slot, the gap from
     /// the mark to its word, a word's leading padding, the soft edge its label is
@@ -11189,7 +11286,7 @@ fileprivate struct ThreadRevealBottom<StandIn: View>: ViewModifier {
 /// peek's slot: a message from Notchi drawn as an answer, Start, and × to
 /// dismiss it.
 private struct UnifiedIntroInvite: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -11258,7 +11355,7 @@ private struct LicenseThanksInvite: View {
 }
 
 private struct WelcomeGuideInvite: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -11289,7 +11386,7 @@ private struct WelcomeGuideInvite: View {
 /// (`LinkCardView`): a rounded card on the license surface, title over the
 /// price. A click opens Settings on the license row, where Buy is.
 struct WelcomeLicenseCard: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     @ObservedObject private var license = NotchiLicense.shared
     @ObservedObject private var look = AppearanceStore.shared
     @Environment(\.cardWidthFraction) private var cardWidthFraction
@@ -11345,7 +11442,7 @@ struct WelcomeLicenseCard: View {
 /// directly inline (via `MCPConnectorAuth`) or jump into Telegram / Signal
 /// setup without stacking a tall list inside the chat thread.
 struct WelcomeSettingsLinkCard: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     let card: NotchModel.WelcomeSettingsCard
     @ObservedObject private var auth = MCPConnectorAuth.shared
     @ObservedObject private var telegram = TelegramBridge.shared
@@ -11627,8 +11724,38 @@ private struct LoopingVideoView: NSViewRepresentable {
             self.player = queue
             self.looper = looper
             self.playerLayer = pLayer
-            queue.play()
+            syncPlayback()
         }
+
+        /// The clip plays only while it can be seen. The closed card and the
+        /// closed Notchi window keep their rows, so being in a window is not
+        /// enough: the clip was decoded with nothing of Notchi's open.
+        private func syncPlayback() {
+            guard let player else { return }
+            let seen = window?.occlusionState.contains(.visible) == true && !visibleRect.isEmpty
+            if seen != (player.rate != 0) { if seen { player.play() } else { player.pause() } }
+        }
+
+        private var observers: [NSObjectProtocol] = []
+
+        private func watch() {
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
+            guard let window else { return }
+            func on(_ name: Notification.Name, _ object: Any) {
+                observers.append(NotificationCenter.default.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.syncPlayback() }
+                })
+            }
+            on(NSWindow.didChangeOcclusionStateNotification, window)
+            // Scrolled away in a list.
+            if let clip = enclosingScrollView?.contentView {
+                clip.postsBoundsChangedNotifications = true
+                on(NSView.boundsDidChangeNotification, clip)
+            }
+        }
+
+        deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
         override func layout() {
             super.layout()
@@ -11636,15 +11763,13 @@ private struct LoopingVideoView: NSViewRepresentable {
             CATransaction.setDisableActions(true)
             playerLayer?.frame = bounds
             CATransaction.commit()
+            syncPlayback()
         }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if window != nil {
-                player?.play()
-            } else {
-                player?.pause()
-            }
+            watch()
+            syncPlayback()
         }
     }
 
@@ -11718,7 +11843,7 @@ struct WelcomeExampleCard: View {
 /// The first-run guide's choices under an offer, once it has landed and the
 /// pause after it has passed: Turn on and Skip. Drawn like `UnifiedIntroEnd`.
 private struct WelcomeGuideChoices: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     let answerID: UUID
     @ObservedObject private var pacer = BubblePacer.shared
 
@@ -11765,7 +11890,7 @@ private struct WelcomeGuideChoices: View {
 /// The Auto retirement guide's invitation (`NotchModel.autoRetire`), drawn
 /// like `UnifiedIntroInvite`: a message from Notchi, Continue, and ×.
 private struct AutoRetireInvite: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -11796,7 +11921,7 @@ private struct AutoRetireInvite: View {
 /// bubble has landed: the card to the pricing page, then a button per model,
 /// a sale's tag inside its button. Drawn like `UnifiedIntroEnd`.
 private struct AutoRetireEnd: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     let answerID: UUID
     @ObservedObject private var pacer = BubblePacer.shared
 
@@ -11920,7 +12045,7 @@ private struct AutoRetireModelCard: View {
 /// `UnifiedIntroInvite`: a message from Notchi, the confirm button, and × to
 /// decline.
 private struct FeatureNudgeInvite: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     let nudge: NotchModel.FeatureNudge
 
     var body: some View {
@@ -11952,7 +12077,7 @@ private struct FeatureNudgeInvite: View {
 /// End tour, End tour on the previous model, and going back to separate
 /// threads while that is still on.
 private struct UnifiedIntroEnd: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     let answerID: UUID
     let offersSeparate: Bool
     let previousName: String?
@@ -12204,8 +12329,6 @@ struct RoutinesPanel: View {
             if let subID = sidePage.activeSubThreadID {
                 subThreadHead(model.subThreadTitle(for: subID) ?? L("copyThread.tab"),
                               routine: ScheduledRoutine.on(thread: subID))
-                // A task's proposal, above its conversation, updating live.
-                TaskProposalList(target: subID)
                 // The page is already narrow: bubbles take its full width.
                 subThread(subID)
                     .environment(\.cardWidthFraction, 1)
@@ -12244,13 +12367,14 @@ struct RoutinesPanel: View {
     /// `<` back to the root page, and the page's title.
     private func pageHead(_ title: String) -> some View {
         HStack(spacing: 8) {
-            SidePageBackButton {
+            SidePageBackPill {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) { route = nil }
+            } label: {
+                Text(title)
+                    .sfFont(Tokens.TypeSize.label)
+                    .foregroundStyle(Tokens.text1)
+                    .lineLimit(1)
             }
-            Text(title)
-                .sfFont(Tokens.TypeSize.label)
-                .foregroundStyle(Tokens.text1)
-                .lineLimit(1)
             Spacer(minLength: 0)
         }
         .padding(.trailing, docked ? 8 : Self.chipsRoom)
@@ -12259,20 +12383,21 @@ struct RoutinesPanel: View {
 
     private var mailInboxHead: some View {
         HStack(spacing: 8) {
-            SidePageBackButton {
+            SidePageBackPill {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                     route = nil
                 }
-            }
-            HStack(spacing: 5) {
-                Text(mailbox.status?.address ?? L("mail.title"))
-                    .sfFont(Tokens.TypeSize.label)
-                    .foregroundStyle(Tokens.text1)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text("(\(mailbox.inbox.count))")
-                    .sfFont(Tokens.TypeSize.meta).monospacedDigit()
-                    .foregroundStyle(Tokens.text4)
+            } label: {
+                HStack(spacing: 5) {
+                    Text(mailbox.status?.address ?? L("mail.title"))
+                        .sfFont(Tokens.TypeSize.label)
+                        .foregroundStyle(Tokens.text1)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("(\(mailbox.inbox.count))")
+                        .sfFont(Tokens.TypeSize.meta).monospacedDigit()
+                        .foregroundStyle(Tokens.text4)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -12304,43 +12429,26 @@ struct RoutinesPanel: View {
         let senderTitle = item.from.name.isEmpty ? item.from.address : item.from.name
 
         return HStack(spacing: 6) {
-            SidePageBackButton {
+            SidePageBackPill {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                     route = fromInbox ? .inbox : nil
                 }
+            } label: {
+                Text(senderTitle)
+                    .sfFont(Tokens.TypeSize.label)
+                    .foregroundStyle(Tokens.text1)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            Text(senderTitle)
-                .sfFont(Tokens.TypeSize.label)
-                .foregroundStyle(Tokens.text1)
-                .lineLimit(1)
-                .truncationMode(.tail)
             Spacer(minLength: 4)
             if mailbox.inbox.count > 1 {
-                HStack(spacing: 2) {
-                    mailStepButton("chevron.up", enabled: canPrev) {
-                        stepMail(-1, fromInbox: fromInbox)
-                    }
-                    mailStepButton("chevron.down", enabled: canNext) {
-                        stepMail(1, fromInbox: fromInbox)
-                    }
+                MailStepCluster(canPrev: canPrev, canNext: canNext) {
+                    stepMail($0, fromInbox: fromInbox)
                 }
             }
         }
         .padding(.trailing, docked ? 8 : Self.chipsRoom)
         .frame(minHeight: 30)
-    }
-
-    private func mailStepButton(_ icon: String, enabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(icon: icon)
-                .sfFont(Tokens.TypeSize.caption, weight: .semibold)
-                .foregroundStyle(enabled ? Tokens.text2 : Tokens.text4.opacity(0.45))
-                .frame(width: 22, height: 22)
-                .background(Circle().fill(enabled ? Tokens.recessFill : Color.clear))
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain).exemptsDoubleClickPin()
-        .disabled(!enabled)
     }
 
     private func openMailItem(_ item: NotchiMailbox.InboxItem, fromInbox: Bool) {
@@ -12378,20 +12486,22 @@ struct RoutinesPanel: View {
     /// or resumes it.
     private func subThreadHead(_ title: String, routine: ScheduledRoutine?) -> some View {
         HStack(spacing: 8) {
-            SidePageBackButton {
+            SidePageBackPill {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                     sidePage.activeSubThreadID = nil
                 }
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .sfFont(Tokens.TypeSize.label)
-                    .foregroundStyle(Tokens.text1)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if let routine {
-                    ScheduledRoutine.ScheduleLine(routine: routine)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .sfFont(Tokens.TypeSize.label)
+                        .foregroundStyle(Tokens.text1)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let routine {
+                        ScheduledRoutine.ScheduleLine(routine: routine)
+                    }
                 }
+                .padding(.vertical, routine == nil ? 0 : 3)
             }
             Spacer(minLength: 0)
             if let routine {
@@ -12544,23 +12654,55 @@ struct ScheduledRoutine: Identifiable {
     }
 }
 
-/// The side page's `<`: matches `SidePageCloseButton` with a faint circle under hover.
-struct SidePageBackButton: View {
+/// The side page's `<` and title in one capsule, in the glass of the header's
+/// name (`BotIdentityChip`) and as tall as the chips at the other end. The
+/// whole capsule goes back.
+struct SidePageBackPill<Label: View>: View {
     var action: () -> Void
+    @ViewBuilder var label: () -> Label
     @State private var hovering = false
 
     var body: some View {
-        Button(action: action) {
-            Image(icon: "chevron.left")
-                .sfFont(Tokens.TypeSize.meta, weight: .semibold)
-                .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
-                .frame(width: 24, height: 24)
-                .background(Circle().fill(Tokens.text1.opacity(hovering ? 0.1 : 0)))
-                .contentShape(Circle())
+        LiquidGlassButtonGroup(hovered: hovering, darkFill: 0.09, coverage: 0.86) {
+            Button(action: action) {
+                HStack(spacing: 2) {
+                    Image(icon: "chevron.left")
+                        .sfFont(Tokens.TypeSize.meta, weight: .semibold)
+                        .foregroundStyle(hovering ? Tokens.text1 : Tokens.text2)
+                        .frame(width: 24, height: 26)
+                    label()
+                }
+                .padding(.trailing, 11)
+                .frame(minHeight: 26)
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain).exemptsDoubleClickPin()
         }
-        .buttonStyle(.plain).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.15), value: hovering)
+        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
+    }
+}
+
+/// To the message before or after the open one, in the header chips' glass.
+struct MailStepCluster: View {
+    let canPrev: Bool
+    let canNext: Bool
+    /// -1 or 1.
+    let step: (Int) -> Void
+
+    var body: some View {
+        GlassSegmentCluster(segments: [
+            segment("chevron.up", enabled: canPrev, by: -1),
+            segment("chevron.down", enabled: canNext, by: 1),
+        ])
+    }
+
+    private func segment(_ icon: String, enabled: Bool, by delta: Int) -> GlassSegmentCluster.Segment {
+        .init(id: icon, tooltip: "", action: { if enabled { step(delta) } }) {
+            Image(icon: icon)
+                .sfFont(Tokens.TypeSize.meta, weight: .semibold)
+                .opacity(enabled ? 1 : 0.3)
+        }
     }
 }
 

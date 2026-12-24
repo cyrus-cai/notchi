@@ -112,8 +112,8 @@ struct NotchiFace: View {
 // MARK: - The user's own picture
 
 /// The picture the user gave the bot, in place of the two eyes wherever the
-/// bot has an avatar: the sidebar, its Signal chat and the picture saved for
-/// Telegram. The eyes in the notch and the menu bar show what is running and
+/// bot has an avatar: the sidebar, the menu bar icon, its Signal chat and the
+/// picture saved for Telegram. The eyes in the notch show what is running and
 /// stay the eyes.
 @MainActor
 final class BotAvatar: ObservableObject {

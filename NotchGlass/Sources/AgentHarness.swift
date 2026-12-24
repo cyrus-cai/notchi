@@ -996,6 +996,11 @@ struct AgentHarness {
     /// results are cut down as the run goes (`pruneOldResults`), so a long run
     /// stays affordable.
     var maxIterations: Int = .max
+    /// The most characters one request may have, when the service refuses more
+    /// (`NoNoAccount.unbilledPromptLimit`). A tool result that would pass it is
+    /// cut to fit, and once the tools no longer fit beside what was read, the
+    /// next turn has no tools and answers.
+    var maxRequestChars: Int? = nil
     /// Appended to the tool results one turn before the capped one, when set:
     /// the last turn that can still call a tool.
     var capWarning: String? = nil
@@ -1373,7 +1378,8 @@ struct AgentHarness {
             // Past the global cap, advertise no tools: the model is forced to answer
             // from what it has, guaranteeing a terminating turn.
             let toolsThisTurn: [ToolSpec]
-            if forceNoTools || iteration >= maxIterations {
+            if forceNoTools || iteration >= maxIterations
+                || !fits(system: system, convo: convo, specs: registry.specs) {
                 toolsThisTurn = []
             } else {
                 let offered = registry.specs.filter { !withdrawn.contains($0.name) }
@@ -2136,6 +2142,7 @@ struct AgentHarness {
                                       reasoning: stepReasoning))
             convo.append(AgentMessage(kind: .toolResults(resultsToSend)))
             Self.pruneOldResults(&convo)
+            fitNewestResults(system: system, convo: &convo)
             if didSearchThisRound { searchRounds += 1 }
             didTool = true
             iteration += 1
@@ -2165,6 +2172,67 @@ struct AgentHarness {
         return nil
     }
 
+    /// Left free under `maxRequestChars` for the request's own fields and the
+    /// notes added after the size is taken.
+    private static let requestMargin = 2_500
+
+    /// The request's size as JSON, close to what the service counts.
+    static func requestChars(system: String, convo: [AgentMessage], specs: [ToolSpec]) -> Int {
+        func size(_ value: Any) -> Int {
+            guard let data = try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed) else { return 0 }
+            return String(decoding: data, as: UTF8.self).utf16.count
+        }
+        // Each entry also carries keys, ids and braces.
+        var total = size(system)
+        for spec in specs { total += size(spec.description) + size(spec.schema) + spec.name.count + 80 }
+        for message in convo {
+            total += size(message.reasoning) + 60
+            switch message.kind {
+            case .text(_, let text):
+                total += size(text)
+            case .assistantToolCalls(let text, let calls):
+                // Arguments go out as a JSON string inside the JSON.
+                total += size(text)
+                for call in calls { total += size(call.input) * 5 / 4 + call.name.count + call.id.count + 80 }
+            case .toolResults(let calls):
+                for call in calls { total += size(call.result) + call.id.count + 80 }
+            }
+        }
+        return total
+    }
+
+    private func fits(system: String, convo: [AgentMessage], specs: [ToolSpec]) -> Bool {
+        guard let maxRequestChars else { return true }
+        return Self.requestChars(system: system, convo: convo, specs: specs) <= maxRequestChars - Self.requestMargin
+    }
+
+    /// Cuts the round that just finished so the next request fits
+    /// `maxRequestChars` without tools, longest result first, and says so on
+    /// the last result when the tools will not fit.
+    private func fitNewestResults(system: String, convo: inout [AgentMessage]) {
+        guard let maxRequestChars, let last = convo.indices.last,
+              case .toolResults(var calls) = convo[last].kind, !calls.isEmpty else { return }
+        let room = maxRequestChars - Self.requestMargin - Self.noRoomNote.count
+        while true {
+            let over = Self.requestChars(system: system, convo: convo, specs: []) - room
+            guard over > 0,
+                  let i = calls.indices.max(by: { calls[$0].result.count < calls[$1].result.count }),
+                  calls[i].result.count > 400 else { break }
+            let keep = max(300, calls[i].result.count - over - Self.cutNote.count)
+            guard keep + Self.cutNote.count < calls[i].result.count else { break }
+            calls[i].result = String(calls[i].result.prefix(keep)) + Self.cutNote
+            convo[last] = AgentMessage(kind: .toolResults(calls))
+        }
+        if !fits(system: system, convo: convo, specs: registry.specs) {
+            calls[calls.count - 1].result += Self.noRoomNote
+            convo[last] = AgentMessage(kind: .toolResults(calls))
+        }
+    }
+
+    private static let cutNote = "\n[… the rest was cut: no room in this request]"
+    private static let noRoomNote = "\n\n[System note] There is no room for another tool call in this run. "
+        + "Answer now from what you have, without calling tools, and leave out what you could not check."
+
     /// Tool-result rounds kept whole, counted from the newest.
     static let keptResultRounds = 2
     /// Tool-result rounds kept at the normal 4,000-char limit before deeper compaction.
@@ -2174,6 +2242,7 @@ struct AgentHarness {
     /// Much older results (past `deepPruneAfterRounds`) are compacted more
     /// tightly so long multi-step tasks do not balloon past 100K+ tokens.
     static let deepPrunedResultLimit = 800
+    static let deepPrunedReasoningLimit = 800
     static let prunedMarker = "characters of this older result were dropped"
     static let deepPrunedMarker = "characters of this deep-history result were compacted"
 
@@ -2188,6 +2257,13 @@ struct AgentHarness {
         }
         let deepCutCount = max(0, rounds.count - deepPruneAfterRounds)
         let deepIndices = Set(rounds.prefix(deepCutCount))
+        // The thinking of those older steps keeps its end, where the conclusion
+        // is. Whole, thirty steps of it took a task's request past 110K tokens.
+        for index in convo.indices.prefix(rounds.prefix(deepCutCount).last ?? 0) {
+            guard case .assistantToolCalls = convo[index].kind,
+                  convo[index].reasoning.count > deepPrunedReasoningLimit else { continue }
+            convo[index].reasoning = String(convo[index].reasoning.suffix(deepPrunedReasoningLimit))
+        }
         for index in rounds.dropLast(keptResultRounds) {
             guard case .toolResults(var calls) = convo[index].kind else { continue }
             let isDeep = deepIndices.contains(index)
@@ -2225,6 +2301,19 @@ struct AgentHarness {
         }
     }
 
+    /// Whether `call` names a local file that `shells`, earlier in the same
+    /// turn, may write: their commands name it, or it is not on disk yet.
+    static func needsShellOutput(_ call: ToolInvocation, after shells: [ToolInvocation]) -> Bool {
+        guard !shells.isEmpty else { return false }
+        let commands = shells.compactMap { $0.input["command"] as? String }.joined(separator: "\n")
+        return call.input.values.compactMap { $0 as? String }.contains { value in
+            guard value.hasPrefix("/") || value.hasPrefix("~/"), !value.contains("\n") else { return false }
+            let path = (value as NSString).expandingTildeInPath
+            return commands.contains((path as NSString).lastPathComponent)
+                || !FileManager.default.fileExists(atPath: path)
+        }
+    }
+
     /// Execute all of a turn's tool calls at once, preserving request order in the
     /// returned array (a `tool_result` must map back to its `tool_use` by id, and
     /// some providers also care about order).
@@ -2244,6 +2333,13 @@ struct AgentHarness {
                     && !aside.contains(i)
             }
             let shellIndices = calls.indices.filter { isShell($0) }
+            // A call that reads a file an earlier shell command of the turn makes
+            // runs after the shell commands. On 2026-12-24 a task cropped a picture
+            // and opened it in one step, and three times the open came first.
+            let afterShell = Set(calls.indices.filter { i in
+                !isShell(i) && !aside.contains(i)
+                    && Self.needsShellOutput(calls[i], after: shellIndices.filter { $0 < i }.map { calls[$0] })
+            })
             return await withTaskGroup(of: [(Int, ToolInvocation)].self) { group in
                 for lane in 0..<min(3, aside.count) {
                     let indices = aside.indices.filter { $0 % 3 == lane }.map { aside[$0] }
@@ -2261,7 +2357,7 @@ struct AgentHarness {
                 if !shellIndices.isEmpty {
                     group.addTask {
                         var done: [(Int, ToolInvocation)] = []
-                        for i in shellIndices {
+                        for i in shellIndices + afterShell.sorted() {
                             let started = Date()
                             var ran = await registry.run(calls[i])
                             ran.duration = Date().timeIntervalSince(started)
@@ -2270,7 +2366,7 @@ struct AgentHarness {
                         return done
                     }
                 }
-                for (i, call) in calls.enumerated() where !isShell(i) && !aside.contains(i) {
+                for (i, call) in calls.enumerated() where !isShell(i) && !aside.contains(i) && !afterShell.contains(i) {
                     group.addTask {
                         let started = Date()
                         var ran = await registry.run(call)

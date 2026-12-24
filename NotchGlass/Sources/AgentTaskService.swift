@@ -2179,7 +2179,7 @@ final class AgentTaskManager: ObservableObject {
                 t.log[j].detail = detail
             }
         }
-        tasks[i] = t
+        if t != tasks[i] { tasks[i] = t }
         // The session id lands a beat after the spawn, so the in-flight marker
         // is re-written once it's known: an interrupted run's Recent row can
         // then name the command that picks the session back up.

@@ -143,6 +143,7 @@ final class NotchScrollController {
         let clip = sv.contentView
         let target = NSPoint(x: clip.bounds.minX, y: y.rounded(.toNearestOrEven))
         guard abs(clip.bounds.minY - target.y) > 0.25 else { return }
+        (sv as? AppKitScrollView<EmptyView>.Scroller)?.endCoast()
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.3
@@ -301,6 +302,12 @@ struct AppKitScrollView<Content: View>: NSViewRepresentable {
         weak var controller: NotchScrollController?
         override func scrollWheel(with event: NSEvent) {
             guard enabled else { nextResponder?.scrollWheel(with: event); return }
+            if event.phase == .ended || event.momentumPhase == .began || event.momentumPhase == .changed {
+                if !coasting { samples = [] }
+                coasting = true
+            } else {
+                endCoast()
+            }
             controller?.wheeled?()
             if let readerScrolled = controller?.readerScrolled {
                 // A wheel's line deltas are a few units; about 10pt a line.
@@ -308,6 +315,87 @@ struct AppKitScrollView<Content: View>: NSViewRepresentable {
                 if dy != 0 { readerScrolled(-dy) }
             }
             super.scrollWheel(with: trackpadGain == 1 ? event : Self.amplified(event, by: trackpadGain))
+        }
+
+        // MARK: Momentum while the main thread is busy
+        //
+        // As Loom's scroll glide (github.com/TelegramMessenger/loom): the
+        // render server holds the momentum's next moments, so a frame the main
+        // thread misses still moves the list. AppKit's momentum stays in charge:
+        // each of its steps replaces what the step before foretold, and the
+        // foretold part begins only when the next step is late.
+
+        /// How far past the viewport's edge the content is drawn, toward the
+        /// end or the start. Nil: the list has no glide of its own.
+        var drawnAhead: ((_ towardEnd: Bool) -> CGFloat)?
+        private(set) var coasting = false
+        private var samples: [(time: CFTimeInterval, y: CGFloat)] = []
+        private static var glideKey: String { "notchCoast" }
+        private static var foretold: CFTimeInterval { 0.25 }
+        /// AppKit's momentum travels `1000 · (r⁴ − (r − t)⁴)` points in `t`
+        /// seconds, `r` being the seconds it has left.
+        private static var momentum: CGFloat { 1000 }
+
+        /// The momentum moved the list to where it is now.
+        func noteCoast() {
+            guard coasting else { return }
+            samples.append((CACurrentMediaTime(), contentView.bounds.minY))
+            if samples.count > 4 { samples.removeFirst() }
+        }
+
+        /// Rows above took their real heights: the list's offset changed and
+        /// nothing moved on screen.
+        func shiftCoast(_ delta: CGFloat) {
+            for i in samples.indices { samples[i].y += delta }
+        }
+
+        func endCoast() {
+            guard coasting else { return }
+            coasting = false
+            samples = []
+            contentView.layer?.removeAnimation(forKey: Self.glideKey)
+        }
+
+        /// Hands the momentum's next moments to the render server, with the
+        /// commit that shows the offset they start from.
+        func issueCoast() {
+            guard coasting, let layer = contentView.layer else { return }
+            guard let keys = coastKeys() else { layer.removeAnimation(forKey: Self.glideKey); return }
+            let glide = CAKeyframeAnimation(keyPath: "bounds.origin.y")
+            glide.isAdditive = true
+            glide.calculationMode = .discrete
+            glide.values = keys.values
+            // The last step holds while the main thread stays busy, and goes by
+            // itself if no other step comes to replace it.
+            let held = keys.duration + 1
+            glide.keyTimes = keys.times.map { NSNumber(value: $0 / held) } + [1]
+            glide.beginTime = layer.convertTime(keys.start, from: nil)
+            glide.duration = held
+            layer.add(glide, forKey: Self.glideKey)
+        }
+
+        private func coastKeys() -> (start: CFTimeInterval, duration: CFTimeInterval, times: [CFTimeInterval], values: [CGFloat])? {
+            guard let first = samples.first, let last = samples.last, last.time - first.time > 0.006,
+                  let doc = documentView, let drawnAhead else { return nil }
+            let speed = (last.y - first.y) / (last.time - first.time)
+            let room = speed > 0 ? doc.frame.height - contentView.bounds.maxY : contentView.bounds.minY
+            guard abs(speed) > 120, room > 0 else { return nil }
+            // The speed is that of the middle of the samples.
+            let left = cbrt(abs(speed) / (4 * Self.momentum)) - (last.time - first.time) / 2
+            guard left > 0.02 else { return nil }
+            let reach = min(room, drawnAhead(speed > 0))
+            guard reach > 0 else { return nil }
+            let frame = 1 / Double(max(60, window?.screen?.maximumFramesPerSecond ?? 60))
+            // The next step is on screen within two frames when it is on time.
+            var times: [CFTimeInterval] = [0], values: [CGFloat] = [0]
+            var t = frame
+            while t < Self.foretold {
+                let travel = Self.momentum * (pow(left, 4) - pow(max(0, left - t), 4))
+                times.append(t + frame)
+                values.append((speed > 0 ? 1 : -1) * min(travel, reach).rounded())
+                t += frame
+            }
+            return (last.time, Self.foretold + frame * 2, times, values)
         }
 
         /// The event with its vertical trackpad distance scaled by `gain`. A

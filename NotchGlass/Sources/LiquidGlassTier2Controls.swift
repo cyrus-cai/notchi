@@ -22,11 +22,13 @@ private struct LGCanvasHost2: NSViewRepresentable {
 
     func makeNSView(context: Context) -> LiquidGlassSurfaceView {
         let v = LiquidGlassSurfaceView(mode: .engine)
+        v.softensLight = context.environment.inNotchiWindow
         configure(v)
         return v
     }
 
     func updateNSView(_ nsView: LiquidGlassSurfaceView, context: Context) {
+        nsView.softensLight = context.environment.inNotchiWindow
         configure(nsView)
         nsView.invalidate()
     }
@@ -477,6 +479,7 @@ struct LGSurfaceCardBackground<S: InsettableShape>: View {
     /// How much of the card's shadow shows (0 while it grows out of its control).
     var shadowAmount: Double = 1
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.inNotchiWindow) private var inWindow
     @ObservedObject private var glass = GlassStore.shared
 
     /// Cyrus's popup glass (baked tint, a top sheen, a top-lit edge, a short shadow), kept
@@ -511,7 +514,7 @@ struct LGSurfaceCardBackground<S: InsettableShape>: View {
                     lineWidth: 1
                 )
             )
-            .shadow(color: .black.opacity(Self.shadowOpacity * shadowAmount),
+            .shadow(color: .black.opacity(Self.shadowOpacity * shadowAmount * (inWindow && !dark ? 0.6 : 1)),
                     radius: Self.shadowRadius, y: Self.shadowOffset)
     }
 
@@ -889,6 +892,7 @@ private struct LGGrowCardGlass: View {
     let restRadius: CGFloat
     let shadowAmount: Double
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.inNotchiWindow) private var inWindow
 
     var body: some View {
         let dark = colorScheme == .dark
@@ -912,7 +916,7 @@ private struct LGGrowCardGlass: View {
             // pass every frame. A shadow takes its source's alpha: divided back out here.
             let veil = dark ? 0.56 : 0.55
             shape.fill(dark ? GlassMaterial.smoke(veil) : GlassMaterial.mist(veil))
-                .shadow(color: .black.opacity(min(0.18 * shadowAmount / veil, 1)), radius: 12, y: 5)
+                .shadow(color: .black.opacity(min((inWindow && !dark ? 0.11 : 0.18) * shadowAmount / veil, 1)), radius: 12, y: 5)
             shape.fill(LinearGradient(colors: [Color.white.opacity(dark ? 0.08 : 0.35), .clear],
                                       startPoint: top, endPoint: mid))
             shape.strokeBorder(
@@ -1090,13 +1094,15 @@ final class LiquidGlassGatherView: NSView {
               let tex = snapshotTex,
               let pipe = LiquidGlassMetalContext.shared.gatherPipeline,
               let queue = LiquidGlassMetalContext.shared.commandQueue,
-              let sampler = LiquidGlassMetalContext.shared.sampler,
-              let drawable = metalLayer.nextDrawable(),
-              let cmd = queue.makeCommandBuffer() else {
+              let sampler = LiquidGlassMetalContext.shared.sampler else {
             displayLink?.invalidate()
             displayLink = nil
             snapshotTex = nil
             removeFromSuperview()
+            return
+        }
+        guard let drawable = metalLayer.nextDrawable(),
+              let cmd = queue.makeCommandBuffer() else {
             return
         }
 

@@ -935,7 +935,9 @@ struct CommandCodeCLIService: AIService {
 
                         audit.request(req)
 
-                        let (bytes, response) = try await ProxyConfig.urlSession.bytes(for: req)
+                        watchdog = StreamWatchdog(body: req.httpBody, content: sendMessages, attempt: attempt)
+                        defer { watchdog?.stop() }
+                        let (bytes, response) = try await ProxyConfig.urlSession.bytes(for: req, delegate: watchdog)
                         guard let http = response as? HTTPURLResponse else {
                             throw OpenAICompatAIService.ServiceError.malformedResponse(provider: "Command Code")
                         }
@@ -961,9 +963,6 @@ struct CommandCodeCLIService: AIService {
                             }
                             throw Self.httpError(status: http.statusCode, body: body, response: http)
                         }
-
-                        watchdog = StreamWatchdog(task: bytes.task, attempt: attempt)
-                        defer { watchdog?.stop() }
 
                         var reportedReasoning = false
                         var finishReason: String?
@@ -1294,7 +1293,12 @@ struct CommandCodeCLIService: AIService {
     /// Harness conversation as gateway messages. A tool call is an assistant
     /// `tool-call` part; its result is a `tool` turn whose `tool-result` names the
     /// same call id and tool.
-    fileprivate static func wireMessages(_ messages: [AgentMessage]) -> [[String: Any]] {
+    fileprivate static func wireMessages(_ messages: [AgentMessage], model: String) -> [[String: Any]] {
+        // The CLI sends a step's thinking back as a `reasoning` part. Without it
+        // (until 2026-12-24) a model that thinks without writing text lost every
+        // conclusion between steps: a demo-page task measured the same two seams
+        // for 13 minutes. Claude refuses thinking that has no signature.
+        let echoReasoning = !model.lowercased().contains("claude")
         var out: [[String: Any]] = []
         var toolNames: [String: String] = [:]
         for m in messages {
@@ -1311,6 +1315,9 @@ struct CommandCodeCLIService: AIService {
                 out.append(["role": role, "content": text])
             case .assistantToolCalls(let text, let calls):
                 var parts: [[String: Any]] = []
+                if echoReasoning, !m.reasoning.isEmpty {
+                    parts.append(["type": "reasoning", "text": m.reasoning])
+                }
                 if !text.isEmpty { parts.append(["type": "text", "text": text]) }
                 for c in calls {
                     toolNames[c.id] = c.name
@@ -1484,7 +1491,7 @@ extension CommandCodeCLIService: AgentCapableService {
                     messages: [AgentMessage],
                     tools: [ToolSpec],
                     requiredTool: String?) -> AsyncThrowingStream<TurnEvent, Error> {
-        gatewayTurn(system: system, wireMessages: Self.wireMessages(messages), tools: tools)
+        gatewayTurn(system: system, wireMessages: Self.wireMessages(messages, model: model ?? Self.defaultModel), tools: tools)
     }
 }
 

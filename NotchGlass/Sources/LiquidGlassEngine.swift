@@ -506,7 +506,7 @@ final class LiquidGlassMetalContext {
     let sampler: MTLSamplerState?
     let emptyTexture: MTLTexture?
 
-    private static let mslSource = """
+    nonisolated private static let mslSource = """
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1230,23 +1230,24 @@ fragment float4 liquidGlassSweepFragment(
 
 """
 
-    private init() {
+    /// The compiled shaders, made once on whichever thread asks first.
+    private struct Compiled: @unchecked Sendable {
+        let device: MTLDevice
+        let queue: MTLCommandQueue
+        let control, engine, gather, sweep: MTLRenderPipelineState?
+    }
+    nonisolated private static let compiled: Compiled? = compile()
+
+    /// Compiles the shaders off the main thread, so the first glass control
+    /// does not hold it.
+    nonisolated static func warm() {
+        DispatchQueue.global(qos: .userInitiated).async { _ = compiled }
+    }
+
+    nonisolated private static func compile() -> Compiled? {
         guard let dev = MTLCreateSystemDefaultDevice(),
               let queue = dev.makeCommandQueue(),
-              let library = try? dev.makeLibrary(source: Self.mslSource, options: nil) else {
-            self.device = nil
-            self.commandQueue = nil
-            self.controlPipeline = nil
-            self.enginePipeline = nil
-            self.gatherPipeline = nil
-            self.sweepPipeline = nil
-            self.sampler = nil
-            self.emptyTexture = nil
-            return
-        }
-        self.device = dev
-        self.commandQueue = queue
-
+              let library = try? dev.makeLibrary(source: mslSource, options: nil) else { return nil }
         let makePipeline = { (fragName: String) -> MTLRenderPipelineState? in
             guard let vf = library.makeFunction(name: "liquidGlassVertex"),
                   let ff = library.makeFunction(name: fragName) else { return nil }
@@ -1257,10 +1258,32 @@ fragment float4 liquidGlassSweepFragment(
             desc.colorAttachments[0].isBlendingEnabled = false
             return try? dev.makeRenderPipelineState(descriptor: desc)
         }
-        self.controlPipeline = makePipeline("liquidGlassControlFragment")
-        self.enginePipeline = makePipeline("liquidGlassEngineFragment")
-        self.gatherPipeline = makePipeline("liquidGlassGatherFragment")
-        self.sweepPipeline = makePipeline("liquidGlassSweepFragment")
+        return Compiled(device: dev, queue: queue,
+                        control: makePipeline("liquidGlassControlFragment"),
+                        engine: makePipeline("liquidGlassEngineFragment"),
+                        gather: makePipeline("liquidGlassGatherFragment"),
+                        sweep: makePipeline("liquidGlassSweepFragment"))
+    }
+
+    private init() {
+        guard let compiled = Self.compiled else {
+            self.device = nil
+            self.commandQueue = nil
+            self.controlPipeline = nil
+            self.enginePipeline = nil
+            self.gatherPipeline = nil
+            self.sweepPipeline = nil
+            self.sampler = nil
+            self.emptyTexture = nil
+            return
+        }
+        let dev = compiled.device
+        self.device = dev
+        self.commandQueue = compiled.queue
+        self.controlPipeline = compiled.control
+        self.enginePipeline = compiled.engine
+        self.gatherPipeline = compiled.gather
+        self.sweepPipeline = compiled.sweep
 
         let sDesc = MTLSamplerDescriptor()
         sDesc.minFilter = .linear
@@ -1336,6 +1359,7 @@ final class LiquidGlassSurfaceView: NSView {
     /// What the layer shows now. A frame equal to it is not drawn. Set only once
     /// a frame has been handed to the GPU, so one that could not be drawn is retried.
     private var shown: ShownFrame?
+    private var firstPictureQueued = false
     private var failedDraws = 0
     private static let maxFailedDraws = 3
     private var simWasMoving = false
@@ -1359,6 +1383,9 @@ final class LiquidGlassSurfaceView: NSView {
     private var bgTex: MTLTexture?
     private var fgCtx: CGContext?
     private var fgTex: MTLTexture?
+    private var occlusionObserver: NSObjectProtocol?
+    private var texturesParked = false
+    private var inFlightGPUCommands = 0
 
     // Cursor light & press light tracking
     private var trackingArea: NSTrackingArea?
@@ -1388,6 +1415,15 @@ final class LiquidGlassSurfaceView: NSView {
     /// already-uploaded GPU textures for locked 120fps motion.
     var shouldRedrawCanvasTextures: ((_ isDark: Bool, _ sizePt: CGSize) -> Bool)?
     private var canvasTexturesValid = false
+    /// True while a draw closure is called with cleared `bg`/`fg` that will be
+    /// uploaded: a control that keeps its canvas between frames must paint all
+    /// of it again, whatever its own key says (the textures can be dropped
+    /// while the window is hidden).
+    private(set) var redrawsCanvas = false
+
+    /// In the light Notchi window (`inNotchiWindow`): no shading inside
+    /// the edge, and a fainter shadow.
+    var softensLight = false
 
     // Callbacks supplied by each control
     var onStep: ((_ dt: Double, _ reducedMotion: Bool) -> Bool)?
@@ -1423,6 +1459,20 @@ final class LiquidGlassSurfaceView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    deinit {
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+        }
+    }
+
+    private var canRender: Bool {
+        guard let window else { return false }
+        #if DEBUG
+        if window.screen == nil { return true }
+        #endif
+        return window.isVisible && window.occlusionState.contains(.visible)
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         // Glass canvas is purely visual; events pass through to the SwiftUI control.
         return nil
@@ -1430,13 +1480,49 @@ final class LiquidGlassSurfaceView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil {
-            metalLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+            self.occlusionObserver = nil
+        }
+        if let window {
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleOcclusionChange() }
+            }
+            metalLayer.contentsScale = window.backingScaleFactor
             metalLayer.frame = bounds
             shown = nil
-            renderNowIfReady()
+            // Drawn even in a window not on screen yet. Occlusion is reported
+            // after the window is up, and drawn only then, the controls were
+            // missing from its first frames.
+            renderNowIfReady(evenHidden: true)
+            if canRender {
+                wake()
+            } else {
+                stopLink()
+                parkTexturesIfIdle()
+            }
         } else {
             stopLink()
+            parkTexturesIfIdle()
+        }
+    }
+
+    private func handleOcclusionChange() {
+        if canRender {
+            if dirty || shown == nil {
+                renderNowIfReady()
+            }
+            // Nothing ticks out of sight: a control changed meanwhile, or
+            // hidden half way through a move, goes on from there. One at rest
+            // stops again after a tick, without drawing.
+            wake()
+        } else {
+            stopLink()
+            parkTexturesIfIdle()
         }
     }
 
@@ -1447,7 +1533,18 @@ final class LiquidGlassSurfaceView: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         let changed = newSize != frame.size
         super.setFrameSize(newSize)
-        if changed { invalidate() }
+        guard changed else { return }
+        invalidate()
+        // Off screen nothing ticks: the first picture is drawn once this layout
+        // is over, so the control is there when its window comes up.
+        if window != nil, !canRender, shown == nil, !firstPictureQueued {
+            firstPictureQueued = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.firstPictureQueued = false
+                if self.shown == nil { self.renderNowIfReady(evenHidden: true) }
+            }
+        }
     }
 
     override func layout() {
@@ -1458,7 +1555,7 @@ final class LiquidGlassSurfaceView: NSView {
             CATransaction.setDisableActions(true)
             metalLayer.frame = bounds
             CATransaction.commit()
-            renderNowIfReady()
+            renderNowIfReady(evenHidden: shown == nil)
         }
     }
 
@@ -1499,8 +1596,10 @@ final class LiquidGlassSurfaceView: NSView {
         invalidate()
     }
 
-    func renderNowIfReady() {
-        if window != nil && bounds.width >= 2 && bounds.height >= 2 {
+    /// - Parameter evenHidden: draws in a window that is not on screen, for a
+    ///   control with no picture yet.
+    func renderNowIfReady(evenHidden: Bool = false) {
+        if canRender || (evenHidden && window != nil), bounds.width >= 2, bounds.height >= 2 {
             if renderFrame() {
                 dirty = false
             } else {
@@ -1517,7 +1616,7 @@ final class LiquidGlassSurfaceView: NSView {
     }
 
     func wake() {
-        guard window != nil else { return }
+        guard canRender else { return }
         #if DEBUG
         if window?.screen == nil {
             guard offscreenTimer == nil else { return }
@@ -1552,7 +1651,34 @@ final class LiquidGlassSurfaceView: NSView {
         lastTimestamp = 0
     }
 
+    private func parkTexturesIfIdle() {
+        guard !canRender, inFlightGPUCommands == 0 else { return }
+        if !texturesParked {
+            _ = bgTex?.setPurgeableState(.volatile)
+            _ = fgTex?.setPurgeableState(.volatile)
+            if bgTex != nil || fgTex != nil {
+                texturesParked = true
+            }
+        }
+        uploadedCanvas = nil
+    }
+
     private func ensureTextures(sizePt: CGSize, scale: CGFloat) -> Bool {
+        if texturesParked {
+            texturesParked = false
+            let bgEmpty = bgTex.map { $0.setPurgeableState(.nonVolatile) == .empty } ?? true
+            let fgEmpty = fgTex.map { $0.setPurgeableState(.nonVolatile) == .empty } ?? true
+            if bgEmpty || fgEmpty {
+                bgTex = nil
+                fgTex = nil
+                bgCtx = nil
+                fgCtx = nil
+                devW = 0
+                devH = 0
+                canvasTexturesValid = false
+                uploadedCanvas = nil
+            }
+        }
         let w = max(2, Int(round(sizePt.width * scale)))
         let h = max(2, Int(round(sizePt.height * scale)))
         if w == devW && h == devH && scale == dpr && bgTex != nil && fgTex != nil {
@@ -1569,6 +1695,7 @@ final class LiquidGlassSurfaceView: NSView {
         bgTex = bt
         fgCtx = fc
         fgTex = ft
+        texturesParked = false
         canvasTexturesValid = false
         uploadedCanvas = nil
         metalLayer.drawableSize = CGSize(width: w, height: h)
@@ -1587,6 +1714,11 @@ final class LiquidGlassSurfaceView: NSView {
     }
 
     private func tick(now: CFTimeInterval, nominalDt: Double) {
+        guard canRender else {
+            stopLink()
+            parkTexturesIfIdle()
+            return
+        }
         let dt = lastTimestamp > 0 ? min(now - lastTimestamp, 1.0 / 30.0) : nominalDt
         lastTimestamp = now
 
@@ -1677,6 +1809,7 @@ final class LiquidGlassSurfaceView: NSView {
             redrawCanvas = !canvasTexturesValid || canvasMayDiffer
         }
 
+        redrawsCanvas = redrawCanvas
         if redrawCanvas, let bgCtx, let fgCtx {
             // Clear and orient both CGContexts to top-left CSS point coordinates
             for ctx in [bgCtx, fgCtx] {
@@ -1746,6 +1879,11 @@ final class LiquidGlassSurfaceView: NSView {
 
         case .engine:
             if var u = onDrawEngine?(activeBgCtx, activeFgCtx, tokens, isDark, sizePt) {
+                if softensLight, !isDark {
+                    u.rim_caustic_in_top.z = 0
+                    u.sh_soft_off_flush.x *= 0.5
+                    u.surface_edgeClear.w *= 0.3
+                }
                 let unitPx = Double(u.unit_devPx_rad_bev.x) * Double(scale)
                 u.size_center.x = Float(devW)
                 u.size_center.y = Float(devH)
@@ -1840,6 +1978,16 @@ final class LiquidGlassSurfaceView: NSView {
             enc.endEncoding()
         }
 
+        inFlightGPUCommands += 1
+        cmd.addCompletedHandler { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.inFlightGPUCommands = max(0, self.inFlightGPUCommands - 1)
+                if self.inFlightGPUCommands == 0 {
+                    self.parkTexturesIfIdle()
+                }
+            }
+        }
         cmd.present(drawable)
         cmd.commit()
         shown = frame

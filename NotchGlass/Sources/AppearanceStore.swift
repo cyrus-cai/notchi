@@ -194,7 +194,7 @@ struct AccentPalette {
         isOriginal = false
         solidDark = Self.shade(0.11, from: dark, to: self.control)
         solidLight = pale
-        pageLight = Self.pale(0.935, toward: self.control, by: 0.02)
+        pageLight = Self.pale(0.965, toward: self.control, by: 0.015)
         raisedDark = Self.shade(0.17, from: dark, to: self.control)
         // The kit's greys at their own brightness, in this hue.
         func rgb(_ level: Double) -> SIMD3<Float> { lgColorRGB(Self.shade(level, from: dark, to: lgHexColor(control))) }
@@ -265,7 +265,7 @@ struct AccentPalette {
         mist = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
         solidDark = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.11, alpha: 1)
         solidLight = NSColor(srgbRed: 0.97, green: 0.97, blue: 0.97, alpha: 1)
-        pageLight = NSColor(srgbRed: 0.925, green: 0.925, blue: 0.93, alpha: 1)
+        pageLight = NSColor(srgbRed: 0.96, green: 0.96, blue: 0.963, alpha: 1)
         raisedDark = NSColor(srgbRed: 0.20, green: 0.20, blue: 0.20, alpha: 1)
     }
 

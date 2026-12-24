@@ -36,6 +36,8 @@ enum Tokens {
     static let text3 = ink.opacity(0.55)   // labels (RECENT / Recent)
     static let text4 = ink.opacity(0.40)   // meta (timestamps)
     static let hairline = ink.opacity(0.12)
+    /// The edge of bubbles and cards in the light Notchi window.
+    static let windowRim = ink.opacity(0.09)
     /// The tint of an on switch: light ink on dark glass; the system accent in
     /// a light window, where a dark ink switch reads as a black slab.
     static let switchTint = adaptive(dark: .white.withAlphaComponent(0.74),

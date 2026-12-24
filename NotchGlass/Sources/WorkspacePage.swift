@@ -79,10 +79,11 @@ final class WorkspacePageLayer: NSView {
 
     private func tintScrim() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        card.layer?.shadowOpacity = dark ? 0.28 : 0.14
         // In dark mode the card and the dimmed window are close in tone.
         clip.layer?.borderWidth = dark ? 1 : 0
         clip.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
-        scrim.layer?.backgroundColor = NSColor.black.withAlphaComponent(dark ? 0.5 : 0.3).cgColor
+        scrim.layer?.backgroundColor = NSColor.black.withAlphaComponent(dark ? 0.5 : 0.16).cgColor
     }
 
     override func layout() {
@@ -118,18 +119,20 @@ final class WorkspacePageLayer: NSView {
         tintScrim()
         needsLayout = true
         layoutSubtreeIfNeeded()
+        // Asked for while the last one is still fading out: up again from there.
+        let shown = fresh ? 0 : layer?.presentation()?.opacity ?? 1
         layer?.removeAllAnimations()
         card.layer?.removeAllAnimations()
         layer?.opacity = 1
-        guard fresh, animated else { return }
+        guard animated, shown < 1 else { return }
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0
+        fade.fromValue = shown
         fade.toValue = 1
         fade.duration = reduceMotion ? 0.12 : 0.18
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         layer?.add(fade, forKey: "pageFade")
-        guard !reduceMotion, let cardLayer = card.layer else { return }
+        guard fresh, !reduceMotion, let cardLayer = card.layer else { return }
         let size = cardLayer.bounds.size
         // Scaled about the card's middle, wherever AppKit put the anchor.
         let dx = size.width * (0.5 - cardLayer.anchorPoint.x)
@@ -157,7 +160,8 @@ final class WorkspacePageLayer: NSView {
         }
         guard animated, let layer else { return finish() }
         let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 1
+        // Closed while still coming in: out from there.
+        fade.fromValue = layer.presentation()?.opacity ?? 1
         fade.toValue = 0
         fade.duration = 0.14
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -210,25 +214,19 @@ final class WorkspacePageLayer: NSView {
 struct WorkspacePageHeader<Accessory: View>: View {
     let title: String
     @ViewBuilder var accessory: Accessory
-    @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 10) {
             StandaloneWindowTitle(text: title)
             Spacer(minLength: 0)
             accessory
-            Button { WorkspaceWindowController.shared.closePage() } label: {
-                Image(icon: "xmark")
-                    .font(.sf(Tokens.TypeSize.label, weight: .medium))
-                    .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
-                    .frame(width: 28, height: 28)
-                    .background(Circle().fill(Tokens.ink.opacity(hovering ? 0.10 : 0)))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .onHover { hovering = $0 }
-            .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
-            .accessibilityLabel(Text(L("page.close")))
+            GlassSegmentCluster(segments: [
+                .init(tooltip: L("page.close"),
+                      action: { WorkspaceWindowController.shared.closePage() }) {
+                    Image(icon: "xmark")
+                        .sfFont(Tokens.TypeSize.meta, weight: .semibold)
+                },
+            ])
         }
         .padding(.leading, 20)
         .padding(.trailing, 12)
@@ -258,6 +256,7 @@ enum WorkspacePageContent {
     static func host<V: View>(_ root: V) -> NSView {
         let view = NSHostingView(rootView: root
             .background(WorkspacePageSurface())
+            .environment(\.inNotchiWindow, true)
             .environmentObject(Localization.shared)
             .notchTooltipClipBox())
         view.sizingOptions = []
@@ -301,8 +300,8 @@ extension WorkspaceWindowController {
         let view: NSView
         switch page {
         case .settings:
-            // Kept after it closes: building Settings the first time takes a
-            // second or two.
+            // Kept for a while after it closes (`releaseClosedPage`): building
+            // Settings the first time takes a second or two.
             let kept = settingsView ?? WorkspacePageContent.settings(model: model)
             settingsView = kept
             view = kept
@@ -338,9 +337,25 @@ extension WorkspaceWindowController {
         nsWindow?.makeFirstResponder(nil)
         WorkspacePages.shared.page = nil
         historyView = nil
+        pageClosedAt = CACurrentMediaTime()
+        releaseClosedPage()
         pageLayer?.hide(animated: animated)
         restoreAfterPage()
     }
+
+    /// Settings, closed for `pageKeep`, goes: its views and pictures are some
+    /// 25 MB. `now`: at once, when the system is short of memory.
+    func releaseClosedPage(now: Bool = false) {
+        guard page != .settings, settingsView != nil else { return }
+        let left = now ? 0 : Self.pageKeep - (CACurrentMediaTime() - pageClosedAt)
+        guard left > 0 else {
+            settingsView = nil
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + left + 1) { [weak self] in self?.releaseClosedPage() }
+    }
+
+    private static let pageKeep: CFTimeInterval = 300
 
     /// The window's Esc, arrows and ⌘F while a page is up. They come through
     /// `performKeyEquivalent`, after an open menu's own monitor had them.

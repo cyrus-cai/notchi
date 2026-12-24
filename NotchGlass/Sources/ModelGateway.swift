@@ -22,6 +22,17 @@ final class ModelGateway: @unchecked Sendable {
         return gate
     }
 
+    /// The gate for the gateway's limit on unbilled background work. That
+    /// limit counts only titles, suggestions, naming and memory, so it holds
+    /// back only those and never a question the user is waiting on.
+    private static let backgroundWork = ModelGateway(provider: "Notchi background")
+
+    private static var isBackgroundWork: Bool {
+        [NoNoRequestContext.title, NoNoRequestContext.suggest,
+         NoNoRequestContext.naming, NoNoRequestContext.memory]
+            .contains(NoNoRequestContext.current?.surface)
+    }
+
     /// The latest time any provider's gate opens, when one is closed.
     static var latestClosedUntil: Date? {
         registryLock.lock()
@@ -83,6 +94,9 @@ final class ModelGateway: @unchecked Sendable {
     /// Wait until the gate is open. Throws `CancellationError` if the round is
     /// cancelled while waiting.
     func admit() async throws {
+        if Self.isBackgroundWork, self !== Self.backgroundWork {
+            try await Self.backgroundWork.admit()
+        }
         let foreground = Self.isForeground
         if foreground { countForeground(1) }
         defer { if foreground { countForeground(-1) } }
@@ -121,6 +135,7 @@ final class ModelGateway: @unchecked Sendable {
 
     /// A response came back that was not a 429.
     func succeeded() {
+        if Self.isBackgroundWork, self !== Self.backgroundWork { Self.backgroundWork.succeeded() }
         lock.lock(); defer { lock.unlock() }
         strikes = 0
         probeSince = nil
@@ -145,10 +160,16 @@ final class ModelGateway: @unchecked Sendable {
     /// next `admit()` waits out the window). Otherwise false.
     static func absorbRateLimit(_ error: Error, provider: String,
                                 waited: inout TimeInterval) -> Bool {
-        guard case .http(_, 429, _, let retryAfter)? = error as? OpenAICompatAIService.ServiceError
+        guard case .http(_, 429, let body, let retryAfter)? = error as? OpenAICompatAIService.ServiceError
         else { return false }
+        var gate = shared(provider)
+        if isBackgroundWork {
+            // Today's allowance is used up. Waiting minutes does not bring it back.
+            if body.contains("\"daily_limit\"") { return false }
+            if body.contains("\"rate_limited\"") { gate = backgroundWork }
+        }
         guard waited < maxWait else { return false }
-        waited += shared(provider).block(retryAfter: retryAfter)
+        waited += gate.block(retryAfter: retryAfter)
         return true
     }
 }

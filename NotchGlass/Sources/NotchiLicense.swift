@@ -1013,45 +1013,54 @@ private struct BuyButtonFlow: View {
     var shape: RoundedRectangle
     var base: Color = .white
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: CGFloat = 0
-
-    /// One pass, edge to edge, in seconds.
-    private static let period: Double = 3.2
+    /// As in `WaitShimmer`: the endless sweep is stepped on the main thread in
+    /// a window nobody can see, until its view is taken away.
+    @State private var onScreen = false
 
     var body: some View {
         shape
             .fill(base.opacity(dimmed ? 0.85 : 1))
             .overlay {
                 if !reduceMotion {
-                    GeometryReader { geo in
-                        let band = geo.size.width * 0.6
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0),
-                                .init(color: Color(red: 0.80, green: 0.86, blue: 1.0).opacity(0.55), location: 0.35),
-                                .init(color: Color(red: 0.93, green: 0.82, blue: 1.0).opacity(0.55), location: 0.65),
-                                .init(color: .clear, location: 1),
-                            ],
-                            startPoint: .leading, endPoint: .trailing)
-                        .frame(width: band)
-                        // −band parks it off the left edge, width off the right.
-                        .offset(x: -band + (geo.size.width + band) * phase)
+                    ZStack {
+                        if onScreen { Sweep().transition(.identity) }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(WindowVisibility(visible: $onScreen))
                     // Softer over the black light-mode button, where the
                     // full band reads as a smudge.
                     .opacity(base == .black ? 0.35 : 1)
                     .clipShape(shape)
                     .allowsHitTesting(false)
-                    .onAppear { startSweep() }
-                    .onDisappear { phase = 0 }
                 }
             }
     }
 
-    private func startSweep() {
-        phase = 0
-        withAnimation(.linear(duration: Self.period).repeatForever(autoreverses: false)) {
-            phase = 1
+    private struct Sweep: View {
+        @State private var phase: CGFloat = 0
+        /// One pass, edge to edge, in seconds.
+        private static let period: Double = 3.2
+
+        var body: some View {
+            GeometryReader { geo in
+                let band = geo.size.width * 0.6
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: Color(red: 0.80, green: 0.86, blue: 1.0).opacity(0.55), location: 0.35),
+                        .init(color: Color(red: 0.93, green: 0.82, blue: 1.0).opacity(0.55), location: 0.65),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .leading, endPoint: .trailing)
+                .frame(width: band)
+                // −band parks it off the left edge, width off the right.
+                .offset(x: -band + (geo.size.width + band) * phase)
+            }
+            .onAppear {
+                withAnimation(.linear(duration: Self.period).repeatForever(autoreverses: false)) {
+                    phase = 1
+                }
+            }
         }
     }
 }
@@ -2220,7 +2229,7 @@ private struct TiltingMark<Content: View>: View {
         if reduceMotion {
             content
         } else {
-            TimelineView(.animation) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: pointer != nil)) { timeline in
                 let t = timeline.date.timeIntervalSince(start)
                 let idle = CGSize(width: sin(t * 0.7) * 0.4, height: sin(t * 0.45) * 0.25)
                 let lean = pointer ?? idle
@@ -2309,7 +2318,7 @@ private struct SparkleField: View {
         if reduceMotion {
             Color.clear
         } else {
-            TimelineView(.animation) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
                 Canvas { context, size in
                     let t = timeline.date.timeIntervalSince(start)
                     let center = CGPoint(x: size.width / 2, y: size.height * 0.42)

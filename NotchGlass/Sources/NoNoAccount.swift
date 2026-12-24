@@ -104,6 +104,9 @@ final class NoNoAccount: ObservableObject {
     /// `suggest`, `naming` and `memory` surfaces). The gateway does not bill
     /// those surfaces on this model (`isFreeBackground` in `backend/src/index.ts`).
     static let backgroundModel = "auto-us"
+    /// The most characters the gateway takes in one unbilled request
+    /// (`FREE_BACKGROUND_MAX_PROMPT_CHARS` in `backend/src/index.ts`).
+    static let unbilledPromptLimit = 48_000
 
     static let shared = NoNoAccount()
 

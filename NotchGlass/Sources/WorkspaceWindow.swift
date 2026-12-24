@@ -44,6 +44,8 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
     private(set) var pageLayer: WorkspacePageLayer?
     var settingsView: NSView?
     var historyView: NSView?
+    /// When a page last closed (`releaseClosedPage`).
+    var pageClosedAt: CFTimeInterval = 0
     let historySearch = HistoryArchiveSearch()
     /// The window's size before it grew for a page.
     var sizeBeforePage: NSSize?
@@ -95,6 +97,7 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
             showPage(page, in: window, model: model, focusSearch: focusSearch)
         }
         if window.isMiniaturized { window.deminiaturize(nil) }
+        ChatMemory.shared.willShow(window)
         bringToActiveSpace(window)
         NSApp.activate(ignoringOtherApps: true)
         if wasShown {
@@ -189,13 +192,17 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         window.collectionBehavior = [.fullScreenNone, .managed, .canJoinAllApplications]
         window.tabbingMode = .disallowed
         let content = StandaloneWindowStyle.content(
-            WorkspaceRootView(model: model, sidePage: model.sidePage)
-                .frame(minWidth: WorkspaceMetrics.minSize.width,
-                       minHeight: WorkspaceMetrics.minSize.height)
+            WorkspaceSurface(presence: model.workspacePresence) {
+                WorkspaceRootView(model: model, sidePage: model.sidePage)
+            }
                 .environmentObject(Localization.shared)
                 // This window's edges are the wall its tooltips clamp to.
                 .notchTooltipClipBox(),
-            sizing: .minSize)
+            // The window keeps its own least size (`minSize`). Left to derive
+            // one from the content, the hosting view measures the whole page on
+            // each constraints pass; the measuring marks the same view as
+            // changed inside that pass, and AppKit throws once it repeats.
+            sizing: [])
         window.conversationView = content.subviews.first
         window.contentView = content
         let layer = WorkspacePageLayer(frame: content.bounds)
@@ -413,7 +420,7 @@ final class WorkspaceNSWindow: NSWindow {
 /// Threads column docked on the right. The titlebar row carries the traffic
 /// lights and the header chips.
 struct WorkspaceRootView: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     @ObservedObject var sidePage: NotchModel.SidePageStore
     @ObservedObject private var systemAppearance = SystemAppearance.shared
     @ObservedObject private var look = AppearanceStore.shared
@@ -433,7 +440,7 @@ struct WorkspaceRootView: View {
     @State private var fitsSidebar = true
 
     init(model: NotchModel, sidePage: NotchModel.SidePageStore, store: UserDefaults = .standard) {
-        self.model = model
+        _model = SurfaceObserved(wrappedValue: model)
         self.sidePage = sidePage
         _sidebarShown = AppStorage(wrappedValue: true, "workspaceSidebarShown", store: store) // internal-state: window layout, not a setting
     }
@@ -460,6 +467,7 @@ struct WorkspaceRootView: View {
                         slidesFirst: true) {
                 conversation(width: chatWidth, height: size.height)
                     .frame(width: size.width, height: size.height, alignment: .topLeading)
+                    .background(ScrollsMessages())
             }
             .frame(width: size.width, height: size.height)
             .overlay(alignment: .trailing) {
@@ -485,6 +493,7 @@ struct WorkspaceRootView: View {
             }
         }
         .environment(\.notchMetrics, metrics)
+        .environment(\.inNotchiWindow, true)
         .environment(\.colorScheme, systemAppearance.colorScheme)
         .environment(\.menuCardLight, !systemAppearance.isDark)
         .environment(\.textScale, look.textScale)
@@ -508,6 +517,9 @@ struct WorkspaceRootView: View {
         }
         // Under a page the conversation takes no clicks, hovers or drops.
         .allowsHitTesting(pages.page == nil)
+        // A task's row goes to its line in the conversation, which the
+        // Threads column covers when it has no room of its own.
+        .onReceive(model.jumpToTurn) { _ in overlaySidebar = false }
         // A sub-thread opened from a message shows in the Threads column.
         .onChange(of: sidePage.activeSubThreadID) { _, id in
             guard id != nil else { return }
@@ -589,7 +601,7 @@ struct WorkspaceRootView: View {
             )
             // Docked, its title row stands level with the traffic lights; over
             // the conversation it starts under the titlebar's chips.
-            .padding(.top, docked ? (WorkspaceMetrics.titlebarHeight - 30) / 2 - 8
+            .padding(.top, docked ? (WorkspaceMetrics.titlebarHeight - 32) / 2 - 8
                                   : WorkspaceMetrics.titlebarHeight)
         }
     }
@@ -727,12 +739,13 @@ private struct SlidingHost<Content: View>: NSViewRepresentable {
                 return
             }
             let shown = layer.presentation()?.transform.m41 ?? 0
+            let velocity = WorkspaceSlide.velocity(on: layer)
             guard slidesFirst, !turnedBack else {
                 host.rootView = root
-                slide(layer, from: turnedBack ? shown : shown + dx, to: 0)
+                slide(layer, from: turnedBack ? shown : shown + dx, to: 0, velocity: velocity)
                 return
             }
-            slide(layer, from: shown, to: -dx)
+            slide(layer, from: shown, to: -dx, velocity: velocity)
             pending = root
             let work = DispatchWorkItem { [weak self] in
                 guard let self, let root = self.pending, let host = self.host, let layer = host.layer else { return }
@@ -743,15 +756,16 @@ private struct SlidingHost<Content: View>: NSViewRepresentable {
                 host.rootView = root
                 host.layoutSubtreeIfNeeded()
                 // The same slide, measured from the new layout's place.
-                self.slide(layer, from: shown + dx, to: 0, start: start)
+                self.slide(layer, from: shown + dx, to: 0, velocity: velocity, start: start)
                 CATransaction.commit()
             }
             layOut = work
             DispatchQueue.main.asyncAfter(deadline: .now() + WorkspaceSlide.layoutDelay, execute: work)
         }
 
-        private func slide(_ layer: CALayer, from: CGFloat, to: CGFloat, start: CFTimeInterval? = nil) {
-            let spring = WorkspaceSlide.spring(from: from, to: to)
+        private func slide(_ layer: CALayer, from: CGFloat, to: CGFloat, velocity: CGFloat,
+                           start: CFTimeInterval? = nil) {
+            let spring = WorkspaceSlide.spring(from: from, to: to, velocity: velocity)
             if let start { spring.beginTime = start }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -768,15 +782,38 @@ private enum WorkspaceSlide {
     /// frames, so its first is on screen.
     static let layoutDelay = 0.034
 
-    static func spring(from: CGFloat, to: CGFloat) -> CASpringAnimation {
+    /// `velocity`: the speed the part already has, in points a second.
+    static func spring(from: CGFloat, to: CGFloat, velocity: CGFloat = 0) -> CASpringAnimation {
         let slide = CASpringAnimation(perceptualDuration: 0.36, bounce: 0.12)
         slide.keyPath = "transform.translation.x"
         slide.fromValue = from
         slide.toValue = to
+        if abs(to - from) > 1 { slide.initialVelocity = velocity / (to - from) }
         slide.duration = slide.settlingDuration
         // A frame drawn before it starts shows the old place, not the new.
         slide.fillMode = .backwards
         return slide
+    }
+
+    /// How fast the slide running on `layer` moves now, in points a second, so
+    /// that one turned back half way does not stop dead first. The render
+    /// server shows only the position; this is the spring's own equation.
+    static func velocity(on layer: CALayer?) -> CGFloat {
+        guard let layer, let slide = layer.animation(forKey: "slide") as? CASpringAnimation,
+              let from = slide.fromValue as? CGFloat, let to = slide.toValue as? CGFloat else { return 0 }
+        let t = layer.convertTime(CACurrentMediaTime(), from: nil) - slide.beginTime
+        guard slide.beginTime > 0, t > 0, t < slide.duration else { return 0 }
+        let omega = (slide.stiffness / slide.mass).squareRoot()
+        let zeta = slide.damping / (2 * (slide.stiffness * slide.mass).squareRoot())
+        guard zeta < 1 else { return 0 }
+        let damped = omega * (1 - zeta * zeta).squareRoot()
+        let b = (zeta * omega - slide.initialVelocity) / damped
+        let c = cos(damped * t), s = sin(damped * t), decay = exp(-zeta * omega * t)
+        let rate = decay * (zeta * omega * (c + b * s) - damped * (b * c - s))
+        // No faster than lets it turn before the place it was headed for: past
+        // that, the column would leave a gap at the window's edge.
+        let room = abs(to - from) * abs(decay * (c + b * s)) * omega * M_E
+        return min(max((to - from) * rate, -room), room)
     }
 }
 
@@ -877,6 +914,7 @@ private struct ThreadsColumnHost<Column: View>: NSViewRepresentable {
             let from = shown ? (layer?.presentation() ?? layer) : nil
             let fromX = from?.transform.m41 ?? bounds.width
             let fromOpacity = from?.opacity ?? 0
+            let velocity = shown ? WorkspaceSlide.velocity(on: layer) : 0
             if open, !shown {
                 host.frame = bounds
                 addSubview(host)
@@ -901,7 +939,7 @@ private struct ThreadsColumnHost<Column: View>: NSViewRepresentable {
             CATransaction.setDisableActions(true)
             layer.transform = CATransform3DMakeTranslation(toX, 0, 0)
             layer.opacity = open ? 1 : 0
-            layer.add(WorkspaceSlide.spring(from: fromX, to: toX), forKey: "slide")
+            layer.add(WorkspaceSlide.spring(from: fromX, to: toX, velocity: velocity), forKey: "slide")
             layer.add(fade, forKey: "fade")
             CATransaction.commit()
             if !open { takeOut(after: 0.4) }
@@ -935,6 +973,44 @@ enum WorkspaceFileDrop {
             if !dropped.isEmpty { deliver(dropped) }
         }
         return true
+    }
+}
+
+/// Under the conversation, as wide as the window: a scroll beside the message
+/// list moves the list.
+private struct ScrollsMessages: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { CatcherView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    final class CatcherView: NSView {
+        /// The list the gesture under way moves, its momentum included.
+        private weak var list: NSScrollView?
+
+        override func scrollWheel(with event: NSEvent) {
+            let continues = event.momentumPhase != [] || !event.phase.isDisjoint(with: [.changed, .stationary, .ended, .cancelled])
+            if !continues || list?.window == nil { list = messageList() }
+            guard let list else { super.scrollWheel(with: event); return }
+            list.scrollWheel(with: event)
+        }
+
+        /// The tallest list in the conversation's hosting view; the
+        /// composer's text field is not one.
+        private func messageList() -> NSScrollView? {
+            var host = superview
+            while let view = host, !(view is NSHostingView<AnyView>) { host = view.superview }
+            var found: NSScrollView?
+            func look(in view: NSView) {
+                for child in view.subviews where !child.isHidden {
+                    if let scroll = child as? NSScrollView {
+                        if !(scroll.documentView is NSTextView), scroll.frame.height > found?.frame.height ?? 0 { found = scroll }
+                    } else {
+                        look(in: child)
+                    }
+                }
+            }
+            if let host { look(in: host) }
+            return found
+        }
     }
 }
 

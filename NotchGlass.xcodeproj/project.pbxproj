@@ -71,6 +71,7 @@
 		A1000B73 /* GoogleDriveServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000B74 /* GoogleDriveServer.swift */; };
 		A10000AA /* DiagnosticsLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000BB /* DiagnosticsLog.swift */; };
 		A1000A10 /* MenuBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000A11 /* MenuBarController.swift */; };
+		CA950E10 /* MenuBarCapsule.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA950E11 /* MenuBarCapsule.swift */; };
 		A1000072 /* UpdaterService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000073 /* UpdaterService.swift */; };
 		A1000C90 /* UpdatePrompt.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000C91 /* UpdatePrompt.swift */; };
 		A1000L90 /* NotchiLicense.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000L91 /* NotchiLicense.swift */; };
@@ -119,6 +120,7 @@
 		A1000DB6 /* SignalBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000DB7 /* SignalBridge.swift */; };
 		A1000DB8 /* FeishuBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000DB9 /* FeishuBridge.swift */; };
 		B7E1A001 /* NotchiMailbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7E1A002 /* NotchiMailbox.swift */; };
+		B7E1A003 /* NotchiPhone.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7E1A004 /* NotchiPhone.swift */; };
 		A10000C4 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000C5 /* NotificationService.swift */; };
 		A1000082 /* WhatsNewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000083 /* WhatsNewView.swift */; };
 		A10003AA /* HistoryArchiveWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10003BB /* HistoryArchiveWindow.swift */; };
@@ -133,6 +135,8 @@
 		A1MT0001 /* MessageText.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1MT0002 /* MessageText.swift */; };
 		A1NR0001 /* NativeMessageRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1NR0002 /* NativeMessageRow.swift */; };
 		A1TB0001 /* MessageTable.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1TB0002 /* MessageTable.swift */; };
+		5AFE51EE00000000000000A1 /* SurfaceSleep.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AFE51EE00000000000000B1 /* SurfaceSleep.swift */; };
+		7A5C5EE000000000000000A1 /* TaskSupervisor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A5C5EE000000000000000B1 /* TaskSupervisor.swift */; };
 		A1000066 /* IntentExamples.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000067 /* IntentExamples.swift */; };
 		A1000071 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1000070 /* Assets.xcassets */; };
 		A10004A1 /* Fonts in Resources */ = {isa = PBXBuildFile; fileRef = A10004A0 /* Fonts */; };
@@ -141,6 +145,7 @@
 		A1000710 /* AgentHarness.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000720 /* AgentHarness.swift */; };
 		A1000711 /* AgentTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000721 /* AgentTools.swift */; };
 		A1000912 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A1000913 /* PrivacyInfo.xcprivacy */; };
+		ACCED1700000000000000002 /* Acknowledgements.json in Resources */ = {isa = PBXBuildFile; fileRef = ACCED1700000000000000001 /* Acknowledgements.json */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -183,6 +188,7 @@
 		A1000B74 /* GoogleDriveServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleDriveServer.swift; sourceTree = "<group>"; };
 		A10000BB /* DiagnosticsLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsLog.swift; sourceTree = "<group>"; };
 		A1000A11 /* MenuBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarController.swift; sourceTree = "<group>"; };
+		CA950E11 /* MenuBarCapsule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarCapsule.swift; sourceTree = "<group>"; };
 		A1000073 /* UpdaterService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdaterService.swift; sourceTree = "<group>"; };
 		A1000C91 /* UpdatePrompt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdatePrompt.swift; sourceTree = "<group>"; };
 		A1000L91 /* NotchiLicense.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchiLicense.swift; sourceTree = "<group>"; };
@@ -231,6 +237,7 @@
 		A1000DB7 /* SignalBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignalBridge.swift; sourceTree = "<group>"; };
 		A1000DB9 /* FeishuBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeishuBridge.swift; sourceTree = "<group>"; };
 		B7E1A002 /* NotchiMailbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchiMailbox.swift; sourceTree = "<group>"; };
+		B7E1A004 /* NotchiPhone.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchiPhone.swift; sourceTree = "<group>"; };
 		A10000C5 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		A1000083 /* WhatsNewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhatsNewView.swift; sourceTree = "<group>"; };
 		A10003BB /* HistoryArchiveWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryArchiveWindow.swift; sourceTree = "<group>"; };
@@ -245,6 +252,8 @@
 		A1MT0002 /* MessageText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageText.swift; sourceTree = "<group>"; };
 		A1NR0002 /* NativeMessageRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMessageRow.swift; sourceTree = "<group>"; };
 		A1TB0002 /* MessageTable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageTable.swift; sourceTree = "<group>"; };
+		5AFE51EE00000000000000B1 /* SurfaceSleep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SurfaceSleep.swift; sourceTree = "<group>"; };
+		7A5C5EE000000000000000B1 /* TaskSupervisor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskSupervisor.swift; sourceTree = "<group>"; };
 		A1000067 /* IntentExamples.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntentExamples.swift; sourceTree = "<group>"; };
 		A1000007 /* GlassBackground.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassBackground.swift; sourceTree = "<group>"; };
 		A1000008 /* NotchBody.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotchBody.swift; sourceTree = "<group>"; };
@@ -274,6 +283,7 @@
 		A1000A20 /* ForceClickHerald.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForceClickHerald.swift; sourceTree = "<group>"; };
 		A100000E /* APIKeyStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIKeyStore.swift; sourceTree = "<group>"; };
 		A1000913 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		ACCED1700000000000000001 /* Acknowledgements.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Acknowledgements.json; sourceTree = "<group>"; };
 		A100000B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A1000070 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10004A0 /* Fonts */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Fonts; sourceTree = "<group>"; };
@@ -316,6 +326,7 @@
 				A1000001 /* NotchGlassApp.swift */,
 				A1000002 /* AppDelegate.swift */,
 				A1000A11 /* MenuBarController.swift */,
+				CA950E11 /* MenuBarCapsule.swift */,
 				A1000003 /* NotchPanel.swift */,
 				A1000004 /* DesignSystem.swift */,
 				A1000005 /* AIService.swift */,
@@ -395,6 +406,7 @@
 				A1000DB7 /* SignalBridge.swift */,
 				A1000DB9 /* FeishuBridge.swift */,
 				B7E1A002 /* NotchiMailbox.swift */,
+				B7E1A004 /* NotchiPhone.swift */,
 				A10000C5 /* NotificationService.swift */,
 				A1000083 /* WhatsNewView.swift */,
 				A10003BB /* HistoryArchiveWindow.swift */,
@@ -409,6 +421,8 @@
 				A1MT0002 /* MessageText.swift */,
 				A1NR0002 /* NativeMessageRow.swift */,
 				A1TB0002 /* MessageTable.swift */,
+				5AFE51EE00000000000000B1 /* SurfaceSleep.swift */,
+				7A5C5EE000000000000000B1 /* TaskSupervisor.swift */,
 				A1000065 /* IntentEngine.swift */,
 				A1000067 /* IntentExamples.swift */,
 				A1000007 /* GlassBackground.swift */,
@@ -455,6 +469,7 @@
 				A10004B0 /* intro-sunrise.m4a */,
 				A10004F0 /* welcome-menubar.mp4 */,
 				A1000913 /* PrivacyInfo.xcprivacy */,
+				ACCED1700000000000000001 /* Acknowledgements.json */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -526,6 +541,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A1000912 /* PrivacyInfo.xcprivacy in Resources */,
+				ACCED1700000000000000002 /* Acknowledgements.json in Resources */,
 				A1000071 /* Assets.xcassets in Resources */,
 				A10004A1 /* Fonts in Resources */,
 				A10004B1 /* intro-sunrise.m4a in Resources */,
@@ -543,6 +559,7 @@
 				A1000010 /* NotchGlassApp.swift in Sources */,
 				A1000011 /* AppDelegate.swift in Sources */,
 				A1000A10 /* MenuBarController.swift in Sources */,
+				CA950E10 /* MenuBarCapsule.swift in Sources */,
 				A1000012 /* NotchPanel.swift in Sources */,
 				A1000013 /* DesignSystem.swift in Sources */,
 				A1000014 /* AIService.swift in Sources */,
@@ -622,6 +639,7 @@
 				A1000DB6 /* SignalBridge.swift in Sources */,
 				A1000DB8 /* FeishuBridge.swift in Sources */,
 				B7E1A001 /* NotchiMailbox.swift in Sources */,
+				B7E1A003 /* NotchiPhone.swift in Sources */,
 				A10000C4 /* NotificationService.swift in Sources */,
 				A1000082 /* WhatsNewView.swift in Sources */,
 				A10003AA /* HistoryArchiveWindow.swift in Sources */,
@@ -636,6 +654,8 @@
 				A1MT0001 /* MessageText.swift in Sources */,
 				A1NR0001 /* NativeMessageRow.swift in Sources */,
 				A1TB0001 /* MessageTable.swift in Sources */,
+				5AFE51EE00000000000000A1 /* SurfaceSleep.swift in Sources */,
+				7A5C5EE000000000000000A1 /* TaskSupervisor.swift in Sources */,
 				A1000064 /* IntentEngine.swift in Sources */,
 				A1000066 /* IntentExamples.swift in Sources */,
 				A1000016 /* GlassBackground.swift in Sources */,
@@ -741,7 +761,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.78;
+				MARKETING_VERSION = 0.9.79;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -764,7 +784,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.78;
+				MARKETING_VERSION = 0.9.79;
 				PRODUCT_BUNDLE_IDENTIFIER = com.notchglass.app;
 				PRODUCT_NAME = Notchi;
 				SWIFT_EMIT_LOC_STRINGS = YES;

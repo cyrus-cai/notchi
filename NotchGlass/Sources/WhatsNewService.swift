@@ -131,6 +131,36 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.79",
+            date: "2026-12-24",
+            headline: "Notchi scrolls with 79% fewer slow frames.",
+            heroAssetName: "WhatsNew0979Promo",
+            blurb: "When you scroll fast through a long conversation in the Notchi window, slow frames drop from 5.3% to 1.1%, and the worst stutters from 36 ms to 17 ms. Memory after launch drops from 208 MB to 132 MB.",
+            features: [
+                "The menu bar icon expands to show what Notchi is doing, or a question waiting for you.",
+                "Files on your Mac appear in replies as cards you can click to open.",
+                "Background tasks show their progress in the conversation. Click one to see its plan.",
+            ],
+            improvements: [
+                "The menu bar icon uses the picture you gave Notchi.",
+                "Notchi checks on running background tasks every minute, and corrects them or asks you when they get stuck.",
+                "Reply notifications are titled by the latest message, not an older topic.",
+                "When a connector's sign-in expires, Notchi shows the Connect card in the conversation.",
+                "The cloud browser reads whole pages when it opens several at once.",
+                "In the Notchi window, you can scroll from the empty space beside the messages.",
+                "Settings → About lists every open-source project in Notchi with its license.",
+            ],
+            fixes: [
+                "Fixed ⌘⇧L not quoting the selected text.",
+                "Fixed replies sometimes waiting up to a minute when a model did not respond.",
+                "Fixed proactive checks failing on the default model when many connectors were on.",
+                "Fixed deadlines in other time zones being reported at the wrong time.",
+                "Fixed repeated alerts about sign-in emails you requested yourself.",
+                "Fixed animations jumping when you reverse them midway.",
+                "Fixed memory growing each time the notch opened.",
+            ]
+        ),
+        Entry(
             version: "0.9.78",
             date: "2026-12-23",
             features: [

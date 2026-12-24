@@ -5,6 +5,7 @@ import ImageIO
 import LinkPresentation
 import MapKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Splitting an answer into bubbles
 
@@ -89,7 +90,7 @@ enum LinkCardSplitter {
 
     private static func layoutUncached(_ text: String, streaming: Bool, trust: Trust,
                                        recent: Set<String>, params: String) -> LinkCardLayout {
-        let mayLink = text.contains("http") || text.contains("![")
+        let mayLink = text.contains("http") || text.contains("![") || LocalFileLink.mayAppear(in: text)
             || text.localizedCaseInsensitiveContains("x-apple.systempreferences:")
             || (streaming && text.contains("["))
             || text.range(of: "share", options: .caseInsensitive) != nil
@@ -261,7 +262,7 @@ enum LinkCardSplitter {
                 if trimmed == "!" || trimmed.hasPrefix("![") { continue }
                 // Hold back a line that may still turn into a lone URL, so it
                 // never shows as text for a moment and then jumps into a card.
-                if cards < maxCards, LinkLine.couldBecome(trimmed) { continue }
+                if cards < maxCards, LinkLine.couldBecome(trimmed) || LocalFileLink.couldBecome(trimmed) { continue }
                 // Too short yet to tell whether it starts a list item, which
                 // decides whether it opens a new bubble.
                 if pendingBreak, trimmed.count < 4 { continue }
@@ -289,6 +290,9 @@ enum LinkCardSplitter {
                 }
                 continue
             }
+            // A file on this Mac handed over on its own line, or at the end of one.
+            if let file = LocalFileLink.parse(trimmed),
+               takeCards([(file.url, file.label)], after: file.text, of: line) { continue }
             // A link line whose page is not trusted is left out. While the
             // reply streams it may still be found open as it ends.
             if let links = LinkLine.parseAll(trimmed) {
@@ -419,6 +423,106 @@ enum LinkCardSplitter {
         questionHosts.setObject(HostBox(found), forKey: key)
         trust.hosts = found
         return trust
+    }
+}
+
+/// A file on this Mac that an answer hands over: `file:///Users/…/index.html`
+/// or its plain path, alone on a line or ending one. On 2026-12-24 a task gave
+/// its finished page as a `file://` line, which showed as text nobody could
+/// click. Only a file that exists becomes a card.
+enum LocalFileLink {
+    static func mayAppear(in text: String) -> Bool {
+        text.contains("file://") || text.contains("/Users/") || text.contains("~/")
+    }
+
+    /// Whether a line still being written may end up as one of these lines.
+    static func couldBecome(_ line: String) -> Bool {
+        let s = line.drop(while: { "`<*".contains($0) })
+        return ["file://", "/Users/", "~/"].contains { s.hasPrefix($0) || $0.hasPrefix(s) }
+    }
+
+    private static let trailing = try? NSRegularExpression(pattern: #"^(.*[：:。\s])[`<]?(file://[^\s`>]+)[`>]?[。.]?$"#)
+
+    static func parse(_ line: String) -> (text: String?, url: URL, label: String?)? {
+        guard mayAppear(in: line) else { return nil }
+        if let (url, label) = whole(line) { return (nil, url, label) }
+        // `打开：file:///…`: the words stay, the address becomes the card.
+        let ns = line as NSString
+        guard let match = trailing?.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+              let url = file(ns.substring(with: match.range(at: 2))) else { return nil }
+        let text = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+        return (text.contains(where: { $0.isLetter || $0.isNumber }) ? text : nil, url, nil)
+    }
+
+    private static func whole(_ line: String) -> (URL, String?)? {
+        var s = line
+        for (open, close) in [("**", "**"), ("`", "`"), ("<", ">")]
+        where s.hasPrefix(open) && s.hasSuffix(close) && s.count > open.count + close.count {
+            s = String(s.dropFirst(open.count).dropLast(close.count))
+        }
+        if s.hasPrefix("["), s.hasSuffix(")"), let mid = s.range(of: "](") {
+            let label = String(s[s.index(after: s.startIndex)..<mid.lowerBound])
+            guard let url = file(String(s[mid.upperBound...].dropLast())) else { return nil }
+            // A label that only repeats the address says nothing.
+            return (url, label.isEmpty || label.contains("/") ? nil : label)
+        }
+        return file(s).map { ($0, nil) }
+    }
+
+    /// The file `raw` names, when it is on this Mac.
+    private static func file(_ raw: String) -> URL? {
+        var path = raw
+        if raw.hasPrefix("file://") {
+            path = String(raw.dropFirst("file://".count))
+            if path.hasPrefix("localhost/") { path = String(path.dropFirst("localhost".count)) }
+            if let cut = path.firstIndex(where: { $0 == "#" || $0 == "?" }) { path = String(path[..<cut]) }
+            path = path.removingPercentEncoding ?? path
+        }
+        path = (path as NSString).expandingTildeInPath
+        guard path.hasPrefix("/"), path.count > 1, FileManager.default.fileExists(atPath: path) else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
+    /// A web page's own title, else the file's name.
+    static func title(_ url: URL) -> String {
+        let name = url.lastPathComponent
+        guard ["html", "htm"].contains(url.pathExtension.lowercased()),
+              let handle = try? FileHandle(forReadingFrom: url) else { return name }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 32_768) else { return name }
+        let text = String(decoding: head, as: UTF8.self)
+        guard let open = text.range(of: "<title>", options: .caseInsensitive),
+              let close = text.range(of: "</title>", options: .caseInsensitive,
+                                     range: open.upperBound..<text.endIndex) else { return name }
+        let title = MarkdownParser.plainText(String(text[open.upperBound..<close.lowerBound]))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? name : title
+    }
+
+    /// Opens a page, a picture or a document. The address came from a model, so
+    /// anything that could run (an app, a script, an installer, a file marked
+    /// executable), and any other kind, is only shown in Finder.
+    @MainActor
+    static func open(_ url: URL) {
+        let file = url.resolvingSymlinksInPath()
+        guard FileManager.default.fileExists(atPath: file.path) else { return }
+        if opens(file) {
+            NSWorkspace.shared.open(file)
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([file])
+        }
+    }
+
+    static func opens(_ file: URL) -> Bool {
+        guard let values = try? file.resourceValues(forKeys: [.contentTypeKey, .isRegularFileKey]),
+              values.isRegularFile == true, let type = values.contentType,
+              !FileManager.default.isExecutableFile(atPath: file.path) else { return false }
+        let never: [UTType] = [.executable, .script, .sourceCode, .application, .diskImage, .archive]
+        if never.contains(where: { type.conforms(to: $0) }), !type.conforms(to: .html) { return false }
+        let safe: [UTType] = [.html, .pdf, .image, .plainText, .rtf, .audiovisualContent,
+                              .spreadsheet, .presentation]
+        return safe.contains { type.conforms(to: $0) }
+            || ["docx", "pages", "xlsx", "pptx", "md", "csv"].contains(file.pathExtension.lowercased())
     }
 }
 
@@ -1129,6 +1233,7 @@ final class LinkCardStore {
     private var detailsInflight: [String: Task<CardDetails, Never>] = [:]
 
     nonisolated static func displayHost(for url: URL) -> String {
+        if url.isFileURL { return (url.path as NSString).abbreviatingWithTildeInPath }
         guard let host = url.host, !host.isEmpty else { return url.absoluteString }
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
@@ -1142,6 +1247,13 @@ final class LinkCardStore {
     func details(url: URL, title: String?, large: Bool) async -> CardDetails {
         let cacheKey = Self.key(url, title, large)
         if let hit = Self.detailsCache.object(forKey: cacheKey) { return hit.value }
+        if url.isFileURL {
+            let name = await Task.detached { LocalFileLink.title(url) }.value
+            let value = CardDetails(title: title ?? name, host: Self.displayHost(for: url),
+                                    icon: NSWorkspace.shared.icon(forFile: url.path), preview: nil)
+            Self.detailsCache.setObject(DetailsBox(value), forKey: cacheKey)
+            return value
+        }
         let keyString = cacheKey as String
         if let running = detailsInflight[keyString] { return await running.value }
         let task = Task { () -> CardDetails in
@@ -1213,6 +1325,10 @@ final class LinkCardStore {
     /// The finished card. Falls back to the loading card when the page
     /// cannot be read.
     func still(url: URL, title: String?, large: Bool) async -> NSImage? {
+        if url.isFileURL {
+            _ = await details(url: url, title: title, large: large)
+            return nil
+        }
         let key = Self.key(url, title, large)
         if let hit = Self.stills.object(forKey: key) { return hit }
         if let at = failed[key as String], Date().timeIntervalSince(at) < Self.retryAfter { return nil }

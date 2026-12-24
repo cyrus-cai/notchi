@@ -824,7 +824,8 @@ struct NotchIsland: View {
     /// (work, copy sense), it morphs directly into the notch in one continuous
     /// spring with no two-stage pause.
     private var capsule: Bool {
-        usesCapsuleStyle && !isOpen && !showsPrompt && !busy && !sensing
+        if let held = derived.held { return held.capsule }
+        return usesCapsuleStyle && !isOpen && !showsPrompt && !busy && !sensing
     }
 
     /// The resting zone's height: the capsule's own, or the black zone's.
@@ -888,8 +889,21 @@ struct NotchIsland: View {
     /// `model.open` (including the animation `value:`s — a display *switch* flips this while `model.open` stays true,
     /// and the fold/unfurl must still animate).
     private var isOpen: Bool {
-        model.isOpen(on: metrics.displayID)
+        derived.held?.isOpen ?? model.isOpen(on: metrics.displayID)
     }
+
+    /// The states the island's sizes, corners, ears and scales all read, some
+    /// of them dozens of times in one evaluation of `body`, and each out of the
+    /// ones before it. Worked out once as `body` begins and dropped when it
+    /// ends: a gesture's or a layout's closure, which runs later, reads the
+    /// model as it is then.
+    private final class Derived {
+        struct Held {
+            let isOpen, showsPrompt, busy, sensing, capsule: Bool
+        }
+        var held: Held?
+    }
+    @State private var derived = Derived()
 
     /// The update card, when it is up on THIS screen's resting notch.
     private var promptShowing: UpdatePrompt.Showing? {
@@ -912,7 +926,10 @@ struct NotchIsland: View {
     }
 
     /// Any card. All are drawn at the same width on the same glass.
-    private var showsPrompt: Bool { promptShowing != nil || licenseShowing != nil || activatedShowing }
+    private var showsPrompt: Bool {
+        if let held = derived.held { return held.showsPrompt }
+        return promptShowing != nil || licenseShowing != nil || activatedShowing
+    }
 
     /// True when the panel is fully closed (on every display) and background
     /// work has just finished — a detached Ask round, or an agent run. The
@@ -921,7 +938,8 @@ struct NotchIsland: View {
     /// panel is open anywhere the work is on screen there, and the other
     /// displays' resting notches shouldn't claim it.
     private var busy: Bool {
-        !model.open && !showsPrompt && model.liveActivityEnabled
+        if let held = derived.held { return held.busy }
+        return !model.open && !showsPrompt && model.liveActivityEnabled
             && restingResult.item != nil
     }
 
@@ -971,7 +989,8 @@ struct NotchIsland: View {
     /// capture. Gated on the GLOBAL `open` like `busy`, and yields to the busy
     /// ears — an in-flight answer outranks a copy hint for the one strip.
     private var sensing: Bool {
-        !model.open && !showsPrompt && !busy && model.clipboardSense != .idle
+        if let held = derived.held { return held.sensing }
+        return !model.open && !showsPrompt && !busy && model.clipboardSense != .idle
     }
 
     /// The resting notch's LEFT flex — the busy verb, or the copy-sense left ear
@@ -1189,6 +1208,14 @@ struct NotchIsland: View {
     }
 
     var body: some View {
+        derived.held = nil
+        derived.held = .init(isOpen: isOpen, showsPrompt: showsPrompt, busy: busy, sensing: sensing, capsule: capsule)
+        defer { derived.held = nil }
+        return surface
+    }
+
+    @ViewBuilder
+    private var surface: some View {
         if metrics.floating, MenuBarChat.takesOver(model) {
             menuBarChat
         } else {
@@ -1207,6 +1234,7 @@ struct NotchIsland: View {
     /// bookkeeping.
     private var menuBarChat: some View {
         MenuBarChat(model: model, isOpen: isOpen)
+            .environment(\.surfaceAsleep, !isOpen)
             .environment(\.colorScheme, systemAppearance.colorScheme)
             .environment(\.menuCardLight, !systemAppearance.isDark)
             .environment(\.textScale, look.textScale)
@@ -1519,8 +1547,10 @@ struct NotchIsland: View {
         // spring the opacity overshot below zero and came back, so the rim
         // flashed in again as the shell settled; this fade is done in the first
         // part of the motion.
-        .overlay(IslandRim(shape: islandShape, fullRing: capsule ? 1 : 0)
-            .animation(GlassMaterial.capsuleFade(toCapsule: capsule), value: capsule)
+        .overlay(IslandRim(shape: islandShape, fullRing: capsule ? 1 : 0,
+                           inStrips: !metrics.floating)
+            // No `.animation(_:value:)` on the rim: it would carry the rim's size
+            // too, and the light would reach the open size ahead of the glass.
             .animation(.easeOut(duration: 0.16)) {
             $0.opacity(isOpen || peeking || metrics.floating ? 1 : (capsule ? 0.5 : 0))
         })

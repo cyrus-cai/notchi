@@ -15,6 +15,16 @@ import SwiftUI
 enum BenchCount {
     nonisolated(unsafe) static var counts: [String: Int] = [:]
     static func hit(_ key: String) { counts[key, default: 0] += 1 }
+
+    /// Main-thread time spent in one kind of work (`benchTime`), in ms. Kinds
+    /// nest: a glass picture drawn while a row is built counts in both.
+    struct Span { var count = 0, total = 0.0, longest = 0.0 }
+    nonisolated(unsafe) static var spans: [String: Span] = [:]
+    static func add(_ key: String, _ ms: Double) {
+        var s = spans[key] ?? Span()
+        s.count += 1; s.total += ms; s.longest = max(s.longest, ms)
+        spans[key] = s
+    }
 }
 
 final class ScrollBench: NSObject {
@@ -287,6 +297,7 @@ final class OffscreenScrollBench {
             let info = (note.userInfo as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
             MainActor.assumeIsolated {
                 guard current == nil, let out = info["out"] else { return }
+                if info["mode"] == "changes" { ModelChangesBench.run(model: model, info: info, out: out); return }
                 if info["mode"] == "island" { IslandMotionBench.run(model: model, info: info, out: out); return }
                 let bench = OffscreenScrollBench(model: model, info: info, out: out)
                 current = bench
@@ -297,11 +308,13 @@ final class OffscreenScrollBench {
 
     private let model: NotchModel
     private let info: [String: String]
-    private let out: String
+    private var out: String
     private var window: NSWindow?
     private var scroll: NSScrollView?
     private var timer: Timer?
     private var steps: [Double] = []
+    /// What each step over 12 ms was spent on.
+    private var slow: [String] = []
     private var started: CFTimeInterval = 0
     private var direction: CGFloat = 1
     private var velocity: CGFloat = 0
@@ -347,6 +360,7 @@ final class OffscreenScrollBench {
         let conversation: (view: AnyView, size: NSSize)
         switch info["surface"] {
         case "notch":
+            MessageTable.Coordinator.benchOpens = true
             savedThreadScroll = model.threadScrollView
             conversation = NotchBody.benchThread(model: model)
         case "card":
@@ -365,6 +379,20 @@ final class OffscreenScrollBench {
                 .environmentObject(Localization.shared)
                 .notchTooltipClipBox())
         self.window = window
+        if info["mode"] == "glide" {
+            window.isExcludedFromWindowsMenu = true
+            window.collectionBehavior = [.stationary, .ignoresCycle, .transient]
+            // AppKit moves a list by its screen's refresh, so this window is on
+            // the screen: fully transparent, under every other, and it takes
+            // no clicks.
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+            window.setFrameOrigin(NSScreen.main?.frame.origin ?? .zero)
+            window.orderBack(nil)
+            settle(rounds: 60) { [weak self] in self?.glide() }
+            return
+        }
         if info["mode"] == "shots", let dir = info["frames"] {
             window.isExcludedFromWindowsMenu = true
             window.collectionBehavior = [.stationary, .ignoresCycle, .transient]
@@ -398,6 +426,62 @@ final class OffscreenScrollBench {
         }
     }
 
+    // MARK: A gesture's momentum with the main thread blocked
+
+    /// Hands the list a trackpad stroke, logs where its momentum takes it, and
+    /// blocks the main thread twice for 80 ms: what the render server shows
+    /// at the end of each block, against where the momentum is after it.
+    private func glide() {
+        guard let s = longestScroll(), let layer = s.contentView.layer else { finish(error: "no-scrollable-list"); return }
+        var lines: [String] = []
+        func send(_ dy: Int32, phase: Int64) {
+            guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0) else { return }
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            cg.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            guard let event = NSEvent(cgEvent: cg) else { return }
+            if phase == 1 { lines.append("  \(event) screen=\(window?.screen != nil) origin=\(window?.frame.origin ?? .zero)") }
+            s.scrollWheel(with: event)
+        }
+        var tick = 0
+        var blockedFrom: CFTimeInterval = 0
+        let start = CACurrentMediaTime()
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                tick += 1
+                let y = s.contentView.bounds.minY
+                let shown = layer.presentation()?.bounds.minY ?? -1
+                if blockedFrom > 0 {
+                    lines.append(String(format: "  after y=%.0f", y))
+                    blockedFrom = 0
+                }
+                lines.append(String(format: "  t=%.3f y=%.0f shown=%+.0f keys=%d", CACurrentMediaTime() - start, y, shown - y, layer.animationKeys()?.count ?? 0))
+                switch tick {
+                case 1: send(0, phase: 128); send(20, phase: 1)
+                case 2...8: send(Int32(self.info["push"] ?? "") ?? 40, phase: 2)
+                case 9: send(0, phase: 4)
+                case 20, 34:
+                    blockedFrom = CACurrentMediaTime()
+                    CATransaction.flush()
+                    for _ in 0..<4 {
+                        usleep(20000)
+                        CATransaction.flush() // the time `presentation` reads
+                        lines.append(String(format: "  blocked %.0f ms: shown=%+.0f", (CACurrentMediaTime() - blockedFrom) * 1000,
+                                            (layer.presentation()?.bounds.minY ?? 0) - y))
+                    }
+                case 130:
+                    timer.invalidate()
+                    try? ("mode=glide\n" + lines.joined(separator: "\n") + "\n").write(toFile: self.out, atomically: true, encoding: .utf8)
+                    self.out = ""
+                    self.finish(error: nil)
+                default: break
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     // MARK: The Threads column opening and closing
 
     private var sidebar: Bool { info["mode"] == "sidebar" }
@@ -420,11 +504,47 @@ final class OffscreenScrollBench {
         window.contentView = StandaloneWindowStyle.content(
             WorkspaceRootView(model: model, sidePage: model.sidePage, store: store)
                 .environmentObject(Localization.shared)
-                .notchTooltipClipBox(), sizing: .minSize)
+                .notchTooltipClipBox(), sizing: [])
+        // AppKit moves a list by a screen's refresh: a stroke needs one.
+        let beside = info["push"] == "beside"
+        if beside {
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.level = NSWindow.Level(Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+        }
         window.orderFrontRegardless()
-        window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        window.setFrameOrigin(beside ? (NSScreen.main?.frame.origin ?? .zero) : NSPoint(x: -20000, y: -20000))
         self.window = window
-        settle(rounds: 30) { [weak self] in self?.begin() }
+        settle(rounds: 30) { [weak self] in
+            guard let self else { return }
+            if self.info["push"] == "beside" { self.scrollBeside() } else { self.begin() }
+        }
+    }
+
+    /// `push=beside`: a stroke on the blank window beside the message list,
+    /// given to whatever view is there.
+    private func scrollBeside() {
+        guard let content = window?.contentView, let list = longestScroll() else { finish(error: "no-scrollable-list"); return }
+        var lines: [String] = []
+        for (place, x) in [("middle", content.bounds.midX), ("left", 20), ("right", content.bounds.width - 20)] as [(String, CGFloat)] {
+            let point = NSPoint(x: x, y: content.bounds.midY)
+            let hit = content.hitTest(content.superview?.convert(point, from: content) ?? point)
+            let before = list.contentView.bounds.minY
+            for (dy, phase) in [(0, 1), (40, 2), (40, 2), (40, 2), (0, 4)] as [(Int32, Int64)] {
+                guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0) else { continue }
+                cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+                cg.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                if let event = NSEvent(cgEvent: cg) { hit?.scrollWheel(with: event) }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            render()
+            lines.append(String(format: "  %@ hit=%@ moved=%.0f", place, hit.map { String(describing: type(of: $0)) } ?? "nil",
+                                list.contentView.bounds.minY - before))
+        }
+        try? ("mode=beside\n" + lines.joined(separator: "\n") + "\n").write(toFile: out, atomically: true, encoding: .utf8)
+        out = ""
+        finish(error: nil)
     }
 
     /// Once a second the column opens or closes; the frames of the 0.6 s
@@ -453,9 +573,9 @@ final class OffscreenScrollBench {
 
     private func render() {
         guard let window else { return }
-        window.layoutIfNeeded()
-        window.displayIfNeeded()
-        CATransaction.flush()
+        benchTime("layout") { window.layoutIfNeeded() }
+        benchTime("display") { window.displayIfNeeded() }
+        benchTime("commit") { CATransaction.flush() }
     }
 
     private func longestScroll() -> NSScrollView? {
@@ -477,6 +597,7 @@ final class OffscreenScrollBench {
         try? BenchCount.counts.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "\n")
             .write(toFile: "/tmp/notchi-build-counts.txt", atomically: true, encoding: .utf8) // TMP
         BenchCount.counts = [:]
+        BenchCount.spans = [:]
         if !flick, !sidebar {
             NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: s)
         }
@@ -518,6 +639,7 @@ final class OffscreenScrollBench {
             NotchBody.benchStore?.objectWillChange.send()
         }
         let t0 = CACurrentMediaTime()
+        let before = BenchCount.spans
         let clip = s.contentView
         let maxY = max(0, doc.frame.height - clip.bounds.height)
         var origin = clip.bounds.origin
@@ -550,12 +672,31 @@ final class OffscreenScrollBench {
             s.reflectScrolledClipView(clip)
         }
         render()
-        steps.append((CACurrentMediaTime() - t0) * 1000)
+        let step = (CACurrentMediaTime() - t0) * 1000
+        steps.append(step)
+        if let missing = (s.documentView as? MessageTable.Document)?.coordinator?.missingInView() {
+            BenchCount.hit("viewsChecked")
+            BenchCount.counts["missingInView", default: 0] += missing
+        }
+        // `push=resize`: the window grows and shrinks while its list moves.
+        if info["push"] == "resize", steps.count % 40 == 0, let window {
+            var frame = window.frame
+            frame.size.height += steps.count % 80 == 0 ? 160 : -160
+            window.setFrame(frame, display: false)
+        }
+        if step > 12 {
+            let parts = BenchCount.spans.compactMap { key, span -> (String, Double)? in
+                let ms = span.total - (before[key]?.total ?? 0)
+                return ms > 0.5 ? (key, ms) : nil
+            }.sorted { $0.1 > $1.1 }
+            slow.append(String(format: "%.0f:", step) + parts.map { String(format: "%@=%.1f", $0.0, $0.1) }.joined(separator: ","))
+        }
     }
 
     private func finish(error: String?) {
         timer?.invalidate()
         timer = nil
+        MessageTable.Coordinator.benchOpens = false
         if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
         let elapsed = (CACurrentMediaTime() - started) * 1000
         if let scroll { NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll) }
@@ -600,6 +741,11 @@ final class OffscreenScrollBench {
                 }
             }
             line += " " + BenchCount.counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+            line += "\n" + BenchCount.spans.sorted { $0.value.total > $1.value.total }.map {
+                String(format: "  %@ n=%d total=%.0f mean=%.2f max=%.1f", $0.key, $0.value.count, $0.value.total,
+                       $0.value.total / Double($0.value.count), $0.value.longest)
+            }.joined(separator: "\n")
+            if !slow.isEmpty { line += "\n  slow " + slow.prefix(60).joined(separator: " | ") }
         }
         if sidebar { UserDefaults.standard.removePersistentDomain(forName: Self.sidebarSuite) } // internal-state: bench suite
         window?.contentView = nil
@@ -609,7 +755,7 @@ final class OffscreenScrollBench {
         MenuBarChat.tableOff = savedTableOff
         MenuBarChat.nativeRowsOff = savedNativeOff
         ComposerTuck.off = savedTuckOff
-        try? (line + "\n").write(toFile: out, atomically: true, encoding: .utf8)
+        if !out.isEmpty { try? (line + "\n").write(toFile: out, atomically: true, encoding: .utf8) }
         Self.current = nil
     }
 }
@@ -727,7 +873,7 @@ private final class MotionSheet: ObservableObject {
     func native(_ id: UUID) -> NativeMessageRow.Content? {
         guard let i = rows.firstIndex(where: { $0.id == id }), i < 3 else { return nil }
         return .init(id: id, kind: .question(text: rows[i].text, tint: .clear), font: Tokens.TypeSize.reading,
-                     color: Tokens.text2, sentAt: nil, tightTop: false, menu: { [] })
+                     color: Tokens.text2, sentAt: nil, tightTop: false, menu: { _ in [] })
     }
 
     /// The light a jump leaves, on an AppKit row, a SwiftUI one and one bubble
@@ -898,7 +1044,7 @@ final class OffscreenSettingsShot {
     private static var window: NSWindow?
 
     /// A titled window AppKit does not pull back onto a screen.
-    fileprivate final class ParkedWindow: NSWindow {
+    final class ParkedWindow: NSWindow {
         override var canBecomeKey: Bool { false }
         override var canBecomeMain: Bool { false }
         override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
@@ -999,6 +1145,11 @@ final class OffscreenSettingsShot {
             savedSection = nil
             return
         }
+        // The real menu bar item: `capsule=<text>`, or `capsule=off`.
+        if let line = info["capsule"] {
+            MenuBarController.sampled?.sampleActivity = line == "off" ? nil : .step(line)
+            return
+        }
         if let act = info["do"] {
             if let window { perform(act, info, in: window) }
             return
@@ -1066,6 +1217,41 @@ final class OffscreenSettingsShot {
                     .background(Color(white: light ? 0.97 : 0.12))
                     .environment(\.colorScheme, light ? .light : .dark)
                     .environmentObject(Localization.shared))
+            case "SideHeads":
+                // The side page's heads over message text: a long title, and a
+                // mail with its stepper.
+                let heads = { (light: Bool) in
+                    Text(String(repeating: "说明有人在拿你的邮箱试，别点邮件里的链接。", count: 8))
+                        .font(.sf(Tokens.TypeSize.form))
+                        .frame(width: 400, height: 110, alignment: .top)
+                        .overlay(alignment: .top) {
+                            VStack(spacing: 12) {
+                                HStack {
+                                    SidePageBackPill(action: {}) {
+                                        Text(verbatim: "同程租车首页加短租入口的改版方案和排期")
+                                            .sfFont(Tokens.TypeSize.label)
+                                            .foregroundStyle(Tokens.text1)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.trailing, RoutinesPanel.chipsRoom)
+                                HStack {
+                                    SidePageBackPill(action: {}) {
+                                        Text(verbatim: "Sample").sfFont(Tokens.TypeSize.label)
+                                            .foregroundStyle(Tokens.text1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    MailStepCluster(canPrev: false, canNext: true) { _ in }
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .background(Color(white: light ? 0.95 : 0.08))
+                        .environment(\.colorScheme, light ? .light : .dark)
+                }
+                parked.contentView = NSHostingView(rootView: VStack(spacing: 0) { heads(true); heads(false) }
+                    .environmentObject(Localization.shared))
             case "IdentityRow":
                 // The conversation's header row over message text: the card's
                 // on white and on dark, then the island's.
@@ -1097,6 +1283,60 @@ final class OffscreenSettingsShot {
                         identityRecorder = MotionRecorder(window: parked, name: dir + "/identity", seconds: 6)
                     }
                 }
+            case "TaskLine":
+                // A background task's line in each state, then the newest
+                // saved plans as the conversation draws them (they unfold).
+                let marks: [TaskProposal.State] = [.met, .met, .active, .pending, .diverged]
+                let plan = marks.enumerated().map {
+                    TaskProposal.Line(id: $0.offset + 1, text: "核实公司主体、注册信息与官网，查创始团队履历和招聘口碑", state: $0.element)
+                }
+                let saved = TaskProposals.shared.byThread.filter { !$0.value.lines.isEmpty }
+                    .sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(2).map(\.key)
+                let sheet = { (light: Bool) in
+                    VStack(alignment: .leading, spacing: 12) {
+                        TaskLineHead(title: "Eazo 公司背景调查", plan: plan, running: true, ink: Tokens.ink)
+                        TaskLineHead(title: "Eazo 公司背景调查，标题很长的时候要在这里截断而不是挤掉进度", plan: plan, running: true, ink: Tokens.ink)
+                        TaskLineHead(title: "Eazo 公司背景调查", plan: plan, incomplete: true, ink: Tokens.ink)
+                        TaskLineHead(title: "Eazo 公司背景调查", plan: plan, unfolded: true, ink: Tokens.ink)
+                        TaskPlanList(lines: plan, ink: Tokens.ink).padding(.leading, 19)
+                        ForEach(saved, id: \.self) { id in
+                            TaskLinkLine(model: model, target: id, title: model.taskTitle(id), inBubble: true)
+                        }
+                    }
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(white: light ? 0.95 : 0.12))
+                    .environment(\.colorScheme, light ? .light : .dark)
+                }
+                parked.contentView = NSHostingView(rootView: VStack(spacing: 0) { sheet(true); sheet(false) }
+                    .environmentObject(Localization.shared))
+            case "Capsule":
+                // The menu bar capsule on a light and a dark bar: a short line
+                // and one that runs, with the picture and with the eyes.
+                let sheet = NSView(frame: NSRect(origin: .zero, size: size))
+                let picture = BotAvatar.shared.image.map(MenuBarController.pictureIcon)
+                for (row, light) in [true, false].enumerated() {
+                    let bar = NSView(frame: NSRect(x: 0, y: CGFloat(row) * 80, width: size.width, height: 80))
+                    bar.wantsLayer = true
+                    bar.layer?.backgroundColor = NSColor(white: light ? 0.92 : 0.1, alpha: 1).cgColor
+                    bar.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
+                    sheet.addSubview(bar)
+                    var x: CGFloat = 20
+                    for (line, icon) in [("正在搜索网页", picture), ("正在查找从上海到东京的航班和酒店价格", picture),
+                                         ("Searching the web", MenuBarController.statusIcon(.face))] {
+                        let half: CGFloat = icon?.isTemplate == true ? 13 : 11
+                        let text = min(MenuBarCapsuleView.width(of: line), MenuBarCapsuleView.maxTextWidth)
+                        let view = MenuBarCapsuleView(frame: NSRect(
+                            x: x, y: 27, width: MenuBarCapsuleView.length(textWidth: text, iconInset: 13, iconHalf: half), height: 26))
+                        view.iconHalf = half
+                        view.targetLength = view.frame.width
+                        view.icon = icon ?? MenuBarController.statusIcon(.mark)
+                        view.show(line)
+                        bar.addSubview(view)
+                        x += view.frame.width + 16
+                    }
+                }
+                parked.contentView = sheet
             case "WaitDots":
                 // An answer on its way: with a tool's line, and before any word.
                 let sheet = { (light: Bool) in
@@ -1114,9 +1354,10 @@ final class OffscreenSettingsShot {
                     .environmentObject(Localization.shared))
             case "Conversation":
                 // The Notchi window's conversation.
-                parked.contentView = NSHostingView(rootView: WorkspaceRootView(model: model, sidePage: model.sidePage)
-                    .environmentObject(Localization.shared)
-                    .notchTooltipClipBox())
+                parked.contentView = StandaloneWindowStyle.content(
+                    WorkspaceRootView(model: model, sidePage: model.sidePage)
+                        .environmentObject(Localization.shared)
+                        .notchTooltipClipBox(), sizing: [])
             case "BotName":
                 // The name at rest, under the pointer and as a field: same place, same width.
                 parked.contentView = NSHostingView(rootView: VStack(spacing: 30) {
@@ -1148,7 +1389,7 @@ final class OffscreenSettingsShot {
                 model.settingsSection = "Model"
                 let content = StandaloneWindowStyle.content(
                     WorkspaceRootView(model: model, sidePage: model.sidePage)
-                        .environmentObject(Localization.shared), sizing: .minSize)
+                        .environmentObject(Localization.shared), sizing: [])
                 let layer = WorkspacePageLayer(frame: content.bounds)
                 layer.autoresizingMask = [.width, .height]
                 content.addSubview(layer)
@@ -1168,6 +1409,34 @@ final class OffscreenSettingsShot {
             try? "\(window.windowNumber) \(window.frame) hit=\(hit.map { String(describing: type(of: $0)) } ?? "nil")\n"
                 .write(toFile: out, atomically: true, encoding: .utf8)
         }
+    }
+}
+
+/// The main thread's CPU time while the model changes `rate` times a second
+/// (default 20) and nothing of Notchi's is open: a round answered in the
+/// background, a task's progress. `scripts/scroll-bench.sh changes`.
+@MainActor
+enum ModelChangesBench {
+    static func run(model: NotchModel, info: [String: String], out: String) {
+        let secs = Double(info["secs"] ?? "") ?? 8, rate = Double(info["churn"] ?? "") ?? 20
+        guard !model.open, !model.workspaceShown else {
+            try? "mode=changes error=panel-open\n".write(toFile: out, atomically: true, encoding: .utf8)
+            return
+        }
+        BenchCount.counts = [:]
+        let cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), start = CACurrentMediaTime()
+        var sent = 0
+        let timer = Timer(timeInterval: 1 / rate, repeats: true) { timer in
+            MainActor.assumeIsolated {
+                if CACurrentMediaTime() - start < secs { sent += 1; model.objectWillChange.send(); return }
+                timer.invalidate()
+                let ms = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu) / 1e6
+                let counts = BenchCount.counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+                try? String(format: "mode=changes sent=%d cpu=%.0fms perChange=%.2fms share=%.1f%% ", sent, ms, ms / Double(max(sent, 1)), ms / secs / 10)
+                    .appending(counts + "\n").write(toFile: out, atomically: true, encoding: .utf8)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
     }
 }
 
@@ -1202,7 +1471,15 @@ final class IslandMotionBench {
     private var phase = "rest"
     private var phaseStart: CFTimeInterval = 0
     private var turns: [String: [(at: Double, ms: Double)]] = [:]
+    /// The time between two frames, and the main thread's CPU time a phase.
+    /// A turn holds several frames while the thread never sleeps, so its
+    /// length alone does not say how many came late.
+    private var gaps: [String: [Double]] = [:]
+    private var lastFrame: CFTimeInterval = 0
+    private var cpu: [String: Double] = [:]
+    private var cpuStart: UInt64?
     private var counts: [String: Int] = [:]
+    private var spans: [String: [String: Double]] = [:]
     private var cycle = 0
     private var recorder: MotionRecorder?
     private var cycles: Int { Int(info["cycles"] ?? "") ?? 3 }
@@ -1216,6 +1493,9 @@ final class IslandMotionBench {
     }
 
     private var listsAtStart = 0
+    /// The user is not in the app during a run, and the system then fires its
+    /// timers some 60 ms late: the frames would be the system's, not ours.
+    private var activity: NSObjectProtocol?
     /// The motions of one cycle, in order. `pages`: the menus and pages opened
     /// from the panel instead of the panel's own motions.
     private var phases: [String] {
@@ -1226,6 +1506,9 @@ final class IslandMotionBench {
 
     private func start() {
         listsAtStart = MessageTable.Document.alive
+        if info["nap"] != "1" {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "bench")
+        }
         model.benchBegin()
         let width: CGFloat = 760, height = NotchMetrics.canvasHeight
         let window = OffscreenSettingsShot.ParkedWindow(
@@ -1275,15 +1558,32 @@ final class IslandMotionBench {
     }
 
     private func render() {
-        guard phase != "rest", CACurrentMediaTime() - phaseStart < Self.motion else { return }
-        window?.layoutIfNeeded()
-        window?.displayIfNeeded()
-        CATransaction.flush()
+        guard phase != "rest" else { return }
+        let now = CACurrentMediaTime()
+        guard now - phaseStart < Self.motion else {
+            if let start = cpuStart {
+                cpu[phase, default: 0] += Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e6
+                cpuStart = nil
+            }
+            return
+        }
+        gaps[phase, default: []].append((now - max(lastFrame, phaseStart)) * 1000)
+        lastFrame = now
+        benchTime("layout") { window?.layoutIfNeeded() }
+        benchTime("display") { window?.displayIfNeeded() }
+        benchTime("commit") { CATransaction.flush() }
+        // What the frames of the motion spent, by part.
+        for (key, span) in BenchCount.spans {
+            spans[phase, default: [:]][key, default: 0] += span.total
+        }
+        BenchCount.spans = [:]
     }
 
     private func enter(_ name: String) {
         phase = name
+        BenchCount.spans = [:]
         phaseStart = CACurrentMediaTime()
+        cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         BenchCount.counts = [:]
         if cycle == 1, let dir = info["frames"], let window {
             recorder = MotionRecorder(window: window, name: dir + "/island-\(name)", seconds: Self.motion)
@@ -1322,6 +1622,7 @@ final class IslandMotionBench {
 
     private func finish(error: String?) {
         phase = "rest"
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
         timer?.invalidate()
         if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
         if model.open, model.activeDisplay == NotchModel.benchDisplay { model.fullClose() }
@@ -1338,8 +1639,17 @@ final class IslandMotionBench {
                 Double(sorted.filter { $0 > 8.3 }.count) / per, Double(sorted.filter { $0 > 16.7 }.count) / per,
                 Double(sorted.filter { $0 > 33.3 }.count) / per,
                 sorted.reduce(0) { $0 + max(0, $1 - 8.3) } / per)
+            let frames = (gaps[name] ?? []).sorted()
+            if !frames.isEmpty {
+                text += String(format: " cpu=%.0fms frames=%.0f gapP95=%.0f gapMax=%.0f gaps>33ms=%.1f",
+                               (cpu[name] ?? 0) / per, Double(frames.count) / per,
+                               frames[min(frames.count - 1, Int(Double(frames.count) * 0.95))], frames.last ?? 0,
+                               Double(frames.filter { $0 > 33.3 }.count) / per)
+            }
             let slow = all.sorted { $0.ms > $1.ms }.prefix(6).map { String(format: "%.0f@%.0f", $0.ms, $0.at * 1000) }
             text += " slowest(ms@t)=" + slow.joined(separator: ",") + "\n"
+            let parts = (spans[name] ?? [:]).sorted { $0.value > $1.value }.filter { $0.value / per > 1 }
+            text += "    parts(ms/run) " + parts.map { String(format: "%@=%.0f", $0.key, $0.value / per) }.joined(separator: " ") + "\n"
         }
         text += counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + "\n"
         window?.contentView = nil
@@ -1350,3 +1660,13 @@ final class IslandMotionBench {
     }
 }
 #endif
+
+/// Times `body` for `scripts/scroll-bench.sh`; in a release build, just `body`.
+@inline(__always)
+func benchTime<T>(_ key: String, _ body: () -> T) -> T {
+    #if DEBUG
+    let t0 = CACurrentMediaTime()
+    defer { BenchCount.add(key, (CACurrentMediaTime() - t0) * 1000) }
+    #endif
+    return body()
+}

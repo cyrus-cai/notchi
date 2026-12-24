@@ -106,7 +106,7 @@ final class NotificationService: NSObject {
     ///
     /// - Parameters:
     ///   - threadID: the history id of the finished conversation (the tap target).
-    ///   - title: the short conversation title, when one is ready, else nil.
+    ///   - title: a short summary of the round, when one is ready, else nil.
     ///   - question: the user's question. A loop banner uses it as the subtitle.
     ///   - answer: the round's reply — a loop banner's body.
     ///   - subtitle: a loop round's "Loop Round 4 ready" / "Loop ended · 7 rounds",
@@ -134,7 +134,7 @@ final class NotificationService: NSObject {
                     if BotName.isCustom { content.title = BotName.current }
                     content.body = reply.isEmpty ? asked : reply
                 } else {
-                    // Title: what was asked. Body: the reply.
+                    // Title: the round's summary, or the question. Body: the reply.
                     content.title = asked.isEmpty ? L("notify.answerReady.title") : asked
                     content.body = reply.isEmpty ? asked : reply
                 }

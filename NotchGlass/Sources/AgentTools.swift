@@ -23,20 +23,74 @@ import Carbon.HIToolbox
 // tool that needs the live model, like `search_history` / `ask_user` /
 // `manage_app_settings` — the per-round append in `NotchModel.submit`).
 
+/// How far a moment is from now, worked out here so the model does not have
+/// to: "in 2 d 1 h", "3 h 5 min ago".
+enum TimeLeft {
+    static func phrase(to date: Date, from now: Date = Date()) -> String {
+        let minutes = Int((abs(date.timeIntervalSince(now)) / 60).rounded())
+        guard minutes > 0 else { return "now" }
+        let (d, h, m) = (minutes / 1440, minutes % 1440 / 60, minutes % 60)
+        var parts: [String] = []
+        if d > 0 { parts.append("\(d) d") }
+        if h > 0 { parts.append("\(h) h") }
+        if d == 0, m > 0 { parts.append("\(m) min") }
+        let span = parts.joined(separator: " ")
+        return date > now ? "in \(span)" : "\(span) ago"
+    }
+}
+
 /// Current local date and time. The notch assistant has no clock of its own
 /// (the model's knowledge has a cutoff), so any "what day is it / how long until
-/// …" question needs this. Argument-less.
+/// …" question needs this. With a `moment`, also
+/// converts that moment to the user's clock and says how far off it is.
 struct DateTimeTool: NotchTool {
     let name = "current_datetime"
     let description = """
     Returns the user's current local date, time, and timezone. Call for the clock \
-    or a relative time ("how long until X"). Today's date is already in the system \
-    prompt — do not call this just to learn the date.
+    or a relative time ("how long until X"). With `moment`, also returns that \
+    moment on the user's clock and how long until it: use it for a deadline, above \
+    all one given on another place's clock ("Dec 24, 23:59 PT"). Today's date is \
+    already in the system prompt — do not call this just to learn the date.
     """
-    let schema: [String: Any] = ["type": "object", "properties": [:]]
+    let schema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "moment": ["type": "string", "description": "A date and time, YYYY-MM-DDTHH:MM, on the clock of `time_zone`."],
+            "time_zone": ["type": "string", "description": "IANA zone `moment` is written in, e.g. America/Los_Angeles. Omit for the user's own."],
+        ],
+    ]
+
+    /// `moment` on the user's clock, with the time left.
+    static func describe(moment raw: String, zone name: String?, now: Date) -> String {
+        var zone = TimeZone.current
+        if let name, !name.isEmpty {
+            guard let named = TimeZone(identifier: name) else {
+                return "Error: time_zone \"\(name)\" is not an IANA time zone such as America/Los_Angeles."
+            }
+            zone = named
+        }
+        let f = DateFormatter()
+        f.locale = Foundation.Locale(identifier: "en_US_POSIX")
+        f.timeZone = zone
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm"
+        guard let date = f.date(from: String(raw.replacingOccurrences(of: " ", with: "T").prefix(16))) else {
+            return "Error: moment must be YYYY-MM-DDTHH:MM."
+        }
+        f.timeZone = .current
+        f.dateFormat = "yyyy-MM-dd EEE HH:mm"
+        return "\(raw) (\(zone.identifier)) is \(f.string(from: date)) on the user's clock, \(TimeLeft.phrase(to: date, from: now))."
+    }
 
     func execute(_ input: [String: Any]) async throws -> String {
         let now = Date()
+        let clock = Self.clock(now)
+        guard let raw = (input["moment"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return clock }
+        let zone = (input["time_zone"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "Now: \(clock)\n" + Self.describe(moment: raw, zone: zone, now: now)
+    }
+
+    private static func clock(_ now: Date) -> String {
         let fmt = DateFormatter()
         fmt.dateStyle = .full
         fmt.timeStyle = .long

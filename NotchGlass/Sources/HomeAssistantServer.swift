@@ -88,7 +88,7 @@ enum HomeAssistantClient {
         let (data, response) = try await ProxyConfig.urlSession.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401 || status == 403 {
-            throw MCPError("Home Assistant token was rejected (HTTP \(status)). Reconnect in Settings.")
+            throw MCPError.signInExpired("Home Assistant")
         }
         guard (200..<300).contains(status) else {
             let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

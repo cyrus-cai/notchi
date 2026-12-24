@@ -12,6 +12,16 @@ enum NotchGlassMain {
             GrokSearchMCPServer.runAndExit()
         }
         #if DEBUG
+        // `Notchi --proactive-probe <context characters> <stand-in connector tools>`
+        if let i = CommandLine.arguments.firstIndex(of: "--proactive-probe") {
+            let numbers = CommandLine.arguments.dropFirst(i + 1).compactMap { Int($0) }
+            Task { @MainActor in
+                print(await ProactiveEngine.shared.probe(contextChars: numbers.first ?? 14_000,
+                                                         connectors: numbers.dropFirst().first ?? 28))
+                Foundation.exit(0)
+            }
+            RunLoop.main.run()
+        }
         if CommandLine.arguments.contains("--verify-settings-registry") {
             let failures = MainActor.assumeIsolated {
                 SettingsRegistry.verifyRoundTrip(in: NotchModel())

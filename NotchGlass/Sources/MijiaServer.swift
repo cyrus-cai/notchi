@@ -365,7 +365,7 @@ enum MijiaCloudClient {
         let (respData, response) = try await ProxyConfig.urlSession.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401 || status == 403 {
-            throw MCPError("Mijia session expired (HTTP \(status)). Disconnect and scan the QR code again in Settings.")
+            throw MCPError.signInExpired("Mijia")
         }
         guard (200..<300).contains(status) else {
             throw MCPError("Mijia API failed (HTTP \(status)).")
@@ -385,7 +385,7 @@ enum MijiaCloudClient {
         if let code = obj["code"] as? Int, code != 0 {
             let msg = (obj["message"] as? String) ?? "error code \(code)"
             if code == -7 || code == -8 || code == 401 {
-                throw MCPError("Mijia session expired (\(msg)). Reconnect in Settings.")
+                throw MCPError.signInExpired("Mijia")
             }
             throw MCPError("Mijia API error (\(code)): \(msg)")
         }

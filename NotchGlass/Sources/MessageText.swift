@@ -50,6 +50,106 @@ struct MessageTextStyle: Hashable {
     }
 }
 
+/// Colours of message text, worked out once for each appearance. A colour made
+/// from a SwiftUI one asks SwiftUI for its value every time it is set, and text
+/// drawing sets it for every run of glyphs: that was over half of the time a
+/// paragraph took to draw.
+enum MessageTextColor {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var made: [String: NSColor] = [:]
+
+    static func resolvedOnce(_ color: NSColor) -> NSColor {
+        let key = "\(color)"
+        lock.lock(); defer { lock.unlock() }
+        if let hit = made[key] { return hit }
+        let values = Values()
+        let steady = NSColor(name: nil) { values.value(of: color, in: $0) }
+        if made.count > 200 { made.removeAll() }
+        made[key] = steady
+        return steady
+    }
+
+    private final class Values: @unchecked Sendable {
+        private let lock = NSLock()
+        private var known: [NSAppearance.Name: NSColor] = [:]
+
+        func value(of color: NSColor, in appearance: NSAppearance) -> NSColor {
+            lock.lock(); defer { lock.unlock() }
+            if let hit = known[appearance.name] { return hit }
+            var value = color
+            appearance.performAsCurrentDrawingAppearance { value = NSColor(cgColor: color.cgColor) ?? color }
+            known[appearance.name] = value
+            return value
+        }
+    }
+}
+
+/// Draws characters a text style has not drawn yet once, off the main thread,
+/// so that the system has their bitmaps when a row draws them: making a
+/// bitmap for each new Chinese character took most of a scroll's first frames.
+enum MessageGlyphs {
+    private static let queue = DispatchQueue(label: "notch.message-glyphs", qos: .userInitiated)
+    /// Characters drawn, by style. Only used on `queue`.
+    nonisolated(unsafe) private static var seen: [String: Set<Character>] = [:]
+    nonisolated(unsafe) private static var context: CGContext?
+    private static let side = 256
+
+    static func warm(_ texts: [(raw: String, style: MessageTextStyle)], dark: Bool, scale: CGFloat) {
+        guard !texts.isEmpty else { return }
+        queue.async {
+            for text in texts {
+                let style = text.style
+                let key = "\(style.size)|\(style.weight.rawValue)|\(style.color)|\(style.monospacedDigits)|\(dark)|\(scale)"
+                let known = seen[key] ?? []
+                guard text.raw.contains(where: { !known.contains($0) }) else { continue }
+                draw(text.raw, style, known: known, dark: dark, scale: scale)
+                seen[key] = known.union(text.raw)
+            }
+        }
+    }
+
+    private static func draw(_ raw: String, _ style: MessageTextStyle, known: Set<Character>, dark: Bool, scale: CGFloat) {
+        if context == nil {
+            context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        }
+        guard let context, let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) else { return }
+        let text = MessageTextAttributes.make(raw, style)
+        // Each new character with the font its place in the text has.
+        let fresh = NSMutableAttributedString()
+        var taken = known
+        let string = text.string
+        for i in string.indices where taken.insert(string[i]).inserted && !string[i].isWhitespace {
+            fresh.append(text.attributedSubstring(from: NSRange(i...i, in: string)))
+        }
+        guard fresh.length > 0 else { return }
+        let line = CTLineCreateWithAttributedString(fresh)
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.scaleBy(x: scale, y: scale)
+        appearance.performAsCurrentDrawingAppearance {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+            // A glyph has a bitmap for each quarter of a pixel it can start at.
+            for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+                let count = CTRunGetGlyphCount(run)
+                guard count > 0, let font = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName] else { continue }
+                var glyphs = [CGGlyph](repeating: 0, count: count)
+                CTRunGetGlyphs(run, CFRange(), &glyphs)
+                context.setFillColor(style.color.cgColor)
+                for quarter in 0..<4 {
+                    let places = glyphs.indices.map {
+                        CGPoint(x: 4 + CGFloat($0 % 5) * 20 + CGFloat(quarter) / 4 / scale, y: 4 + CGFloat($0 / 5 % 5) * 20)
+                    }
+                    CTFontDrawGlyphs(font as! CTFont, glyphs, places, count, context)
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+}
+
 /// A text view of a message, found under the pointer by the window's
 /// selection helpers (`NSWindow.selectableTextView(at:native:)`).
 protocol MessageSelectableText: NSTextView {}
@@ -93,7 +193,27 @@ final class MessageTextCache: @unchecked Sendable {
     /// Sizes stay after their layout was taken by a view.
     private let sizes = NSCache<NSString, NSValue>()
     /// Layouts not yet taken. A layout belongs to one text view once taken.
-    private let spare = NSCache<NSString, MessageTextLayout>()
+    private let spare = NSCache<NSString, Spares>()
+    /// Up to two for one paragraph: the thread's reveal and its list both draw
+    /// the newest messages while one hands over to the other. With one kept,
+    /// the second was laid out again on the main thread at every hand-over.
+    private final class Spares { var layouts: [MessageTextLayout] = [] }
+
+    private func addSpare(_ layout: MessageTextLayout, _ entry: NSString) {
+        lock.lock(); defer { lock.unlock() }
+        let kept = spare.object(forKey: entry) ?? Spares()
+        guard kept.layouts.count < 2 else { return }
+        kept.layouts.append(layout)
+        spare.setObject(kept, forKey: entry)
+    }
+
+    private func takeSpare(_ entry: NSString) -> MessageTextLayout? {
+        lock.lock(); defer { lock.unlock() }
+        guard let kept = spare.object(forKey: entry), let layout = kept.layouts.popLast() else { return nil }
+        if kept.layouts.isEmpty { spare.removeObject(forKey: entry) }
+        return layout
+    }
+
     /// Layouts a view holds now, so `prefetch` does not build them a second
     /// time. Guarded by `lock`.
     private let taken = NSMapTable<NSString, MessageTextLayout>.strongToWeakObjects()
@@ -173,42 +293,50 @@ final class MessageTextCache: @unchecked Sendable {
         return ideal.width <= width
     }
 
+    /// Whether `layout` is also the one `width` is drawn from. Text that fits
+    /// on its own lines keeps one layout for every width that holds it.
+    func serves(_ layout: MessageTextLayout, _ key: String, width: CGFloat) -> Bool {
+        layout.entry == Self.entry(key, fitsUnconstrained(key, width) ? Self.unconstrained : width)
+    }
+
     /// Caps single-paragraph layout cost for pathological blobs/URLs and
     /// line-limited previews so TextKit never stalls laying out huge offscreen runs.
     static func layoutText(for raw: String, maxLines: Int) -> String {
         let limit = maxLines > 0 ? max(2_000, maxLines * 500) : 24_000
-        guard raw.count > limit else { return raw }
+        // The bytes are known; counting the characters reads the whole text.
+        guard raw.utf8.count > limit, raw.count > limit else { return raw }
         return String(raw.prefix(limit)) + "…"
     }
 
     /// The size of `raw` laid out at `width`, building the layout if no size
     /// is known (and keeping it for a view to take).
-    func size(_ raw: String, _ style: MessageTextStyle, width: CGFloat) -> CGSize {
+    func size(_ raw: String, _ style: MessageTextStyle, key known: String? = nil, width: CGFloat) -> CGSize {
         let display = Self.layoutText(for: raw, maxLines: style.maxLines)
-        let key = style.key(display)
-        if fitsUnconstrained(key, width) {
-            return sizes.object(forKey: Self.entry(key, Self.unconstrained))!.sizeValue
+        let key = known ?? style.key(display)
+        if fitsUnconstrained(key, width), let ideal = sizes.object(forKey: Self.entry(key, Self.unconstrained)) {
+            return ideal.sizeValue
         }
         let entry = Self.entry(key, width)
         if let hit = sizes.object(forKey: entry) { return hit.sizeValue }
         #if DEBUG
-        BenchCount.hit(width >= Self.unconstrained ? "textIdealOnMain" : "textLayoutOnMain")
-        countMiss(key)
+        if Thread.isMainThread {
+            BenchCount.hit(width >= Self.unconstrained ? "textIdealOnMain" : "textLayoutOnMain")
+            countMiss(key)
+        }
         #endif
         let layout = MessageTextLayout(MessageTextAttributes.make(display, style), width: width, maxLines: style.maxLines)
         sizes.setObject(NSValue(size: layout.size), forKey: entry)
-        spare.setObject(layout, forKey: entry)
+        addSpare(layout, entry)
         return layout.size
     }
 
     /// A layout of `raw` at `width` that no view holds: a prefetched one, or
     /// one built now.
-    func take(_ raw: String, _ style: MessageTextStyle, width: CGFloat) -> MessageTextLayout {
+    func take(_ raw: String, _ style: MessageTextStyle, key known: String? = nil, width: CGFloat) -> MessageTextLayout {
         let display = Self.layoutText(for: raw, maxLines: style.maxLines)
-        let key = style.key(display)
+        let key = known ?? style.key(display)
         let entry = Self.entry(key, fitsUnconstrained(key, width) ? Self.unconstrained : width)
-        if let hit = spare.object(forKey: entry) {
-            spare.removeObject(forKey: entry)
+        if let hit = takeSpare(entry) {
             hit.entry = entry
             note(taken: hit, entry)
             #if DEBUG
@@ -234,7 +362,7 @@ final class MessageTextCache: @unchecked Sendable {
     @MainActor func giveBack(_ layout: MessageTextLayout) {
         guard let entry = layout.entry else { return }
         layout.container.textView = nil
-        spare.setObject(layout, forKey: entry)
+        addSpare(layout, entry)
         lock.lock(); taken.removeObject(forKey: entry); lock.unlock()
         ChatMemory.shared.cached()
     }
@@ -282,14 +410,14 @@ final class MessageTextCache: @unchecked Sendable {
                     sizes.setObject(NSValue(size: layout.size), forKey: ideal)
                     // One wider than the column only gives its size: the row
                     // is drawn from the layout at the column's width.
-                    if fitsUnconstrained(key, width) { spare.setObject(layout, forKey: ideal) }
+                    if fitsUnconstrained(key, width) { addSpare(layout, ideal) }
                 }
                 guard !fitsUnconstrained(key, width) else { continue }
                 let entry = Self.entry(key, width)
                 if !isBuilt(entry) {
                     let layout = MessageTextLayout(text, width: width, maxLines: style.maxLines)
                     sizes.setObject(NSValue(size: layout.size), forKey: entry)
-                    spare.setObject(layout, forKey: entry)
+                    addSpare(layout, entry)
                 }
             }
         }
@@ -297,34 +425,40 @@ final class MessageTextCache: @unchecked Sendable {
 }
 
 /// What the chat keeps ready for a scroll, dropped once no message list has
-/// been on screen for a minute, or when the system runs short of memory. Rows
-/// already built keep what they show, so the next open draws at once.
+/// been on screen for a minute, or when the system runs short of memory: the
+/// text laid out ahead, and the rows of a closed list past those its next
+/// opening shows (`MessageTable.Coordinator.rest`).
 @MainActor final class ChatMemory {
     static let shared = ChatMemory()
 
     private static let rest: TimeInterval = 60
-    /// The lists on screen. Weak, and their windows are asked: a view torn
-    /// down with its window gets no `onDisappear`.
-    private let shown = NSHashTable<MessagesScrollRef>.weakObjects()
-    private var isShown: Bool { shown.allObjects.contains { $0.view?.window?.isVisible == true } }
+    /// Every message list in memory, the open ones and the closed ones kept
+    /// for their next opening. Each says itself whether it is on screen.
+    private let lists = NSHashTable<MessageTable.Coordinator>.weakObjects()
+    private var isShown: Bool { lists.allObjects.contains { $0.isOnScreen } }
     private var pending: DispatchWorkItem?
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
 
     private init() {
-        pressure.setEventHandler { MainActor.assumeIsolated { ChatMemory.shared.release() } }
+        pressure.setEventHandler { MainActor.assumeIsolated { ChatMemory.shared.release(short: true) } }
         pressure.activate()
     }
 
-    /// A message list came on screen or left it.
-    func list(_ list: MessagesScrollRef, shown isShown: Bool) {
-        if isShown {
-            shown.add(list)
+    /// A message list was made, came on screen or left it.
+    func listChanged(_ list: MessageTable.Coordinator) {
+        lists.add(list)
+        if list.isOnScreen {
             pending?.cancel()
             pending = nil
         } else {
-            shown.remove(list)
             cached()
         }
+    }
+
+    /// `window` is about to come on screen, perhaps before SwiftUI tells its
+    /// list so: the first frame needs the glass.
+    func willShow(_ window: NSWindow) {
+        for list in lists.allObjects where list.window === window { list.wake() }
     }
 
     /// Something was cached; with no list on screen it goes after the rest.
@@ -339,9 +473,18 @@ final class MessageTextCache: @unchecked Sendable {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.rest, execute: work)
     }
 
-    private func release() {
+    /// `short`: the system is short of memory.
+    private func release(short: Bool = false) {
+        for list in lists.allObjects { list.rest() }
         MessageTextCache.shared.releaseSpare()
         NotchModel.releaseIdleCaches()
+        AnswerMediaLoader.shared.releaseIdle()
+        if short { WorkspaceWindowController.shared.releaseClosedPage(now: true) }
+        // Pages malloc emptied stay with the process until it is asked for
+        // them. Once the views above are gone.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+            _ = malloc_zone_pressure_relief(nil, 0)
+        }
     }
 }
 
@@ -414,12 +557,12 @@ enum MessageTextAttributes {
             ]
             if let link = run.link {
                 attributes[.link] = link
-                attributes[.foregroundColor] = style.linkColor
+                attributes[.foregroundColor] = MessageTextColor.resolvedOnce(style.linkColor)
                 attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
             } else if let color = run[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] {
-                attributes[.foregroundColor] = NSColor(color)
+                attributes[.foregroundColor] = MessageTextColor.resolvedOnce(NSColor(color))
             } else {
-                attributes[.foregroundColor] = style.color
+                attributes[.foregroundColor] = MessageTextColor.resolvedOnce(style.color)
             }
             if intent.contains(.strikethrough) {
                 attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
@@ -492,6 +635,38 @@ struct MessageTextRepresentable: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var raw = ""
         var style: MessageTextStyle?
+        /// `style`'s key for `raw`, as the cache knows it.
+        var key = ""
+        private var resolved: Inputs?
+
+        /// Takes the view's inputs. The key is a digest of the text and of its
+        /// colours' descriptions, and one layout pass asks for it several
+        /// times: worked out again only for other inputs.
+        func resolve(_ view: MessageTextRepresentable) -> MessageTextStyle {
+            let inputs = Inputs(raw: view.raw, size: view.size, weight: view.weight, tracking: view.tracking,
+                                lineSpacing: view.lineSpacing, color: view.color, linkColor: view.linkColor,
+                                scale: view.scale, highlight: view.highlight)
+            if let style, resolved == inputs { return style }
+            let made = view.style
+            resolved = inputs
+            raw = view.raw
+            style = made
+            key = made.key(MessageTextCache.layoutText(for: raw, maxLines: made.maxLines))
+            return made
+        }
+
+        private struct Inputs: Equatable {
+            var raw: String
+            var size: CGFloat
+            var weight: NSFont.Weight
+            var tracking: CGFloat
+            var lineSpacing: CGFloat
+            var color: Color
+            var linkColor: Color
+            var scale: CGFloat
+            var highlight: String?
+        }
+
         var openURL: OpenURLAction?
         /// The width the last finite proposal asked for: the width to lay out at.
         var width: CGFloat?
@@ -537,14 +712,36 @@ struct MessageTextRepresentable: NSViewRepresentable {
             return bounds.height - baseline
         }
 
+        /// The owner's content or width may have changed. One layout pass
+        /// asks for the size at more than one width (what a bubble may take,
+        /// then what its text needs), so the layout is taken in `layout()`,
+        /// once the last of them is known. Taken at each, a paragraph swapped
+        /// between two layouts and was drawn again on every frame of a motion.
+        func ownerChanged() {
+            guard let owner, let width = owner.width else { return }
+            if owner.key != layoutKey || abs(width - layoutWidth) > 0.25 { needsLayout = true }
+        }
+
+        override func layout() {
+            if let width = owner?.width { adopt(width: width) }
+            super.layout()
+        }
+
         /// Takes the layout for the owner's content at `width`, unless it
         /// holds it already.
-        func adopt(width: CGFloat) {
+        private func adopt(width: CGFloat) {
             guard let owner, let style = owner.style else { return }
-            let key = style.key(owner.raw)
+            let key = owner.key
             guard key != layoutKey || abs(width - layoutWidth) > 0.25 else { return }
+            // Only the room around the text changed: a closing panel narrows
+            // every frame, and each of its paragraphs gave its layout back,
+            // took the same one again and drew it anew.
+            if let held, key == layoutKey, MessageTextCache.shared.serves(held, key, width: width) {
+                layoutWidth = width
+                return
+            }
             release()
-            let layout = MessageTextCache.shared.take(owner.raw, style, width: width)
+            let layout = MessageTextCache.shared.take(owner.raw, style, key: key, width: width)
             held = layout
             layoutKey = key
             layoutWidth = width
@@ -622,6 +819,8 @@ struct MessageTextRepresentable: NSViewRepresentable {
         view.usesFindBar = false
         view.allowsUndo = false
         view.focusRingType = .none
+        // Else each step of a scroll draws it again (`MessageLayoutTextView`).
+        view.clipsToBounds = true
         // The links carry their own colour and underline.
         view.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         view.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
@@ -630,25 +829,22 @@ struct MessageTextRepresentable: NSViewRepresentable {
 
     func updateNSView(_ view: TextView, context: Context) {
         let coordinator = context.coordinator
-        coordinator.raw = raw
-        coordinator.style = style
+        _ = coordinator.resolve(self)
         coordinator.openURL = context.environment.openURL
-        if let width = coordinator.width { view.adopt(width: width) }
+        view.ownerChanged()
     }
 
     static func dismantleNSView(_ view: TextView, coordinator: Coordinator) { view.release() }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: TextView, context: Context) -> CGSize? {
-        let style = style
+        let style = context.coordinator.resolve(self)
         let proposed = proposal.width ?? .infinity
         let width = proposed.isFinite ? max(1, proposed) : MessageTextCache.unconstrained
-        let size = MessageTextCache.shared.size(raw, style, width: width)
+        let size = MessageTextCache.shared.size(raw, style, key: context.coordinator.key, width: width)
         if proposed.isFinite, proposed > 1 {
-            context.coordinator.raw = raw
-            context.coordinator.style = style
             context.coordinator.width = width
             MessageTextCache.shared.noteWidth(width, size: style.size)
-            nsView.adopt(width: width)
+            nsView.ownerChanged()
         }
         return CGSize(width: proposed.isFinite ? min(proposed, size.width) : size.width, height: size.height)
     }

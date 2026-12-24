@@ -7,7 +7,7 @@ import SwiftUI
 ///
 /// - Activity: what runs on a schedule, then what was done, by day.
 /// - Approvals: what waits for the user, then what they chose before.
-/// - Tools (`.identity`): what Notchi has of its own: its email address, the pages it
+/// - Tools (`.identity`): what Notchi has of its own: its email address, its phone number, the pages it
 ///   published, the logins saved for it.
 struct SidebarHome: View {
     /// The page's spacing, one set for all three tabs.
@@ -34,7 +34,7 @@ struct SidebarHome: View {
         }
     }
 
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     @ObservedObject private var approvals = ApprovalLog.shared
     /// Kept by the panel, so coming back from a thread lands on the same tab.
     @Binding var tab: Tab
@@ -83,9 +83,9 @@ struct SidebarHome: View {
 /// user or the newest running task. Nothing when idle: the list below has the
 /// next scheduled round.
 private struct SidebarIdentityHead: View {
-    @ObservedObject var model: NotchModel
-    @ObservedObject private var chatLoops = ChatLoopManager.shared
-    @ObservedObject private var agentManager = AgentTaskManager.shared
+    @SurfaceObserved var model: NotchModel
+    @SurfaceObserved private var chatLoops = ChatLoopManager.shared
+    @SurfaceObserved private var agentManager = AgentTaskManager.shared
     let docked: Bool
     let openApprovals: () -> Void
 
@@ -527,7 +527,7 @@ extension NotchModel {
     /// when nothing is on its way, when the answer's text is arriving, and when
     /// the user is asked something.
     func headerStatus(in thread: [Turn]) -> HeaderStatus? {
-        guard let i = thread.lastIndex(where: { $0.role == "assistant" && $0.streaming }),
+        guard let i = thread.indices.last(where: { thread[$0].streaming && thread[$0].role == "assistant" }),
               thread[i].pendingQuestion == nil
         else { return nil }
         let turn = thread[i]
@@ -694,9 +694,9 @@ private struct ClickElsewhere: NSViewRepresentable {
 /// The scheduled tasks, then the history: the other threads by the day they
 /// last worked. A thread is in one of the two. A stopped task is history.
 private struct SidebarActivity: View {
-    @ObservedObject var model: NotchModel
-    @ObservedObject private var chatLoops = ChatLoopManager.shared
-    @ObservedObject private var agentManager = AgentTaskManager.shared
+    @SurfaceObserved var model: NotchModel
+    @SurfaceObserved private var chatLoops = ChatLoopManager.shared
+    @SurfaceObserved private var agentManager = AgentTaskManager.shared
     let onClose: () -> Void
     let openScheduled: () -> Void
 
@@ -766,9 +766,9 @@ private struct SidebarActivity: View {
 /// Every scheduled task, the stopped ones under the running ones: the page
 /// behind "See all scheduled".
 struct SidebarScheduledList: View {
-    @ObservedObject var model: NotchModel
-    @ObservedObject private var chatLoops = ChatLoopManager.shared
-    @ObservedObject private var agentManager = AgentTaskManager.shared
+    @SurfaceObserved var model: NotchModel
+    @SurfaceObserved private var chatLoops = ChatLoopManager.shared
+    @SurfaceObserved private var agentManager = AgentTaskManager.shared
     let onClose: () -> Void
 
     var body: some View {
@@ -799,7 +799,7 @@ struct SidebarScheduledList: View {
 /// often, with its switch. The row opens its thread; the switch stops or
 /// resumes it.
 private struct ScheduledTaskRow: View {
-    @ObservedObject var model: NotchModel
+    @SurfaceObserved var model: NotchModel
     let routine: ScheduledRoutine
     /// The title and the next run only.
     var brief = false
@@ -993,7 +993,7 @@ private struct SidebarApprovals: View {
 /// Reports whether the window that holds it can be seen: on screen, not
 /// minimized and not fully covered. SwiftUI keeps a view alive, and its tasks
 /// running, in a window nobody can see.
-private struct WindowVisibility: NSViewRepresentable {
+struct WindowVisibility: NSViewRepresentable {
     @Binding var visible: Bool
 
     func makeNSView(context: Context) -> Probe {
@@ -1038,11 +1038,13 @@ private struct WindowVisibility: NSViewRepresentable {
 
 // MARK: - Identity
 
-/// Notchi's email address with its newest mail, its published pages, and the
+/// Notchi's email address with its newest mail, its phone number with its
+/// newest texts, its published pages, and the
 /// sites it has a saved login for (never the login itself).
 private struct SidebarIdentity: View {
     @ObservedObject private var pages = PagesService.shared
     @ObservedObject private var mailbox = NotchiMailbox.shared
+    @ObservedObject private var phone = NotchiPhone.shared
     let openInbox: () -> Void
     let openMail: (NotchiMailbox.InboxItem) -> Void
     @State private var logins: [CredentialVault.Login] = []
@@ -1050,17 +1052,21 @@ private struct SidebarIdentity: View {
     @State private var onScreen = false
     @State private var inboxCheckedAt: Date?
     @State private var copiedAddress = false
+    @State private var copiedNumber = false
+    @State private var showsAllTexts = false
     @State private var copiedPageSlug: String?
 
     private static let mailPreview = 3
 
     var body: some View {
         let address = mailbox.status?.address
+        let number = phone.status?.number
         VStack(alignment: .leading, spacing: SidebarHome.Space.section) {
             if address != nil || !mailbox.inbox.isEmpty { mail(address) }
+            if let number { texts(number) }
             if !pages.pages.isEmpty { webPages }
             if !logins.isEmpty { savedLogins }
-            if address == nil && mailbox.inbox.isEmpty && pages.pages.isEmpty && logins.isEmpty {
+            if address == nil && number == nil && mailbox.inbox.isEmpty && pages.pages.isEmpty && logins.isEmpty {
                 SidebarEmpty(text: L("side.identity.empty"))
             }
         }
@@ -1080,6 +1086,8 @@ private struct SidebarIdentity: View {
             while !Task.isCancelled {
                 inboxCheckedAt = Date()
                 await mailbox.refreshInbox()
+                await phone.refresh()
+                await phone.refreshTexts()
                 try? await Task.sleep(nanoseconds: 120_000_000_000)
             }
         }
@@ -1121,6 +1129,64 @@ private struct SidebarIdentity: View {
                 SidebarMoreRow(title: L("mail.viewAll"), action: openInbox)
             }
         }
+    }
+
+    private func texts(_ number: String) -> some View {
+        SidebarSection(title: L("phone.title"), id: "phone") {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(number, forType: .string)
+                copiedNumber = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedNumber = false }
+            } label: {
+                HStack(spacing: SidebarHome.Space.iconGap) {
+                    SidebarRowIcon(icon: "text.bubble")
+                    Text(number)
+                        .sfFont(Tokens.TypeSize.label)
+                        .foregroundStyle(Tokens.text1)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(icon: copiedNumber ? "checkmark" : "doc.on.doc")
+                        .sfFont(Tokens.TypeSize.meta)
+                        .foregroundStyle(Tokens.text3)
+                }
+                .padding(.horizontal, SidebarHome.Space.inset)
+                .padding(.vertical, SidebarHome.Space.rowVertical)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(HistoryRowStyle(cornerRadius: 14))
+            .accessibilityLabel(L("mail.copy"))
+            ForEach(phone.texts.prefix(showsAllTexts ? phone.texts.count : Self.mailPreview)) { textRow($0) }
+            if !showsAllTexts, phone.texts.count > Self.mailPreview {
+                SidebarMoreRow(title: L("mail.viewAll")) { showsAllTexts = true }
+            }
+        }
+    }
+
+    /// One text, laid out as `MailboxRow`. Nothing opens: the row holds it all.
+    private func textRow(_ item: NotchiPhone.Text) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(item.direction == "out" ? "→ " + item.peer : item.peer)
+                    .sfFont(Tokens.TypeSize.caption)
+                    .foregroundStyle(Tokens.text3)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(relativeTime(item.date))
+                    .font(.sf(Tokens.TypeSize.caption).monospacedDigit())
+                    .foregroundStyle(Tokens.text4)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            Text(item.text)
+                .sfFont(Tokens.TypeSize.meta)
+                .foregroundStyle(Tokens.text1)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 
     private var webPages: some View {
@@ -1383,12 +1449,33 @@ enum SidebarText {
     /// before that.
     static func stamp(_ date: Date) -> String {
         let calendar = Calendar.current
-        let formatter = DateFormatter()
-        formatter.locale = NotchModel.localeForInterfaceLanguage()
-        formatter.setLocalizedDateFormatFromTemplate(
-            calendar.isDateInToday(date) || calendar.isDateInYesterday(date) ? "jmm" : "MMMd")
-        return formatter.string(from: date)
+        return formatter(calendar.isDateInToday(date) || calendar.isDateInYesterday(date) ? "jmm" : "MMMd")
+            .string(from: date)
     }
+
+    /// One formatter a language and template. Making one loads the locale's
+    /// patterns, and every row of the sidebar made its own on each redraw.
+    /// Dropped with the system's locale, for its clock and time zone.
+    private static func formatter(_ template: String) -> DateFormatter {
+        let locale = NotchModel.localeForInterfaceLanguage()
+        let key = locale.identifier + template as NSString
+        if let made = formatters.object(forKey: key) { return made }
+        _ = dropsFormatters
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.setLocalizedDateFormatFromTemplate(template)
+        formatters.setObject(formatter, forKey: key)
+        return formatter
+    }
+
+    nonisolated(unsafe) private static let formatters = NSCache<NSString, DateFormatter>()
+    private static let dropsFormatters: Void = {
+        for name in [NSLocale.currentLocaleDidChangeNotification, .NSSystemTimeZoneDidChange] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                formatters.removeAllObjects()
+            }
+        }
+    }()
 
     static func date(_ milliseconds: Double) -> Date {
         Date(timeIntervalSince1970: milliseconds / 1000)

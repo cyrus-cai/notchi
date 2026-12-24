@@ -20,11 +20,13 @@ private struct LGCanvasHost3: NSViewRepresentable {
 
     func makeNSView(context: Context) -> LiquidGlassSurfaceView {
         let v = LiquidGlassSurfaceView(mode: .engine)
+        v.softensLight = context.environment.inNotchiWindow
         configure(v)
         return v
     }
 
     func updateNSView(_ nsView: LiquidGlassSurfaceView, context: Context) {
+        nsView.softensLight = context.environment.inNotchiWindow
         configure(nsView)
         nsView.invalidate()
     }
@@ -176,6 +178,7 @@ struct LiquidGlassAccordion<Header: View, Content: View>: View {
     @ViewBuilder var header: () -> Header
     @ViewBuilder var content: () -> Content
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.inNotchiWindow) private var inWindow
 
     /// STIFFNESS / DAMPING.bounce, or TILES_QUICK.
     static var spring: Animation {
@@ -232,7 +235,9 @@ struct LiquidGlassAccordion<Header: View, Content: View>: View {
         .padding(.bottom, borderless ? 0 : (isOpen ? 12 : 8))
         .clipped()
         .background {
-            if !borderless {
+            if !borderless, colorScheme == .light, inWindow {
+                SettingsCardSurface(shape: shape)
+            } else if !borderless {
                 shape
                     .fill(fillCol)
                     .overlay(shape.strokeBorder(ringCol, lineWidth: 0.6))
@@ -258,11 +263,14 @@ struct LiquidGlassCard<Content: View>: View {
     var cornerRadius: CGFloat = 24
     @ViewBuilder var content: () -> Content
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.inNotchiWindow) private var inWindow
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        content()
-            .background(
+        content().background {
+            if colorScheme == .light, inWindow {
+                SettingsCardSurface(shape: shape)
+            } else {
                 shape
                     .fill(.clear)
                     .nativeGlass(in: shape,
@@ -281,7 +289,8 @@ struct LiquidGlassCard<Content: View>: View {
                         )
                     )
                     .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.05), radius: 10, y: 4)
-            )
+            }
+        }
     }
 }
 
@@ -466,13 +475,15 @@ private final class LiquidGlassSweepOverlayView: NSView {
               let tex = snapshotTex,
               let pipe = LiquidGlassMetalContext.shared.sweepPipeline,
               let queue = LiquidGlassMetalContext.shared.commandQueue,
-              let sampler = LiquidGlassMetalContext.shared.sampler,
-              let drawable = metalLayer.nextDrawable(),
-              let cmd = queue.makeCommandBuffer() else {
+              let sampler = LiquidGlassMetalContext.shared.sampler else {
             displayLink?.invalidate()
             displayLink = nil
             snapshotTex = nil
             removeFromSuperview()
+            return
+        }
+        guard let drawable = metalLayer.nextDrawable(),
+              let cmd = queue.makeCommandBuffer() else {
             return
         }
 

@@ -285,6 +285,8 @@ struct SensitiveUse: Sendable {
             return [use(.sent, string("to"))]
         case MailboxTool.toolName where action == "send":
             return [use(.sent, (input["to"] as? [String])?.joined(separator: ", ") ?? string("to"))]
+        case PhoneTool.toolName where action == "send":
+            return [use(.sent, string("to"))]
         case PageTool.toolName where ["create", "update", "append"].contains(action):
             return [use(.published, string("title").isEmpty ? string("page_id") : string("title"))]
         case CredentialsTool.toolName where action == "copy":

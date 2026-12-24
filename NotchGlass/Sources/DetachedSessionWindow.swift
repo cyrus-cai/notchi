@@ -4341,7 +4341,7 @@ struct DetachedThreadView: View {
 
     private var streaming: Bool { store.turns.contains { $0.streaming } }
     private var renderedTurns: [NotchModel.Turn] {
-        store.turns.filter { $0.isDrawn && !arrivalPacer.isHeld($0.id) }
+        store.turns.keeping { $0.isDrawn && !arrivalPacer.isHeld($0.id) }
     }
     private var latestAssistantTurn: NotchModel.Turn? {
         renderedTurns.last(where: { $0.role == "assistant" })
@@ -4921,6 +4921,7 @@ struct DetachedThreadView: View {
                             TimelineView(.periodic(from: .now, by: 1)) { context in
                                 Text(L("loop.waiting",
                                        LoopInterval.countdown(next.timeIntervalSince(context.date))))
+                                    .monospacedDigit()
                             }
                         } else if threadLoopActive, loopStartedThread {
                             Text(L("loop.followUp"))
@@ -5567,6 +5568,7 @@ struct DetachedAgentTaskView: View {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text(L("loop.waiting",
                                LoopInterval.countdown(next.timeIntervalSince(context.date))))
+                            .monospacedDigit()
                     }
                 } else {
                     Text(L("agent.followUp.placeholder"))

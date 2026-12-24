@@ -46,6 +46,15 @@ struct MCPError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
+
+    /// The service refused the saved sign-in. The wording is what
+    /// `MCPTool.lostConnectionNote` recognizes: a local server's error reaches
+    /// the tool as text only.
+    static func signInExpired(_ title: String) -> MCPError {
+        MCPError(signInExpiredText(title))
+    }
+
+    static func signInExpiredText(_ title: String) -> String { "The \(title) sign-in expired." }
 }
 
 enum MCPConfig {
@@ -1264,6 +1273,7 @@ struct MCPTool: NotchTool {
         do {
             let text = try await connection.call(info.name, arguments: input)
             if let note = await Self.lostConnectionNote(server: server, text: text) { return text + "\n\n" + note }
+            if let connector = MCPConnector.find(server) { await MCPConnectorAuth.shared.markWorking(connector) }
             return text
         } catch {
             // The server withdrew the tool after it was listed.
@@ -1279,17 +1289,24 @@ struct MCPTool: NotchTool {
         }
     }
 
-    /// Composio answers "No active connection found" when the connected
-    /// account behind a connector no longer works, while Notchi still lists the
-    /// connector as connected. Mark it disconnected and have the model show the
-    /// connector card, whose Connect button signs in again.
+    /// The saved sign-in behind a connector no longer works, while Notchi still
+    /// lists the connector as connected: Composio answers "No active connection
+    /// found", every other connector throws `MCPError.signInExpired`. Mark it
+    /// disconnected and have the model show the connector card, whose Connect
+    /// button signs in again. On 2026-12-23 an expired Mijia sign-in only said
+    /// "scan the QR code in Settings"; the user had to ask for the code, which
+    /// the card shows.
     @MainActor
     static func lostConnectionNote(server: String, text: String) -> String? {
-        guard text.contains("No active connection found"),
-              let connector = MCPConnector.find(server), connector.composio else { return nil }
+        guard let connector = MCPConnector.find(server),
+              connector.composio
+                ? text.contains("No active connection found")
+                : text.contains(MCPError.signInExpiredText(connector.title)) else { return nil }
         MCPConnectorAuth.shared.markLost(connector)
+        let how = connector.qrLogin
+            ? " The card shows the sign-in QR code in this conversation once they click Connect." : ""
         return """
-        \(connector.title) is no longer connected (Composio has no active connection for it). Do not retry \(connector.title) tools, and do not look for a tool to repair the connection: none exists. Tell the user in one sentence that \(connector.title) needs to be connected again, and emit this card on its own line so they can reconnect:
+        \(connector.title) is no longer connected (its sign-in stopped working).\(how) Do not retry \(connector.title) tools, and do not look for a tool to repair the connection: none exists. Tell the user in one sentence that \(connector.title) needs to be connected again, and emit this card on its own line so they can reconnect:
 
         ```connector
         {"type":"connector","id":"\(connector.id)","reason":"Connect \(connector.title) again to continue."}
@@ -1982,7 +1999,7 @@ actor MCPTokens {
         let task = Task<MCPOAuthToken, Error> {
             guard let refreshToken = token.refreshToken else {
                 MCPTokenStore.delete(id)
-                throw MCPError("The \(title) sign-in expired. Connect it again in Settings.")
+                throw MCPError.signInExpired(title)
             }
             var fields = ["grant_type": "refresh_token", "refresh_token": refreshToken,
                           "client_id": token.clientID]
@@ -1991,7 +2008,7 @@ actor MCPTokens {
             let (status, body) = try await MCPOAuth.postForm(token.tokenEndpoint, fields)
             if (400..<500).contains(status) {
                 MCPTokenStore.delete(id)
-                throw MCPError("The \(title) sign-in expired. Connect it again in Settings.")
+                throw MCPError.signInExpired(title)
             }
             guard status == 200, let fresh = MCPOAuth.token(from: body, base: token) else {
                 throw MCPError("Could not refresh the \(title) sign-in (HTTP \(status)).")
@@ -2419,8 +2436,17 @@ final class MCPConnectorAuth: ObservableObject {
     /// the in-chat card offer Connect again; the remote account is left alone.
     func markLost(_ connector: MCPConnector) {
         guard connected.contains(connector.id) else { return }
-        ComposioConnectorStore.delete(connector.id)
+        // A sign-in Notchi saved itself stays until the new one replaces it.
+        if connector.composio { ComposioConnectorStore.delete(connector.id) }
         connected.remove(connector.id)
+        phases[connector.id] = .idle
+    }
+
+    /// A tool of a connector `markLost` took off the list answered again with
+    /// the saved sign-in (the refusal was a passing one).
+    func markWorking(_ connector: MCPConnector) {
+        guard !connected.contains(connector.id), !isWaiting(connector.id), connector.isConnected else { return }
+        connected.insert(connector.id)
         phases[connector.id] = .idle
     }
 

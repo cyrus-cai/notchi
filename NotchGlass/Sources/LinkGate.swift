@@ -32,6 +32,10 @@ final class LinkGate: ObservableObject {
     func open(_ url: URL) {
         // A path or a date the app linked in an answer (`AnswerLinks`).
         if AnswerLinks.open(url) { return }
+        if url.isFileURL {
+            LocalFileLink.open(url)
+            return
+        }
         let pageSlug = PagesService.slug(from: url)
         guard pageSlug != nil || Self.applies(to: url) else {
             NSWorkspace.shared.open(url)

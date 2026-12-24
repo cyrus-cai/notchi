@@ -160,17 +160,18 @@ final class NotchiMailbox: ObservableObject {
     }
 
     static func request(_ path: String, method: String, body: [String: Any]? = nil,
-                        query: [URLQueryItem] = []) async throws -> Data {
+                        query: [URLQueryItem] = [], service: String = "/mail",
+                        timeout: TimeInterval = 30) async throws -> Data {
         if !NoNoAccount.shared.hasToken { await NoNoAccount.shared.register() }
         let token = NoNoAccount.shared.token
-        guard !token.isEmpty, var components = URLComponents(string: base + "/mail" + path) else {
+        guard !token.isEmpty, var components = URLComponents(string: base + service + path) else {
             throw APIError(message: "Could not reach api.notch.website.")
         }
         if !query.isEmpty { components.queryItems = query }
         guard let url = components.url else { throw APIError(message: "Could not reach api.notch.website.") }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = 30
+        req.timeoutInterval = timeout
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         for (field, value) in NoNoRequestContext.headers where field == "X-Notchi-Version" || field == "X-Notchi-Device" {
             req.setValue(value, forHTTPHeaderField: field)

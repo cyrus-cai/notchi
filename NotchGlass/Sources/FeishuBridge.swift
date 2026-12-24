@@ -1026,12 +1026,11 @@ final class FeishuBridge: ObservableObject {
         guard let model, let last = batch.last else { return }
         let question = batch.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n")
         let images = batch.flatMap(\.images)
-        let prompt = question.isEmpty && !images.isEmpty ? L("telegram.describeImage") : question
 
         let existingThread = model.channelThread(repliedThread ?? defaultThread())
         guard let round = model.runChannelRound(
             threadID: existingThread,
-            question: prompt,
+            question: question,
             images: images,
             origin: .feishu
         ) else {

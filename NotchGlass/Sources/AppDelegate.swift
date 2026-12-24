@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Watches the Force Touch pause so it can end itself when the window lapses.
     private var forceTouchPauseObserver: AnyCancellable?
     private var menuBarWorkObserver: AnyCancellable?
+    private var menuBarBusyObserver: AnyCancellable?
     /// The wake-up that ends that pause. Re-armed on every change to the window.
     private var forceTouchPauseExpiry: DispatchWorkItem?
     /// Debounces the full-screen re-evaluation: Space/app-activation events can
@@ -326,6 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MessageDissolve.warm()
+        LiquidGlassMetalContext.warm()
         // Before any window is built, so each one opens in the chosen theme.
         AppearanceStore.shared.applyTheme()
         DoubleClickPress.install()
@@ -561,6 +563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task {
             await NotchiMailbox.shared.refresh()
             await NotchiMailbox.shared.refreshInbox()
+            await NotchiPhone.shared.refresh()
         }
 
         // The one and only first run: the screen goes black, the mark becomes a
@@ -2220,9 +2223,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             resumeForceTouch: { [weak self] in self?.model.resumeForceTouch() },
             isRequired: { [weak self] in
                 self?.cornerDisplays.contains { $0 != NotchModel.menuBarCardDisplay } ?? false
-            }
+            },
+            activity: { [weak self] in self?.model.menuBarActivity ?? .none }
         ))
         menuBar?.apply()
+        menuBarBusyObserver = Publishers.CombineLatest3(
+            model.$nonLoopRoundsInFlight, model.$pendingUserQuestions, AgentTaskManager.shared.$tasks)
+            .map { rounds, questions, tasks in
+                rounds > 0 || !questions.isEmpty
+                    || tasks.contains { $0.isRunning && $0.liveLoopRound == nil }
+            }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] busy in self?.menuBar?.setBusy(busy) }
         // The menu bar eyes play the same work the resting notch shows,
         // except scheduled loop rounds stay quiet in the menu bar.
         menuBarWorkObserver = Publishers.CombineLatest4(
@@ -2519,17 +2532,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + NotchModel.cardDissolveDuration + 0.05) { [weak self] in
             guard let self, self.dissolving[id] == token else { return }
             self.panels[id]?.orderOut(nil)
-            self.cancelDissolve(id)
+            self.cancelDissolve(id, animated: false)
         }
     }
 
     /// Puts the panel's layer back to rest, after a dissolve or for a reopen
     /// during one.
-    private func cancelDissolve(_ id: CGDirectDisplayID) {
+    private func cancelDissolve(_ id: CGDirectDisplayID, animated: Bool) {
         guard dissolving.removeValue(forKey: id) != nil,
               let layer = panels[id]?.contentView?.layer else { return }
+        let shown = animated ? layer.presentation() : nil
         layer.removeAnimation(forKey: Self.dissolveKey)
-        layer.filters = nil
+        // Reopened part way: back from where it is, without a jump.
+        guard let shown, shown.opacity < 1 else {
+            layer.filters = nil
+            return
+        }
+        let scale = CABasicAnimation(keyPath: "transform")
+        scale.fromValue = NSValue(caTransform3D: shown.transform)
+        scale.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = shown.opacity
+        fade.toValue = 1
+        let radius = CABasicAnimation(keyPath: "filters.dissolve.inputRadius")
+        radius.fromValue = shown.value(forKeyPath: "filters.dissolve.inputRadius") ?? 0
+        radius.toValue = 0
+        let group = CAAnimationGroup()
+        group.animations = layer.filters == nil ? [scale, fade] : [scale, fade, radius]
+        group.duration = 0.16
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(group, forKey: Self.dissolveKey)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak layer] in
+            guard self?.dissolving[id] == nil else { return }
+            layer?.filters = nil
+        }
     }
 
     /// Core Animation's own blur, which the render server draws. A Core Image
@@ -2556,7 +2592,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let shows = isOpen && (active == id
                 || (active == nil && id != NotchModel.menuBarCardDisplay))
             if shows {
-                cancelDissolve(id)
+                cancelDissolve(id, animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
                 if !panel.isVisible {
                     cornerFlight.stop()
                     panel.alphaValue = 1
@@ -2566,12 +2602,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     // A moved or anchored card fades in (`slideCorner`).
                     if flies, fadesInPlace(id) { panel.alphaValue = 0 }
+                    ChatMemory.shared.willShow(panel)
                     panel.orderFrontRegardless()
                     // After the open state's first commit, so a slow first build
                     // does not eat the flight.
                     if flies { DispatchQueue.main.async { self.slideCorner(id, out: false) } }
                 } else if panel.alphaValue < 1 {
-                    panel.alphaValue = 1
+                    // A moved card caught while fading out comes back from there.
+                    if fadesInPlace(id), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                        slideCorner(id, out: false)
+                    } else {
+                        panel.alphaValue = 1
+                    }
                 }
             } else if panel.isVisible {
                 if active == NotchModel.workspaceDisplay,

@@ -201,9 +201,28 @@ struct BubblePart: ViewModifier {
     }
 
     private var lit: Bool {
-        guard flash != nil, let wanted = MessageJumps.shared.flash?.quote, let own = quote() else { return true }
+        guard flash != nil else { return true }
+        return Self.isLit(quote())
+    }
+
+    /// Whether the jump under way lights a bubble reading `own`.
+    static func isLit(_ own: @autoclosure () -> String?) -> Bool {
+        guard let wanted = MessageJumps.shared.flash?.quote, let own = own() else { return true }
         let text = MessageJumps.plain(own)
         return text.isEmpty || text.contains(wanted) || wanted.contains(text)
+    }
+}
+
+/// Lights a SwiftUI part of an AppKit row (a link's card) when a jump lands on
+/// its message, as `MessageFlightRow` does for a whole SwiftUI row.
+struct MessageLight: ViewModifier {
+    let turnID: UUID
+    @ObservedObject private var jumps = MessageJumps.shared
+
+    init(turnID: UUID) { self.turnID = turnID }
+
+    func body(content: Content) -> some View {
+        content.environment(\.messageFlash, jumps.flash.flatMap { $0.turn == turnID ? $0.token : nil })
     }
 }
 

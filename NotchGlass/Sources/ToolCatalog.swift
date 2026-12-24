@@ -116,6 +116,7 @@ enum ToolCatalog {
         ("mac_control", "Click, type and read the controls in another app's window on this Mac"),
         ("recent_projects", "The project folders the user last ran agent tasks in"),
         ("mailbox", "Notchi's own email address: receive codes, send mail, sign up for sites"),
+        ("phone", "Notchi's own phone number: claim one, receive texted codes, send a text"),
         ("credentials", "Get a password, API key or other secret from the user without it entering the chat; use it instead of asking for one in a message"),
     ]
 

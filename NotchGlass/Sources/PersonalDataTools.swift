@@ -214,7 +214,11 @@ struct ReadRemindersTool: NotchTool {
             } else if let date = due(r) {
                 let hasTime = r.dueDateComponents?.hour != nil
                 line += " · due \(hasTime ? PersonalDataFormat.dayAndTime(date) : PersonalDataFormat.day(date))"
-                if date < now { line += " (overdue)" }
+                if date < now {
+                    line += " (overdue)"
+                } else if hasTime {
+                    line += " (\(TimeLeft.phrase(to: date, from: now)))"
+                }
             }
             if let list = r.calendar?.title { line += " [\(list)]" }
             if let written = r.creationDate { line += " " + WrittenDates.stamp(written) }

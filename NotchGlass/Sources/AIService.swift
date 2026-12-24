@@ -326,7 +326,12 @@ final class AnsweringAwake {
 /// 80,000-token Command Code thread was cut at 12 s and again at 30 s, then
 /// answered after about 60 s on the third attempt: 105 s a step, of which 44 s
 /// were the two cut attempts. 30,000-token calls were cut once in most rounds.
-final class StreamWatchdog: @unchecked Sendable {
+///
+/// It is the request's own delegate, so it watches from the moment the body is
+/// sent. Until 2026-12-24 it started at the response headers, which Command Code
+/// sends only with its first token: a 6,000-token request sat 50 s against an
+/// 18 s deadline, and the same request a minute later answered in 0.9 s.
+final class StreamWatchdog: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     struct Stall: Error, LocalizedError {
         let seconds: Int
         let beforeFirstEvent: Bool
@@ -342,24 +347,28 @@ final class StreamWatchdog: @unchecked Sendable {
     ]
 
     /// Seconds added to the first-event deadline per 1,000 prompt tokens,
-    /// counted as 4 request bytes a token.
-    private static let secondsPerKiloToken: TimeInterval = 1
+    /// counted as 4 request bytes a token, pictures left out. Of 263 Command
+    /// Code calls on 12-23 and 12-24, nine in ten sent their first token within
+    /// 17 s at 40,000 to 60,000 tokens; uncached ones near 80,000 took up to 47 s.
+    private static let secondsPerKiloToken: TimeInterval = 0.5
 
     private let lock = NSLock()
     private var last = Date()
     private var started = false
     private var fired: Stall?
     private var done = false
+    private weak var task: URLSessionTask?
 
-    /// Starts watching `task` for attempt `attempt` (0-based).
-    init(task: URLSessionTask, attempt: Int) {
+    /// Watches the request it is the delegate of, attempt `attempt` (0-based).
+    /// `body` is the request's body and `content` the JSON object it holds.
+    init(body: Data?, content: Any, attempt: Int) {
+        super.init()
         let base = Self.deadlines[min(attempt, Self.deadlines.count - 1)]
         guard base.first != nil || base.gap != nil else { return }
-        // The headers have arrived, so the whole body has been sent.
-        let sent = max(task.countOfBytesSent, Int64(task.originalRequest?.httpBody?.count ?? 0))
-        let promptAllowance = Double(sent) / 4 / 1000 * Self.secondsPerKiloToken
+        let text = max(0, (body?.count ?? 0) - Self.imageBytes(in: content))
+        let promptAllowance = Double(text) / 4 / 1000 * Self.secondsPerKiloToken
         let limits = (first: base.first.map { $0 + promptAllowance }, gap: base.gap)
-        Task.detached { [weak self, weak task] in
+        Task.detached { [weak self] in
             while true {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard let self else { return }
@@ -370,6 +379,7 @@ final class StreamWatchdog: @unchecked Sendable {
                 if let limit, idle > limit {
                     self.fired = Stall(seconds: Int(limit), beforeFirstEvent: !self.started)
                     self.done = true
+                    let task = self.task
                     self.lock.unlock()
                     task?.cancel()
                     return
@@ -377,6 +387,24 @@ final class StreamWatchdog: @unchecked Sendable {
                 self.lock.unlock()
             }
         }
+    }
+
+    /// The length of the inline pictures (`data:` URLs) in a request.
+    static func imageBytes(in value: Any) -> Int {
+        if let text = value as? String { return text.hasPrefix("data:") ? text.utf8.count : 0 }
+        if let list = value as? [Any] { return list.reduce(0) { $0 + imageBytes(in: $1) } }
+        if let dict = value as? [String: Any] { return dict.values.reduce(0) { $0 + imageBytes(in: $1) } }
+        return 0
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        lock.lock(); self.task = task; last = Date(); lock.unlock()
+    }
+
+    /// Time spent sending the body is not the model's silence.
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        lock.lock(); self.task = task; last = Date(); lock.unlock()
     }
 
     /// A model event arrived.
@@ -1446,6 +1474,26 @@ Prefer "小米 SU7 售价" over "小米"; prefer "Redis 连接池泄漏" over "R
 phrase; don't pad, but retain the most distinguishing detail.
 - Never include round/run numbers (no "第 N 轮", "Round N") — name the topic itself.
 - Is in the same language as the conversation.
+
+Output only the title text — no quotes, numbering, or explanation.
+"""
+
+/// System prompt for the title of an "answer ready" banner
+/// (`NotchModel.generateNoticeTitle`): one round, not the conversation.
+let noticeTitleSystemPrompt = """
+You write the title of a notification that tells the user a reply is ready. \
+The reply itself is shown under the title.
+
+Summarize the latest exchange only. Earlier conversation, when given, is there \
+so you can tell what a short message refers to; never title an earlier topic \
+the latest exchange is not about.
+- Name the specific thing the latest exchange is about and, where there is one, \
+the result or action.
+- When the latest exchange is only an acknowledgement, name what is being \
+acknowledged.
+- Do not copy the user's message or the reply verbatim.
+- One compact phrase, at most 14 Chinese characters or 7 words.
+- Use the language of the latest exchange.
 
 Output only the title text — no quotes, numbering, or explanation.
 """
@@ -5854,7 +5902,9 @@ extension OpenAICompatAIService: AgentCapableService {
                         try await ModelGateway.shared(provider.displayName).admit()
                         audit.request(req)
 
-                        let (bytes, response) = try await ProxyConfig.urlSession.bytes(for: req)
+                        watchdog = StreamWatchdog(body: req.httpBody, content: body, attempt: attempt)
+                        defer { watchdog?.stop() }
+                        let (bytes, response) = try await ProxyConfig.urlSession.bytes(for: req, delegate: watchdog)
                         guard let http = response as? HTTPURLResponse else {
                             throw ServiceError.malformedResponse(provider: provider.displayName)
                         }
@@ -5888,9 +5938,6 @@ extension OpenAICompatAIService: AgentCapableService {
                                                     status: http.statusCode, body: bodyText,
                                                     retryAfter: StreamRetry.retryAfter(http))
                         }
-
-                        watchdog = StreamWatchdog(task: bytes.task, attempt: attempt)
-                        defer { watchdog?.stop() }
 
                         // Tool calls arrive in fragments across many SSE chunks: the
                         // first delta for a call carries its `index`, `id`, and

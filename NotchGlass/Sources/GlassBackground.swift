@@ -207,7 +207,11 @@ struct GlassMaterial: View {
     /// by `.onChange(of: expanded)` so the shimmer travels exactly once per open.
     @State private var sweep = false
     /// Set inside a scrolling message list (`chatGlassStatic`).
-    @Environment(\.chatGlassStatic) private var staticGlass
+    @Environment(\.chatGlassStatic) private var listGlass
+    @Environment(\.inNotchiWindow) private var inWindow
+    /// The system glass takes its own grey over the window's white, so in light
+    /// mode everything there has the message bubbles' fill.
+    private var staticGlass: ChatGlassStatic? { listGlass ?? (light && inWindow ? .window : nil) }
 
     /// The floating card follows the system's appearance (`SystemAppearance`):
     /// in light mode its glass is white and its ink dark. The island stays dark.
@@ -254,15 +258,14 @@ struct GlassMaterial: View {
             if let staticGlass {
                 shape.fill(Self.staticFill(staticGlass, light: light, glass: glass.level))
             } else {
-                shape.fill(.clear).nativeGlass(in: shape, tint: light ? .white : .black,
-                                               frosted: light)
+                backGlass(shape)
             }
             darkVeil
             // Not on a bubble: its own tint carries the colour.
             if expanded, !floating { AccentGlow() }
             // The raking diagonal gloss over the lower body — pure gradient
             // (no offscreen `.drawingGroup()` IOSurface), faded in when open.
-            if expanded {
+            if expanded, !(light && inWindow) {
                 diagonalGloss(shape)
             }
             // No camera zone on the floating card; with a zero zone the cap
@@ -326,6 +329,26 @@ struct GlassMaterial: View {
             } else {
                 sweep = false
             }
+        }
+    }
+
+    /// The system glass under the veil. In a path of the app's own the system
+    /// draws a map of the shape, the size of the panel, for every size the
+    /// panel passes through: a dozen of them were in memory at once while it
+    /// opened, over 100 MB with their textures. A rounded rectangle needs
+    /// none. It has the same bottom corners; the shoulders beside its top are
+    /// under the black cap, and the mask above cuts the glass to `shape`.
+    @ViewBuilder
+    private func backGlass(_ shape: NotchShape) -> some View {
+        if #available(macOS 26.0, *), !glass.level.isOpaque {
+            let plain = UnevenRoundedRectangle(topLeadingRadius: topCornerRadius, bottomLeadingRadius: bottomRadius,
+                                               bottomTrailingRadius: bottomRadius, topTrailingRadius: topCornerRadius,
+                                               style: .continuous)
+            plain.fill(.clear)
+                .nativeGlass(in: plain, tint: light ? .white : .black, frosted: light)
+                .padding(.horizontal, topRadius)
+        } else {
+            shape.fill(.clear).nativeGlass(in: shape, tint: light ? .white : .black, frosted: light)
         }
     }
 
@@ -547,19 +570,74 @@ struct IslandRim<S: InsettableShape>: View, Animatable {
     /// round, lit at the top as well as the bottom.
     /// 0 to 1; animatable so the top light fades in and out with the morph.
     var fullRing: CGFloat = 0
+    /// Draw only the edges, in strips (`islandEdges`): for the island. Fixed for
+    /// the life of the view. A switch between the two drawings while the island
+    /// moves would put the new one at the final size at once, ahead of the glass.
+    var inStrips = false
 
     var animatableData: CGFloat {
         get { fullRing }
         set { fullRing = newValue }
     }
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.inNotchiWindow) private var inWindow
 
     var body: some View {
-        if colorScheme == .light {
-            lightRim
+        if colorScheme == .light, inWindow {
+            shape.strokeBorder(Tokens.windowRim, lineWidth: 0.75).allowsHitTesting(false)
+        } else if colorScheme == .light {
+            lightRim.drawingGroup().allowsHitTesting(false)
+        } else if inStrips {
+            islandEdges
         } else {
-            darkRim
+            darkRim.drawingGroup().blendMode(.plusLighter).allowsHitTesting(false)
         }
+    }
+
+    /// The island's rim as GPU textures of its edges only. Flattened whole it
+    /// was a texture the size of the panel, nearly all of it empty, and a new
+    /// one for every size of a motion.
+    ///
+    /// The reader gets the final size as soon as a motion starts, and each strip
+    /// moves there from where it was, on the shell's own spring. A strip added
+    /// during the motion has nowhere to move from, so all four are there at
+    /// every size.
+    private var islandEdges: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            // The rim's blur reaches past the shape.
+            let spill: CGFloat = 8
+            // The shell's own radii: the shape's may still be on the way to them.
+            let side = min(Tokens.notchShoulderFlare + spill, (size.width / 2).rounded(.down))
+            let cap = (Tokens.Radius.shell * 1.6).rounded(.up) + spill
+            // On whole points, so two strips meet between pixels.
+            let right = max(side, (size.width - side).rounded(.down))
+            let bottom = max(0, (size.height - cap).rounded(.down))
+            let top = min(bottom, spill)
+            ZStack(alignment: .topLeading) {
+                strip(CGRect(x: -spill, y: -spill, width: side + spill, height: bottom + spill), of: size)
+                strip(CGRect(x: right, y: -spill, width: size.width + spill - right, height: bottom + spill), of: size)
+                // Lit only on the capsule (`fullRing`).
+                strip(CGRect(x: side, y: -spill, width: right - side, height: top + spill), of: size)
+                // A point past the edge: a texture is cut to whole points, and
+                // cut short of the edge it lost the bottom line at heights
+                // between two of them.
+                strip(CGRect(x: -spill, y: bottom, width: size.width + spill * 2,
+                             height: size.height.rounded(.up) + 1 - bottom), of: size)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func strip(_ part: CGRect, of size: CGSize) -> some View {
+        darkRim
+            .frame(width: size.width, height: size.height)
+            .offset(x: -part.minX, y: -part.minY)
+            .frame(width: part.width, height: part.height, alignment: .topLeading)
+            .clipped()
+            .drawingGroup()
+            .blendMode(.plusLighter)
+            .offset(x: part.minX, y: part.minY)
     }
 
     /// Light mode (the floating card only; the island is pinned dark): a
@@ -577,8 +655,6 @@ struct IslandRim<S: InsettableShape>: View, Animatable {
             shape
                 .strokeBorder(Color.white.opacity(0.95), lineWidth: 0.75)
         }
-        .drawingGroup()
-        .allowsHitTesting(false)
     }
 
     private var darkRim: some View {
@@ -617,14 +693,11 @@ struct IslandRim<S: InsettableShape>: View, Animatable {
                 )
                 .blendMode(.plusLighter)
         }
-        // Rendered as one GPU texture. Unflattened, the two gradient strokes were
-        // CoreGraphics layers the size of the panel, redrawn on the CPU on every
-        // frame the panel resized (open, thread pull, back). Adding the group
-        // back with `.plusLighter` gives the same result as adding the two
-        // strokes one by one.
-        .drawingGroup()
-        .blendMode(.plusLighter)
-        .allowsHitTesting(false)
+        // Drawn as GPU textures by its users. Unflattened, the two gradient
+        // strokes were CoreGraphics layers the size of the panel, redrawn on the
+        // CPU on every frame the panel resized (open, thread pull, back). Adding
+        // the group back with `.plusLighter` gives the same result as adding the
+        // two strokes one by one.
     }
 }
 
@@ -723,6 +796,21 @@ private struct ChatGlassStaticKey: EnvironmentKey {
     static let defaultValue: ChatGlassStatic? = nil
 }
 
+private struct InNotchiWindowKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// In the Notchi window or on a page over it. Its light background is
+    /// plain and nearly white, so light mode draws the surfaces there flat: a
+    /// grey hairline and a short shadow, without the gloss, white rim and
+    /// bevel that hold an edge over a wallpaper.
+    var inNotchiWindow: Bool {
+        get { self[InNotchiWindowKey.self] }
+        set { self[InNotchiWindowKey.self] = newValue }
+    }
+}
+
 extension EnvironmentValues {
     var chatGlassStatic: ChatGlassStatic? {
         get { self[ChatGlassStaticKey.self] }
@@ -761,7 +849,7 @@ extension GlassMaterial {
         if glass.isOpaque { return light ? opaqueLight : opaqueDark }
         let base: (color: NSColor, alpha: Double)
         switch (backdrop, light) {
-        case (.window, true):  base = (palette.mist, 0.72)
+        case (.window, true):  base = (palette.mist, 0.9)
         case (.window, false): base = (palette.raisedDark, 0.55)
         case (.card, _):
             if #available(macOS 26.0, *) { return .clear }
@@ -883,12 +971,17 @@ struct StaticGlassSnapshot: NSViewRepresentable {
         private var lightGlass: NSView?
         private let lightShadow = CALayer()
         private var blurShape: (radius: CGFloat, light: Bool, look: AppearanceStore.Look, level: GlassLevel)?
-        private var drawn: (inputs: Inputs, level: GlassLevel, size: CGSize, scale: CGFloat)?
+        /// `width`: the picture's own, without the margin (`pictureWidth`).
+        private var drawn: (inputs: Inputs, level: GlassLevel, size: CGSize, width: CGFloat, scale: CGFloat)?
         /// Follows the glass slider once it holds still: a picture per bubble
         /// is too slow for every step of a drag.
         private var level = GlassStore.shared.settled
         private var lastDraw: CFTimeInterval = 0
         private var redrawQueued = false
+        /// The picture's pixels, in a surface of the view's own, so that the
+        /// system may have the memory while nobody sees the bubble (`park`).
+        private var surface: IOSurface?
+        private var parked = false
         /// Room around the bubble for its shadow: the light-mode glass's (blur
         /// 2.5, 1 pt down), or the panel's (blur 8, 3 pt down).
         private var margin: CGFloat { inputs?.backdrop == .panel ? 24 : 5 }
@@ -942,10 +1035,17 @@ struct StaticGlassSnapshot: NSViewRepresentable {
             let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
             if let drawn, drawn.inputs == inputs, drawn.level == level, drawn.size == bounds.size, drawn.scale == scale { return }
             let now = CACurrentMediaTime()
+            // Only wider or narrower, and the picture serves any width.
+            if let drawn, drawn.inputs == inputs, drawn.level == level, drawn.scale == scale,
+               drawn.size.height == bounds.height, drawn.width < drawn.size.width,
+               Self.pictureWidth(inputs, bounds.width, scale: scale) == drawn.width {
+                self.drawn?.size = bounds.size
+                return
+            }
             // Growing: stretch what there is, keeping the corners, and draw
             // again when the size holds.
             if let drawn, drawn.inputs == inputs, drawn.level == level, drawn.scale == scale, now - lastDraw < Self.settle {
-                let total = CGSize(width: drawn.size.width + 2 * m, height: drawn.size.height + 2 * m)
+                let total = CGSize(width: drawn.width + 2 * m, height: drawn.size.height + 2 * m)
                 let corner = min(inputs.radius + m + 2, min(total.width, total.height) / 2 - 1)
                 picture.contentsCenter = CGRect(x: corner / total.width, y: corner / total.height,
                                                 width: max(0, 1 - 2 * corner / total.width),
@@ -953,7 +1053,99 @@ struct StaticGlassSnapshot: NSViewRepresentable {
                 queueRedraw()
                 return
             }
-            draw(inputs, scale: scale)
+            // Off screen while the list moves: when a frame has time for it.
+            if drawn == nil, let list = enclosingScrollView?.documentView as? MessageTable.Document,
+               list.coordinator?.drawsLater(self) == true { return }
+            benchTime("glass") { draw(inputs, scale: scale) }
+        }
+
+        /// The picture rendered ahead whose pixels are being copied to a
+        /// surface off the main thread: half of what a picture costs.
+        private var filling: CGImage?
+        private static let fills = DispatchQueue(label: "notch.bubble-glass", qos: .userInteractive)
+        var isFilling: Bool { filling != nil }
+        /// The picture is on the layer.
+        var isDrawn: Bool { drawn != nil && filling == nil }
+
+        /// `drawNow` for a bubble still off screen.
+        func drawAhead() {
+            guard drawn == nil, let inputs, bounds.width > 0, bounds.height > 0 else { return }
+            benchTime("glass") {
+                draw(inputs, scale: window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2, ahead: true)
+            }
+        }
+
+        private func fill(from image: CGImage) {
+            filling = image
+            Self.fills.async { [weak self] in
+                let made = Self.surface(image)
+                DispatchQueue.main.async {
+                    guard let self, self.filling === image else { return }
+                    self.filling = nil
+                    self.surface = made
+                    self.parked = false
+                    self.picture.contents = made ?? image
+                }
+            }
+        }
+
+        /// A picture `layout` left for later (`MessageTable.Coordinator.drawsLater`).
+        func drawNow() {
+            // In view before its surface is ready: the image itself, until it is.
+            if let filling { picture.contents = filling; return }
+            guard drawn == nil, let inputs, bounds.width > 0, bounds.height > 0 else { return }
+            benchTime("glass") {
+                draw(inputs, scale: window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+            }
+        }
+
+        /// The bubble is far off screen, or its list is closed: its pixels
+        /// stay, but the system may take the memory when it needs it, and it
+        /// does not count as the app's. Loom parks its idle images the same
+        /// way (`LoomPurgeableImages`). A long list held 100 MB of these.
+        func park() {
+            guard !parked, let surface else { return }
+            parked = true
+            picture.contents = nil
+            surface.setPurgeable(.purgeableVolatile, oldState: nil)
+        }
+
+        /// Back near the screen: the same pixels, or drawn again if the system
+        /// took them.
+        func unpark() {
+            guard parked, let surface else { return }
+            parked = false
+            var was: IOSurfacePurgeabilityState = []
+            surface.setPurgeable([], oldState: &was)
+            if was == .purgeableEmpty {
+                self.surface = nil
+                drawn = nil
+                needsLayout = true
+            } else {
+                picture.contents = surface
+            }
+        }
+
+        /// `image` in a surface that can be parked. The same bytes, reordered
+        /// to the layer's own format.
+        private nonisolated static func surface(_ image: CGImage) -> IOSurface? {
+            guard image.bitsPerPixel == 32, let space = image.colorSpace, space.model == .rgb,
+                  let surface = IOSurface(properties: [.width: image.width, .height: image.height,
+                                                       .bytesPerElement: 4, .pixelFormat: kCVPixelFormatType_32BGRA])
+            else { return nil }
+            surface.lock(options: [], seed: nil)
+            defer { surface.unlock(options: [], seed: nil) }
+            guard let context = CGContext(data: surface.baseAddress, width: image.width, height: image.height,
+                                          bitsPerComponent: 8, bytesPerRow: surface.bytesPerRow, space: space,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                                              | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+            context.setBlendMode(.copy)
+            context.interpolationQuality = .none
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            if let list = space.copyPropertyList() {
+                IOSurfaceSetValue(surface as IOSurfaceRef, kIOSurfaceColorSpace, list)
+            }
+            return surface
         }
 
         private func placeBlur(_ inputs: Inputs) {
@@ -1070,24 +1262,56 @@ struct StaticGlassSnapshot: NSViewRepresentable {
             }
         }
 
-        private func draw(_ inputs: Inputs, scale: CGFloat) {
-            let size = bounds.size
+        /// How wide a picture a bubble `width` wide needs. The panel's fill
+        /// (`AnswerBubbleBackground`, `QuestionBubbleBackground`) changes only
+        /// from top to bottom: between its corners every column of pixels is
+        /// the same, so one narrow picture stretched there is the full one, at
+        /// a fraction of its memory. The smoked glass has a diagonal gloss and
+        /// needs its full width.
+        private static func pictureWidth(_ inputs: Inputs, _ width: CGFloat, scale: CGFloat) -> CGFloat {
+            // Off the pixel grid the right corner would land between pixels.
+            guard inputs.backdrop == .panel, (width * scale).rounded() == width * scale else { return width }
+            return min(width, 2 * sliceEdge(inputs) + 2)
+        }
+
+        /// The part at each side that is not the same all along: a continuous
+        /// corner's reach (1.53 radii) and the shadow's blur.
+        private static func sliceEdge(_ inputs: Inputs) -> CGFloat { (inputs.radius * 1.6).rounded(.up) + 24 }
+
+        private func draw(_ inputs: Inputs, scale: CGFloat, ahead: Bool = false) {
             let m = margin
+            let size = CGSize(width: Self.pictureWidth(inputs, bounds.width, scale: scale), height: bounds.height)
             let view = drawing(inputs)
                 .frame(width: size.width, height: size.height)
                 .padding(m)
                 .environment(\.colorScheme, inputs.scheme)
                 .environment(\.chatGlassStatic, inputs.backdrop)
+                .environment(\.inNotchiWindow, inputs.backdrop == .window)
             let renderer = ImageRenderer(content: view)
             renderer.scale = scale
             renderer.isOpaque = false
             #if DEBUG
             BenchCount.hit("glassDrawn")
+            if let drawn { BenchCount.hit(drawn.size != bounds.size ? "glassAgainSize" : drawn.inputs != inputs ? "glassAgainInputs" : "glassAgainOther") }
             #endif
-            picture.contents = renderer.cgImage
+            // The renderer's textures go now, not when the app next takes an
+            // event: a scroll draws dozens of these.
+            autoreleasepool {
+                let image = renderer.cgImage
+                filling = nil
+                if ahead, let image { fill(from: image); return }
+                surface = image.flatMap(Self.surface)
+                parked = false
+                picture.contents = surface ?? image
+            }
             picture.contentsScale = scale
-            picture.contentsCenter = CGRect(x: 0, y: 0, width: 1, height: 1)
-            drawn = (inputs, level, size, scale)
+            if size.width < bounds.width {
+                let total = size.width + 2 * m
+                picture.contentsCenter = CGRect(x: (total / 2 - 0.5) / total, y: 0, width: 1 / total, height: 1)
+            } else {
+                picture.contentsCenter = CGRect(x: 0, y: 0, width: 1, height: 1)
+            }
+            drawn = (inputs, level, bounds.size, size.width, scale)
             lastDraw = CACurrentMediaTime()
         }
     }
@@ -1104,9 +1328,20 @@ struct StaticGlassSnapshot: NSViewRepresentable {
 struct LightGlassShadow<S: Shape>: View {
     let shape: S
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.inNotchiWindow) private var inWindow
 
     var body: some View {
-        if colorScheme == .light {
+        if colorScheme == .light, inWindow {
+            // Only outside the shape: under the see-through fill it greyed the
+            // whole bubble.
+            shape
+                .fill(Color.black.opacity(0.05))
+                .blur(radius: 2)
+                .offset(y: 1)
+                .overlay { shape.fill(.black).blendMode(.destinationOut) }
+                .compositingGroup()
+                .allowsHitTesting(false)
+        } else if colorScheme == .light {
             shape
                 .fill(Color.black.opacity(0.10))
                 // Within the chat's 6 pt gutter: the scroll view clips
