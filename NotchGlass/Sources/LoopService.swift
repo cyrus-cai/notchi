@@ -62,7 +62,9 @@ enum LoopInterval {
             + " end your reply with \(doneMarker); the app then pauses the loop and asks the user."
             + " Finding nothing new is not a reason to stop."
             + " If the user asked to stay quiet when there is nothing new or no match, and this round has nothing to report,"
-            + " reply with only \(silentMarker) so the app skips sending a message and keeps watching."
+            + " start your reply with \(silentMarker), so the app sends no message and keeps watching. After it, on the same"
+            + " line, name what you checked this time and ruled out, each with its reason, for your next round;"
+            + " the user never sees that line."
             + pageText + ")"
             + rulesText(rules)
     }
@@ -80,9 +82,19 @@ enum LoopInterval {
             + lines.joined(separator: "\n")
     }
 
+    /// The line a silent round left for the next one: what follows the silent
+    /// marker in an answer that starts with it. Nil for any other answer.
+    static func quietNote(in answer: String) -> String? {
+        let text = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.hasPrefix(silentMarker) else { return nil }
+        return text.dropFirst(silentMarker.count).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// A loop round's answer as shown while it streams: the done/silent markers
-    /// removed, including the part of them that has already arrived.
+    /// removed, including the part of them that has already arrived. A silent
+    /// round shows nothing: the line after its marker is for the next round.
     static func hidingDoneMarker(_ text: String) -> String {
+        if quietNote(in: text) != nil { return "" }
         var out = text
             .replacingOccurrences(of: doneMarker, with: "")
             .replacingOccurrences(of: silentMarker, with: "")
@@ -98,12 +110,80 @@ enum LoopInterval {
 
     /// The first slot of a schedule still ahead: `slot` itself, or as many
     /// intervals past it as have gone by. Nil `slot` counts one interval from now.
-    static func nextSlot(from slot: Date?, minutes: Int, now: Date = Date()) -> Date {
+    /// A daily schedule goes by the calendar, so a change of clocks leaves it at
+    /// the same time of day. The days are counted from `slot` each time: a slot
+    /// the clocks skip moves for that day only.
+    static func nextSlot(from slot: Date?, minutes: Int, now: Date = Date(),
+                         calendar: Calendar = .current) -> Date {
         let step = TimeInterval(max(minutes, 1) * 60)
         guard let slot else { return now.addingTimeInterval(step) }
         guard slot <= now else { return slot }
+        if minutes >= 1440, minutes % 1440 == 0 {
+            let every = minutes / 1440
+            var n = max((calendar.dateComponents([.day], from: slot, to: now).day ?? 0) / every, 0)
+            while let next = calendar.date(byAdding: .day, value: n * every, to: slot) {
+                if next > now { return next }
+                n += 1
+            }
+        }
         let passed = (now.timeIntervalSince(slot) / step).rounded(.down) + 1
         return slot.addingTimeInterval(passed * step)
+    }
+
+    /// The shortest interval that keeps to fixed times. A shorter one counts
+    /// from the end of the round before.
+    static let fixedFrom = 60
+
+    /// When the next round is due. `slot` is any planned time of the schedule
+    /// (`ChatLoop.slot`): the round goes in the first one after `floor`, however
+    /// late or long the last round was. Without one, or on a short interval, it
+    /// is one interval from now.
+    static func nextRound(slot: Date?, minutes: Int, weekdaysOnly: Bool = false,
+                          after floor: Date? = nil, now: Date = Date(),
+                          calendar: Calendar = .current) -> Date {
+        guard let slot, minutes >= fixedFrom else {
+            var next = nextSlot(from: nil, minutes: minutes, now: now)
+            while weekdaysOnly, calendar.isDateInWeekend(next) {
+                next = calendar.date(byAdding: .day, value: 1, to: next) ?? next.addingTimeInterval(86400)
+            }
+            return next
+        }
+        var next = nextSlot(from: slot, minutes: minutes, now: max(floor ?? now, now), calendar: calendar)
+        while weekdaysOnly, calendar.isDateInWeekend(next) {
+            next = nextSlot(from: slot, minutes: minutes, now: next, calendar: calendar)
+        }
+        return next
+    }
+
+    /// The slot of a daily loop saved before loops kept one. Each round then
+    /// moved the next one later by its own length. `first` is when round one ran
+    /// or the loop was last turned on, whichever is later: it is the loop's time
+    /// only if the rounds since fit in the days since, and the time now is later
+    /// in the day than it by less than half a day. Otherwise `next` stands.
+    static func slotOfOlderLoop(minutes: Int, first: Date, rounds: Int, next: Date?,
+                                now: Date = Date(), calendar: Calendar = .current) -> Date? {
+        guard minutes == 1440 else { return nil }
+        guard first <= now else { return first }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: first),
+                                           to: calendar.startOfDay(for: now)).day ?? 0
+        guard rounds <= days + 1 else { return next }
+        guard let next else { return first }
+        guard let day = calendar.dateComponents([.day], from: first, to: next).day,
+              let slot = calendar.date(byAdding: .day, value: day, to: first),
+              next.timeIntervalSince(slot) < 43200 else { return next }
+        return first
+    }
+
+    /// The next round of a loop given its slot by `slotOfOlderLoop`: the planned
+    /// time the saved one had moved from, or the saved one if that has gone by,
+    /// so no round is skipped.
+    static func nextOfOlderLoop(slot: Date?, minutes: Int, next: Date, now: Date = Date(),
+                                calendar: Calendar = .current) -> Date {
+        guard let slot, minutes == 1440, slot < next,
+              let days = calendar.dateComponents([.day], from: slot, to: next).day,
+              let planned = calendar.date(byAdding: .day, value: days, to: slot),
+              planned > now else { return next }
+        return planned
     }
 
     /// "45m" · "1h" · "1h 30m" · "6h" · "1d".
@@ -140,12 +220,10 @@ enum LoopInterval {
     }
 
     /// When a loop's next round is due after a failed round: right away if the
-    /// Mac is offline (`wait` then holds it until the network is back), one
-    /// interval from now otherwise.
-    static func nextAfterFailure(intervalMinutes: Int) -> Date {
-        NetworkReachability.shared.isOnline
-            ? Date().addingTimeInterval(TimeInterval(intervalMinutes * 60))
-            : Date()
+    /// Mac is offline (`wait` then holds it until the network is back), nil for
+    /// the schedule's own next time otherwise.
+    static func nextAfterFailure() -> Date? {
+        NetworkReachability.shared.isOnline ? nil : Date()
     }
 }
 
@@ -185,6 +263,13 @@ struct LoopRule: Codable, Equatable {
     var addedAt: Date
 }
 
+/// A round that found nothing to report, and the line it left for the next
+/// round (`LoopInterval.quietNote`).
+struct QuietRound: Codable, Equatable {
+    var at: Date
+    var note: String
+}
+
 /// Why a loop is no longer running. Shown in its ⌘ card and in the banner
 /// that announces it, so a loop never stops without saying why.
 /// Why a loop round failed, as far as the loop's schedule cares.
@@ -192,13 +277,23 @@ enum LoopFailure: String {
     case noCredit, license, upstream, network, other
 
     /// Only the user can clear it: rounds stop until they do.
-    var needsUser: Bool { self == .noCredit || self == .license }
+    var needsUser: Bool { pauseCause != nil }
+
+    /// What the loop then waits for.
+    var pauseCause: LoopPauseCause? {
+        switch self {
+        case .noCredit: return .noCredit
+        case .license: return .license
+        case .upstream, .network, .other: return nil
+        }
+    }
 
     static func classify(_ error: Error) -> LoopFailure {
         if let service = error as? OpenAICompatAIService.ServiceError {
             if service.isOutOfCredit { return .noCredit }
             if service.isLicenseRequired { return .license }
             if let status = service.httpStatus, status >= 500 { return .upstream }
+            if case .cutOff = service { return .upstream }
         }
         if error is URLError { return .network }
         return .other
@@ -221,7 +316,8 @@ enum LoopEndReason: String, Codable {
     /// The agent CLI could not be found.
     case failed
     /// A round failed on something only the user can fix (no credit, no
-    /// license). No further round runs until they continue it.
+    /// license). No further round runs until they fix it or continue it
+    /// (`ChatLoop.pauseCause`).
     case needsUser
 
     var cardText: String { L("loop.reason.\(rawValue)") }
@@ -303,6 +399,102 @@ enum LoopLog {
 
 // MARK: - Chat loops
 
+/// What the user attached to a `/loop` question. A file is kept as its path
+/// and looked up again for every round; a picture is copied beside the loop,
+/// because its copy in the history goes with the message it was sent with.
+struct LoopAttachments: Codable, Equatable, Sendable {
+    struct File: Codable, Equatable, Sendable {
+        var name: String
+        /// Nil for an attachment that is only text (a screenshot read as text).
+        var path: String?
+        var isFolder = false
+        var text: String?
+    }
+
+    var files: [File] = []
+    /// Names in the history's image store, and of the copies in `folder`.
+    var images: [String] = []
+
+    var isEmpty: Bool { files.isEmpty && images.isEmpty }
+
+    /// The attachments at one round's start.
+    struct Found: Sendable {
+        var files: [NotchModel.DroppedFile] = []
+        var images: [String] = []
+        /// What could not be found, by the name the user knows it by.
+        var missing: [String] = []
+    }
+
+    init(files dropped: [NotchModel.DroppedFile], images: [String]) {
+        files = dropped.map { file in
+            let first = file.text.split(separator: "\n").first.map(String.init) ?? ""
+            for head in ["File: ", "Folder: "] where first.hasPrefix(head + "/") {
+                return File(name: file.name, path: String(first.dropFirst(head.count)), isFolder: file.isFolder)
+            }
+            return File(name: file.name, isFolder: file.isFolder, text: file.text)
+        }
+        self.images = images
+    }
+
+    static func folder(of loopID: UUID) -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Notch/LoopImages/\(loopID.uuidString)", isDirectory: true)
+    }
+
+    /// Reads the disk; a file on a volume that does not answer can take long.
+    func look(loopID: UUID) -> Found {
+        let fm = FileManager.default
+        var found = Found()
+        for file in files {
+            guard let path = file.path else {
+                found.files.append(.init(name: file.name, text: file.text ?? ""))
+                continue
+            }
+            let url = URL(fileURLWithPath: path)
+            if !fm.fileExists(atPath: path) {
+                found.missing.append(file.name)
+                found.files.append(.init(name: file.name, text: "\(file.isFolder ? "Folder" : "File"): \(path)\n"
+                    + "Not found when this round started. Tell the user which one you could not find, by its name.",
+                    isFolder: file.isFolder))
+            } else if file.isFolder {
+                found.files.append(NotchModel.folderAttachment(url))
+            } else {
+                var now = NotchModel.fileAttachment(url)
+                now.text += " It may have changed since an earlier round: read it again in this round."
+                found.files.append(now)
+            }
+        }
+        for (i, name) in images.enumerated() {
+            let shown = NotchModel.historyImageURL(name)
+            if !fm.fileExists(atPath: shown.path) {
+                try? fm.createDirectory(at: shown.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? fm.copyItem(at: Self.folder(of: loopID).appendingPathComponent(name), to: shown)
+            }
+            if NotchModel.historyImage(named: name) != nil {
+                found.images.append(name)
+            } else {
+                found.missing.append(L("loop.imageName", i + 1))
+            }
+        }
+        return found
+    }
+
+    /// Writes the loop's own copies.
+    static func keep(_ pictures: [(image: NSImage, name: String)], of loopID: UUID) {
+        guard !pictures.isEmpty else { return }
+        let folder = folder(of: loopID)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for picture in pictures {
+            guard let jpeg = NotchModel.encodeJPEGForVision(picture.image) else { continue }
+            try? jpeg.write(to: folder.appendingPathComponent(picture.name), options: .atomic)
+        }
+    }
+
+    static func deleteImages(of loopID: UUID) {
+        try? FileManager.default.removeItem(at: folder(of: loopID))
+    }
+}
+
 /// Ask loops. The rounds themselves run through the ordinary chat pipeline
 /// (`NotchModel.runChatLoopRound` — tools, persistence and Recent all
 /// unchanged); this owns only the schedule: when the next round is due, how
@@ -333,6 +525,13 @@ final class ChatLoopManager: ObservableObject {
         var roundStartedAt: Date? = Date()
         var lastRoundDuration: TimeInterval = 0
         var nextRoundAt: Date? = nil
+        /// A planned time of the schedule, which `LoopInterval.nextRound` counts
+        /// from. Set on a daily loop and on one started for a given time. It does
+        /// not move with the rounds; `nextRoundAt` can be later (thread busy) or
+        /// earlier (Continue).
+        var slot: Date? = nil
+        /// When the last round started, for `schedule`. Not saved.
+        var lastRoundStartedAt: Date? = nil
         var active = true
         /// Ended on a failed round, for the settled row's dot.
         var failed = false
@@ -360,6 +559,22 @@ final class ChatLoopManager: ObservableObject {
         var rules: [LoopRule] = []
         /// The user's words behind a `pausedByNotchi`.
         var endNote: String? = nil
+        /// What a `needsUser` pause waits for; nil on any other pause.
+        var pauseCause: LoopPauseCause? = nil
+        /// The lowest balance seen since a pause for credit (`LoopResume`).
+        var creditFloor: LoopResume.Floor? = nil
+        /// The files and pictures sent with the loop's first question.
+        var attached: LoopAttachments? = nil
+        /// Set while a failed round is tried again before the next planned one.
+        var retry: LoopRetry? = nil
+        /// The user was told of the failure since `failingSince`. Not saved.
+        var failureTold = false
+        /// The latest silent rounds, oldest first. A round reads them, so it
+        /// knows when it last looked and what it ruled out. On 2026-12-26 the
+        /// hourly xanllu loop took its 08:49 report for its last check all day
+        /// and looked into the same three offers again and again.
+        var quiet: [QuietRound] = []
+        static let quietKept = 24
 
         var isRunning: Bool { roundStartedAt != nil }
         var isWaiting: Bool { active && !isRunning }
@@ -402,13 +617,23 @@ final class ChatLoopManager: ObservableObject {
         var pageTitle: String? = nil
         var rules: [LoopRule]? = nil
         var endNote: String? = nil
+        var pauseCause: LoopPauseCause? = nil
+        var creditFloor: LoopResume.Floor? = nil
+        /// Absent in records written before daily loops kept to their time.
+        var slot: Date? = nil
+        var attached: LoopAttachments? = nil
+        var retry: LoopRetry? = nil
+        var quiet: [QuietRound]? = nil
 
         init(id: UUID, threadID: UUID?, prompt: String, intervalMinutes: Int,
              startedAt: Date, rounds: Int, lastRoundDuration: TimeInterval,
              nextRoundAt: Date?, active: Bool?, failed: Bool?, dismissed: Bool?,
              endsAt: Date?, weekdaysOnly: Bool?, pausedSlot: Date?,
              endReason: LoopEndReason?, pageSlug: String? = nil, pageTitle: String? = nil,
-             rules: [LoopRule]? = nil, endNote: String? = nil) {
+             rules: [LoopRule]? = nil, endNote: String? = nil,
+             pauseCause: LoopPauseCause? = nil, creditFloor: LoopResume.Floor? = nil,
+             slot: Date? = nil, attached: LoopAttachments? = nil, retry: LoopRetry? = nil,
+             quiet: [QuietRound]? = nil) {
             self.id = id; self.threadID = threadID; self.prompt = prompt
             self.intervalMinutes = intervalMinutes; self.startedAt = startedAt
             self.rounds = rounds; self.lastRoundDuration = lastRoundDuration
@@ -417,12 +642,16 @@ final class ChatLoopManager: ObservableObject {
             self.weekdaysOnly = weekdaysOnly; self.pausedSlot = pausedSlot
             self.endReason = endReason; self.pageSlug = pageSlug; self.pageTitle = pageTitle
             self.rules = rules; self.endNote = endNote
+            self.pauseCause = pauseCause; self.creditFloor = creditFloor
+            self.slot = slot; self.attached = attached; self.retry = retry
+            self.quiet = quiet
         }
 
         enum CodingKeys: String, CodingKey {
             case id, threadID, prompt, intervalMinutes, startedAt, rounds, lastRoundDuration,
                  nextRoundAt, active, failed, dismissed, endsAt, weekdaysOnly, pausedSlot,
-                 endReason, pageSlug, pageTitle, rules, endNote
+                 endReason, pageSlug, pageTitle, rules, endNote, pauseCause, creditFloor, slot,
+                 attached, retry, quiet
         }
 
         init(from decoder: Decoder) throws {
@@ -447,6 +676,12 @@ final class ChatLoopManager: ObservableObject {
             pageTitle = try? c.decodeIfPresent(String.self, forKey: .pageTitle)
             rules = try? c.decodeIfPresent([LoopRule].self, forKey: .rules)
             endNote = try? c.decodeIfPresent(String.self, forKey: .endNote)
+            pauseCause = try? c.decodeIfPresent(LoopPauseCause.self, forKey: .pauseCause)
+            creditFloor = try? c.decodeIfPresent(LoopResume.Floor.self, forKey: .creditFloor)
+            slot = try? c.decodeIfPresent(Date.self, forKey: .slot)
+            attached = try? c.decodeIfPresent(LoopAttachments.self, forKey: .attached)
+            retry = try? c.decodeIfPresent(LoopRetry.self, forKey: .retry)
+            quiet = try? c.decodeIfPresent([QuietRound].self, forKey: .quiet)
         }
     }
 
@@ -546,10 +781,11 @@ final class ChatLoopManager: ObservableObject {
         }
         persist()
         for loop in loops where loop.active && !loop.isRunning {
-            let next = loop.nextRoundAt ?? now.addingTimeInterval(loop.interval)
-            schedule(loop.id, at: next)
+            schedule(loop.id, at: loop.nextRoundAt)
         }
         LoopLog.write("restore active=\(loops.filter(\.active).count) total=\(loops.count)")
+        if heldLicense { heldLicense = false; licenseUnlocked() }
+        if let credit = heldCredit { heldCredit = nil; creditSeen(credit) }
     }
 
     private func loadFromDisk() {
@@ -570,15 +806,24 @@ final class ChatLoopManager: ObservableObject {
                 continue
             }
             let active = record.active ?? true
-            let next = active ? record.nextRoundAt
-                ?? now.addingTimeInterval(TimeInterval(record.intervalMinutes * 60)) : nil
+            var next = active ? record.nextRoundAt : nil
+            var slot = record.slot
+            if slot == nil {
+                slot = LoopInterval.slotOfOlderLoop(
+                    minutes: record.intervalMinutes, first: record.startedAt, rounds: record.rounds,
+                    next: record.nextRoundAt ?? record.pausedSlot, now: now)
+                next = next.map {
+                    LoopInterval.nextOfOlderLoop(slot: slot, minutes: record.intervalMinutes, next: $0, now: now)
+                }
+                if let slot { LoopLog.write("slot \(LoopLog.short(record.id)) set to \(slot)") }
+            }
             loops.append(ChatLoop(id: record.id, threadID: record.threadID ?? record.id,
                                   prompt: record.prompt,
                                   intervalMinutes: record.intervalMinutes,
                                   startedAt: record.startedAt, rounds: record.rounds,
                                   roundStartedAt: nil,
                                   lastRoundDuration: record.lastRoundDuration,
-                                  nextRoundAt: next, active: active,
+                                  nextRoundAt: next, slot: slot, active: active,
                                   failed: record.failed ?? false,
                                   dismissed: record.dismissed ?? false,
                                   endsAt: record.endsAt,
@@ -588,7 +833,12 @@ final class ChatLoopManager: ObservableObject {
                                   pageSlug: record.pageSlug,
                                   pageTitle: record.pageTitle,
                                   rules: record.rules ?? [],
-                                  endNote: active ? nil : record.endNote))
+                                  endNote: active ? nil : record.endNote,
+                                  pauseCause: active ? nil : record.pauseCause,
+                                  creditFloor: active ? nil : record.creditFloor,
+                                  attached: record.attached,
+                                  retry: active ? record.retry : nil,
+                                  quiet: record.quiet ?? []))
         }
         LoopLog.write("load \(loops.count) loops, \(unreadable.count) unreadable")
     }
@@ -596,23 +846,27 @@ final class ChatLoopManager: ObservableObject {
     /// Round one of loop `id` has just been handed to the chat pipeline on
     /// `threadID`.
     func register(id: UUID, threadID: UUID, prompt: String, minutes: Int,
-                  endsAt: Date? = nil, weekdaysOnly: Bool = false) {
+                  endsAt: Date? = nil, weekdaysOnly: Bool = false,
+                  attached: LoopAttachments? = nil) {
         loops.removeAll { $0.id == id }
         loops.append(ChatLoop(id: id, threadID: threadID, prompt: prompt,
                               intervalMinutes: minutes, startedAt: Date(),
-                              endsAt: endsAt, weekdaysOnly: weekdaysOnly))
+                              slot: minutes == 1440 ? Date() : nil,
+                              endsAt: endsAt, weekdaysOnly: weekdaysOnly, attached: attached))
         persist()
-        LoopLog.write("start \(LoopLog.short(id)) thread=\(LoopLog.short(threadID)) every=\(minutes)m round 1 now")
+        LoopLog.write("start \(LoopLog.short(id)) thread=\(LoopLog.short(threadID)) every=\(minutes)m round 1 now"
+            + (attached.map { " files=\($0.files.count) images=\($0.images.count)" } ?? ""))
     }
 
     /// A loop whose round one waits for `firstRoundAt` ("every morning at 9").
     /// Nothing has run yet.
+    /// `fixed` is false when that time is not one the user gave.
     func register(id: UUID, threadID: UUID, prompt: String, minutes: Int, firstRoundAt: Date,
-                  endsAt: Date? = nil, weekdaysOnly: Bool = false) {
+                  endsAt: Date? = nil, weekdaysOnly: Bool = false, fixed: Bool = true) {
         loops.removeAll { $0.id == id }
         loops.append(ChatLoop(id: id, threadID: threadID, prompt: prompt,
                               intervalMinutes: minutes, startedAt: firstRoundAt, rounds: 0,
-                              roundStartedAt: nil, endsAt: endsAt, weekdaysOnly: weekdaysOnly))
+                              roundStartedAt: nil, slot: fixed ? firstRoundAt : nil, endsAt: endsAt, weekdaysOnly: weekdaysOnly))
         LoopLog.write("start \(LoopLog.short(id)) thread=\(LoopLog.short(threadID)) every=\(minutes)m first=\(firstRoundAt)")
         schedule(id, at: firstRoundAt)
     }
@@ -624,7 +878,7 @@ final class ChatLoopManager: ObservableObject {
                                    endsAt: Date? = nil, weekdaysOnly: Bool = false) {
         register(id: id, threadID: threadID, prompt: prompt, minutes: minutes,
                  firstRoundAt: Date().addingTimeInterval(Self.firstRoundFallback),
-                 endsAt: endsAt, weekdaysOnly: weekdaysOnly)
+                 endsAt: endsAt, weekdaysOnly: weekdaysOnly, fixed: false)
     }
 
     private static let firstRoundFallback: TimeInterval = 60
@@ -636,10 +890,11 @@ final class ChatLoopManager: ObservableObject {
     /// before it answered: the wait restarts, no banner. `silent` is a round
     /// that worked and answered `LoopInterval.silentMarker`: no banner either,
     /// but it counts as a round that worked. `done` is a round whose answer
-    /// carried `LoopInterval.doneMarker`: the loop pauses there.
+    /// carried `LoopInterval.doneMarker`: the loop pauses there. `acted` is
+    /// false only for a round known to have changed and sent nothing.
     func roundFinished(threadID: UUID, loopID: UUID?, loopRound: Int?, failed: Bool,
                        quietly: Bool = false, silent: Bool = false, done: Bool = false,
-                       answer: String = "", failure: LoopFailure? = nil) {
+                       answer: String = "", failure: LoopFailure? = nil, acted: Bool = true) {
         defer { runHeldRounds(onThread: threadID) }
         guard loopRound != nil else { return }
         let id = loopID ?? threadID
@@ -655,18 +910,39 @@ final class ChatLoopManager: ObservableObject {
         // not have been reported. The log named those rounds "superseded".
         if silent {
             LoopLog.write("round \(LoopLog.short(id)) #\(loopRound ?? 0) silent")
+            loops[i].quiet = Array((loops[i].quiet + [QuietRound(at: Date(), note: String(answer.prefix(600)))])
+                .suffix(ChatLoop.quietKept))
             if loops[i].failingSince != nil {
                 loops[i].failingSince = nil
+                loops[i].failureTold = false
                 onRecovered?(loops[i])
             }
-            schedule(id)
+            schedule(id, at: endRetry(i))
             return
         }
         if quietly {
             LoopLog.write("round \(LoopLog.short(id)) #\(loopRound ?? 0) superseded")
-            schedule(id)
+            schedule(id, at: endRetry(i))
             return
         }
+        // A try the service or the connection stopped runs again soon; the
+        // user hears of it once, after the last one. Offline, the round below
+        // runs as soon as the network is back.
+        var triedOut = false
+        var plannedNext: Date?
+        if failed, let failure, retries(id, after: failure, acted: acted), LoopInterval.nextAfterFailure() == nil {
+            let slot = loops[i].retry?.slot ?? nextRound(of: loops[i])
+            if let (retry, at) = LoopRetry.next(after: loops[i].retry, slot: slot, endsAt: loops[i].endsAt) {
+                loops[i].retry = retry
+                LoopLog.write("round \(LoopLog.short(id)) #\(loopRound ?? 0) failed (\(failure.rawValue)); "
+                    + "try \(retry.tries) of \(LoopRetry.delays.count) in \(Int(at.timeIntervalSinceNow / 60)) min")
+                schedule(id, at: at)
+                return
+            }
+            triedOut = true
+        }
+        // Offline, the count and the planned time are kept for when it is back.
+        if !failed || triedOut || LoopInterval.nextAfterFailure() == nil { plannedNext = endRetry(i) }
         let loop = loops[i]
         // The round reports the user's stop condition met. The loop pauses on
         // its schedule and the banner asks the user; it does not end here.
@@ -677,7 +953,8 @@ final class ChatLoopManager: ObservableObject {
                    silent: false, answer: answer)
             return
         }
-        if let endsAt = loop.endsAt, Date().addingTimeInterval(loop.interval) > endsAt {
+        if let endsAt = loop.endsAt,
+           (loop.slot == nil ? Date().addingTimeInterval(loop.interval) : nextRound(of: loop)) > endsAt {
             end(id, failed: failed, reason: .endDate)
             notify(loop, subtitle: L("notify.loop.endDate", loop.rounds),
                    silent: false, answer: answer)
@@ -692,33 +969,134 @@ final class ChatLoopManager: ObservableObject {
         // learned of it only by asking.
         if failed {
             let kind = failure ?? .other
-            let first = loops[i].failingSince == nil
-            if first { loops[i].failingSince = Date() }
-            if kind.needsUser {
+            // A failure with no connection is only a line in the task list; one
+            // that outlasted the tries is told.
+            let first = loops[i].failingSince == nil || (triedOut && !loops[i].failureTold)
+            if loops[i].failingSince == nil { loops[i].failingSince = Date() }
+            if first, triedOut || kind != .network { loops[i].failureTold = true }
+            if let cause = kind.pauseCause {
                 pause(id, reason: .needsUser)
-                if first { onRoundFailed?(loop, kind, answer, nil) }
+                if let j = loops.firstIndex(where: { $0.id == id }) {
+                    loops[j].pauseCause = cause
+                    // What the account held when it was last read: a payment
+                    // that lands before the next read is a rise from it.
+                    loops[j].creditFloor = cause == .noCredit ? Self.lastCredit : nil
+                    persist()
+                }
+                LoopLog.write("waiting \(LoopLog.short(id)) for \(cause.rawValue)")
+                // The balance as it is now, so a rise can be told from it.
+                if cause == .noCredit { onCreditNeeded?() }
+                if first { onRoundFailed?(loop, kind, answer, nil, triedOut) }
                 return
             }
             // A failed round of any other kind does not end the loop. Offline,
             // the next round runs as soon as the network is back.
-            let next = LoopInterval.nextAfterFailure(intervalMinutes: loop.intervalMinutes)
-            schedule(id, at: next)
-            if first { onRoundFailed?(loop, kind, answer, next) }
+            schedule(id, at: LoopInterval.nextAfterFailure() ?? plannedNext)
+            if first { onRoundFailed?(loop, kind, answer, self.loop(for: id)?.nextRoundAt, triedOut) }
         } else {
             if loops[i].failingSince != nil {
                 loops[i].failingSince = nil
+                loops[i].failureTold = false
                 onRecovered?(loop)
             }
-            schedule(id)
+            schedule(id, at: plannedNext)
         }
     }
 
+    /// Whether a round that failed this way is tried again, or told of after
+    /// its last try.
+    func retries(_ id: UUID, after failure: LoopFailure, acted: Bool) -> Bool {
+        guard let loop = loop(for: id), loop.active, !acted else { return false }
+        return loop.intervalMinutes >= LoopRetry.shortestInterval && (failure == .upstream || failure == .network)
+    }
+
+    /// The tries are over. The schedule's own next round, when there were any
+    /// and it is still ahead.
+    private func endRetry(_ i: Int) -> Date? {
+        guard let slot = loops[i].retry?.slot else { return nil }
+        loops[i].retry = nil
+        return slot > Date() ? slot : nil
+    }
+
     /// The first failed round since one that worked: the loop, why, the
-    /// error text, and when the next round runs (nil when paused for the
-    /// user). Set by `NotchModel`, which tells the user in the main thread.
-    var onRoundFailed: ((ChatLoop, LoopFailure, String, Date?) -> Void)?
+    /// error text, when the next round runs (nil when paused for the user),
+    /// and whether it was tried again first. Set by `NotchModel`, which tells
+    /// the user in the main thread.
+    var onRoundFailed: ((ChatLoop, LoopFailure, String, Date?, Bool) -> Void)?
     /// A round worked after failed ones.
     var onRecovered: ((ChatLoop) -> Void)?
+    /// A loop paused for want of credit. Set by `NotchModel`, which reads the
+    /// account again.
+    var onCreditNeeded: (() -> Void)?
+    /// This many loops went on by themselves. Set by `NotchModel`, which says
+    /// so in the main thread.
+    var onResumed: ((Int) -> Void)?
+
+    // MARK: Going on after a license or credit
+
+    /// A license or a balance that landed before `restore`.
+    private var heldLicense = false
+    private var heldCredit: LoopResume.Floor?
+
+    /// Whether any loop waits for credit.
+    var waitsForCredit: Bool {
+        loops.contains { LoopResume.waits(for: .noCredit, active: $0.active, pausedFor: $0.pauseCause, endsAt: $0.endsAt) }
+    }
+
+    /// The app is unlocked: the loops that stopped for a license go on.
+    func licenseUnlocked() {
+        guard restored else { heldLicense = true; return }
+        goOn(loops.filter {
+            LoopResume.waits(for: .license, active: $0.active, pausedFor: $0.pauseCause, endsAt: $0.endsAt)
+        }.map(\.id))
+    }
+
+    /// The account's balance, each time the gateway says it. The loops that
+    /// stopped for want of credit go on once it has risen.
+    func creditSeen(remaining: Double, bought: Double) {
+        creditSeen(LoopResume.Floor(remaining: remaining, bought: bought))
+    }
+
+    /// The account as last read, kept across restarts.
+    private static let creditKey = "notch_loop_credit_seen"
+    private static var lastCredit: LoopResume.Floor? {
+        get {
+            UserDefaults.standard.data(forKey: creditKey) // internal-state: baseline for loops waiting for credit
+                .flatMap { try? JSONDecoder().decode(LoopResume.Floor.self, from: $0) }
+        }
+        set { UserDefaults.standard.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: creditKey) } // internal-state: baseline for loops waiting for credit
+    }
+
+    private func creditSeen(_ now: LoopResume.Floor) {
+        if Self.lastCredit != now { Self.lastCredit = now }
+        guard restored else { heldCredit = now; return }
+        var ready: [UUID] = []
+        var changed = false
+        for i in loops.indices where LoopResume.waits(
+            for: .noCredit, active: loops[i].active, pausedFor: loops[i].pauseCause, endsAt: loops[i].endsAt) {
+            let seen = LoopResume.credit(now, floor: loops[i].creditFloor)
+            if seen.resumes {
+                ready.append(loops[i].id)
+            } else if loops[i].creditFloor != seen.floor {
+                loops[i].creditFloor = seen.floor
+                changed = true
+            }
+        }
+        if changed { persist() }
+        goOn(ready)
+    }
+
+    /// Each keeps its schedule (`unpause`): a round missed meanwhile is not
+    /// run now.
+    private func goOn(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        for id in ids {
+            // A later failure is news again.
+            if let i = loops.firstIndex(where: { $0.id == id }) { loops[i].failingSince = nil }
+            unpause(id)
+        }
+        onResumed?(ids.count)
+    }
 
     /// A round on the thread just ended, so the thread is free. Rounds held
     /// back while it streamed (due now, or within the fallback wait) run now,
@@ -762,6 +1140,8 @@ final class ChatLoopManager: ObservableObject {
         loops[i].pausedSlot = nil
         loops[i].endReason = nil
         loops[i].endNote = nil
+        loops[i].pauseCause = nil
+        loops[i].creditFloor = nil
         loops[i].startedAt = Date()
         persist()
         schedule(id, at: Date())
@@ -773,7 +1153,7 @@ final class ChatLoopManager: ObservableObject {
                file: String = #fileID, line: Int = #line) {
         guard let loop = loop(for: id), loop.active else { return }
         LoopLog.write("pause \(LoopLog.short(id)) reason=\(reason.rawValue) from \(file):\(line)")
-        let slot = loop.nextRoundAt
+        let slot = loop.retry?.slot ?? loop.nextRoundAt
             ?? loop.roundStartedAt.map { $0.addingTimeInterval(loop.interval) }
             ?? Date().addingTimeInterval(loop.interval)
         end(id, failed: false, reason: reason)
@@ -788,14 +1168,17 @@ final class ChatLoopManager: ObservableObject {
         guard let i = loops.firstIndex(where: { $0.id == id }), !loops[i].active
         else { return }
         LoopLog.write("unpause \(LoopLog.short(id)) from \(file):\(line)")
-        let next = LoopInterval.nextSlot(from: loops[i].pausedSlot,
-                                         minutes: loops[i].intervalMinutes)
+        let next = loops[i].slot == nil
+            ? LoopInterval.nextSlot(from: loops[i].pausedSlot, minutes: loops[i].intervalMinutes)
+            : nextRound(of: loops[i])
         loops[i].active = true
         loops[i].failed = false
         loops[i].dismissed = false
         loops[i].pausedSlot = nil
         loops[i].endReason = nil
         loops[i].endNote = nil
+        loops[i].pauseCause = nil
+        loops[i].creditFloor = nil
         loops[i].startedAt = Date()
         schedule(id, at: next)
     }
@@ -805,6 +1188,8 @@ final class ChatLoopManager: ObservableObject {
     func delete(_ id: UUID, file: String = #fileID, line: Int = #line) {
         LoopLog.write("delete \(LoopLog.short(id)) from \(file):\(line)")
         if isActive(id) { end(id, failed: false, reason: .stopped) }
+        // Deleted while it waited for a license or credit: it waits no more.
+        if let i = loops.firstIndex(where: { $0.id == id }) { loops[i].pauseCause = nil }
         dismiss(id)
     }
 
@@ -826,19 +1211,23 @@ final class ChatLoopManager: ObservableObject {
             timers[loop.id]?.cancel()
             timers[loop.id] = nil
             LoopLog.write("forget \(LoopLog.short(loop.id)) (thread deleted)")
+            if loop.attached?.images.isEmpty == false { LoopAttachments.deleteImages(of: loop.id) }
+            looked[loop.id] = nil
         }
         loops.removeAll { $0.threadID == threadID && !$0.active }
         persist()
     }
 
-    /// The header chip's new pick. A waiting loop restarts its wait from now;
-    /// a round already streaming keeps going and uses the new gap after it.
+    /// The header chip's new pick. A waiting loop restarts its wait from now, or
+    /// from its slot if it keeps to one (`LoopInterval.nextRound`); a round
+    /// already streaming keeps going and uses the new gap after it.
     func setInterval(_ id: UUID, minutes: Int) {
         guard LoopInterval.typedRange.contains(minutes),
               let i = loops.firstIndex(where: { $0.id == id }), loops[i].active
         else { return }
         LoopInterval.remember(minutes)
         loops[i].intervalMinutes = minutes
+        loops[i].retry = nil
         persist()
         LoopLog.write("interval \(LoopLog.short(id)) every=\(minutes)m")
         if loops[i].isWaiting { schedule(id) }
@@ -895,6 +1284,7 @@ final class ChatLoopManager: ObservableObject {
         loops[i].failed = failed
         loops[i].endReason = reason
         loops[i].nextRoundAt = nil
+        loops[i].retry = nil
         if let started = loops[i].roundStartedAt {
             loops[i].lastRoundDuration = Date().timeIntervalSince(started)
         }
@@ -903,15 +1293,29 @@ final class ChatLoopManager: ObservableObject {
         LoopLog.write("end \(LoopLog.short(id)) reason=\(reason.rawValue) after \(loops[i].rounds) rounds")
     }
 
+    /// The loop's next planned time. A round that ran a little early, right
+    /// after the answer before it (`runHeldRounds`), took the slot it was for.
+    private func nextRound(of loop: ChatLoop) -> Date {
+        LoopInterval.nextRound(slot: loop.slot, minutes: loop.intervalMinutes,
+                               weekdaysOnly: loop.weekdaysOnly,
+                               after: loop.lastRoundStartedAt?.addingTimeInterval(Self.firstRoundFallback))
+    }
+
     private func schedule(_ id: UUID, after delay: TimeInterval? = nil, at date: Date? = nil) {
         guard let i = loops.firstIndex(where: { $0.id == id }), loops[i].active else { return }
-        var next = date ?? Date().addingTimeInterval(delay ?? loops[i].interval)
-        if loops[i].weekdaysOnly {
-            while Calendar.current.isDateInWeekend(next) {
-                next = Calendar.current.date(byAdding: .day, value: 1, to: next) ?? next.addingTimeInterval(86400)
+        var next = date ?? delay.map { Date().addingTimeInterval($0) } ?? nextRound(of: loops[i])
+        if loops[i].weekdaysOnly, Calendar.current.isDateInWeekend(next) {
+            if loops[i].slot != nil {
+                next = nextRound(of: loops[i])
+            } else {
+                while Calendar.current.isDateInWeekend(next) {
+                    next = Calendar.current.date(byAdding: .day, value: 1, to: next) ?? next.addingTimeInterval(86400)
+                }
             }
         }
         loops[i].nextRoundAt = next
+        // A daily loop keeps the time of the first round it waits for.
+        if loops[i].slot == nil, loops[i].intervalMinutes == 1440, loops[i].retry == nil { loops[i].slot = next }
         persist()
         timers[id]?.cancel()
         timers[id] = Task { [weak self] in
@@ -925,11 +1329,40 @@ final class ChatLoopManager: ObservableObject {
     /// The thread and the state of its last session, read from disk off the
     /// main thread before `fire` asks for them there.
     private func readAhead(_ id: UUID) async {
-        guard let thread = loops.first(where: { $0.id == id })?.threadID else { return }
+        guard let loop = loops.first(where: { $0.id == id }) else { return }
+        let thread = loop.threadID
+        if let attached = loop.attached {
+            looked[id] = await Task.detached(priority: .userInitiated) { attached.look(loopID: id) }.value
+        }
         await Task.detached(priority: .userInitiated) {
             NotchModel.readAhead(thread)
             _ = ThreadTrajectory.shared.sessionState(thread: thread, key: "")
         }.value
+    }
+
+    #if DEBUG
+    /// `FeatureSelfCheck`: the waiting round is due.
+    func checkFire(_ id: UUID) {
+        timers[id]?.cancel()
+        fire(id)
+    }
+
+    /// `FeatureSelfCheck`: as after a restart.
+    func checkReload() {
+        timers.values.forEach { $0.cancel() }
+        timers = [:]; looked = [:]; loops = []
+        loadFromDisk()
+    }
+    #endif
+
+    /// What `readAhead` found of each loop's attachments, for the round that
+    /// starts next.
+    private var looked: [UUID: LoopAttachments.Found] = [:]
+
+    /// The attachments of loop `id` as they are now; nil when it has none.
+    func attachmentsNow(_ id: UUID) -> LoopAttachments.Found? {
+        guard let attached = loop(for: id)?.attached else { return nil }
+        return looked.removeValue(forKey: id) ?? attached.look(loopID: id)
     }
 
     private func persist() {
@@ -949,7 +1382,11 @@ final class ChatLoopManager: ObservableObject {
                    endReason: loop.active ? nil : loop.endReason,
                    pageSlug: loop.pageSlug, pageTitle: loop.pageTitle,
                    rules: loop.rules.isEmpty ? nil : loop.rules,
-                   endNote: loop.active ? nil : loop.endNote)
+                   endNote: loop.active ? nil : loop.endNote,
+                   pauseCause: loop.active ? nil : loop.pauseCause,
+                   creditFloor: loop.active ? nil : loop.creditFloor,
+                   slot: loop.slot, attached: loop.attached, retry: loop.retry,
+                   quiet: loop.quiet.isEmpty ? nil : loop.quiet)
         }
         guard let encoded = try? JSONEncoder().encode(records) else {
             LoopLog.write("save failed: could not encode \(records.count) loops")
@@ -989,8 +1426,11 @@ final class ChatLoopManager: ObservableObject {
             schedule(id, after: Self.firstRoundFallback)
             return
         }
+        // Late enough to be the planned round itself.
+        if let retry = loops[i].retry, Date() >= retry.slot.addingTimeInterval(-60) { loops[i].retry = nil }
         loops[i].rounds += 1
         loops[i].roundStartedAt = Date()
+        loops[i].lastRoundStartedAt = loops[i].roundStartedAt
         loops[i].nextRoundAt = nil
         persist()
         let loop = loops[i]
@@ -1107,7 +1547,6 @@ struct LoopIntervalMenu: View {
                 .padding(.bottom, 3)
             ForEach(Array(LoopInterval.presets.enumerated()), id: \.offset) { index, minutes in
                 MenuCardRow(title: LoopInterval.short(minutes),
-                            emphasized: rowSelected(index),
                             selected: rowSelected(index),
                             onHoverIn: { highlight = index },
                             action: { pick(minutes) })
@@ -1143,7 +1582,7 @@ struct LoopIntervalMenu: View {
     private var field: some View {
         HStack(spacing: 0) {
             Text(digits)
-                .font(.sf(MenuCard.fontSize, weight: .medium))
+                .font(.sf(MenuCard.fontSize))
                 .monospacedDigit()
                 .lineLimit(1)
                 .foregroundStyle(valid ? Tokens.text1 : Tokens.danger)

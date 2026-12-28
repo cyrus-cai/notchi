@@ -28,6 +28,8 @@ enum PhosphorIcons {
     static let bell = Mark(asset: "ph.bell")
     /// The Agent bucket.
     static let codeXml = Mark(asset: "ph.code")
+    /// The Model category in Settings.
+    static let cpu = Mark(asset: "ph.cpu")
     static let terminal = Mark(asset: "ph.terminal")
     static let folder = Mark(asset: "ph.folder")
     static let plus = Mark(asset: "ph.plus")

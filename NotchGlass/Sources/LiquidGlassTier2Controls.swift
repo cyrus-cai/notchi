@@ -42,6 +42,9 @@ struct LiquidGlassButton<Label: View>: View {
     var borderColor: NSColor? = nil
     var borderAlpha: Float = 0.16
     var pullEnabled: Bool = true
+    /// The picked one of a row of buttons: its body is filled, darker than the
+    /// others in light mode and lighter in dark.
+    var selected: Bool = false
     var action: () -> Void
     @ViewBuilder var label: () -> Label
 
@@ -96,16 +99,18 @@ struct LiquidGlassButton<Label: View>: View {
                         let tCol = tintColor
                         let bCol = borderColor
                         let bAlpha = borderAlpha
+                        let isPicked = selected
 
                         view.usesCanvasTextures = false
                         view.cursorLightEnabled = true
                         view.onStep = { [weak sim] dt, reduced in
                             guard let s = sim else { return false }
                             if reduced {
-                                s.hoverX = LGSpring(x: s.hovered ? 1 : 0, v: 0)
-                                s.hoverY = LGSpring(x: s.hovered ? 1 : 0, v: 0)
-                                s.press = LGSpring(x: s.pressed ? 1 : 0, v: 0)
+                                s.hoverX = LGSpring(x: 0, v: 0)
+                                s.hoverY = LGSpring(x: 0, v: 0)
+                                s.press = LGSpring(x: 0, v: 0)
                                 s.scale = LGSpring(x: 1, v: 0)
+                                s.flash = LGFlash()
                                 s.pullX = LGSpring(x: 0, v: 0)
                                 s.pullY = LGSpring(x: 0, v: 0)
                                 s.stretchX = 1
@@ -204,8 +209,8 @@ struct LiquidGlassButton<Label: View>: View {
                                 u.sh_soft_off_flush = SIMD4<Float>(isDark ? 0.03 : 0.055, 8 * f, 3 * f, isDark ? 1 : 0)
                                 u.surface_edgeClear = SIMD4<Float>(tokens.surface.x, tokens.surface.y, tokens.surface.z, 0.0)
                                 let rgb: SIMD3<Float> = isDark
-                                    ? AppearanceStore.shared.palette.dark(s.hovered ? SIMD3<Float>(0.19, 0.19, 0.20) : SIMD3<Float>(0.16, 0.16, 0.17))
-                                    : (s.hovered ? SIMD3<Float>(0.975, 0.975, 0.98) : SIMD3<Float>(1.0, 1.0, 1.0))
+                                    ? AppearanceStore.shared.palette.dark(SIMD3<Float>(0.16, 0.16, 0.17) + (isPicked ? 0.14 : 0) + (s.hovered ? 0.03 : 0))
+                                    : (isPicked ? SIMD3<Float>(0.86, 0.86, 0.87) : SIMD3<Float>(1.0, 1.0, 1.0)) - (s.hovered ? SIMD3<Float>(0.025, 0.025, 0.02) : .zero)
                                 u.color_textured = SIMD4<Float>(rgb.x, rgb.y, rgb.z, 0)
                                 let brgb = bCol.map(lgColorRGB) ?? SIMD3<Float>(1, 1, 1)
                                 u.border_alpha = SIMD4<Float>(brgb.x, brgb.y, brgb.z, isDark ? bAlpha : 0.0)
@@ -221,10 +226,15 @@ struct LiquidGlassButton<Label: View>: View {
                 }
             }
             .contentShape(Capsule(style: .continuous))
-            .opacity(isEnabled ? 1 : 0.45)
+            .opacity(isEnabled ? 1 : 0.4)
             .onHover { inside in
                 hovering = inside
-                sim.hovered = inside
+                // A disabled button does not swell under the pointer.
+                sim.hovered = inside && isEnabled
+                sim.surface?.wake()
+            }
+            .onChange(of: isEnabled) { _, on in
+                sim.hovered = hovering && on
                 sim.surface?.wake()
             }
             .gesture(
@@ -255,8 +265,13 @@ struct LiquidGlassButton<Label: View>: View {
                             let limit = isSmall
                                 ? (LGPull.smallReach + LGPull.smallReachPerPx * maxSide)
                                 : min(LGPull.reachMax, LGPull.reach + LGPull.reachPerPx * maxSide)
-                            let dx = Double(value.location.x - sim.startPt.x)
-                            let dy = Double(value.location.y - sim.startPt.y)
+                            // Small glass: how far the pointer has gone since the press. Larger:
+                            // how far past the edge it is.
+                            let at = value.location
+                            let dx = isSmall ? Double(at.x - sim.startPt.x)
+                                : Double(at.x) - lgClamp(Double(at.x), 0, Double(sim.size.width))
+                            let dy = isSmall ? Double(at.y - sim.startPt.y)
+                                : Double(at.y) - lgClamp(Double(at.y), 0, Double(sim.size.height))
                             sim.targetPullX = lgRubberBand(dx, limit: limit)
                             sim.targetPullY = lgRubberBand(dy, limit: limit)
                             sim.surface?.wake()
@@ -400,10 +415,12 @@ struct LiquidGlassButtonGroup<Content: View>: View {
                     view.onStep = { [weak sim] dt, reduced in
                         guard let s = sim else { return false }
                         if reduced {
-                            s.hoverX = LGSpring(x: s.hovered ? 1 : 0, v: 0)
-                            s.hoverY = LGSpring(x: s.hovered ? 1 : 0, v: 0)
-                            s.press = LGSpring(x: s.pressed ? 1 : 0, v: 0)
+                            // `still` in glass-layer.tsx: the glass neither swells nor lights up.
+                            s.hoverX = LGSpring(x: 0, v: 0)
+                            s.hoverY = LGSpring(x: 0, v: 0)
+                            s.press = LGSpring(x: 0, v: 0)
                             s.scale = LGSpring(x: 1, v: 0)
+                            s.flash = LGFlash()
                             return false
                         }
                         let maxScale = 1.0 + (2.0 * Self.maxGrowPx) / max(Double(s.size.width), 1.0)
@@ -652,7 +669,7 @@ final class LGGrowDriver: ObservableObject {
     /// The popup opened or shut. `byKey`: from the keyboard, at once and without motion.
     func set(open isOpen: Bool, byKey: Bool = false) {
         goal = isOpen ? 1 : 0
-        if byKey {
+        if byKey || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             advance(dt: 0, still: true)
             return
         }
@@ -700,11 +717,7 @@ final class LGGrowDriver: ObservableObject {
             return false
         }
         // One spring, both ways.
-        let spec = goal > 0
-            ? LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuOpen : LGMenu.open, 0.05),
-                           zeta: 1 - lgClamp(LGMenu.openBounce, 0, 0.95))
-            : LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuClose : LGMenu.close, 0.05),
-                           zeta: 1 - lgClamp(LGMenu.closeBounce, 0, 0.95))
+        let spec = LGGrow.spec(open: goal > 0, quick: quick)
         var moving = lgStepSpring(&open, target: goal, spec: spec, dt: dt)
         stepItems(dt: dt, still: false)
         // Back on the control, as good as still: the popup leaves.
@@ -734,7 +747,7 @@ final class LGGrowDriver: ObservableObject {
     }
 }
 
-/// `open.x` (0 on the control, 1 at the menu's box, past it while it lands) and
+/// The spring `p` (0 on the control, 1 at the menu's box, past it while it lands) and
 /// `out` (how much of the list shows), published together once a frame.
 @MainActor
 final class LGGrowPhase: ObservableObject {
@@ -956,10 +969,7 @@ private struct LGGrowStage<Content: View>: View {
         let ccx = W - cW / 2, ccy = Double(trigger.height + gap) + cH / 2
         // The surface lies below the control: it pours down first (alongY).
         // (Past the end the spring is followed as it is: the shape lands a little past its box and comes back.)
-        let ease: (Bool) -> Double = { leads in
-            p >= 1 ? p : (leads ? 1 - pow(1 - max(p, 0), LGMenu.lead) : pow(max(p, 0), LGMenu.follow))
-        }
-        let px = ease(false), py = ease(true)
+        let px = LGGrow.ease(p, leads: false), py = LGGrow.ease(p, leads: true)
         let hx = max(lgLerp(bhx, cW / 2, px), 0.5)
         let hy = max(lgLerp(bhy, cH / 2, py), 0.5)
         let cx = lgLerp(bcx, ccx, px)
@@ -1017,6 +1027,120 @@ private struct LGGrowStage<Content: View>: View {
         }
         .frame(width: W, height: H, alignment: .topLeading)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frameBox.frame = $0 }
+    }
+}
+
+#if DEBUG
+/// Off-screen pictures: the grow menu held at frames of its opening and closing (120 a second).
+struct LGGrowStills<Content: View>: View {
+    let list: CGSize
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let opening = LGGrow.frames(from: LGSpring(x: 0, v: 0), open: true)
+        let closing = LGGrow.frames(from: LGSpring(x: 1, v: 0), open: false)
+        HStack(alignment: .top, spacing: 14) {
+            ForEach([4, 8, 12, 18, 30, 60], id: \.self) { still(opening[min($0, opening.count - 1)].x, closing: false) }
+            ForEach([6, 12, 18], id: \.self) { still(closing[min($0, closing.count - 1)].x, closing: true) }
+        }
+    }
+
+    private func still(_ p: Double, closing: Bool) -> some View {
+        LGGrowStage(p: p, contentOut: closing ? 0 : LGGrow.content(p), trigger: CGSize(width: 32, height: 32),
+                    list: list, gap: 8, panelRadius: 24, hovered: false, frameBox: LGGrowFrameBox(), content: content)
+    }
+}
+#endif
+
+// MARK: - 6b. GlassSwap (glass-layer.tsx)
+
+/// What a button says, changing: the new words come in letter by letter, each out of a blur
+/// and the dark (`glass-letter`: 0.4 s ease-out, 0.01 s apart, 10 px). Nothing plays for the
+/// words that were there from the start. Under reduced motion they fade in, 0.15 s.
+struct LGSwapText: View {
+    let text: String
+    @State private var shown = LGSwapTurn()
+
+    var body: some View {
+        let turn = shown.turn(for: text)
+        if turn == 0 {
+            Text(text)
+        } else {
+            LGSwapLetters(text: text).id(turn)
+        }
+    }
+}
+
+/// An icon that changes rises in as one piece out of a soft blur (`glass-in`: 0.38 s
+/// cubic-bezier(.2,.8,.2,1) from 4 px below, 3 px of blur).
+struct LGSwapIcon: View {
+    let name: String
+    @State private var shown = LGSwapTurn()
+
+    var body: some View {
+        let turn = shown.turn(for: name)
+        if turn == 0 {
+            Image(icon: name)
+        } else {
+            LGSwapRise(name: name).id(turn)
+        }
+    }
+}
+
+/// Counted while the view is drawn, so the new look is there in the same frame as the change.
+@MainActor private final class LGSwapTurn {
+    private var look: String?
+    private var count = 0
+    func turn(for next: String) -> Int {
+        if let look, look != next { count += 1 }
+        look = next
+        return count
+    }
+}
+
+private struct LGSwapLetters: View {
+    let text: String
+    @State private var on = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        // Each letter is the whole text with the others clear, so it stands where it stands in it.
+        ZStack {
+            ForEach(Array(text.indices.enumerated()), id: \.offset) { i, at in
+                Text(only(at))
+                    .blur(radius: on || reduceMotion ? 0 : 10)
+                    .brightness(on || reduceMotion ? 0 : -1)
+                    .opacity(on ? 1 : 0)
+                    .animation(reduceMotion ? .easeOut(duration: 0.15) : .easeOut(duration: 0.4).delay(Double(i) * 0.01), value: on)
+            }
+        }
+        .lineLimit(1)
+        .fixedSize()
+        .onAppear { on = true }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+    }
+
+    private func only(_ at: String.Index) -> AttributedString {
+        var before = AttributedString(text[..<at]), after = AttributedString(text[text.index(after: at)...])
+        before.foregroundColor = .clear
+        after.foregroundColor = .clear
+        return before + AttributedString(String(text[at])) + after
+    }
+}
+
+private struct LGSwapRise: View {
+    let name: String
+    @State private var on = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Image(icon: name)
+            .blur(radius: on || reduceMotion ? 0 : 3)
+            .offset(y: on || reduceMotion ? 0 : 4)
+            .opacity(on ? 1 : 0)
+            .animation(reduceMotion ? .easeOut(duration: 0.15) : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.38), value: on)
+            .onAppear { on = true }
     }
 }
 
@@ -1108,35 +1232,31 @@ final class LiquidGlassGatherView: NSView {
 
         let span = min(LGGather.span, max(Double(bounds.width), Double(bounds.height)))
         let reach = LGGather.reach * span
-        let scale = min(1.0, span / 600.0)
+        let scale = lgClamp(span / 600.0, 0.25, 1)
 
+        /// How far in the page is; the haze goes with it.
         let gather: Double
-        let haze: Double
         let ring: Double
         let front: Double
 
         if elapsedMs < LGGather.inMs {
             let p = lgClamp(elapsedMs / LGGather.inMs)
-            let ease = p * p * (3 - 2 * p)
-            gather = ease * p
-            haze = ease
+            gather = lgSmooth(0, 1, p) * p
             ring = 0
-            front = LGGather.peek * reach
+            front = 0
         } else {
-            let after = elapsedMs - LGGather.inMs
-            let rel = lgClamp(1.0 - after / LGGather.releaseMs)
-            gather = rel * rel
-            haze = rel
-            let k = lgClamp(after / LGGather.runMs)
+            let since = elapsedMs - LGGather.inMs
+            let k = lgClamp(since / LGGather.runMs)
+            gather = pow(max(0, 1 - since / LGGather.releaseMs), 2)
             front = reach * (LGGather.peek + (1.0 - LGGather.peek) * (1.0 - pow(1.0 - k, 2.4)))
-            ring = pow(1.0 - k, 1.2)
+            ring = pow(1.0 - k, 1.2) * lgSmooth(0, 1, since / LGGather.ramp) * lgSmooth(0, 1, since / LGGather.ringIn)
         }
 
         let width = (0.5 * reach) / sqrt(LGGather.tight)
         var u = LGGatherUniforms()
         u.res_dpr_span = SIMD4<Float>(Float(bounds.width), Float(bounds.height), Float(metalLayer.contentsScale), Float(span))
         u.origin_reach_scale = SIMD4<Float>(Float(originPt.x), Float(originPt.y), Float(reach), Float(scale))
-        u.gather_haze_front_w = SIMD4<Float>(Float(gather), Float(haze), Float(front), Float(width))
+        u.gather_haze_front_w = SIMD4<Float>(Float(gather), Float(gather), Float(front), Float(width))
         u.ring_lean_split = SIMD4<Float>(Float(ring), Float(LGGather.pull), Float(LGGather.falloff), Float(LGGather.split))
         u.wave = SIMD4<Float>(Float(haze), Float(LGGather.crest), Float(LGGather.trough), Float(LGGather.wake))
 
@@ -1232,10 +1352,70 @@ enum LGDropdownEntry: Identifiable {
     }
 }
 
-/// The shared menu list: `MenuCardRow` rows at the model picker's metrics, red
-/// destructive rows and a `current/15` rule for separators.
+/// The keyboard's row in an open `LGMenuList` (UI SDK's Menu, which owns the keys
+/// upstream): the arrows move it past separators and disabled rows, Home and End go to
+/// the ends, letters go to the next row that starts with them, Return and Space pick.
+@MainActor
+final class LGMenuCursor: ObservableObject {
+    @Published private(set) var id: String?
+    private var typed = ""
+    private var typedAt = 0.0
+
+    /// A menu that opens again starts with no row marked.
+    func reset() {
+        if id != nil { id = nil }
+        typed = ""
+    }
+
+    private static func rows(_ entries: [LGDropdownEntry]) -> [(id: String, title: String, action: () -> Void)] {
+        entries.compactMap {
+            if case .item(let id, let title, _, _, let disabled, let action) = $0, !disabled { return (id, title, action) }
+            return nil
+        }
+    }
+
+    /// Whether the key was the menu's. `close` runs before a picked row's action.
+    func handle(_ event: NSEvent, entries: [LGDropdownEntry], close: () -> Void) -> Bool {
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+        let rows = Self.rows(entries)
+        guard !rows.isEmpty else { return false }
+        let at = rows.firstIndex { $0.id == id }
+        func go(_ i: Int) {
+            MenuHoverScope.keyboardMoved()
+            id = rows[(i + rows.count) % rows.count].id
+        }
+        switch event.keyCode {
+        case 125: go(at.map { $0 + 1 } ?? 0)
+        case 126: go(at.map { $0 - 1 } ?? rows.count - 1)
+        case 115: go(0)
+        case 119: go(rows.count - 1)
+        case 36, 76, 49:
+            guard let at else { return false }
+            let action = rows[at].action
+            close()
+            DispatchQueue.main.async { action() }
+        default:
+            guard let text = event.charactersIgnoringModifiers, let c = text.unicodeScalars.first,
+                  CharacterSet.alphanumerics.contains(c) else { return false }
+            let now = event.timestamp
+            typed = now - typedAt < 0.5 ? typed + text : text
+            typedAt = now
+            // One letter starts at the next row; more letters may stay on this one.
+            let from = (at ?? -1) + (typed.count > 1 ? 0 : 1)
+            for k in 0..<rows.count {
+                let i = (max(from, 0) + k) % rows.count
+                if rows[i].title.lowercased().hasPrefix(typed.lowercased()) { go(i); break }
+            }
+        }
+        return true
+    }
+}
+
+/// The shared menu list: `MenuCardRow` rows at the model picker's metrics, each with its
+/// icon, red destructive rows and a `current/15` rule for separators.
 struct LGMenuList: View {
     let entries: [LGDropdownEntry]
+    @ObservedObject var cursor = LGMenuCursor()
     var onClose: () -> Void = {}
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1263,17 +1443,18 @@ struct LGMenuList: View {
                                 DispatchQueue.main.async { toggle(emoji) }
                             }
                         }
-                case .item(_, let title, _, let destructive, let disabled, let action):
+                case .item(let id, let title, let systemImage, let destructive, let disabled, let action):
                     // The menu cards' row (`MenuCardRow` at the picker's metrics), so a
                     // right-click menu reads like every other menu.
                     MenuCardRow(
                         title: title,
+                        symbol: systemImage,
                         dimmed: disabled,
                         tint: destructive ? red : nil,
                         fontSize: MenuCard.pickerFontSize,
                         height: MenuCard.pickerRowHeight,
                         horizontalPadding: MenuCard.pickerRowPad,
-                        selected: false) {
+                        selected: cursor.id == id) {
                             guard !disabled else { return }
                             onClose()
                             DispatchQueue.main.async { action() }
@@ -1285,6 +1466,65 @@ struct LGMenuList: View {
         .padding(MenuCard.cardPad)
         .frame(minWidth: MenuCard.pickerCardWidth, alignment: .leading)
         .fixedSize()
+    }
+}
+
+/// A menu of actions that grows out of the control it belongs to (glass-menu.tsx): the
+/// menu cards' window (`MenuCardWindow`) with the list and its keys. For a control a click
+/// opens; a right click has no control to grow from (`LiquidGlassContextMenuPanel`).
+struct LGActionMenu: ViewModifier {
+    @Binding var isOpen: Bool
+    let entries: () -> [LGDropdownEntry]
+    @Environment(\.colorScheme) private var scheme
+    @State private var cursor = LGMenuCursor()
+
+    func body(content: Content) -> some View {
+        content
+            .modifier(MenuCardWindow(open: isOpen, onDismiss: { _ in isOpen = false }, card: {
+                AnyView(LiquidGlassPopupChrome {
+                    LGMenuList(entries: entries(), cursor: cursor, onClose: { isOpen = false })
+                }
+                .environment(\.colorScheme, scheme))
+            }))
+            .environment(\.menuCardLight, scheme == .light)
+            .holdsPanelWhilePresented(isOpen)
+            .modifier(LGMenuKeys(isOpen: isOpen, cursor: cursor, entries: entries, close: { isOpen = false }))
+            .onDisappear { isOpen = false }
+    }
+}
+
+/// The keyboard of an open menu that is not a window of its own keys: `LGMenuCursor`'s, and
+/// Escape. (Entries need ids of their own: the keys and the list each make them.)
+struct LGMenuKeys: ViewModifier {
+    let isOpen: Bool
+    let cursor: LGMenuCursor
+    let entries: () -> [LGDropdownEntry]
+    let close: () -> Void
+    /// Off for a menu that takes Escape itself (`LiquidGlassGrowMenu`).
+    var escapes = true
+    @State private var keys: Any?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: isOpen) { _, open in open ? listen() : silence() }
+            .onDisappear { silence() }
+    }
+
+    private func listen() {
+        silence()
+        cursor.reset()
+        keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if escapes, event.keyCode == 53 {
+                close()
+                return nil
+            }
+            return cursor.handle(event, entries: entries(), close: close) ? nil : event
+        }
+    }
+
+    private func silence() {
+        if let keys { NSEvent.removeMonitor(keys) }
+        keys = nil
     }
 }
 
@@ -1384,12 +1624,13 @@ struct LGReactionRow: View {
 
 private struct LiquidGlassDropdownListView: View {
     let entries: [LGDropdownEntry]
+    let cursor: LGMenuCursor
     let presence: LGPresence
     let onClose: () -> Void
 
     var body: some View {
         LiquidGlassPopupChrome(cornerRadius: 24, anchor: .topLeading, presence: presence) {
-            LGMenuList(entries: entries, onClose: onClose)
+            LGMenuList(entries: entries, cursor: cursor, onClose: onClose)
         }
         .padding(20)
     }
@@ -1401,6 +1642,8 @@ final class LiquidGlassContextMenuPanel {
 
     private let panel: NSPanel
     private let presence = LGPresence()
+    private let entries: [LGDropdownEntry]
+    private let cursor = LGMenuCursor()
     private var monitors: [Any] = []
     private var closed = false
     /// Runs once when the menu goes, however it goes.
@@ -1420,8 +1663,9 @@ final class LiquidGlassContextMenuPanel {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         self.panel = p
+        self.entries = entries
 
-        let view = LiquidGlassDropdownListView(entries: entries, presence: presence) { [weak self] in
+        let view = LiquidGlassDropdownListView(entries: entries, cursor: cursor, presence: presence) { [weak self] in
             self?.close()
         }
         .environment(\.colorScheme, isDark ? .dark : .light)
@@ -1483,11 +1727,12 @@ final class LiquidGlassContextMenuPanel {
         } { monitors.append(m) }
 
         if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
             if event.keyCode == 53 { // Escape
-                self?.close()
+                self.close()
                 return nil
             }
-            return event
+            return self.cursor.handle(event, entries: self.entries, close: { self.close() }) ? nil : event
         } { monitors.append(m) }
     }
 
@@ -2134,30 +2379,25 @@ final class LiquidGlassNSMenuPanel {
 /// select's menu does: the menu card (`MenuCardWindow`) and a question bubble's
 /// Show more.
 ///
-/// One spring, `open`, from 0 (the shape that opened it) to 1 (the full shape),
-/// stepped at 120 Hz. The side the shape grows towards leads (`MENU.lead`), the
-/// other follows (`MENU.follow`); the content shows from `MENU.contentFrom` to
-/// `MENU.contentTo` of the way, and the opener's label goes over `MENU.labelFrom`
-/// to `MENU.labelTo`.
 enum LGGrow {
-    static func spec(open: Bool) -> LGSpringSpec {
-        let quick = LGTempo.quick
-        return open
+    static func spec(open: Bool, quick: Bool = LGTempo.quick) -> LGSpringSpec {
+        open
             ? LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuOpen : LGMenu.open, 0.05),
                            zeta: 1 - lgClamp(LGMenu.openBounce, 0, 0.95))
             : LGSpringSpec(omega: 2 * .pi / max(quick ? LGQuick.menuClose : LGMenu.close, 0.05),
                            zeta: 1 - lgClamp(LGMenu.closeBounce, 0, 0.95))
     }
 
-    /// The `open` spring stepped at 120 Hz from `start` to its goal: the opening
-    /// runs until it is still, the closing until it is back on the control
+    /// The spring stepped at 120 Hz from `start` to its goal: the opening runs until
+    /// it is still, the closing until the shape is back on the control
     /// (`open.x <= 0.012 && |open.v| <= 0.15`), as `advance` does upstream.
     static func frames(from start: LGSpring, open: Bool) -> [LGSpring] {
-        let spec = spec(open: open)
         var s = start
         var frames = [s]
+        let goal: Double = open ? 1 : 0
+        let spec = Self.spec(open: open)
         for _ in 0..<360 {
-            let moving = lgStepSpring(&s, target: open ? 1 : 0, spec: spec, dt: 1.0 / 120.0)
+            let moving = lgStepSpring(&s, target: goal, spec: spec, dt: 1.0 / 120.0)
             if !open && s.x <= 0.012 && abs(s.v) <= 0.15 {
                 frames.append(LGSpring(x: 0, v: 0))
                 break
@@ -2168,7 +2408,7 @@ enum LGGrow {
         return frames
     }
 
-    /// The opening from the opener, still, to the full shape.
+    /// The opening's `open` from the opener, still, to the full shape.
     static let openFrames: [LGSpring] = frames(from: LGSpring(x: 0, v: 0), open: true)
     static var openDuration: Double { Double(max(openFrames.count - 1, 1)) / 120.0 }
 

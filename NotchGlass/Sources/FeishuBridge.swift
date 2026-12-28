@@ -185,8 +185,33 @@ final class FeishuBridge: ObservableObject {
     private var wsTask: Task<Void, Never>? {
         didSet {
             wsAwake = wsTask == nil ? nil : Awake(.listening)
+            TelegramBridge.shared.applyLidSleep()
         }
     }
+    var isPaired: Bool {
+        !appID.isEmpty && !appSecret.isEmpty && ownerOpenID != nil
+    }
+    /// The connection that receives messages is up.
+    var isListening: Bool { wsTask != nil && isPaired }
+
+    /// The owner was just paired: the lid setting covers this channel from now on.
+    private func coverLidAfterPairing() {
+        Task {
+            await TelegramBridge.shared.installLidRuleAfterPairing()
+            TelegramBridge.shared.applyLidSleep()
+        }
+    }
+
+    #if DEBUG
+    /// Pairs and listens without a connection, or stops.
+    func checkListen(paired: Bool, listening: Bool, justPaired: Bool = false) {
+        appID = paired ? "sample" : ""
+        appSecret = paired ? "sample" : ""
+        ownerOpenID = paired ? "sample" : nil
+        wsTask = listening ? Task {} : nil
+        if justPaired { coverLidAfterPairing() }
+    }
+    #endif
     private var activeSocket: URLSessionWebSocketTask?
     private var pingTask: Task<Void, Never>?
     private var wsAwake: Awake?
@@ -206,6 +231,8 @@ final class FeishuBridge: ObservableObject {
         let chatID: String
         let senderOpenID: String
         let parentID: String?
+        /// The text of the message this one replies to.
+        let quote: String?
         let text: String
         let images: [NSImage]
     }
@@ -214,6 +241,14 @@ final class FeishuBridge: ObservableObject {
     private var batchFlushTasks: [String: Task<Void, Never>] = [:]
     private var chains: [String: Task<Void, Never>] = [:]
     private var steered: [UUID: [Int: [IncomingMessage]]] = [:]
+    /// Threads whose running round answers a Feishu message. Only such a round
+    /// takes in more text; one started on the Mac sends no reply here.
+    private var answering: Set<UUID> = []
+    /// Batches that wait for their turn, by lane.
+    private var waiting: [String: Int] = [:]
+    /// Events are taken in one after another: a picture is downloaded first,
+    /// and the text sent after it used to overtake it.
+    private var intake: Task<Void, Never>?
     private var steerCounter = 0
 
     private let ledger = ChannelLedger(key: "feishu.channelLedger")
@@ -373,7 +408,7 @@ final class FeishuBridge: ObservableObject {
             req.httpMethod = "POST"
             req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["app_id": appID, "app_secret": appSecret])
-            if let (data, _) = try? await ProxyConfig.urlSession.data(for: req),
+            if let (data, _) = try? await RequestAudit.shared.data(for: req, as: .feishuStatus),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                (json["code"] as? Int) == 0 {
                 token = json["tenant_access_token"] as? String
@@ -410,7 +445,7 @@ final class FeishuBridge: ObservableObject {
             "msg_type": "text",
             "content": contentString
         ])
-        _ = try? await ProxyConfig.urlSession.data(for: req)
+        _ = try? await RequestAudit.shared.data(for: req, as: .feishuSend)
     }
 
     func reloadForProxyChange() {
@@ -515,7 +550,7 @@ final class FeishuBridge: ObservableObject {
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = formEncoded([("action", "init")])
 
-        let (data, response) = try await ProxyConfig.urlSession.data(for: request)
+        let (data, response) = try await RequestAudit.shared.data(for: request, as: .feishuStatus)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let methods = json["supported_auth_methods"] as? [String],
@@ -538,7 +573,7 @@ final class FeishuBridge: ObservableObject {
             ("request_user_info", "open_id")
         ])
 
-        let (data, response) = try await ProxyConfig.urlSession.data(for: request)
+        let (data, response) = try await RequestAudit.shared.data(for: request, as: .feishuStatus)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let deviceCode = json["device_code"] as? String,
@@ -579,7 +614,7 @@ final class FeishuBridge: ObservableObject {
             ("tp", "ob_cli_app")
         ])
 
-        guard let (data, _) = try? await ProxyConfig.urlSession.data(for: request),
+        guard let (data, _) = try? await RequestAudit.shared.data(for: request, as: .feishuStatus),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return .pending
         }
@@ -657,12 +692,14 @@ final class FeishuBridge: ObservableObject {
             self.ownerName = ""
             self.state = .connected(bot: resolvedBotName, owner: ownerDisplayName(resolvedOpenID))
             startWebSocket()
+            coverLidAfterPairing()
             return
         }
 
         if let existingOwner = self.ownerOpenID, !existingOwner.isEmpty {
             self.state = .connected(bot: resolvedBotName, owner: ownerDisplayName(existingOwner))
             startWebSocket()
+            coverLidAfterPairing()
         } else {
             self.pairingUntil = Date().addingTimeInterval(Self.pairingWindow)
             self.state = .pairing(bot: resolvedBotName)
@@ -724,7 +761,7 @@ final class FeishuBridge: ObservableObject {
             "AppSecret": appSecret
         ])
 
-        let (data, response) = try await ProxyConfig.urlSession.data(for: request)
+        let (data, response) = try await RequestAudit.shared.data(for: request, as: .feishuReceive)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (json["code"] as? Int) == 0,
@@ -781,7 +818,18 @@ final class FeishuBridge: ObservableObject {
         }
 
         while !Task.isCancelled {
-            let message = try await socket.receive()
+            let message: URLSessionWebSocketTask.Message
+            do {
+                message = try await socket.receive()
+            } catch {
+                RequestAudit.shared.record(.feishuReceive, host: endpoint.url.host, at: Date(), response: socket.response,
+                                           error: error, cancelled: Task.isCancelled)
+                throw error
+            }
+            if case .data(let raw) = message {
+                RequestAudit.shared.record(.feishuReceive, host: endpoint.url.host, at: Date(),
+                                           response: socket.response, received: raw.count)
+            }
             switch message {
             case .data(let raw):
                 guard let frame = FeishuPBBP2.Frame.decode(from: raw) else { continue }
@@ -813,7 +861,9 @@ final class FeishuBridge: ObservableObject {
 
                         let type = frame.headerValue("type") ?? "event"
                         if type == "event" {
-                            Task { [weak self] in
+                            let previous = intake
+                            intake = Task { [weak self] in
+                                await previous?.value
                                 await self?.handleEventPayload(assembled)
                             }
                         }
@@ -897,6 +947,7 @@ final class FeishuBridge: ObservableObject {
             ownerName = ""
             pairingUntil = nil
             state = .connected(bot: bot, owner: ownerDisplayName(openID))
+            coverLidAfterPairing()
             Self.log("paired owner open_id=\(openID.prefix(10))...")
             _ = await replyText(L("feishu.paired"), toMessageID: messageID)
             return
@@ -923,11 +974,46 @@ final class FeishuBridge: ObservableObject {
             chatID: chatID,
             senderOpenID: openID,
             parentID: parentID,
+            quote: await quotedText(parentID),
             text: trimmed,
             images: images
         )
 
         enqueue(incoming)
+    }
+
+    /// The text of the message a reply answers, as Telegram gives it with the
+    /// reply. Feishu's event carries only the id, so the bubble itself is asked
+    /// for (an answer goes out as several); without an answer, the main thread's
+    /// line that bubble came from. On 2026-12-25 12:56 "这个我没帐号吧 你能不能注册一下"
+    /// came from Feishu as bare text, and a sign-up was started on the wrong site.
+    private func quotedText(_ parentID: String?) async -> String? {
+        guard let parentID, !parentID.isEmpty else { return nil }
+        var text = await fetchMessageText(parentID) ?? ""
+        if text.isEmpty, let turnID = ledger.turnID(sentAs: parentID) {
+            text = model?.history.first(where: { $0.mainThread && $0.source == .ask })?
+                .conversation.last(where: { $0.id == turnID })?.text ?? ""
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let limit = NotchModel.replyQuoteLimit
+        return text.count > limit ? String(text.prefix(limit)) + "…" : text
+    }
+
+    private func fetchMessageText(_ messageID: String) async -> String? {
+        guard let token = await fetchTenantAccessToken(),
+              let url = URL(string: "\(domain.apiBase)/open-apis/im/v1/messages/\(messageID)") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await RequestAudit.shared.data(for: request, as: .feishuReceive),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let item = ((json["data"] as? [String: Any])?["items"] as? [[String: Any]])?.first,
+              let content = (item["body"] as? [String: Any])?["content"] as? String,
+              let body = try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any]
+        else { return nil }
+        return (item["msg_type"] as? String) == "text" ? body["text"] as? String : extractPostText(from: body)
     }
 
     private func extractContent(type: String, content: String, messageID: String) async -> (String, [NSImage]) {
@@ -990,14 +1076,29 @@ final class FeishuBridge: ObservableObject {
 
     // MARK: - Batching & Answering
 
+    #if DEBUG
+    /// Takes what would be sent, in place of Feishu. Only `FeatureSelfCheck` sets it.
+    var checkSent: ((_ text: String, _ replyTo: String?) -> Void)?
+
+    func checkReceive(_ text: String, images: [NSImage] = [], id: String) {
+        enqueue(IncomingMessage(messageID: id, chatID: "sample", senderOpenID: "sample", parentID: nil, quote: nil,
+                                text: text, images: images))
+    }
+    #endif
+
     private func enqueue(_ message: IncomingMessage) {
         let repliedThread = message.parentID.flatMap { threadByMessage[$0] }
-        let targetThread = repliedThread ?? defaultThread()
+        let targetThread = model?.channelThread(repliedThread ?? defaultThread()) ?? repliedThread ?? defaultThread()
 
-        if let targetThread, let model, model.liveThread(targetThread) != nil, !message.text.isEmpty {
+        // Text for a round that is answering Feishu joins it, unless earlier
+        // messages are still waiting for their turn. Pictures wait.
+        if let targetThread, let model, model.liveThread(targetThread) != nil, answering.contains(targetThread),
+           pendingBatches[message.chatID, default: []].isEmpty, waiting[lane(for: repliedThread), default: 0] == 0,
+           message.images.isEmpty, !message.text.isEmpty {
             steerCounter += 1
             let tag = steerCounter
-            if model.steer(threadID: targetThread, text: message.text, tag: tag) {
+            let steer = message.quote.map { NotchModel.replyEnvelope(line: message.text, quote: $0) } ?? message.text
+            if model.steer(threadID: targetThread, text: steer, tag: tag) {
                 steered[targetThread, default: [:]][tag] = [message]
                 remember(messageID: message.messageID, thread: targetThread)
                 return
@@ -1013,21 +1114,41 @@ final class FeishuBridge: ObservableObject {
             let batch = self.pendingBatches.removeValue(forKey: key) ?? []
             self.batchFlushTasks[key] = nil
             guard !batch.isEmpty else { return }
-            let laneKey = repliedThread?.uuidString ?? "main"
+            let repliedThread = batch.lazy.compactMap { $0.parentID.flatMap { self.threadByMessage[$0] } }.first
+            let laneKey = self.lane(for: repliedThread)
             let previous = self.chains[laneKey]
+            self.waiting[laneKey, default: 0] += 1
             self.chains[laneKey] = Task { [weak self] in
                 await previous?.value
-                await self?.answer(batch, repliedThread: repliedThread)
+                await self?.answer(batch, repliedThread: repliedThread, lane: laneKey)
             }
         }
     }
 
-    private func answer(_ batch: [IncomingMessage], repliedThread: UUID?) async {
+    /// Messages that land in the same thread wait in one line.
+    private func lane(for thread: UUID?) -> String {
+        guard let thread, let model else { return "main" }
+        let target = model.channelThread(thread)
+        return target == model.channelThread(defaultThread()) ? "main" : target?.uuidString ?? "main"
+    }
+
+    private func answer(_ batch: [IncomingMessage], repliedThread: UUID?, lane: String? = nil) async {
+        var queued = lane
+        func leaveQueue() {
+            if let lane = queued { waiting[lane, default: 1] -= 1 }
+            queued = nil
+        }
+        defer { leaveQueue() }
         guard let model, let last = batch.last else { return }
-        let question = batch.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n")
+        var question = batch.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n")
+        if let quote = batch.lazy.compactMap(\.quote).first {
+            question = NotchModel.replyEnvelope(line: question, quote: quote)
+        }
         let images = batch.flatMap(\.images)
 
-        let existingThread = model.channelThread(repliedThread ?? defaultThread())
+        // The thread can be answering the Mac, or a message from another lane.
+        let existingThread = await model.freeChannelThread { repliedThread ?? defaultThread() }
+        leaveQueue()
         guard let round = model.runChannelRound(
             threadID: existingThread,
             question: question,
@@ -1041,11 +1162,13 @@ final class FeishuBridge: ObservableObject {
         let threadID = round.thread
         if repliedThread == nil { currentThread = threadID }
         model.openSteering(threadID: threadID)
+        answering.insert(threadID)
         for msg in batch { remember(messageID: msg.messageID, thread: threadID) }
 
         await stream(thread: threadID, answer: round.answer, replyTo: last.messageID)
 
-        let unreadTags = Set(model.unreadSteerTags(threadID: threadID))
+        answering.remove(threadID)
+        let unreadTags = Set(model.closeSteering(threadID: threadID))
         let leftovers = (steered.removeValue(forKey: threadID) ?? [:])
             .filter { unreadTags.contains($0.key) }
             .sorted { $0.key < $1.key }
@@ -1131,7 +1254,7 @@ final class FeishuBridge: ObservableObject {
 
     // MARK: - Main Thread Sync (ChannelLedger)
 
-    func sync(threadID: UUID, lines: [ChannelLine]) {
+    func sync(threadID: UUID, lines: ChannelLines) {
         let mode: ChannelLedger.Mode
         switch state {
         case .connected: mode = .send
@@ -1206,7 +1329,7 @@ final class FeishuBridge: ObservableObject {
             "app_id": appID,
             "app_secret": appSecret
         ])
-        guard let (data, response) = try? await ProxyConfig.urlSession.data(for: request),
+        guard let (data, response) = try? await RequestAudit.shared.data(for: request, as: .feishuStatus),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (json["code"] as? Int) == 0,
@@ -1223,7 +1346,7 @@ final class FeishuBridge: ObservableObject {
         guard let url = URL(string: "\(domain.apiBase)/open-apis/bot/v3/info") else { return nil }
         var request = URLRequest(url: url)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        guard let (data, _) = try? await ProxyConfig.urlSession.data(for: request),
+        guard let (data, _) = try? await RequestAudit.shared.data(for: request, as: .feishuStatus),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let bot = json["bot"] as? [String: Any],
               let name = bot["app_name"] as? String, !name.isEmpty else {
@@ -1238,7 +1361,7 @@ final class FeishuBridge: ObservableObject {
         }
         var request = URLRequest(url: url)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        guard let (data, _) = try? await ProxyConfig.urlSession.data(for: request),
+        guard let (data, _) = try? await RequestAudit.shared.data(for: request, as: .feishuStatus),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (json["code"] as? Int) == 0,
               let body = json["data"] as? [String: Any],
@@ -1265,6 +1388,9 @@ final class FeishuBridge: ObservableObject {
     ///   and tables inside a normal chat bubble.
     /// Falls back cleanly to plain `text` if the rich payload is rejected.
     private func sendBubble(_ text: String, quote: String? = nil, replyTo: String? = nil) async -> String? {
+        #if DEBUG
+        if let checkSent { checkSent(text, replyTo); return UUID().uuidString }
+        #endif
         if let urls = Self.bareURLs(in: text) {
             if let id = await sendLinkCard(urls: urls, quote: quote, replyTo: replyTo) {
                 return id
@@ -1403,7 +1529,7 @@ final class FeishuBridge: ObservableObject {
                 "msg_type": msgType,
                 "content": content
             ])
-            if let (data, _) = try? await ProxyConfig.urlSession.data(for: request),
+            if let (data, _) = try? await RequestAudit.shared.data(for: request, as: .feishuSend),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                (json["code"] as? Int) == 0,
                let body = json["data"] as? [String: Any],
@@ -1437,7 +1563,7 @@ final class FeishuBridge: ObservableObject {
             "content": content
         ])
 
-        guard let (data, _) = try? await ProxyConfig.urlSession.data(for: request),
+        guard let (data, _) = try? await RequestAudit.shared.data(for: request, as: .feishuSend),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (json["code"] as? Int) == 0,
               let body = json["data"] as? [String: Any] else { return nil }
@@ -1458,6 +1584,9 @@ final class FeishuBridge: ObservableObject {
     }
 
     private func replyText(_ text: String, toMessageID messageID: String) async -> String? {
+        #if DEBUG
+        if let checkSent { checkSent(text, messageID); return UUID().uuidString }
+        #endif
         guard let token = await fetchTenantAccessToken(),
               let contentData = try? JSONSerialization.data(withJSONObject: ["text": text]),
               let contentString = String(data: contentData, encoding: .utf8) else { return nil }
@@ -1497,7 +1626,7 @@ final class FeishuBridge: ObservableObject {
             "content": contentString
         ])
 
-        guard let (data, _) = try? await ProxyConfig.urlSession.data(for: request),
+        guard let (data, _) = try? await RequestAudit.shared.data(for: request, as: .feishuSend),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (json["code"] as? Int) == 0,
               let body = json["data"] as? [String: Any] else { return nil }
@@ -1519,7 +1648,7 @@ final class FeishuBridge: ObservableObject {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
 
-        guard let (respData, _) = try? await ProxyConfig.urlSession.data(for: request),
+        guard let (respData, _) = try? await RequestAudit.shared.data(for: request, as: .feishuSend),
               let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
               (json["code"] as? Int) == 0,
               let payload = json["data"] as? [String: Any] else { return nil }
@@ -1540,7 +1669,7 @@ final class FeishuBridge: ObservableObject {
         }
         var request = URLRequest(url: url)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        guard let (data, response) = try? await ProxyConfig.urlSession.data(for: request),
+        guard let (data, response) = try? await RequestAudit.shared.data(for: request, as: .feishuFile),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             return nil
         }

@@ -87,6 +87,8 @@ final class TelegramBridge: ObservableObject {
     /// Agent tasks started from the chat, by "chat:message" of the messages
     /// reporting them. A reply to one continues that task.
     private var agentReports: [String: UUID] = [:]
+    /// Replies to those reports whose files are still being read, by task.
+    private var agentIntake: [UUID: Task<Void, Never>] = [:]
     /// Messages collect here per chat until no new one has come for a short
     /// wait, then go out as one round: people split one request over several
     /// messages. An album arrives as one message per item, sharing a
@@ -259,16 +261,16 @@ final class TelegramBridge: ObservableObject {
 
     // MARK: - Lid
 
-    private var anyChannelActive: Bool { pollTask != nil || SignalBridge.shared.isListening }
+    private var anyChannelActive: Bool { pollTask != nil || SignalBridge.shared.isListening || FeishuBridge.shared.isListening }
 
-    /// With a paired channel (Telegram or Signal), turning it on installs the
+    /// With a paired channel (Telegram, Signal or Feishu), turning it on installs the
     /// sudo rule `LidSleep` runs under and turns lid sleep off; turning it off
     /// does the reverse. Each asks for an administrator password once. With
     /// nothing to change on the system yet, only the choice is saved, and
     /// pairing installs the rule.
     func setAnswersWithLidClosed(_ on: Bool) async {
         guard !lidBusy, on != answersWithLidClosed else { return }
-        if !LidSleep.ruleInstalled, !on || (owner == nil && !SignalBridge.shared.isPaired) {
+        if !LidSleep.ruleInstalled, !on || (owner == nil && !SignalBridge.shared.isPaired && !FeishuBridge.shared.isPaired) {
             answersWithLidClosed = on
             UserDefaults.standard.set(on, forKey: Self.lidKey)
             return
@@ -296,19 +298,19 @@ final class TelegramBridge: ObservableObject {
     }
 
     /// Lid sleep is off exactly while the setting is on, its sudo rule is in
-    /// place and any channel (Telegram or Signal) is actively listening.
+    /// place and any channel (Telegram, Signal or Feishu) is actively listening.
     func applyLidSleep() {
         let want = answersWithLidClosed && anyChannelActive && LidSleep.ruleInstalled
         guard want != LidSleep.applied else { return }
         LidSleep.applied = want
-        Task.detached { LidSleep.set(disabled: want) }
+        LidSleep.queue.async { LidSleep.set(disabled: want) }
     }
 
     /// At quit: lid sleep goes back on, so a closed Mac in a bag still sleeps.
     func restoreLidSleep() {
         guard LidSleep.applied else { return }
         LidSleep.applied = false
-        LidSleep.set(disabled: false)
+        LidSleep.queue.sync { _ = LidSleep.set(disabled: false) }
     }
 
     // MARK: - Polling
@@ -365,6 +367,9 @@ final class TelegramBridge: ObservableObject {
     /// `retry_after` Telegram names and tries once more.
     @discardableResult
     private func call(_ method: String, _ params: [String: Any], timeout: TimeInterval = 20) async -> [String: Any] {
+        #if DEBUG
+        if let checkCall { return checkCall(method, params) }
+        #endif
         for attempt in 0..<2 {
             guard !token.isEmpty,
                   let url = URL(string: "https://api.telegram.org/bot\(token)/\(method)"),
@@ -373,7 +378,7 @@ final class TelegramBridge: ObservableObject {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
-            guard let (data, _) = try? await ProxyConfig.urlSession.data(for: request),
+            guard let (data, _) = try? await RequestAudit.shared.data(for: request, as: .telegram(method)),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ["ok": false] }
             if json["error_code"] as? Int == 429, attempt == 0,
                let wait = (json["parameters"] as? [String: Any])?["retry_after"] as? Int {
@@ -408,7 +413,7 @@ final class TelegramBridge: ObservableObject {
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        guard let (reply, _) = try? await ProxyConfig.urlSession.data(for: request),
+        guard let (reply, _) = try? await RequestAudit.shared.data(for: request, as: .telegramSend),
               let json = try? JSONSerialization.jsonObject(with: reply) as? [String: Any] else { return ["ok": false] }
         return json
     }
@@ -421,7 +426,20 @@ final class TelegramBridge: ObservableObject {
         static let rulePath = "/etc/sudoers.d/notchi-lid"
         private static let appliedKey = "TelegramLidSleepDisabled"
 
-        static var ruleInstalled: Bool { FileManager.default.fileExists(atPath: rulePath) }
+        /// Changes run in the order they were made: a channel that reconnects
+        /// turns lid sleep on and off again at once.
+        static let queue = DispatchQueue(label: "notchi.lid-sleep", qos: .userInitiated)
+
+        static var ruleInstalled: Bool {
+            #if DEBUG
+            if let check { return check.rule }
+            #endif
+            return FileManager.default.fileExists(atPath: rulePath)
+        }
+
+        #if DEBUG
+        static var check: LidCheck?
+        #endif
 
         /// Whether this app turned lid sleep off and has not turned it back on.
         static var applied: Bool {
@@ -461,6 +479,9 @@ final class TelegramBridge: ObservableObject {
         }
 
         private static func run(_ path: String, _ arguments: [String]) -> Int32 {
+            #if DEBUG
+            if let check { return check.run(path, arguments) }
+            #endif
             let process = Process()
             process.executableURL = URL(fileURLWithPath: path)
             process.arguments = arguments
@@ -471,6 +492,41 @@ final class TelegramBridge: ObservableObject {
             return process.terminationStatus
         }
     }
+
+    #if DEBUG
+    /// Stands in for the sudo rule, `pmset` and the administrator dialog.
+    final class LidCheck: @unchecked Sendable {
+        var rule = false
+        var agree = true
+        private(set) var prompts = 0
+        private(set) var disabled: [Bool] = []
+
+        func run(_ path: String, _ arguments: [String]) -> Int32 {
+            let line = arguments.joined(separator: " ")
+            if path == "/usr/bin/osascript" {
+                prompts += 1
+                guard agree else { return 1 }
+                rule = !line.contains("/bin/rm")
+                if line.contains("disablesleep 1\"") { disabled.append(true) }
+                if line.contains("disablesleep 0 && /bin/rm") { disabled.append(false) }
+            } else {
+                disabled.append(line.hasSuffix("1"))
+            }
+            return 0
+        }
+    }
+
+    func checkLid(_ check: LidCheck) { LidSleep.check = check }
+    func checkLidSettled() { LidSleep.queue.sync {} }
+
+    /// Answers every Bot API call and file download of the self-check.
+    var checkCall: ((String, [String: Any]) -> [String: Any])?
+    /// What a downloaded file holds, by its `file_path`; nil: the download fails.
+    static var checkFile: ((String) -> Data?)?
+    func checkOwner(_ id: Int64) { UserDefaults.standard.set(NSNumber(value: id), forKey: Self.ownerKey) } // internal-state: self-check only
+    func checkRoute(_ message: [String: Any]) { route(["message": message]) }
+    func checkReport(_ message: Int, chat: Int64, task: UUID) { agentReports["\(chat):\(message)"] = task }
+    #endif
 
     /// Keeps the Mac awake for as long as the value lives.
     private final class Awake {
@@ -601,15 +657,13 @@ final class TelegramBridge: ObservableObject {
         if let replied = (messages.first?["reply_to_message"] as? [String: Any])?["message_id"] as? NSNumber,
            let taskID = agentReports["\(chatID):\(replied.intValue)"],
            AgentTaskManager.shared.tasks.contains(where: { $0.id == taskID }) {
-            let text = messages
-                .compactMap { (($0["text"] ?? $0["caption"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n")
-            if !text.isEmpty {
-                let messageID = (messages.first?["message_id"] as? NSNumber)?.intValue ?? 0
-                Task { await continueAgent(taskID: taskID, prompt: text, chatID: chatID, replyTo: messageID) }
-                return
+            // In order: a photo still downloading goes before the text after it.
+            let previous = agentIntake[taskID]
+            agentIntake[taskID] = Task { [weak self] in
+                await previous?.value
+                await self?.continueAgent(taskID: taskID, messages: messages, chatID: chatID)
             }
+            return
         }
         if steer(messages, chatID: chatID) { return }
         let lane = lane(for: messages, chatID: chatID)
@@ -694,10 +748,7 @@ final class TelegramBridge: ObservableObject {
         let awake = Awake(.answering)
         defer { withExtendedLifetime(awake) {} }
         // Each split album, and a text sent after them, can carry its own words.
-        let text = messages
-            .compactMap { (($0["text"] ?? $0["caption"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+        let text = Self.words(of: messages)
         let messageID = (message["message_id"] as? NSNumber)?.intValue ?? 0
 
         if text.hasPrefix("/start") {
@@ -705,35 +756,11 @@ final class TelegramBridge: ObservableObject {
             return
         }
 
-        var found = Attachments()
-        var skipped = 0
-        for item in messages {
-            let room = NotchModel.composeImageLimit - found.images.count
-            let more = await attachments(of: item, chatID: chatID, room: room)
-            found.images += more.images
-            found.files += more.files
-            skipped += more.skippedImages
-        }
-        let limit = NotchModel.composeImageLimit
-        skipped += max(0, found.images.count - limit)
-        let images = Array(found.images.prefix(limit))
-        if skipped > 0 {
-            found.files.append(NotchModel.DroppedFile(
-                name: "Images",
-                text: "\(images.count + skipped) images were sent. Only the first \(limit) are attached; "
-                    + "the other \(skipped) were left out. Tell the user and ask them to send those separately."))
-        }
-        guard !text.isEmpty || !images.isEmpty || !found.files.isEmpty else {
+        let (images, files) = await content(of: messages, chatID: chatID)
+        guard !text.isEmpty || !images.isEmpty || !files.isEmpty else {
             await call("sendMessage", ["chat_id": chatID, "text": L("telegram.unsupported"),
                                        "reply_to_message_id": messageID])
             return
-        }
-        // All files of one message share the panel's text budget for drops.
-        var left = NotchModel.droppedFileTextLimit
-        let files = found.files.map { file -> NotchModel.DroppedFile in
-            defer { left = max(0, left - file.text.count) }
-            guard file.text.count > left else { return file }
-            return .init(name: file.name, text: String(file.text.prefix(left)) + "\n[… the rest of this file was cut]")
         }
         var question = files.isEmpty ? text : NotchModel.fileEnvelope(line: text, files: files)
         // A reply or a quote carries the quoted text, as a reply does in the notch.
@@ -783,6 +810,45 @@ final class TelegramBridge: ObservableObject {
         let waiting = steered.removeValue(forKey: landed) ?? [:]
         let unread = model.closeSteering(threadID: landed).compactMap { waiting[$0] }.flatMap { $0 }
         if !unread.isEmpty { await answer(unread, chatID: chatID) }
+    }
+
+    /// The words of `messages`, captions included.
+    private static func words(of messages: [[String: Any]]) -> String {
+        messages
+            .compactMap { (($0["text"] ?? $0["caption"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    /// The pictures and files of `messages`, within one round's limits.
+    private func content(of messages: [[String: Any]], chatID: Int64) async
+        -> (images: [NSImage], files: [NotchModel.DroppedFile]) {
+        var found = Attachments()
+        var skipped = 0
+        for item in messages {
+            let room = NotchModel.composeImageLimit - found.images.count
+            let more = await attachments(of: item, chatID: chatID, room: room)
+            found.images += more.images
+            found.files += more.files
+            skipped += more.skippedImages
+        }
+        let limit = NotchModel.composeImageLimit
+        skipped += max(0, found.images.count - limit)
+        let images = Array(found.images.prefix(limit))
+        if skipped > 0 {
+            found.files.append(NotchModel.DroppedFile(
+                name: "Images",
+                text: "\(images.count + skipped) images were sent. Only the first \(limit) are attached; "
+                    + "the other \(skipped) were left out. Tell the user and ask them to send those separately."))
+        }
+        // All files of one message share the panel's text budget for drops.
+        var left = NotchModel.droppedFileTextLimit
+        let files = found.files.map { file -> NotchModel.DroppedFile in
+            defer { left = max(0, left - file.text.count) }
+            guard file.text.count > left else { return file }
+            return .init(name: file.name, text: String(file.text.prefix(left)) + "\n[… the rest of this file was cut]")
+        }
+        return (images, files)
     }
 
     /// The text a message replies to: the part the user highlighted
@@ -1128,7 +1194,7 @@ final class TelegramBridge: ObservableObject {
 
     /// Keeps the owner's chat a copy of the main thread. Called only by
     /// `NotchModel.syncChannels`.
-    func sync(threadID: UUID, lines: [ChannelLine]) {
+    func sync(threadID: UUID, lines: ChannelLines) {
         let mode: ChannelLedger.Mode
         switch state {
         case .connected: mode = .send
@@ -1420,8 +1486,11 @@ final class TelegramBridge: ObservableObject {
     private func downloadImage(_ fileID: String) async -> NSImage? {
         let info = await call("getFile", ["file_id": fileID])
         guard let path = (info["result"] as? [String: Any])?["file_path"] as? String,
-              let url = URL(string: "https://api.telegram.org/file/bot\(token)/\(path)"),
-              let (data, response) = try? await ProxyConfig.urlSession.data(from: url),
+              let url = URL(string: "https://api.telegram.org/file/bot\(token)/\(path)") else { return nil }
+        #if DEBUG
+        if let check = Self.checkFile { return check(url.lastPathComponent).flatMap(NSImage.init(data:)) }
+        #endif
+        guard let (data, response) = try? await RequestAudit.shared.data(for: URLRequest(url: url), as: .telegramFile),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return NSImage(data: data)
     }
@@ -1614,7 +1683,7 @@ final class TelegramBridge: ObservableObject {
         let info = await call("getFile", ["file_id": id])
         guard let path = (info["result"] as? [String: Any])?["file_path"] as? String,
               let remote = URL(string: "https://api.telegram.org/file/bot\(token)/\(path)"),
-              let (temp, response) = try? await ProxyConfig.urlSession.download(from: remote),
+              let (temp, response) = try? await Self.fetch(remote),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         var name = media["file_name"] as? String ?? ""
         if name.isEmpty {
@@ -1629,6 +1698,27 @@ final class TelegramBridge: ObservableObject {
         try? files.removeItem(at: url)
         guard (try? files.moveItem(at: temp, to: url)) != nil else { return nil }
         return url
+    }
+
+    private static func fetch(_ remote: URL) async throws -> (URL, URLResponse) {
+        #if DEBUG
+        if let checkFile {
+            guard let data = checkFile(remote.lastPathComponent) else { throw URLError(.networkConnectionLost) }
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try data.write(to: file)
+            return (file, HTTPURLResponse(url: remote, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        #endif
+        let started = Date()
+        do {
+            let done = try await ProxyConfig.urlSession.download(from: remote)
+            let size = (try? done.0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            RequestAudit.shared.record(.telegramFile, host: remote.host, at: started, response: done.1, received: size)
+            return done
+        } catch {
+            RequestAudit.shared.record(.telegramFile, host: remote.host, at: started, error: error)
+            throw error
+        }
     }
 
     /// Why a file was not read: too large for a bot, or the download failed.
@@ -2062,17 +2152,54 @@ extension TelegramBridge {
             }
             return
         }
-        let text = messages
-            .compactMap { (($0["text"] ?? $0["caption"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+        let text = Self.words(of: messages)
         let messageID = (messages.first?["message_id"] as? NSNumber)?.intValue ?? 0
+        let pictures = messages.compactMap(Self.pictureFile)
+        if mode == .note || mode == .remind, !pictures.isEmpty {
+            await file(text, pictures: pictures, reminder: mode == .remind, chatID: chatID, replyTo: messageID)
+            return
+        }
         guard !text.isEmpty else {
             await call("sendMessage", ["chat_id": chatID, "text": L("telegram.unsupported"),
                                        "reply_to_message_id": messageID])
             return
         }
         await perform(mode, text: text, chatID: chatID, replyTo: messageID)
+    }
+
+    /// The photo of a message, or a picture sent as a file.
+    private static func pictureFile(of message: [String: Any]) -> [String: Any]? {
+        if let photo = (message["photo"] as? [[String: Any]])?.last { return photo }
+        guard let document = message["document"] as? [String: Any],
+              (document["mime_type"] as? String)?.hasPrefix("image/") == true else { return nil }
+        return document
+    }
+
+    /// `/note` or `/remind` with photos. Only a notes folder can hold them;
+    /// what could not be kept is said in the reply.
+    private func file(_ text: String, pictures: [[String: Any]], reminder: Bool, chatID: Int64, replyTo: Int) async {
+        guard let model else { return }
+        await call("sendChatAction", ["chat_id": chatID, "action": "typing"])
+        var kept: [URL] = []
+        if !reminder, NoteDestination.current == .markdownFolder {
+            for picture in pictures {
+                if let url = await download(picture, name: "Photo", chatID: chatID) { kept.append(url) }
+            }
+        }
+        var lines: [String] = []
+        var stored = 0
+        if !text.isEmpty || !kept.isEmpty {
+            let filed = await model.captureFromTelegram(text, reminder: reminder, pictures: kept)
+            lines.append(filed.reply)
+            // The note itself failed: its reply says so.
+            stored = filed.saved ? filed.pictures : pictures.count
+        }
+        let lost = pictures.count - stored
+        if lost > 0 {
+            lines.append(stored == 0 && !text.isEmpty ? L("telegram.note.textOnly") : L("telegram.note.picturesLost", lost))
+        }
+        await call("sendMessage", ["chat_id": chatID, "text": lines.joined(separator: "\n"),
+                                   "reply_to_message_id": replyTo])
     }
 
     private func perform(_ mode: Mode, text: String, chatID: Int64, replyTo: Int) async {
@@ -2173,8 +2300,14 @@ extension TelegramBridge {
             let previous = chains[lane]
             chains[lane] = Task { [weak self] in
                 await previous?.value
-                guard let self, let model = self.model,
-                      let round = model.retryTelegramRound(threadID: thread) else { return }
+                guard let self, let model = self.model else { return }
+                guard let round = model.retryTelegramRound(threadID: thread) else {
+                    if model.retryImagesGone(threadID: thread) {
+                        await self.call("sendMessage", ["chat_id": chatID, "text": L("ask.retryImagesGone"),
+                                                        "reply_to_message_id": messageID])
+                    }
+                    return
+                }
                 self.setThread(round.thread, chat: chatID)
                 let awake = Awake(.answering)
                 defer { withExtendedLifetime(awake) {} }
@@ -2318,11 +2451,33 @@ extension TelegramBridge {
     }
 
     /// A reply to an agent report: the next round of the same session.
-    fileprivate func continueAgent(taskID: UUID, prompt: String, chatID: Int64, replyTo: Int) async {
-        guard let task = AgentTaskManager.shared.tasks.first(where: { $0.id == taskID }) else { return }
-        AgentTaskManager.shared.followUp(taskID: taskID, prompt: prompt)
+    /// Photos go along as pictures and files as their text. Returns when the
+    /// task has the round; its report follows on its own.
+    fileprivate func continueAgent(taskID: UUID, messages: [[String: Any]], chatID: Int64) async {
+        let replyTo = (messages.first?["message_id"] as? NSNumber)?.intValue ?? 0
+        var prompt = Self.words(of: messages)
+        let (images, files) = await content(of: messages, chatID: chatID)
+        guard !prompt.isEmpty || !images.isEmpty || !files.isEmpty else {
+            await call("sendMessage", ["chat_id": chatID, "text": L("telegram.unsupported"),
+                                       "reply_to_message_id": replyTo])
+            return
+        }
+        if prompt.isEmpty {
+            prompt = files.isEmpty ? NotchModel.agentImageOnlyPrompt(count: images.count) : L("file.drop.defaultQuestion")
+        }
+        if !files.isEmpty { prompt = NotchModel.fileEnvelope(line: prompt, files: files) }
+        let jpegs = images.isEmpty ? [] : await Task.detached(priority: .userInitiated) {
+            images.compactMap { NotchModel.encodeJPEGForVision($0) }
+        }.value
+        // Gone from the list while its files were read.
+        guard let task = AgentTaskManager.shared.tasks.first(where: { $0.id == taskID }) else {
+            await call("sendMessage", ["chat_id": chatID, "text": L("telegram.failed"),
+                                       "reply_to_message_id": replyTo])
+            return
+        }
+        AgentTaskManager.shared.followUp(taskID: taskID, prompt: prompt, imagesJPEG: jpegs)
         let header = L("telegram.agent.working", task.engine.displayName, task.folder.lastPathComponent)
-        await followAgent(taskID: taskID, header: header, chatID: chatID, replyTo: replyTo, statusID: nil)
+        Task { await followAgent(taskID: taskID, header: header, chatID: chatID, replyTo: replyTo, statusID: nil) }
     }
 
     /// One status message showing the run's latest activity line, as the

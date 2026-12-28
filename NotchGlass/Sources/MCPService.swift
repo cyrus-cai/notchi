@@ -55,6 +55,10 @@ struct MCPError: LocalizedError {
     }
 
     static func signInExpiredText(_ title: String) -> String { "The \(title) sign-in expired." }
+
+    /// The saved sign-in is gone: what every call says after the one that
+    /// found it expired.
+    static func notConnectedText(_ title: String) -> String { "\(title) is not connected. Connect it in Settings." }
 }
 
 enum MCPConfig {
@@ -849,12 +853,13 @@ final class MCPConnection: @unchecked Sendable {
         return tools
     }
 
-    func call(_ tool: String, arguments: [String: Any]) async throws -> String {
-        guard spec.serialCalls else { return try await send(tool, arguments: arguments) }
+    /// `whole` leaves out the cut at `outputLimit`, for an answer the app parses.
+    func call(_ tool: String, arguments: [String: Any], whole: Bool = false) async throws -> String {
+        guard spec.serialCalls else { return try await send(tool, arguments: arguments, whole: whole) }
         await gate.enter()
         do {
             try Task.checkCancellation()
-            let text = try await send(tool, arguments: arguments)
+            let text = try await send(tool, arguments: arguments, whole: whole)
             await gate.leave()
             return text
         } catch {
@@ -877,7 +882,7 @@ final class MCPConnection: @unchecked Sendable {
         return min(max(asked, 2 * Double(attempt + 1)), 15)
     }
 
-    private func send(_ tool: String, arguments: [String: Any]) async throws -> String {
+    private func send(_ tool: String, arguments: [String: Any], whole: Bool) async throws -> String {
         let params: [String: Any] = ["name": tool, "arguments": arguments]
         var result: [String: Any]
         var attempt = 0
@@ -893,7 +898,7 @@ final class MCPConnection: @unchecked Sendable {
             attempt += 1
             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
-        let text = Self.render(result) { ComposioCatalog.compactResult(tool: tool, text: $0) }
+        let text = Self.render(result, whole: whole) { ComposioCatalog.compactResult(tool: tool, text: $0) }
         if result["isError"] as? Bool == true { throw MCPError(text.isEmpty ? "The tool failed." : text) }
         return text.isEmpty ? "(no output)" : text
     }
@@ -903,7 +908,7 @@ final class MCPConnection: @unchecked Sendable {
     /// The result's content as text the model reads. Images and audio are
     /// named, not inlined: tool results on the wire are text.
     /// `transform` runs on the whole text before the cut.
-    static func render(_ result: [String: Any], transform: (String) -> String = { $0 }) -> String {
+    static func render(_ result: [String: Any], whole: Bool = false, transform: (String) -> String = { $0 }) -> String {
         var parts: [String] = []
         for item in (result["content"] as? [[String: Any]]) ?? [] {
             switch item["type"] as? String {
@@ -931,7 +936,7 @@ final class MCPConnection: @unchecked Sendable {
             parts.append(String(decoding: data, as: UTF8.self))
         }
         var text = transform(parts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
-        if text.count > outputLimit {
+        if !whole, text.count > outputLimit {
             let cut = text.count - outputLimit
             text = text.prefix(outputLimit) + "\n[… \(cut) characters omitted …]"
         }
@@ -1314,6 +1319,34 @@ struct MCPTool: NotchTool {
 
         Then stop and wait for the user.
         """
+    }
+
+    /// Whether a background look at `server` failed because its saved sign-in
+    /// no longer works. Narrower than `lostConnectionNote`: nobody asked for
+    /// the look, so only the service's own error field counts, never text the
+    /// source returned. Composio's wording is from the user's own calls on
+    /// 2026-12-02: `{"successful":false,"data":{"results":[{"error":"No active
+    /// connection found for toolkit(s) 'googlesheets' in this session."…`.
+    /// The other two are in its documentation
+    /// (docs.composio.dev/reference/errors.md) and have not been seen here.
+    static let signInGoneErrors = ["No active connection found", "Auth refresh required",
+                                   "No connected account found for this user and toolkit"]
+
+    static func signInGone(server: String, answer: String) -> Bool {
+        guard let connector = MCPConnector.find(server) else { return false }
+        guard connector.composio else {
+            return answer == MCPError.signInExpiredText(connector.title) || answer == MCPError.notConnectedText(connector.title)
+        }
+        guard let start = answer.firstIndex(of: "{"),
+              let root = (try? JSONSerialization.jsonObject(with: Data(answer[start...].utf8))) as? [String: Any],
+              root["successful"] as? Bool != true else { return false }
+        func error(_ box: [String: Any]?) -> String? {
+            if box?["successful"] as? Bool == true { return nil }
+            return box?["error"] as? String ?? (box?["error"] as? [String: Any])?["message"] as? String
+        }
+        let results = (root["data"] as? [String: Any])?["results"] as? [[String: Any]] ?? []
+        let errors = [error(root)] + results.flatMap { [error($0), error($0["response"] as? [String: Any])] }
+        return errors.contains { error in signInGoneErrors.contains { error?.hasPrefix($0) == true } }
     }
 
     /// `mcp_<server>_<tool>`, in the characters and length every provider
@@ -1987,7 +2020,7 @@ actor MCPTokens {
     func accessToken(_ id: String, forceRefresh: Bool) async throws -> String {
         let title = MCPConnector.find(id)?.title ?? id
         guard var token = MCPTokenStore.load(id) else {
-            throw MCPError("\(title) is not connected. Connect it in Settings.")
+            throw MCPError(MCPError.notConnectedText(title))
         }
         let stale = token.expiresAt.map { $0.timeIntervalSinceNow < 60 } ?? false
         if forceRefresh || stale { token = try await refresh(id, title: title, token) }
@@ -2006,7 +2039,8 @@ actor MCPTokens {
             if !token.resource.isEmpty { fields["resource"] = token.resource }
             fields["client_secret"] = token.clientSecret
             let (status, body) = try await MCPOAuth.postForm(token.tokenEndpoint, fields)
-            if (400..<500).contains(status) {
+            // 408, 425 and 429 say "later", not "no".
+            if (400..<500).contains(status), ![408, 425, 429].contains(status) {
                 MCPTokenStore.delete(id)
                 throw MCPError.signInExpired(title)
             }
@@ -2441,6 +2475,11 @@ final class MCPConnectorAuth: ObservableObject {
         connected.remove(connector.id)
         phases[connector.id] = .idle
     }
+
+    #if DEBUG
+    /// `FeatureSelfCheck`: lists a connector as connected without a sign-in.
+    func checkConnect(_ id: String) { connected.insert(id) }
+    #endif
 
     /// A tool of a connector `markLost` took off the list answered again with
     /// the saved sign-in (the refusal was a passing one).

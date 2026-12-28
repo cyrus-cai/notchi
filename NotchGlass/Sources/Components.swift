@@ -151,6 +151,46 @@ final class PromptTextView: NSTextView {
         super.readablePasteboardTypes + [.png, .tiff, .fileURL]
     }
 
+    // In the Notchi window a file dragged onto the field is the window's drop,
+    // not a path typed into the line.
+    private func takesWindowFile(_ info: NSDraggingInfo) -> Bool {
+        WindowFileDrop.isTheWindow(window) && WindowFileDrop.shared.deliver != nil
+            && !WindowFileDrop.files(on: info.draggingPasteboard).isEmpty
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard takesWindowFile(sender) else { return super.draggingEntered(sender) }
+        WindowFileDrop.shared.over(sender.draggingPasteboard)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard takesWindowFile(sender) else { return super.draggingUpdated(sender) }
+        WindowFileDrop.shared.over(sender.draggingPasteboard)
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        WindowFileDrop.shared.left()
+        super.draggingExited(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        takesWindowFile(sender) || super.prepareForDragOperation(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard takesWindowFile(sender) else { return super.performDragOperation(sender) }
+        WindowFileDrop.shared.left()
+        WindowFileDrop.shared.deliver?(WindowFileDrop.files(on: sender.draggingPasteboard))
+        return true
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        if let sender, takesWindowFile(sender) { return }
+        super.concludeDragOperation(sender)
+    }
+
     override func paste(_ sender: Any?) {
         if onPasteImage() { return }
         // The image types above were claimed only to keep ⌘V alive for the
@@ -1423,11 +1463,12 @@ struct AgentFollowUpKeyHints: View {
     var showsInterrupt: Bool
 
     var body: some View {
-        Text(showsInterrupt
-             ? L("agent.followUp.send") + "  ·  " + L("agent.followUp.interrupt")
-             : L("agent.followUp.send"))
-        .sfFont(Tokens.TypeSize.meta, weight: .medium)
-        .foregroundStyle(Tokens.text4.opacity(0.72))
+        HStack(spacing: 12) {
+            Text(L("agent.followUp.send"))
+            if showsInterrupt { Text(L("agent.followUp.interrupt")) }
+        }
+        .sfFont(Tokens.TypeSize.meta)
+        .foregroundStyle(Tokens.text4)
         .lineLimit(1)
         .fixedSize()
         // `ComposerBox` bottom-aligns trailing content so it follows the last
@@ -2263,9 +2304,9 @@ struct GlassTextButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .sfFont(fontSize, weight: .medium)
+                .sfFont(fontSize)
                 .foregroundStyle(tint == nil
-                                 ? (hovering ? Tokens.text2 : Tokens.text4)
+                                 ? (hovering ? Tokens.text1 : Tokens.text3)
                                  : (hovering ? Tokens.text1 : Tokens.text2))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -2356,7 +2397,7 @@ struct TabChip: View {
             switch typeface {
             case .meta:
                 Text(title)
-                    .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                    .sfFont(Tokens.TypeSize.meta)
                     .foregroundStyle(ink)
             case .caption:
                 Text(title)
@@ -2370,6 +2411,7 @@ struct TabChip: View {
         LiquidGlassButton(
             height: Double(Self.height),
             borderAlpha: active ? 0.30 : (hovering ? 0.22 : 0.14),
+            selected: active,
             action: action
         ) {
             labelView
@@ -2505,7 +2547,7 @@ struct ProcessChip: View {
     private var mark: some View {
         if let label {
             Text(label)
-                .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                .sfFont(Tokens.TypeSize.meta)
                 .foregroundStyle(Tokens.text2)
                 .lineLimit(1)
         } else if let logo {
@@ -2585,7 +2627,7 @@ struct AnswerLineButton: View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         Button(action: action) {
             Text(title)
-                .sfFont(font, weight: .medium)
+                .sfFont(font)
                 .lineLimit(1)
                 .foregroundStyle(hovering ? Tokens.text1 : Tokens.text2)
                 .padding(.horizontal, onDesktop ? 14 : 12)
@@ -2604,6 +2646,114 @@ struct AnswerLineButton: View {
         .buttonStyle(PlatePressStyle()).exemptsDoubleClickPin()
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
+    }
+}
+
+/// "Join" under an event's reminder. It leaves when the meeting has begun
+/// (`MeetingJoin.until`), also from a message already on screen.
+struct MeetingJoinButton: View {
+    let join: MeetingJoin
+    let font: CGFloat
+    @State private var over = false
+
+    var body: some View {
+        Group {
+            if !over, join.open() {
+                AnswerLineButton(title: L("meeting.join"), font: font) { join.start() }
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: over)
+        .task(id: join) {
+            let left = join.until.timeIntervalSinceNow
+            guard left > 0 else { return }
+            over = false
+            try? await Task.sleep(nanoseconds: UInt64(left * 1_000_000_000))
+            if !Task.isCancelled { over = true }
+        }
+    }
+}
+
+extension MeetingJoin {
+    /// Opens the meeting's page with the user's default app for it. False once
+    /// it is over, or for a link that is no meeting's.
+    @MainActor @discardableResult
+    func start() -> Bool {
+        guard open(), MeetingLink.meeting(url) != nil else { return false }
+        return NSWorkspace.shared.open(url)
+    }
+}
+
+/// "Not confirmed: …" with Continue and No thanks, where a confirmation got no
+/// answer (`UnansweredConfirmations`). It leaves once either is pressed, or
+/// when its day is over.
+struct UnansweredLines: View {
+    /// Under an answer, or under a task's line for all the task left open.
+    var turnID: UUID? = nil
+    var threadID: UUID? = nil
+    let font: CGFloat
+    /// Already inside a bubble: the line needs none of its own.
+    var bare = false
+    @ObservedObject private var store = UnansweredConfirmations.shared
+
+    private var entries: [UnansweredConfirmations.Entry] {
+        turnID.map { store.waiting(turn: $0) } ?? threadID.map { store.waiting(thread: $0) } ?? []
+    }
+
+    var body: some View {
+        ForEach(entries) { entry in
+            UnansweredLine(title: entry.title, font: font, bare: bare, busy: store.busy(entry.threadID),
+                           onContinue: { act { store.resume(entry.id) } },
+                           onDismiss: { act { store.dismiss(entry.id) } })
+                .transition(.opacity)
+        }
+    }
+
+    private func act(_ change: () -> Void) {
+        withAnimation(.easeInOut(duration: 0.2)) { change() }
+    }
+}
+
+struct UnansweredLine: View {
+    let title: String
+    let font: CGFloat
+    var bare = false
+    /// A round runs in the thread: nothing may start until it ends.
+    var busy = false
+    let onContinue: () -> Void
+    let onDismiss: () -> Void
+    @Environment(\.chatBubbleGlass) private var onDesktop
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if bare {
+                line
+            } else {
+                let radius = onDesktop ? ChatBubbleChrome.glassPillRadius : ChatBubbleChrome.pillRadius
+                line
+                    .padding(.horizontal, onDesktop ? 14 : 12)
+                    .padding(.vertical, onDesktop ? 7 : 5)
+                    .modifier(OptionalSmokedGlass(radius: radius, on: onDesktop))
+                    .background {
+                        if !onDesktop {
+                            AnswerBubbleBackground(shape: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                        }
+                    }
+            }
+            HStack(spacing: 6) {
+                AnswerLineButton(title: L("result.continue"), font: font, action: onContinue)
+                    .disabled(busy)
+                    .opacity(busy ? 0.5 : 1)
+                AnswerLineButton(title: L("unanswered.dismiss"), font: font, action: onDismiss)
+            }
+        }
+    }
+
+    private var line: some View {
+        Text(L("unanswered.line", title))
+            .sfFont(font)
+            .foregroundStyle(Tokens.text2)
+            .lineLimit(2)
     }
 }
 
@@ -2659,11 +2809,11 @@ struct CaptureJumpButton: View {
         Button(action: action) {
             HStack(spacing: 3) {
                 Text(title)
-                    .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                    .sfFont(Tokens.TypeSize.meta)
                 Image(icon: "arrow.up.right")
                     .sfFont(Tokens.TypeSize.badge, weight: .semibold)
             }
-            .foregroundStyle(hovering ? Tokens.text2 : Tokens.text3)
+            .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
             .padding(.vertical, 3)
             .padding(.horizontal, 8)
             .glassCapsule(in: Capsule(style: .continuous), brighter: hovering, tint: tint)
@@ -2901,6 +3051,11 @@ struct ConfirmationDialogOverlay<Content: View>: View {
 
             LiquidGlassDialog(cornerRadius: cornerRadius) {
                 content
+            }
+            .background {
+                Color.clear
+                    .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    .onTapGesture {}
             }
             .padding(outerPadding)
         }
@@ -3167,6 +3322,8 @@ struct ForceClickLookupDialog: View {
                 }
                 .compositingGroup()
                 .shadow(color: .black.opacity(0.40), radius: 22, y: 12)
+                .contentShape(RoundedRectangle.modal)
+                .onTapGesture {}
             }
             .padding(12)
         }
@@ -3200,7 +3357,7 @@ struct ConfirmDialogButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .sfFont(font, weight: .medium)
+                .sfFont(font)
                 .foregroundStyle(label)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
@@ -3270,9 +3427,10 @@ struct TypingDots: View {
     let gap: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.surfaceAsleep) private var surfaceAsleep
 
     var body: some View {
-        TypingDotsLayers(dot: dot, gap: gap, still: reduceMotion, dark: colorScheme == .dark)
+        TypingDotsLayers(dot: dot, gap: gap, still: reduceMotion || surfaceAsleep, dark: colorScheme == .dark)
             .frame(width: dot * 3 + gap * 2, height: dot)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -3289,6 +3447,7 @@ private struct TypingDotsLayers: NSViewRepresentable {
     func updateNSView(_ view: DotsView, context: Context) {
         view.show(dot: dot, gap: gap, still: still, dark: dark)
     }
+    static func dismantleNSView(_ view: DotsView, coordinator: ()) { view.stopObserving() }
 
     final class DotsView: NSView {
         /// One dot's rise and fall.
@@ -3298,6 +3457,7 @@ private struct TypingDotsLayers: NSViewRepresentable {
         private static let low: Float = 0.32
         private let dots = (0..<3).map { _ in CALayer() }
         private var still = false
+        private var occlusionObserver: NSObjectProtocol?
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -3307,7 +3467,19 @@ private struct TypingDotsLayers: NSViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+        deinit {
+            if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+        }
+
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func stopObserving() {
+            if let occlusionObserver {
+                NotificationCenter.default.removeObserver(occlusionObserver)
+                self.occlusionObserver = nil
+            }
+            dots.forEach { $0.removeAllAnimations() }
+        }
 
         func show(dot: CGFloat, gap: CGFloat, still: Bool, dark: Bool) {
             CATransaction.begin()
@@ -3327,11 +3499,32 @@ private struct TypingDotsLayers: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            if let occlusionObserver {
+                NotificationCenter.default.removeObserver(occlusionObserver)
+                self.occlusionObserver = nil
+            }
+            if let window {
+                occlusionObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didChangeOcclusionStateNotification,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.play() }
+                }
+            }
             play()
         }
 
+        private var canAnimate: Bool {
+            guard !still, let window else { return false }
+            #if DEBUG
+            if window.screen == nil { return true }
+            #endif
+            return window.isVisible && window.occlusionState.contains(.visible)
+        }
+
         private func play() {
-            guard window != nil, !still else {
+            guard canAnimate else {
                 dots.forEach { $0.removeAllAnimations(); $0.opacity = still ? 0.7 : Self.low }
                 return
             }
@@ -3503,7 +3696,7 @@ struct CrossfadeText: View {
                 .foregroundStyle(color)
                 .multilineTextAlignment(centered ? .center : .leading)
                 .fixedSize(horizontal: false, vertical: centered)
-                .modifier(WaitShimmer(active: shimmers && !reduceMotion))
+                .waitShimmer(active: shimmers && !reduceMotion)
                 .id(shown)
                 .transition(reduceMotion
                     ? .opacity
@@ -3538,64 +3731,159 @@ struct DissolvePhase: ViewModifier {
 /// so it looks the same on light and dark glass and never whites out a letter.
 /// The band starts and ends fully off the text, so the loop restart is
 /// invisible. Static under Reduce Motion.
-struct WaitShimmer: ViewModifier {
+///
+/// Core Animation moves the band: the words are drawn once, under a mask layer
+/// it slides. As a SwiftUI animation the sweep redrew the words on the main
+/// thread at every frame. The copy in the page only keeps the words' place.
+struct WaitShimmer<Words: View>: View {
+    let words: Words
     var active: Bool = true
 
-    /// Whether the window can be seen. SwiftUI goes on stepping an endless
-    /// animation on the main thread in a closed one, and only taking the
-    /// animated view away stops it.
-    @State private var onScreen = false
+    @Environment(\.self) private var environment
+    /// Floating cards stay mounted inside `NotchPanel` (which stays visible on
+    /// screen for the resting notch), so also pause while `surfaceAsleep`.
+    @Environment(\.surfaceAsleep) private var surfaceAsleep
 
+    var body: some View {
+        if active {
+            words
+                .hidden()
+                .overlay {
+                    // Room for what a glyph draws past its line box. Half a
+                    // point less on the right, so a width rounded down to a
+                    // whole pixel never cuts the last letter.
+                    ShimmerLayers(words: words
+                        .padding([.vertical, .leading], ShimmerView.bleed)
+                        .padding(.trailing, ShimmerView.bleed - 0.5)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .environment(\.self, environment),
+                                  still: surfaceAsleep)
+                        .padding(-ShimmerView.bleed)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            words
+        }
+    }
+}
+
+extension View {
+    func waitShimmer(active: Bool = true) -> some View { WaitShimmer(words: self, active: active) }
+}
+
+private struct ShimmerLayers<Words: View>: NSViewRepresentable {
+    let words: Words
+    let still: Bool
+
+    func makeNSView(context: Context) -> ShimmerView {
+        let host = NSHostingView(rootView: words)
+        host.sizingOptions = []
+        host.safeAreaRegions = []
+        return ShimmerView(host: host)
+    }
+
+    func updateNSView(_ view: ShimmerView, context: Context) {
+        (view.host as? NSHostingView<Words>)?.rootView = words
+        view.still = still
+    }
+
+    static func dismantleNSView(_ view: ShimmerView, coordinator: ()) { view.stop() }
+}
+
+private final class ShimmerView: NSView {
+    static let bleed: CGFloat = 4
     /// How strongly the words show away from the band.
     private static let rest: Double = 0.55
     /// The band's width, as a share of the text's.
     private static let band: CGFloat = 0.8
-    /// A raised cosine: no corner at the band's middle or at its edges.
-    private static let falloff = Gradient(stops: (0...12).map { i in
-        let x = Double(i) / 12
-        return .init(color: .black.opacity((1 - cos(2 * .pi * x)) / 2), location: x)
-    })
+    private static let period: CFTimeInterval = 4.8
 
-    func body(content: Content) -> some View {
-        if active {
-            content
-                .mask {
-                    GeometryReader { geo in
-                        let width = max(geo.size.width * Self.band, 60)
-                        ZStack(alignment: .leading) {
-                            Rectangle().fill(.black.opacity(Self.rest))
-                            if onScreen {
-                                Band(width: width, travel: geo.size.width + width)
-                                    .transition(.identity)
-                            }
-                        }
-                    }
-                    // Room for what a glyph draws past its line box.
-                    .padding(-4)
-                }
-                .background(WindowVisibility(visible: $onScreen))
-        } else {
-            content
+    let host: NSView
+    var still = false { didSet { if still != oldValue { play() } } }
+    /// The resting strength everywhere, with the band in its middle. Wide
+    /// enough to cover the words wherever the band is.
+    private let light = CAGradientLayer()
+    private var observer: NSObjectProtocol?
+
+    init(host: NSView) {
+        self.host = host
+        super.init(frame: .zero)
+        wantsLayer = true
+        addSubview(host)
+        // A raised cosine: no corner at the band's middle or at its edges.
+        light.colors = (0...12).map { i in
+            let lift = (1 - cos(2 * .pi * Double(i) / 12)) / 2
+            return CGColor(gray: 0, alpha: Self.rest + (1 - Self.rest) * lift)
         }
+        light.startPoint = CGPoint(x: 0, y: 0.5)
+        light.endPoint = CGPoint(x: 1, y: 0.5)
+        layer?.mask = light
     }
 
-    /// The band on its way across, again and again.
-    private struct Band: View {
-        let width: CGFloat
-        let travel: CGFloat
-        /// 0 parks the band fully off the left edge, 1 fully off the right.
-        @State private var phase: CGFloat = 0
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-        var body: some View {
-            LinearGradient(gradient: WaitShimmer.falloff, startPoint: .leading, endPoint: .trailing)
-                .frame(width: width)
-                .offset(x: -width + travel * phase)
-                .onAppear {
-                    withAnimation(.linear(duration: 4.8).repeatForever(autoreverses: false)) {
-                        phase = 1
-                    }
-                }
+    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        host.frame = bounds
+        guard bounds.width > 0, light.bounds.size != CGSize(width: span * 2 + band, height: bounds.height) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        light.bounds = CGRect(x: 0, y: 0, width: span * 2 + band, height: bounds.height)
+        light.position = CGPoint(x: -band / 2, y: bounds.midY)
+        light.locations = (0...12).map { NSNumber(value: Double((span + band * CGFloat($0) / 12) / (span * 2 + band))) }
+        CATransaction.commit()
+        light.removeAllAnimations()
+        play()
+    }
+
+    private var band: CGFloat { max(bounds.width * Self.band, 60) }
+    /// From the band's edge to the layer's: the text's width and the band's.
+    private var span: CGFloat { bounds.width + band }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = window.map { window in
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.play() }
+            }
         }
+        play()
+    }
+
+    func stop() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        light.removeAllAnimations()
+    }
+
+    private var moves: Bool {
+        guard !still, bounds.width > 0, let window else { return false }
+        #if DEBUG
+        // The off-screen pictures' windows.
+        if window.screen == nil { return true }
+        #endif
+        return window.isVisible && window.occlusionState.contains(.visible)
+    }
+
+    private func play() {
+        guard moves else { light.removeAllAnimations(); return }
+        guard light.animation(forKey: "sweep") == nil else { return }
+        let sweep = CABasicAnimation(keyPath: "position.x")
+        sweep.fromValue = -band / 2
+        sweep.toValue = bounds.width + band / 2
+        sweep.duration = Self.period
+        sweep.repeatCount = .infinity
+        sweep.isRemovedOnCompletion = false
+        // The band moves about a point a frame at this rate.
+        sweep.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 30)
+        light.add(sweep, forKey: "sweep")
     }
 }
 
@@ -3913,6 +4201,8 @@ struct AssistantTurnView: View {
     /// Carries on a cut-off answer (`NotchModel.continueAnswer`). `nil` unless
     /// this is the last answer and it was interrupted.
     var onContinue: (() -> Void)? = nil
+    /// The meeting an event's reminder can open (`Turn.join`).
+    var join: MeetingJoin? = nil
     /// The user's words this answer replies to. An address they wrote may come
     /// back as a link card, like a page the search found (`LinkCardSplitter`).
     var question: String = ""
@@ -4617,6 +4907,14 @@ struct AssistantTurnView: View {
                                  font: waitFont, action: onContinue)
                     .transition(.opacity)
             }
+
+            if !streaming, let join {
+                MeetingJoinButton(join: join, font: waitFont)
+            }
+
+            if !streaming, let turnID {
+                UnansweredLines(turnID: turnID, font: waitFont)
+            }
         }
         // On the desktop the list slides up under the whole answer; in the panel,
         // whose height follows the thread, the bubble opens at the same rate.
@@ -4996,7 +5294,7 @@ struct AssistantTurnView: View {
 
         if let quote = quoteAction(for: content) {
             sections.append([
-                .item(title: L("message.quote"), systemImage: "text.quote", action: quote)
+                .item(title: L("message.quote"), action: quote)
             ])
         }
 
@@ -5007,19 +5305,16 @@ struct AssistantTurnView: View {
                 if !isAgent {
                     actions.append(.item(
                         title: L("result.copyPlainText"),
-                        systemImage: "doc.on.doc",
                         action: { copyAnswerPlainText() }
                     ))
                 }
                 actions.append(.item(
                     title: L("result.copyMarkdown"),
-                    systemImage: "ph.markdown-logo",
                     action: { copyAnswerMarkdown() }
                 ))
                 if let onReplaceOriginal, !streaming {
                     actions.append(.item(
                         title: L("result.replaceOriginal"),
-                        systemImage: "arrow.uturn.left",
                         action: onReplaceOriginal
                     ))
                 }
@@ -5029,7 +5324,6 @@ struct AssistantTurnView: View {
             sections.append([
                 .item(
                     title: "Copy Link",
-                    systemImage: "doc.on.doc",
                     action: {
                         let pb = NSPasteboard.general
                         pb.clearContents()
@@ -5037,9 +5331,9 @@ struct AssistantTurnView: View {
                     }
                 ),
                 url.isFileURL
-                    ? .item(title: L("memory.showInFinder"), systemImage: "folder",
+                    ? .item(title: L("memory.showInFinder"),
                             action: { NSWorkspace.shared.activateFileViewerSelecting([url]) })
-                    : .item(title: "Open in Browser", systemImage: "safari",
+                    : .item(title: "Open in Browser",
                             action: { LinkGate.shared.open(url) }),
             ])
         case .image(let url):
@@ -5049,13 +5343,11 @@ struct AssistantTurnView: View {
                 if !isAgent {
                     copyActions.append(.item(
                         title: L("result.copyPlainText"),
-                        systemImage: "doc.on.doc",
                         action: { copyAnswerPlainText() }
                     ))
                 }
                 copyActions.append(.item(
                     title: L("result.copyMarkdown"),
-                    systemImage: "ph.markdown-logo",
                     action: { copyAnswerMarkdown() }
                 ))
                 sections.append(copyActions)
@@ -5067,7 +5359,6 @@ struct AssistantTurnView: View {
            let caption = Self.footerModelCaption(answerModel: answerModel, regenModel: regenModel) {
             meta.append(.item(
                 title: L("result.modelUsed", caption),
-                systemImage: "info.circle",
                 disabled: true,
                 action: {}
             ))
@@ -5075,14 +5366,12 @@ struct AssistantTurnView: View {
         if case .text = content, hasText, showsFooterMetadata, let completedAt {
             meta.append(.item(
                 title: L("result.completedAt", completedAt.formatted(date: .abbreviated, time: .shortened)),
-                systemImage: "clock",
                 disabled: true,
                 action: {}
             ))
         } else if !streaming, let sentAt {
             meta.append(.item(
                 title: messageTimeStamp(sentAt),
-                systemImage: "clock",
                 disabled: true,
                 action: {}
             ))
@@ -5093,7 +5382,6 @@ struct AssistantTurnView: View {
             sections.append([
                 .item(
                     title: L("message.delete"),
-                    systemImage: "trash",
                     destructive: true,
                     action: onDelete
                 )
@@ -5483,10 +5771,10 @@ struct QuestionTurnMenu: View {
         }
         var messageActions: [LGDropdownEntry] = []
         if let onReply {
-            messageActions.append(.item(title: L("message.reply"), systemImage: "arrowshape.turn.up.left", action: onReply))
+            messageActions.append(.item(title: L("message.reply"), action: onReply))
         }
         if image == nil, let onEdit {
-            messageActions.append(.item(title: L("message.edit"), systemImage: "pencil", action: onEdit))
+            messageActions.append(.item(title: L("message.edit"), action: onEdit))
         }
         if !messageActions.isEmpty { sections.append(messageActions) }
 
@@ -5495,7 +5783,7 @@ struct QuestionTurnMenu: View {
             let text = messageText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !text.isEmpty {
                 sections.append([
-                    .item(title: L("result.copyPlainText"), systemImage: "doc.on.doc", action: {
+                    .item(title: L("result.copyPlainText"), action: {
                         let pb = NSPasteboard.general
                         pb.clearContents()
                         pb.setString(text, forType: .string)
@@ -5503,17 +5791,17 @@ struct QuestionTurnMenu: View {
                 ])
             }
             if let onEdit {
-                sections.append([.item(title: L("message.edit"), systemImage: "pencil", action: onEdit)])
+                sections.append([.item(title: L("message.edit"), action: onEdit)])
             }
         }
         if let sentAt {
             sections.append([
-                .item(title: messageTimeStamp(sentAt), systemImage: "clock", disabled: true, action: {})
+                .item(title: messageTimeStamp(sentAt), disabled: true, action: {})
             ])
         }
         if let onDelete {
             sections.append([
-                .item(title: L("message.delete"), systemImage: "trash", destructive: true, action: onDelete)
+                .item(title: L("message.delete"), destructive: true, action: onDelete)
             ])
         }
         return ContextMenuSections.build(sections)
@@ -6499,7 +6787,7 @@ enum AnswerLinks {
         }
         LiquidGlassContextMenuPanel.show(entries: [
             .item(title: L("answerDate.reminder"), systemImage: "checklist", action: runReminder),
-            .item(title: L("answerDate.event"), systemImage: "calendar.badge.plus", action: runEvent),
+            .item(title: L("answerDate.event"), systemImage: "calendar", action: runEvent),
         ])
     }
 }
@@ -8290,6 +8578,12 @@ private struct MarkdownTableView: View {
 
     /// The width the table is given (the text column's).
     @State private var width: CGFloat = 0
+    /// The grid's own width where the column has room for more. Its bubble hugs
+    /// it, so it can be under what the columns are said to need. Going back to
+    /// scrolling for that width made the bubble wide again, and the two took
+    /// turns without end, inside one layout pass.
+    @State private var hugged: Hugged = .no
+    private enum Hugged: Equatable { case no, next, at(CGFloat) }
     /// Measured full height of the horizontally scrollable table so the outer
     /// `ScrollView(.horizontal)` matches its content height without clipping.
     @State private var scrollTableHeight: CGFloat = 0
@@ -8304,9 +8598,24 @@ private struct MarkdownTableView: View {
     /// first layout, four or more columns scroll.
     private var scrolls: Bool {
         guard width > 0 else { return columnCount >= 4 }
-        let need = CGFloat(columnCount) * Self.minColumn
-            + CGFloat(max(columnCount - 1, 0)) * 14 + 24
-        return need > width
+        if case .at(let own) = hugged, width > own - 0.5 { return false }
+        return neededWidth > width
+    }
+
+    private var neededWidth: CGFloat {
+        CGFloat(columnCount) * Self.minColumn + CGFloat(max(columnCount - 1, 0)) * 14 + 24
+    }
+
+    private func widthChanged(to new: CGFloat) {
+        if hugged == .next {
+            // The first width of the grid that took the scrolling table's place.
+            hugged = new < neededWidth ? .at(new) : .no
+        } else if new >= neededWidth {
+            hugged = scrolls ? .next : .no
+        } else if case .at(let own) = hugged, new <= own - 0.5 {
+            hugged = .no
+        }
+        width = new
     }
 
     var body: some View {
@@ -8333,7 +8642,7 @@ private struct MarkdownTableView: View {
                 .strokeBorder(Tokens.hairline, lineWidth: 0.5)
         )
         .modifier(OptionalSmokedGlass(radius: Tokens.Radius.control, on: onDesktop))
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { widthChanged(to: $0) }
         .overlay(alignment: .topTrailing) {
             if hovering || copied { copyButton.padding(6).transition(.opacity) }
         }
@@ -10730,9 +11039,6 @@ struct MenuCardRow: View {
     var accessoryFontSize: CGFloat = MenuCard.accessoryFontSize
     var height: CGFloat = MenuCard.rowHeight
     var horizontalPadding: CGFloat = MenuCard.rowPad
-    /// Draw the word in the emphasized weight — for menus where the highlight
-    /// means "this is the one in effect" rather than "this is where the cursor is".
-    var emphasized: Bool = false
     let selected: Bool
     /// Keep the highlight on whatever the pointer does: the row whose submenu
     /// is open.
@@ -10770,6 +11076,11 @@ struct MenuCardRow: View {
         return wash && selected && hoverScope.hovered == nil
     }
 
+    /// The row takes the bright ink: chosen, or carrying the highlight. A row
+    /// under the pointer reads the same in every menu, whether or not the menu
+    /// moves `selected` with the pointer.
+    private var lit: Bool { selected || highlighted }
+
     /// The trailing word shows in full while the row is under the pointer or
     /// holds the keyboard cursor.
     private var revealsAccessory: Bool { hovering || selected }
@@ -10778,10 +11089,10 @@ struct MenuCardRow: View {
         Text(title)
             .font(brandTitle
                   ? .brand(fontSize)
-                  : .sf(fontSize, weight: emphasized && selected ? .medium : .regular))
+                  : .sf(fontSize))
             // A step darker on the white light-mode card, where
             // text3 read too faint.
-            .foregroundStyle(tint ?? (selected || (promptShortcutID != nil && hovering)
+            .foregroundStyle(tint ?? (lit || (promptShortcutID != nil && hovering)
                 ? Tokens.text1 : (menuCardLight ? Tokens.text2 : Tokens.text3)))
     }
 
@@ -10799,7 +11110,7 @@ struct MenuCardRow: View {
                 if let symbol {
                     Image(icon: symbol)
                         .sfFont(fontSize, weight: .regular)
-                        .foregroundStyle(selected ? Tokens.text1 : Tokens.text3)
+                        .foregroundStyle(tint ?? (lit ? Tokens.text1 : Tokens.text3))
                         .frame(width: MenuCard.symbolWidth)
                 }
                 if accessory != nil {
@@ -10826,7 +11137,7 @@ struct MenuCardRow: View {
                     FadeTailText {
                         Text(accessory)
                             .sfFont(accessoryFontSize, weight: .regular)
-                            .foregroundStyle(selected ? Tokens.text2 : Tokens.text4)
+                            .foregroundStyle(lit ? Tokens.text2 : Tokens.text4)
                     }
                     .layoutPriority(revealsAccessory ? 1 : 0)
                 }
@@ -10834,7 +11145,7 @@ struct MenuCardRow: View {
                     if accessory == nil && !lowBalance && tag == nil && !notchiMark { Spacer(minLength: 0) }
                     Image(icon: "chevron.right")
                         .sfFont(accessoryFontSize, weight: .semibold)
-                        .foregroundStyle(selected ? Tokens.text2 : Tokens.text4)
+                        .foregroundStyle(lit ? Tokens.text2 : Tokens.text4)
                         .rotationEffect(.degrees(disclosure ? 90 : 0))
                 }
                 if let isOn {
@@ -10858,7 +11169,7 @@ struct MenuCardRow: View {
                         .sfFont(accessoryFontSize + 1, weight: .medium)
                         // Same ink as the row's own word — a brighter glyph beside
                         // a dim label read as two different rows.
-                        .foregroundStyle(selected || (promptShortcutID != nil && hovering)
+                        .foregroundStyle(lit || (promptShortcutID != nil && hovering)
                             ? Tokens.text1 : Tokens.text3)
                         .opacity(hovering ? 1 : 0)
                 }
@@ -10889,7 +11200,7 @@ struct MenuCardRow: View {
             if haptic, !selected { Haptics.alignment() }
             onHoverIn?()
         }
-        .animation(.easeOut(duration: Tokens.rowFade), value: selected)
+        .animation(.easeOut(duration: Tokens.rowFade), value: lit)
         .animation(.easeOut(duration: Tokens.rowFade), value: hovering)
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
@@ -11114,7 +11425,8 @@ extension AssistantTurnView {
     /// `subThreadTitle`.)
     var nativeParts: [NativeMessageRow.AnswerPart]? {
         guard !streaming, !isAgent, !flat, pendingQuestion == nil, agentTrail.isEmpty,
-              onContinue == nil, attachedTaskLinks.isEmpty,
+              onContinue == nil, join?.open() != true, attachedTaskLinks.isEmpty,
+              turnID.map({ UnansweredConfirmations.shared.waiting(turn: $0).isEmpty }) ?? true,
               (replyQuote ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               InterruptedNotice.split(text).notice == nil
         else { return nil }

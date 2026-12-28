@@ -22,6 +22,14 @@ enum NotchGlassMain {
             }
             RunLoop.main.run()
         }
+        // `Notchi --check-window-drop <folder>` (`WindowFileDropCheck`)
+        if let i = CommandLine.arguments.firstIndex(of: "--check-window-drop"), i + 1 < CommandLine.arguments.count {
+            MainActor.assumeIsolated { WindowFileDropCheck.run(CommandLine.arguments[i + 1]) }
+        }
+        // `Notchi --check-features <folder> <port>` (`FeatureSelfCheck`)
+        if let i = CommandLine.arguments.firstIndex(of: "--check-features"), i + 2 < CommandLine.arguments.count {
+            MainActor.assumeIsolated { FeatureSelfCheck.run(CommandLine.arguments[i + 1], port: CommandLine.arguments[i + 2]) }
+        }
         if CommandLine.arguments.contains("--verify-settings-registry") {
             let failures = MainActor.assumeIsolated {
                 SettingsRegistry.verifyRoundTrip(in: NotchModel())
@@ -69,6 +77,13 @@ struct NotchGlassApp: App {
                     Button(L("about.checkForUpdates") + "…") {
                         NotificationCenter.default.post(
                             name: .checkForUpdatesRequested, object: nil)
+                    }
+                }
+                // View menu. Without its keys: they can be changed in Settings,
+                // and the window reads them itself.
+                CommandGroup(before: .toolbar) {
+                    Button(L("shortcuts.sidebar")) {
+                        NotificationCenter.default.post(name: .sidebarToggleRequested, object: nil)
                     }
                 }
             }

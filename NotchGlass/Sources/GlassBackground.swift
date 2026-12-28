@@ -1,3 +1,4 @@
+import Accelerate
 import SwiftUI
 
 /// A bottom-rounded rectangle — the island's silhouette. Top corners are square
@@ -570,7 +571,8 @@ struct IslandRim<S: InsettableShape>: View, Animatable {
     /// round, lit at the top as well as the bottom.
     /// 0 to 1; animatable so the top light fades in and out with the morph.
     var fullRing: CGFloat = 0
-    /// Draw only the edges, in strips (`islandEdges`): for the island. Fixed for
+    /// Draw only the edges, in strips (`islandEdges`): for the island on a
+    /// screen with the capsule; the others draw `IslandRimLayers`. Fixed for
     /// the life of the view. A switch between the two drawings while the island
     /// moves would put the new one at the final size at once, ahead of the glass.
     var inStrips = false
@@ -698,6 +700,309 @@ struct IslandRim<S: InsettableShape>: View, Animatable {
         // CPU on every frame the panel resized (open, thread pull, back). Adding
         // the group back with `.plusLighter` gives the same result as adding the
         // two strokes one by one.
+    }
+}
+
+/// The rim of the island that hangs from the bezel (`IslandRim.darkRim`), as
+/// layers a resize does not redraw. The straight edges are gradients and the
+/// corners small pictures: when the panel changes size they move and stretch,
+/// and only a change of the corner radii draws the pictures again. Drawn as
+/// textures of the edges at the panel's size (`islandEdges`), all of it was
+/// drawn again on every frame of every resize.
+///
+/// The capsule's rim is lit at the top as well (`IslandRim.fullRing`) and keeps
+/// `islandEdges`.
+struct IslandRimLayers: View, Animatable {
+    var shape: NotchShape
+    /// Whether the rim shows. Its opacity is the caller's (`fade`).
+    var lit = true
+    /// How long the caller's opacity takes to reach zero.
+    static let fade: TimeInterval = 0.16
+
+    var animatableData: NotchShape.AnimatableData {
+        get { shape.animatableData }
+        set { shape.animatableData = newValue }
+    }
+
+    var body: some View {
+        Host(shape: shape, lit: lit).allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    private struct Host: NSViewRepresentable {
+        let shape: NotchShape
+        let lit: Bool
+        func makeNSView(context: Context) -> IslandRimView { IslandRimView() }
+        func updateNSView(_ view: IslandRimView, context: Context) {
+            view.lit = lit
+            view.shape = shape
+        }
+        func sizeThatFits(_ proposal: ProposedViewSize, nsView: IslandRimView, context: Context) -> CGSize? {
+            proposal.replacingUnspecifiedDimensions()
+        }
+    }
+}
+
+final class IslandRimView: NSView {
+    /// The light on each line from the top of the island to the bottom: none,
+    /// `middle` halfway down, `bottom` at the edge.
+    private struct Light {
+        let middle, bottom: CGFloat
+        func at(_ y: CGFloat, of height: CGFloat) -> CGFloat {
+            let down = max(0, min(y / max(height, 1) * 2, 2))
+            return down < 1 ? middle * down : middle + (bottom - middle) * (down - 1)
+        }
+    }
+    /// The hairline on the edge, and the soft glow inside it.
+    private static let hair = Light(middle: 0.05, bottom: 0.38), glow = Light(middle: 0.025, bottom: 0.08)
+    private static let hairWidth: CGFloat = 0.4, glowWidth: CGFloat = 1.2
+    private static let glowInset: CGFloat = 1, glowBlur: CGFloat = 1.6
+    /// How far the glow reaches from the middle of its line.
+    private static let reach: CGFloat = 6
+    /// How far the corner pictures go past the shape.
+    private static let spill: CGFloat = 5
+
+    var shape = NotchShape(bottomRadius: 0) {
+        didSet { if shape.animatableData != oldValue.animatableData { needsDisplay = true } }
+    }
+
+    /// Off, the rim keeps following the shape until it has faded out, and is
+    /// then left as it is: a closing island went on drawing it, invisible, for
+    /// the rest of its spring.
+    var lit = true {
+        didSet {
+            guard lit != oldValue else { return }
+            dark?.cancel()
+            dark = nil
+            if lit {
+                asleep = false
+                needsDisplay = true
+            } else {
+                let sleep = DispatchWorkItem { [weak self] in self?.asleep = true }
+                dark = sleep
+                // Past the fade by a few frames.
+                DispatchQueue.main.asyncAfter(deadline: .now() + IslandRimLayers.fade + 0.05, execute: sleep)
+            }
+        }
+    }
+    private var dark: DispatchWorkItem?
+    private var asleep = false
+
+    /// One side: the straight line and its glow, the shoulder and the corner.
+    private struct Side {
+        let hair = CAGradientLayer(), glow = CAGradientLayer(), across = CAGradientLayer()
+        let shoulder = CAGradientLayer(), shoulderPicture = CALayer()
+        let corner = CAGradientLayer(), cornerPicture = CALayer()
+        var lights: [CAGradientLayer] { [hair, glow, shoulder, corner] }
+    }
+    private let sides = [Side(), Side()]
+    /// The bottom edge between the corners: the last column of the corner's
+    /// picture, stretched. As layers of its own it fell on other pixels than
+    /// the corners at a height between two of them, brighter or darker.
+    private let bottom = CAGradientLayer(), bottomPicture = CALayer()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        for side in sides {
+            side.across.startPoint = CGPoint(x: 0, y: 0.5)
+            side.across.endPoint = CGPoint(x: 1, y: 0.5)
+            Self.profile(side.across)
+            side.glow.mask = side.across
+            side.shoulder.mask = side.shoulderPicture
+            side.corner.mask = side.cornerPicture
+        }
+        bottom.mask = bottomPicture
+        for layer in sides.flatMap(\.lights) + [bottom] {
+            layer.compositingFilter = "plusL"
+            self.layer?.addSublayer(layer)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func setFrameSize(_ size: NSSize) {
+        let changed = size != frame.size
+        super.setFrameSize(size)
+        if changed { needsDisplay = true }
+    }
+
+    /// Once a frame: a motion changes the size and the shape in turn, and each
+    /// placed the layers and drew the corners by itself. Not in `layout()`:
+    /// asking for one laid the whole window out again on each frame.
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        if !asleep { place() }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+    }
+
+    private func place() {
+        let size = bounds.size
+        guard size.width > 1, size.height > 1 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let scale = window?.backingScaleFactor ?? 2
+        // The hairline as whole pixels with the same light in all.
+        let line = (Self.hairWidth * scale).rounded(.up) / scale, share = Self.hairWidth / line
+        let corner = CGSize(width: min(64, (size.width / 2).rounded(.down)),
+                            height: min(56, (size.height / 2).rounded(.down)))
+        let shoulder = CGSize(width: 15, height: min(15, size.height - corner.height))
+        let straight = max(0, size.height - corner.height - shoulder.height)
+        let edge = shape.topRadius
+        draw(corner: corner, shoulder: shoulder, of: size, scale: scale)
+
+        for (side, right) in zip(sides, [false, true]) {
+            func put(_ layer: CAGradientLayer, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat,
+                     _ light: Light, _ strength: CGFloat = 1) {
+                layer.frame = CGRect(x: right ? size.width - x - width : x, y: y, width: width, height: height)
+                let bend = max(0, min((size.height / 2 - y) / max(height, 1), 1))
+                layer.locations = [0, bend as NSNumber, 1]
+                layer.colors = [y, y + bend * height, y + height].map {
+                    CGColor(gray: 1, alpha: light.at($0, of: size.height) * strength)
+                }
+            }
+            put(side.hair, x: edge, y: shoulder.height, width: line, height: straight, Self.hair, share)
+            put(side.glow, x: edge + Self.glowInset - Self.reach, y: shoulder.height,
+                width: Self.reach * 2, height: straight, Self.glow)
+            side.across.frame = side.glow.bounds
+            put(side.shoulder, x: 0, y: 0, width: shoulder.width, height: shoulder.height, Self.hair)
+            put(side.corner, x: -Self.spill, y: size.height - corner.height,
+                width: corner.width + Self.spill, height: corner.height + Self.spill, Self.hair)
+        }
+        bottom.frame = CGRect(x: corner.width, y: size.height - corner.height,
+                              width: max(0, size.width - corner.width * 2), height: corner.height + Self.spill)
+        bottom.locations = sides[0].corner.locations
+        bottom.colors = sides[0].corner.colors
+        bottomPicture.frame = bottom.bounds
+    }
+
+    /// What the pictures on screen were drawn for.
+    private struct Drawn {
+        let bottom, top: CGFloat, corner, shoulder, form: CGSize, scale: CGFloat
+
+        /// Whether a picture for `other` would be the same to within a level of
+        /// 255. The end of a spring is some twenty frames of such steps.
+        func serves(_ other: Drawn) -> Bool {
+            func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 0.005 }
+            return corner == other.corner && shoulder == other.shoulder && scale == other.scale
+                && near(bottom, other.bottom) && near(top, other.top)
+                && near(form.width, other.form.width) && near(form.height, other.form.height)
+        }
+    }
+    private var drawn: Drawn?
+
+    /// Draws the left corner and shoulder, which the right side mirrors. The
+    /// shape they are cut from is no larger than its corners need, so the
+    /// panel's own size does not reach them.
+    private func draw(corner: CGSize, shoulder: CGSize, of size: CGSize, scale: CGFloat) {
+        let form = CGSize(width: min(size.width, 160), height: min(size.height, 120))
+        let now = Drawn(bottom: shape.bottomRadius, top: shape.topRadius, corner: corner, shoulder: shoulder,
+                        form: form, scale: scale)
+        if let drawn, drawn.serves(now) { return }
+        drawn = now
+        // The glow is under one level of 255 up at the shoulders.
+        let shoulderImage = picture(CGRect(origin: .zero, size: shoulder), of: form, scale: scale, glow: 0)
+        // One picture for both lines, under the hairline's light: over a corner
+        // the glow's light is an almost constant share of it.
+        let middle = form.height - corner.height * 0.4
+        let share = Self.glow.at(middle, of: form.height) / Self.hair.at(middle, of: form.height)
+        let cornerImage = picture(CGRect(x: -Self.spill, y: form.height - corner.height,
+                                         width: corner.width + Self.spill, height: corner.height + Self.spill),
+                                  of: form, scale: scale, glow: share)
+        bottomPicture.contents = cornerImage
+        bottomPicture.contentsScale = scale
+        if let columns = cornerImage?.width {
+            bottomPicture.contentsRect = CGRect(x: 1 - 1 / CGFloat(columns), y: 0, width: 1 / CGFloat(columns), height: 1)
+        }
+        for (side, right) in zip(sides, [false, true]) {
+            for (layer, image, box) in [
+                (side.shoulderPicture, shoulderImage, shoulder),
+                (side.cornerPicture, cornerImage,
+                 CGSize(width: corner.width + Self.spill, height: corner.height + Self.spill)),
+            ] {
+                layer.contents = image
+                layer.contentsScale = scale
+                layer.transform = CATransform3DMakeScale(right ? -1 : 1, 1, 1)
+                layer.bounds = CGRect(origin: .zero, size: box)
+                layer.position = CGPoint(x: box.width / 2, y: box.height / 2)
+            }
+        }
+    }
+
+    /// The lines of a shape of `form`'s size where they cross `part`, white.
+    /// No loop over the pixels here: it runs on every frame of an open.
+    private func picture(_ part: CGRect, of form: CGSize, scale: CGFloat, glow: CGFloat) -> CGImage? {
+        let width = Int((part.width * scale).rounded()), height = Int((part.height * scale).rounded())
+        guard width > 0, height > 0 else { return nil }
+        let rect = CGRect(origin: .zero, size: form)
+        func stroke(_ path: Path, _ lineWidth: CGFloat, in context: CGContext) {
+            context.translateBy(x: 0, y: CGFloat(height))
+            context.scaleBy(x: scale, y: -scale)
+            context.translateBy(x: -part.minX, y: -part.minY)
+            context.setStrokeColor(gray: 1, alpha: 1)
+            context.setLineWidth(lineWidth)
+            context.addPath(path.cgPath)
+            context.strokePath()
+        }
+        guard let ink = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        if glow > 0, let soft = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue) {
+            stroke(shape.inset(by: Self.glowInset).path(in: rect), Self.glowWidth, in: soft)
+            Self.blur(soft, radius: Self.glowBlur * scale)
+            if let mask = soft.makeImage() {
+                let whole = CGRect(x: 0, y: 0, width: width, height: height)
+                ink.saveGState()
+                ink.clip(to: whole, mask: mask)
+                ink.setFillColor(gray: 1, alpha: glow)
+                ink.fill(whole)
+                ink.restoreGState()
+                ink.setBlendMode(.plusLighter)
+            }
+        }
+        stroke(shape.inset(by: Self.hairWidth / 2).path(in: rect), Self.hairWidth, in: ink)
+        return ink.makeImage()
+    }
+
+    /// A Gaussian of `radius` pixels over a grey picture.
+    private static func blur(_ context: CGContext, radius: CGFloat) {
+        guard let data = context.data else { return }
+        let half = Int((radius * 3).rounded(.up))
+        var kernel = (-half...half).map { Float(exp(-Double($0 * $0) / Double(2 * radius * radius))) }
+        let sum = kernel.reduce(0, +)
+        for i in kernel.indices { kernel[i] /= sum }
+        let row = context.bytesPerRow, height = context.height
+        guard let copy = malloc(row * height) else { return }
+        defer { free(copy) }
+        memcpy(copy, data, row * height)
+        var from = vImage_Buffer(data: copy, height: vImagePixelCount(height),
+                                 width: vImagePixelCount(context.width), rowBytes: row)
+        var to = vImage_Buffer(data: data, height: from.height, width: from.width, rowBytes: row)
+        vImageSepConvolve_Planar8(&from, &to, nil, 0, 0, kernel, UInt32(kernel.count),
+                                  kernel, UInt32(kernel.count), 0, 0, vImage_Flags(kvImageEdgeExtend))
+    }
+
+    /// The glow across its line, `reach` to each side of the middle: the line's
+    /// width under the blur.
+    private static func profile(_ layer: CAGradientLayer) {
+        let places: [CGFloat] = [0, 0.15, 0.25, 0.32, 0.4, 0.5, 0.6, 0.68, 0.75, 0.85, 1]
+        let spread = glowBlur * 2.0.squareRoot()
+        layer.locations = places.map { $0 as NSNumber }
+        layer.colors = places.map { place in
+            let x = (place * 2 - 1) * reach
+            let light = (erf((x + glowWidth / 2) / spread) - erf((x - glowWidth / 2) / spread)) / 2
+            return CGColor(gray: 1, alpha: light)
+        }
     }
 }
 
@@ -1066,6 +1371,10 @@ struct StaticGlassSnapshot: NSViewRepresentable {
         var isFilling: Bool { filling != nil }
         /// The picture is on the layer.
         var isDrawn: Bool { drawn != nil && filling == nil }
+
+        #if DEBUG
+        var showsPicture: Bool { picture.contents != nil }
+        #endif
 
         /// `drawNow` for a bubble still off screen.
         func drawAhead() {

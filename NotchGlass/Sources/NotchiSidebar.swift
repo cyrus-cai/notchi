@@ -47,14 +47,13 @@ struct SidebarHome: View {
     let openInbox: () -> Void
     let openMail: (NotchiMailbox.InboxItem) -> Void
 
+    /// Between the tab bar and the page's bottom edge.
+    private var barInset: CGFloat { 14 }
+
     var body: some View {
         let waiting = model.pendingUserQuestions.count
         VStack(spacing: docked ? 24 : 18) {
             SidebarIdentityHead(model: model, docked: docked) { tab = .approvals }
-            SettingsTabs(items: Tab.allCases, selection: tab, title: \.title,
-                         onSelect: { tab = $0 }, scrolls: false, weight: .regular,
-                         badge: { $0 == .approvals && waiting > 0 ? "\(waiting)" : nil })
-                .frame(maxWidth: .infinity)
             NotchScrollView(fade: .auto(start: 14, end: 18)) {
                 Group {
                     switch tab {
@@ -68,12 +67,20 @@ struct SidebarHome: View {
                     }
                 }
                 .padding(.top, 4)
-                .padding(.bottom, 24)
+                // The last row scrolls clear of the tab bar.
+                .padding(.bottom, LGTabBar.height + barInset + 24)
+                .modifier(PausesPointerWhileScrolling())
             }
             // Each tab starts at its own top.
             .id(tab)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .overlay(alignment: .bottom) {
+            LiquidGlassTabBar(items: Tab.allCases, selection: tab, title: \.title,
+                              badge: { $0 == .approvals && waiting > 0 ? "\(waiting)" : nil },
+                              onSelect: { tab = $0 })
+                .padding(.bottom, barInset)
+        }
     }
 }
 
@@ -170,9 +177,9 @@ struct BotFace: View {
     var working = false
     let choose: () -> Void
     @State var hovering = false
+    @State private var menuOpen = false
     @ObservedObject private var avatar = BotAvatar.shared
     @ObservedObject private var loc = Localization.shared
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         Button(action: press) {
@@ -194,6 +201,11 @@ struct BotFace: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
+        .modifier(LGActionMenu(isOpen: $menuOpen) {
+            [.item(id: "change", title: L("side.avatar.change"), systemImage: "photo", action: choose),
+             .item(id: "restore", title: L("side.avatar.restore"), systemImage: "arrow.counterclockwise",
+                   action: { avatar.restoreStandard() })]
+        })
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.rowFade), value: hovering)
         .help(L("side.avatar.change"))
@@ -202,11 +214,7 @@ struct BotFace: View {
 
     private func press() {
         guard avatar.image != nil else { return choose() }
-        LiquidGlassContextMenuPanel.show(entries: [
-            .item(title: L("side.avatar.change"), systemImage: "photo", action: choose),
-            .item(title: L("side.avatar.restore"), systemImage: "arrow.counterclockwise",
-                  action: { avatar.restoreStandard() }),
-        ], isDark: scheme == .dark)
+        menuOpen.toggle()
     }
 }
 
@@ -355,7 +363,7 @@ struct BotIdentityChip: View {
                 ZStack(alignment: .leading) {
                     text(line)
                         .foregroundStyle(shown == nil ? Tokens.text1 : Tokens.text2)
-                        .modifier(WaitShimmer(active: shown != nil && !reduceMotion))
+                        .waitShimmer(active: shown != nil && !reduceMotion)
                         .id(line)
                         .transition(change)
                 }
@@ -707,14 +715,34 @@ private struct SidebarActivity: View {
         let active = ScheduledRoutine.soonestFirst(routines)
         let scheduled = Set(active.map(\.threadID))
         let threads = model.subThreads.filter { !scheduled.contains($0.id) }
-        let running = threads.filter { model.isTaskRunning($0.id) }
-        let settled = threads.filter { !model.isTaskRunning($0.id) }.sorted { $0.t > $1.t }
+        var running: [NotchModel.HistoryItem] = []
+        var settled: [NotchModel.HistoryItem] = []
+        settled.reserveCapacity(threads.count)
+        for item in threads {
+            if model.isTaskRunning(item.id) {
+                running.append(item)
+            } else {
+                settled.append(item)
+            }
+        }
+        settled.sort { $0.t > $1.t }
         let calendar = Calendar.current
-        let today = running + settled.filter { calendar.isDateInToday($0.t) }
-        let yesterday = settled.filter { calendar.isDateInYesterday($0.t) }
-        let earlier = settled.filter { !calendar.isDateInToday($0.t) && !calendar.isDateInYesterday($0.t) }
+        let startOfToday = calendar.startOfDay(for: Date())
+        let startOfYesterday = calendar.date(byAdding: .day, value: -1, to: startOfToday) ?? startOfToday
+        var today = running
+        var yesterday: [NotchModel.HistoryItem] = []
+        var earlier: [NotchModel.HistoryItem] = []
+        for item in settled {
+            if item.t >= startOfToday {
+                today.append(item)
+            } else if item.t >= startOfYesterday {
+                yesterday.append(item)
+            } else {
+                earlier.append(item)
+            }
+        }
 
-        LazyVStack(alignment: .leading, spacing: SidebarHome.Space.section) {
+        return LazyVStack(alignment: .leading, spacing: SidebarHome.Space.section) {
             if !routines.isEmpty {
                 SidebarSection(title: L("threads.scheduled"), count: active.count, id: "scheduled") {
                     ForEach(active.prefix(Self.scheduledPreview)) { routine in
@@ -726,10 +754,12 @@ private struct SidebarActivity: View {
                 // Further from the history than its days are from each other.
                 .padding(.bottom, 16)
             }
-            section("today", L("side.today"), today)
-            section("yesterday", L("time.yesterday"), yesterday)
+            section("today", L("side.today"), today, startOfYesterday: startOfYesterday)
+            section("yesterday", L("time.yesterday"), yesterday, startOfYesterday: startOfYesterday)
             // Until the user folds it: open only when nothing is newer.
-            section("earlier", L("stats.earlier"), earlier, startsOpen: today.isEmpty && yesterday.isEmpty)
+            section("earlier", L("stats.earlier"), earlier,
+                    startsOpen: today.isEmpty && yesterday.isEmpty,
+                    startOfYesterday: startOfYesterday)
             if routines.isEmpty && threads.isEmpty {
                 SidebarEmpty(text: L("subThread.empty"))
             }
@@ -738,25 +768,49 @@ private struct SidebarActivity: View {
 
     @ViewBuilder
     private func section(_ id: String, _ title: String, _ items: [NotchModel.HistoryItem],
-                         startsOpen: Bool = true) -> some View {
+                         startsOpen: Bool = true, startOfYesterday: Date) -> some View {
         if !items.isEmpty {
             SidebarSection(title: title, count: items.count, id: id, startsOpen: startsOpen) {
-                ForEach(items) { item in row(item) }
+                ForEach(items) { item in row(item, startOfYesterday: startOfYesterday) }
             }
         }
     }
 
-    private func row(_ item: NotchModel.HistoryItem) -> some View {
+    private func row(_ item: NotchModel.HistoryItem, startOfYesterday: Date) -> some View {
         let running = model.isTaskRunning(item.id)
-        return Button {
+        let incomplete = !running && model.isTaskIncomplete(item)
+        return SidebarActivityRow(
+            title: SidebarText.oneLine(item.displayTitle),
+            time: running ? L("task.running") : SidebarText.stamp(item.t, startOfYesterday: startOfYesterday),
+            incomplete: incomplete,
+            running: running
+        ) {
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                 _ = model.openSubThread(item.id)
             }
-        } label: {
+        }
+        .equatable()
+    }
+}
+
+private struct SidebarActivityRow: View, Equatable {
+    let title: String
+    let time: String
+    let incomplete: Bool
+    let running: Bool
+    let open: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.title == rhs.title && lhs.time == rhs.time
+            && lhs.incomplete == rhs.incomplete && lhs.running == rhs.running
+    }
+
+    var body: some View {
+        Button(action: open) {
             // No icon on a finished one: every row would carry the same.
-            SidebarRow(title: SidebarText.oneLine(item.displayTitle),
-                       time: running ? L("task.running") : SidebarText.stamp(item.t),
-                       timeIcon: !running && model.isTaskIncomplete(item.id) ? "stop.circle" : nil,
+            SidebarRow(title: title,
+                       time: time,
+                       timeIcon: incomplete ? "stop.circle" : nil,
                        timeTint: running ? Tokens.accent : Tokens.text4)
         }
         .buttonStyle(HistoryRowStyle(cornerRadius: 14))
@@ -790,6 +844,7 @@ struct SidebarScheduledList: View {
             }
             .padding(.top, 4)
             .padding(.bottom, 24)
+            .modifier(PausesPointerWhileScrolling())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
@@ -866,6 +921,7 @@ private struct SidebarApprovals: View {
     let pending: [NotchModel.PendingUserQuestion]
     let entries: [ApprovalLog.Entry]
     let choose: (_ option: String, _ questionID: UUID) -> Void
+    @ObservedObject var unanswered = UnansweredConfirmations.shared
     @State private var unfolded: Set<UUID> = []
     @State private var allAnswers = false
     @State private var allUses = false
@@ -873,21 +929,33 @@ private struct SidebarApprovals: View {
     private static let preview = 6
 
     var body: some View {
+        let open = unanswered.waiting()
+        let openIDs = Set(open.map(\.id))
         LazyVStack(alignment: .leading, spacing: SidebarHome.Space.section) {
-            if !pending.isEmpty {
+            if !pending.isEmpty || !open.isEmpty {
                 // Not kept: a new question must not arrive folded away.
-                SidebarSection(title: L("side.waiting"), count: pending.count) {
+                SidebarSection(title: L("side.waiting"), count: pending.count + open.count) {
                     ForEach(pending) { question in
                         card(question)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, SidebarHome.Space.inset)
                             .padding(.bottom, 14)
                     }
+                    ForEach(open) { entry in
+                        UnansweredLine(title: entry.title, font: Tokens.TypeSize.label, bare: true,
+                                       busy: unanswered.busy(entry.threadID),
+                                       onContinue: { unanswered.resume(entry.id) },
+                                       onDismiss: { unanswered.dismiss(entry.id) })
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, SidebarHome.Space.inset)
+                            .padding(.bottom, 14)
+                    }
                 }
             }
-            section("answered", L("side.approvals.answered"), entries.filter { $0.outcome != .used }, all: $allAnswers)
+            section("answered", L("side.approvals.answered"),
+                    entries.filter { $0.outcome != .used && !openIDs.contains($0.id) }, all: $allAnswers)
             section("unasked", L("side.approvals.unasked"), ApprovalLog.usesByDay(entries), all: $allUses)
-            if entries.isEmpty && pending.isEmpty {
+            if entries.isEmpty && pending.isEmpty && open.isEmpty {
                 SidebarEmpty(text: L("side.approvals.empty"))
             }
         }
@@ -919,12 +987,25 @@ private struct SidebarApprovals: View {
         }
     }
 
+    @ViewBuilder
     private func row(_ entry: ApprovalLog.Entry) -> some View {
+        if let lines = entry.memory {
+            RememberedRow(at: entry.at, lines: lines, open: unfolded.contains(entry.id)) { unfold(entry.id) }
+        } else {
+            plainRow(entry)
+        }
+    }
+
+    private func unfold(_ id: UUID) {
+        withAnimation(.easeOut(duration: 0.16)) {
+            if unfolded.remove(id) == nil { unfolded.insert(id) }
+        }
+    }
+
+    private func plainRow(_ entry: ApprovalLog.Entry) -> some View {
         let open = unfolded.contains(entry.id)
         return Button {
-            withAnimation(.easeOut(duration: 0.16)) {
-                if open { unfolded.remove(entry.id) } else { unfolded.insert(entry.id) }
-            }
+            unfold(entry.id)
         } label: {
             if let kind = entry.kind {
                 SidebarRow(icon: icon(kind), title: L("side.use.\(kind.rawValue)"), note: place(entry),
@@ -984,9 +1065,79 @@ private struct SidebarApprovals: View {
         case .allowed: return L("side.approvals.allowed")
         case .declined: return L("side.approvals.declined")
         case .answered: return entry.choice ?? ""
-        case .unanswered: return L("side.approvals.unanswered")
+        case .unanswered:
+            switch unanswered.state(entry.id) {
+            case .continued: return L("unanswered.continued")
+            case .dismissed: return L("unanswered.dismiss")
+            case .waiting, nil: return L("side.approvals.unanswered")
+            }
         case .used: return ""
         }
+    }
+}
+
+/// What one background check added to memory. Open, it shows each line as it is
+/// in the file now, and each can be taken out.
+private struct RememberedRow: View {
+    @ObservedObject private var memory = UserMemory.shared
+    let at: Date
+    let lines: [ApprovalLog.MemoryLine]
+    let open: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: toggle) {
+                SidebarRow(icon: PhosphorIcons.brain.asset,
+                           title: lines.count == 1 ? L("side.remembered.one") : L("side.remembered", lines.count),
+                           time: SidebarText.when(at))
+            }
+            .buttonStyle(HistoryRowStyle(cornerRadius: 14))
+            if open {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(lines, id: \.self) { line($0) }
+                }
+                .padding(.leading, SidebarHome.Space.inset + SidebarHome.Space.icon + SidebarHome.Space.iconGap)
+                .padding(.trailing, SidebarHome.Space.inset)
+                .padding(.top, 2)
+                .padding(.bottom, 10)
+            }
+        }
+    }
+
+    private func line(_ item: ApprovalLog.MemoryLine) -> some View {
+        let text = memory.line(item.line, in: item.file)
+        return HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(text.map(Self.sentence) ?? L("side.remembered.gone"))
+                    .sfFont(Tokens.TypeSize.meta)
+                    .lineSpacing(3)
+                    .foregroundStyle(text == nil ? Tokens.text4 : Tokens.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(item.file)
+                    .sfFont(Tokens.TypeSize.meta)
+                    .foregroundStyle(Tokens.text4)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if text != nil {
+                Button { memory.removeLine(item.line, in: item.file) } label: {
+                    Image(icon: "trash")
+                        .sfFont(Tokens.TypeSize.meta)
+                        .foregroundStyle(Tokens.text3)
+                        .frame(width: 22, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L("side.remembered.delete"))
+                .accessibilityLabel(L("side.remembered.delete"))
+            }
+        }
+    }
+
+    private static func sentence(_ line: String) -> String {
+        let body = line.trimmingCharacters(in: .whitespaces)
+        return body.hasPrefix("- ") ? String(body.dropFirst(2)) : body
     }
 }
 
@@ -1038,6 +1189,44 @@ struct WindowVisibility: NSViewRepresentable {
 
 // MARK: - Identity
 
+/// The question before a page is removed, its progress and its failure, under
+/// the cards of the pages.
+struct PageChangeStrip: View {
+    @ObservedObject var change: PageChange
+
+    var body: some View {
+        if let page = change.page { strip(page) }
+    }
+
+    private func strip(_ page: PagesService.PageSummary) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(page.title)
+                .sfFont(Tokens.TypeSize.label)
+                .foregroundStyle(Tokens.text1)
+                .lineLimit(1)
+            Text(change.message)
+                .sfFont(Tokens.TypeSize.meta)
+                .foregroundStyle(change.step == .failed || change.step == .unknown ? Tokens.danger : Tokens.text3)
+                .fixedSize(horizontal: false, vertical: true)
+            if change.step != .working {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    GlassTextButton(title: L("clear.cancel")) { change.cancel() }
+                    GlassTextButton(title: L(change.step == .asking ? "recent.delete" : "error.retry"),
+                                    tint: change.kind == .delete ? Tokens.danger : nil) {
+                        Task { await change.go() }
+                    }
+                }
+                .padding(.top, 6)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, SidebarHome.Space.inset)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+    }
+}
+
 /// Notchi's email address with its newest mail, its phone number with its
 /// newest texts, its published pages, and the
 /// sites it has a saved login for (never the login itself).
@@ -1055,6 +1244,7 @@ private struct SidebarIdentity: View {
     @State private var copiedNumber = false
     @State private var showsAllTexts = false
     @State private var copiedPageSlug: String?
+    @StateObject private var change = PageChange()
 
     private static let mailPreview = 3
 
@@ -1198,6 +1388,7 @@ private struct SidebarIdentity: View {
                 .padding(.horizontal, SidebarHome.Space.inset)
             }
             .frame(height: 102)
+            PageChangeStrip(change: change)
         }
     }
 
@@ -1206,7 +1397,7 @@ private struct SidebarIdentity: View {
             page: page,
             dateLabel: relativeTime(SidebarText.date(page.updatedAt)),
             isCopied: copiedPageSlug == page.slug,
-            isBusy: false,
+            isBusy: change.isWorking,
             compact: true,
             onOpen: { if let url = page.pageURL { pages.open(url) } },
             onCopyLink: {
@@ -1216,10 +1407,10 @@ private struct SidebarIdentity: View {
                     if copiedPageSlug == page.slug { copiedPageSlug = nil }
                 }
             },
-            onToggleVisibility: { isPublic in
-                Task { try? await pages.setVisibility(slug: page.slug, isPublic: isPublic) }
-            },
-            onDelete: { Task { try? await pages.delete(slug: page.slug) } }
+            onToggleVisibility: { isPublic in Task { await change.show(page, isPublic: isPublic) } },
+            // The card's trash asks where the right-click menu does.
+            onDelete: { change.ask(toDelete: page) },
+            asksItself: false
         )
         .frame(width: 142)
         .liquidGlassContextMenu(entries: { menu(page) }, fallback: { EmptyView() })
@@ -1227,19 +1418,20 @@ private struct SidebarIdentity: View {
 
     private func menu(_ page: PagesService.PageSummary) -> [LGDropdownEntry] {
         [
-            .item(title: "Open", systemImage: "safari", action: {
+            .item(title: L("pages.open"), systemImage: "ph.browser", action: {
                 if let url = page.pageURL { pages.open(url) }
             }),
-            .item(title: "Copy Link", systemImage: "doc.on.doc", action: {
+            .item(title: L("pages.copyLink"), systemImage: "doc.on.doc", action: {
                 Task { await pages.copyLink(page) }
             }),
             .separator(),
-            .item(title: page.isPublic ? "Make Private" : "Share Publicly",
-                  systemImage: page.isPublic ? "lock" : "globe", action: {
-                Task { try? await pages.setVisibility(slug: page.slug, isPublic: !page.isPublic) }
+            .item(title: L(page.isPublic ? "pages.makePrivate" : "pages.makePublic"),
+                  systemImage: page.isPublic ? "ph.shield-check" : "ph.globe", disabled: change.isWorking, action: {
+                Task { await change.show(page, isPublic: !page.isPublic) }
             }),
-            .item(title: "Delete", systemImage: "trash", destructive: true, action: {
-                Task { try? await pages.delete(slug: page.slug) }
+            .separator(),
+            .item(title: L("recent.delete"), systemImage: "trash", destructive: true, disabled: change.isWorking, action: {
+                change.ask(toDelete: page)
             }),
         ]
     }
@@ -1283,17 +1475,20 @@ private struct SidebarSection<Content: View>: View {
     @ViewBuilder let content: () -> Content
     @ObservedObject private var folds = SidebarFolds.shared
     @State private var ownOpen = true
+    @State private var hovering = false
 
     var body: some View {
         let open = id.map { id in
             Binding(get: { folds.open[id] ?? startsOpen }, set: { folds.open[id] = $0 })
         } ?? $ownOpen
-        LiquidGlassAccordion(variant: .tiles, horizontalPadding: 4, isOpen: open) {
+        LiquidGlassAccordion(variant: .tiles, horizontalPadding: 4,
+                             castsShadow: false, blursContent: false,
+                             isOpen: open, onHover: { hovering = $0 }) {
             HStack(spacing: 5) {
                 // Set apart from the rows by size and ink, not weight.
                 Text(title)
                     .sfFont(Tokens.TypeSize.meta)
-                    .foregroundStyle(Tokens.text3)
+                    .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
                 if let count, count > 0 {
                     Text("\(count)")
                         .sfFont(Tokens.TypeSize.meta).monospacedDigit()
@@ -1302,11 +1497,12 @@ private struct SidebarSection<Content: View>: View {
                 Spacer(minLength: 0)
                 Image(icon: "chevron.down")
                     .sfFont(Tokens.TypeSize.caption)
-                    .foregroundStyle(Tokens.text3)
+                    .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
                     .rotationEffect(.degrees(open.wrappedValue ? 180 : 0))
             }
             .padding(.horizontal, SidebarHome.Space.inset)
             .frame(minHeight: 20)
+            .animation(.easeOut(duration: Tokens.rowFade), value: hovering)
         } content: {
             // Lazy: "Earlier" holds every older thread.
             LazyVStack(alignment: .leading, spacing: 0) { content() }
@@ -1437,7 +1633,21 @@ private struct SidebarEmpty: View {
 @MainActor
 enum SidebarText {
     static func oneLine(_ text: String) -> String {
-        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var needsCollapse = false
+        var prevSpace = true
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                if scalar != " " || prevSpace {
+                    needsCollapse = true
+                    break
+                }
+                prevSpace = true
+            } else {
+                prevSpace = false
+            }
+        }
+        if !needsCollapse && !prevSpace { return text }
+        return text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     /// The time today, "Yesterday", or the date.
@@ -1451,6 +1661,11 @@ enum SidebarText {
         let calendar = Calendar.current
         return formatter(calendar.isDateInToday(date) || calendar.isDateInYesterday(date) ? "jmm" : "MMMd")
             .string(from: date)
+    }
+
+    /// Faster overload when the caller already computed `startOfYesterday`.
+    static func stamp(_ date: Date, startOfYesterday: Date) -> String {
+        formatter(date >= startOfYesterday ? "jmm" : "MMMd").string(from: date)
     }
 
     /// One formatter a language and template. Making one loads the locale's
@@ -1497,6 +1712,8 @@ struct SidebarApprovalsSheet: View {
             .init(id: UUID(), at: now.addingTimeInterval(-ago), threadID: nil, title: title,
                   detail: detail, outcome: outcome, choice: choice)
         }
+        let open = UnansweredConfirmations(file: nil)
+        open.add(id: UUID(), threadID: UUID(), turnID: UUID(), question: "rm -rf ~/Downloads/old-builds", isTask: false)
         return SidebarApprovals(
             pending: [.init(id: UUID(), answerID: UUID(),
                             question: "Run this command?\nrm -rf ~/Downloads/old-builds",
@@ -1513,7 +1730,7 @@ struct SidebarApprovalsSheet: View {
                 use(.deleted, "Reminders", 3, ago: 90000),
                 use(.sent, "amy@example.com", 1, ago: 300000),
             ],
-            choose: { _, _ in })
+            choose: { _, _ in }, unanswered: open)
             .padding(12)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }

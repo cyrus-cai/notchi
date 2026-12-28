@@ -42,6 +42,7 @@ struct HistoryArchiveView: View {
     /// the parent; its two sub-filters only appear once Ask is tapped.
     @State private var askExpanded = false
     @State private var selection: UUID? = nil
+    @State private var hasLosses = false
 
     private func takeFocusRequest() {
         guard search.focusRequest != search.focusTaken else { return }
@@ -77,6 +78,8 @@ struct HistoryArchiveView: View {
                     .frame(minWidth: 300, maxWidth: .infinity)
             }
         }
+        // Opens on the newest one. The search field keeps the caret.
+        .onAppear { if selected == nil { selection = items.first?.id } }
         .imageLightboxHost()
         // Link clicks on this surface go through the pre-check, and its
         // confirmation card is drawn here, inside the clip (see `LinkGate`).
@@ -89,6 +92,7 @@ struct HistoryArchiveView: View {
     private func master(items: [NotchModel.HistoryItem]) -> some View {
         VStack(spacing: 0) {
             header(count: items.count)
+            if hasLosses { lossNotice }
             GlassHairline()
             if items.isEmpty {
                 emptyList
@@ -99,6 +103,22 @@ struct HistoryArchiveView: View {
         // Transparent: the window glass shows through. A whisper-faint left-column
         // wash sets the master apart from the detail without a solid fill.
         .background(Tokens.ink.opacity(0.02))
+        .onAppear { hasLosses = HistoryRescue.hasLosses }
+    }
+
+    /// A conversation or the index could not be read; opens the folder that
+    /// has the originals (`HistoryRescue`).
+    private var lossNotice: some View {
+        Button { NSWorkspace.shared.open(HistoryRescue.folder) } label: {
+            Text(L("history.unreadable"))
+                .sfFont(Tokens.TypeSize.meta)
+                .foregroundStyle(Tokens.text3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
     }
 
     private func header(count: Int) -> some View {
@@ -115,12 +135,7 @@ struct HistoryArchiveView: View {
                     .sfFont(Tokens.TypeSize.form)
                     .foregroundStyle(Tokens.text1)
                 if !query.isEmpty {
-                    Button { search.query = "" } label: {
-                        Image(icon: "xmark")
-                            .sfFont(Tokens.TypeSize.caption, weight: .semibold)
-                            .foregroundStyle(Tokens.text4)
-                    }
-                    .buttonStyle(.plain).exemptsDoubleClickPin()
+                    HistorySearchClear { search.query = "" }
                 }
             }
             .padding(.horizontal, 12)
@@ -166,8 +181,8 @@ struct HistoryArchiveView: View {
             }
             Spacer()
             Text(L("history.window.count", count))
-                .sfFont(Tokens.TypeSize.meta, weight: .medium)
-                .foregroundStyle(Tokens.text4)
+                .sfFont(Tokens.TypeSize.meta)
+                .foregroundStyle(Tokens.text3)
                 .monospacedDigit()
         }
         .animation(spring, value: subsShown)
@@ -178,7 +193,8 @@ struct HistoryArchiveView: View {
         HistoryFilterPill(
             title: title,
             active: active ?? (sourceFilter == source),
-            action: action ?? { sourceFilter = source }
+            // Notes and Reminders sit inside Ask: a second click goes back to it.
+            action: action ?? { sourceFilter = sourceFilter == source ? .ask : source }
         )
     }
 
@@ -194,7 +210,7 @@ struct HistoryArchiveView: View {
                         selected: selection == item.id,
                         select: { selection = item.id },
                         delete: model.isProtectedMainThread(item) ? nil : {
-                            if selection == item.id { selection = nil }
+                            if selection == item.id { selection = Self.neighbour(of: id, in: items.map(\.id)) }
                             model.deleteHistory(id: item.id)
                         },
                         jump: { model.openCaptureInApp(item) }
@@ -208,6 +224,13 @@ struct HistoryArchiveView: View {
             .padding(.bottom, 64)
         }
         .modifier(ScrollEdgeFade(top: true, bottom: true, topFade: 32, bottomFade: 64))
+    }
+
+    /// The row that takes the selection when `id` is deleted: the one under it,
+    /// else the one over it.
+    static func neighbour(of id: UUID, in ids: [UUID]) -> UUID? {
+        guard let i = ids.firstIndex(of: id) else { return ids.first }
+        return i + 1 < ids.count ? ids[i + 1] : (i > 0 ? ids[i - 1] : nil)
     }
 
     private var emptyList: some View {
@@ -233,6 +256,8 @@ struct HistoryArchiveView: View {
         if let item = selected {
             HistoryDetailView(item: item, jump: { model.openCaptureInApp(item) })
                 .id(item.id)
+                // Reading the conversation may be what found it damaged.
+                .onAppear { hasLosses = HistoryRescue.hasLosses }
         } else {
             VStack(spacing: 10) {
                 Image(icon: "text.bubble")
@@ -244,6 +269,27 @@ struct HistoryArchiveView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+/// Empties the search field.
+private struct HistorySearchClear: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(icon: "xmark")
+                .sfFont(Tokens.TypeSize.caption, weight: .semibold)
+                .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
+                // The click area reaches the field's edges; the field keeps its height.
+                .padding(8)
+                .contentShape(Rectangle())
+                .padding(-8)
+        }
+        .buttonStyle(.plain).exemptsDoubleClickPin()
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
     }
 }
 
@@ -282,7 +328,7 @@ private struct HistoryArchiveRow: View {
                         .foregroundStyle(selected ? Tokens.text1 : Tokens.text2)
                     Text(item.t, style: .date)
                         .sfFont(Tokens.TypeSize.meta)
-                        .foregroundStyle(Tokens.text4)
+                        .foregroundStyle(Tokens.text3)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 trailing
@@ -305,8 +351,8 @@ private struct HistoryArchiveRow: View {
     private var trailing: some View {
         if item.source.isThread {
             Text(relativeTime(item.t))
-                .sfFont(Tokens.TypeSize.meta, weight: .medium).monospacedDigit()
-                .foregroundStyle(Tokens.text4)
+                .sfFont(Tokens.TypeSize.meta).monospacedDigit()
+                .foregroundStyle(Tokens.text3)
         } else {
             CaptureJumpButton(
                 title: item.source == .note ? L("recent.badge.notes") : L("recent.badge.reminders"),
@@ -342,19 +388,19 @@ private struct HistoryDetailView: View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.displayTitle)
-                    .sfFont(Tokens.TypeSize.prompt, weight: .medium)
+                    .sfFont(Tokens.TypeSize.prompt)
                     .foregroundStyle(Tokens.text1)
                     .lineLimit(2)
                 HStack(spacing: 6) {
                     Text(item.t.formatted(date: .abbreviated, time: .shortened))
                         .sfFont(Tokens.TypeSize.meta)
-                        .foregroundStyle(Tokens.text4)
+                        .foregroundStyle(Tokens.text3)
                     // A failed run must read as failed here too — the transcript
                     // alone can look like an ordinary answer. (Cancelled was the
                     // user's own act; success is the default — neither needs a tag.)
                     if item.source == .agent, item.agentOutcome == "failure" {
                         Text(L("history.detail.agent.failed"))
-                            .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                            .sfFont(Tokens.TypeSize.meta)
                             .foregroundStyle(Tokens.danger.opacity(0.9))
                     }
                 }
@@ -407,7 +453,7 @@ private struct HistoryDetailView: View {
             Button(action: jump) {
                 HStack(spacing: 5) {
                     Text(item.source == .note ? L("recent.badge.notes") : L("recent.badge.reminders"))
-                        .sfFont(Tokens.TypeSize.label, weight: .medium)
+                        .sfFont(Tokens.TypeSize.label)
                     Image(icon: "arrow.up.right").sfFont(Tokens.TypeSize.caption, weight: .semibold)
                 }
                 .foregroundStyle(Tokens.text2)
@@ -436,12 +482,12 @@ private struct TranscriptBubble: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(isUser ? L("history.detail.you") : L("history.detail.assistant"))
-                    .sfFont(Tokens.TypeSize.meta, weight: .medium)
+                    .sfFont(Tokens.TypeSize.meta)
                     .foregroundStyle(isUser ? NotchModel.Panel.chat.intentInk : Tokens.text3)
                 if let model = turn.answerModel ?? turn.regenModel, !model.isEmpty {
                     Text(prettyModel(model))
                         .sfFont(Tokens.TypeSize.caption)
-                        .foregroundStyle(Tokens.text4)
+                        .foregroundStyle(Tokens.text3)
                 }
             }
             // What this turn was asked WITH, above what it said — click to open the
@@ -541,6 +587,9 @@ enum StandaloneWindowStyle {
         }
     }
 
+    /// The veil on its own, for a window whose content is not in yet.
+    static func veil() -> NSView { NSHostingView(rootView: Veil().ignoresSafeArea()) }
+
     /// `root` hosted over the material and the veil.
     /// `sizing` limits what the content's size may impose on the window. A
     /// root that fills whatever it is given (a `GeometryReader`) has no size
@@ -592,10 +641,11 @@ private final class AppearanceMaterialView: NSVisualEffectView {
 /// A page's name, in the title row of its card or above a Settings pane.
 struct StandaloneWindowTitle: View {
     let text: String
+    @ObservedObject private var look = AppearanceStore.shared
 
     var body: some View {
         Text(text)
-            .font(.sf(17, weight: .semibold))
+            .font(.sf(17 * look.textScale))
             .foregroundStyle(Tokens.text1)
             .lineLimit(1)
     }

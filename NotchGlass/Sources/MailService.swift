@@ -101,22 +101,45 @@ enum MailService {
         end notchMailList
 
         -- Messages from the last `minutesText` minutes with their text, for a
-        -- code a site just sent.
-        on notchMailRecent(minutesText, limitText)
+        -- code a site just sent, and for the background scan. `skipText` is how
+        -- many of the newest to pass over.
+        on notchMailRecent(minutesText, limitText, skipText)
             set maxCount to limitText as integer
+            set skipCount to skipText as integer
+            set n to 0
             set cutoff to (current date) - ((minutesText as integer) * minutes)
             tell application "Mail"
                 set recent to (messages of inbox whose date received > cutoff)
                 set out to {}
                 repeat with m in recent
                     if (count of out) ≥ maxCount then exit repeat
-                    set body to content of m
-                    if (length of body) > 4000 then set body to text 1 thru 4000 of body
-                    set end of out to {(id of m) as string, (date received of m) as string, sender of m, subject of m, body}
+                    set n to n + 1
+                    if n > skipCount then
+                        set body to content of m
+                        if (length of body) > 4000 then set body to text 1 thru 4000 of body
+                        set end of out to {(id of m) as string, (date received of m) as string, sender of m, subject of m, body, (read status of m) as string}
+                    end if
                 end repeat
                 return out
             end tell
         end notchMailRecent
+
+        -- The ids of the read ones among the newest 300 messages of the last
+        -- `minutesText` minutes.
+        on notchMailReadIDs(minutesText)
+            set cutoff to (current date) - ((minutesText as integer) * minutes)
+            tell application "Mail"
+                set recent to (messages of inbox whose date received > cutoff)
+                set out to {}
+                set n to 0
+                repeat with m in recent
+                    if n ≥ 300 then exit repeat
+                    set n to n + 1
+                    if read status of m then set end of out to (id of m) as string
+                end repeat
+                return out
+            end tell
+        end notchMailReadIDs
 
         on snippet(body, query)
             set o to offset of query in body
@@ -229,12 +252,15 @@ enum MailService {
     struct Recent: Sendable {
         let header: Header
         let body: String
+        /// Nil when Mail did not say.
+        var read: Bool?
     }
 
     /// Messages received in the last `minutes` minutes, newest first, with up
     /// to 4,000 characters of each one's text.
-    static func recent(minutes: Int, limit: Int) async -> Result<[Recent], MailError> {
-        switch await call("notchMailRecent", [String(minutes), String(limit)]) {
+    /// `skipping` passes over that many of the newest.
+    static func recent(minutes: Int, limit: Int, skipping: Int = 0) async -> Result<[Recent], MailError> {
+        switch await call("notchMailRecent", [String(minutes), String(limit), String(skipping)]) {
         case .failure(let error): return .failure(error)
         case .success(let list):
             guard list.numberOfItems > 0 else { return .success([]) }
@@ -242,8 +268,21 @@ enum MailService {
                 guard let row = list.atIndex(i), row.numberOfItems >= 5 else { return nil }
                 let header = Header(id: row.atIndex(1)?.stringValue ?? "", date: row.atIndex(2)?.stringValue ?? "",
                                     sender: row.atIndex(3)?.stringValue ?? "", subject: row.atIndex(4)?.stringValue ?? "")
-                return Recent(header: header, body: row.atIndex(5)?.stringValue ?? "")
+                let read = row.numberOfItems >= 6 ? row.atIndex(6)?.stringValue : nil
+                return Recent(header: header, body: row.atIndex(5)?.stringValue ?? "",
+                              read: read == "true" ? true : read == "false" ? false : nil)
             })
+        }
+    }
+
+    /// The ids of the messages from the last `minutes` minutes that are read.
+    /// Their state is only looked at.
+    static func readIDs(minutes: Int) async -> Result<[String], MailError> {
+        switch await call("notchMailReadIDs", [String(minutes)]) {
+        case .failure(let error): return .failure(error)
+        case .success(let list):
+            guard list.numberOfItems > 0 else { return .success([]) }
+            return .success((1...list.numberOfItems).compactMap { list.atIndex($0)?.stringValue })
         }
     }
 

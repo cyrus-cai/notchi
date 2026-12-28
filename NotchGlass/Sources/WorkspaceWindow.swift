@@ -34,9 +34,28 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
     /// window is up, and returns to the Dock setting the user chose after.
     var onVisibilityChange: ((Bool) -> Void)?
 
-    /// Set by the AppDelegate: the window is about to take the conversation.
-    /// Called before any of the opening's work, so the card can start leaving.
-    var onWillTakeConversation: (() -> Void)?
+    /// Set by the AppDelegate: where the window comes from as it opens.
+    var handoffSource: (() -> HandoffSource)?
+
+    struct HandoffSource {
+        /// The open card's window. The island folds into the notch by itself.
+        let card: NSWindow?
+        /// The open card or island on screen (AppKit coordinates).
+        let body: NSRect?
+        /// Notchi's place on a screen without the card: the notch or the icon.
+        let rest: (NSScreen) -> NSRect
+        /// Takes the card off the screen: at once when it has faded into the
+        /// window, otherwise it fades out where it is.
+        let leave: (_ gone: Bool) -> Void
+    }
+
+    /// The opening under way (`WindowGenie`), and the card until it is off the
+    /// screen.
+    private var genie: WindowGenie?
+    private var leaving: HandoffSource?
+    private var openingVeil: NSView?
+    /// The card is turning into the window and stays drawn.
+    var carriesCard: Bool { leaving?.card != nil }
     /// The window has been put on a screen by a first open.
     private var placed = false
 
@@ -77,8 +96,8 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         TMPClickProbe.log("present start")
         #endif
         self.model = model
-        onWillTakeConversation?()
-        let resolvedSpawn = spawn
+        let source = handoffSource?()
+        let resolvedSpawn = spawn ?? source?.body
             ?? NSApp.windows.first(where: { $0 is NotchPanel && $0.isVisible })?.frame
         #if DEBUG
         let isNew = window == nil
@@ -88,6 +107,21 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         #if DEBUG
         TMPClickProbe.log("window ready new=\(isNew) shown=\(wasShown)")
         #endif
+        // Out of the Dock, the system plays its own.
+        let moves = !wasShown && !window.isMiniaturized
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !wasShown {
+            endGenie()
+            // Grown for the page first, so the window comes out at its final size.
+            if page != nil, self.page == nil { growForPage(window) }
+            if !placed { placeOnScreen(window, near: resolvedSpawn) }
+            placed = true
+        }
+        if moves, let source, startGenie(window, from: source) {
+            if source.card != nil { leaving = source }
+        } else {
+            source?.leave(false)
+        }
         model.workspaceShown = true
         model.claimWorkspace()
         #if DEBUG
@@ -103,8 +137,6 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         if wasShown {
             window.makeKeyAndOrderFront(nil)
         } else {
-            if !placed { placeOnScreen(window, near: resolvedSpawn) }
-            placed = true
             reveal(window, from: resolvedSpawn)
         }
         if !wasShown { onVisibilityChange?(true) }
@@ -232,6 +264,114 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         window.setFrame(frame, display: false)
     }
 
+    /// Grows the window from the card, or pours the window out of the notch
+    /// (`WindowGenie`).
+    private func startGenie(_ window: NSWindow, from source: HandoffSource) -> Bool {
+        func shared(_ screen: NSScreen) -> CGFloat {
+            let part = screen.frame.intersection(window.frame)
+            return part.width * part.height
+        }
+        guard window.windowNumber > 0, let top = NSScreen.screens.first?.frame.maxY,
+              let screen = NSScreen.screens.max(by: { shared($0) < shared($1) }) else { return false }
+        func flipped(_ rect: NSRect) -> CGRect {
+            CGRect(x: rect.minX, y: top - rect.maxY, width: rect.width, height: rect.height)
+        }
+        func bottle(_ window: NSWindow, _ body: NSRect) -> WindowGenie.Bottle {
+            .init(number: CGWindowID(window.windowNumber), frame: flipped(window.frame),
+                  body: flipped(body))
+        }
+        var card: WindowGenie.Bottle?
+        var origin = flipped(source.rest(screen))
+        if let panel = source.card, let body = source.body {
+            card = bottle(panel, body)
+            origin = flipped(body)
+        }
+        guard let genie = WindowGenie(card: card, window: bottle(window, Self.conversationFrame(in: window, page: page != nil)),
+                                      origin: origin,
+                                      onCardGone: { [weak self] in self?.cardIsGone() },
+                                      onEnd: { [weak window] in window?.alphaValue = 1 })
+        else { return false }
+        window.alphaValue = 0
+        if !genie.pours { openingVeil = Self.layVeil(in: window) }
+        genie.begin(on: screen)
+        self.genie = genie
+        return true
+    }
+
+    /// Where the messages and the composer stand in `window`, on the screen.
+    /// A page over them fills it.
+    static func conversationFrame(in window: NSWindow, page: Bool) -> NSRect {
+        guard !page else { return window.frame }
+        let width = window.frame.width
+        let sidebar = width >= WorkspaceMetrics.sidebarMinWindowWidth
+            && UserDefaults.standard.object(forKey: "workspaceSidebarShown") as? Bool ?? true // internal-state: window layout, not a setting
+        let chat = width - (sidebar ? WorkspaceMetrics.sidebarWidth : 0)
+        let left = WorkspaceMetrics.conversationLeading(in: chat)
+        return NSRect(x: window.frame.minX + left, y: window.frame.minY,
+                      width: chat - 2 * left, height: window.frame.height)
+    }
+
+    /// The window's own colour from its first frame: its veil is part of the
+    /// content, and the material alone is a mid grey in dark mode. Returns the
+    /// view for `fadeInContent`.
+    static func layVeil(in window: NSWindow) -> NSView? {
+        guard let content = window.contentView else { return nil }
+        let veil = StandaloneWindowStyle.veil()
+        veil.wantsLayer = true
+        veil.frame = content.bounds
+        veil.autoresizingMask = [.width, .height]
+        content.addSubview(veil, positioned: .below, relativeTo: content.subviews.first)
+        return veil
+    }
+
+    /// What is on the window comes in after the card's text has gone, over
+    /// `veil`, which then leaves. Run in the render server.
+    static func fadeInContent(_ window: NSWindow, veil: NSView?) {
+        let buttons = window.standardWindowButton(.closeButton)?.superview
+        for view in (window.contentView?.subviews ?? []) + [buttons].compactMap({ $0 }) where view !== veil {
+            guard let layer = view.layer else { continue }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.duration = WindowGenie.contentFade.duration
+            fade.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + WindowGenie.contentFade.delay
+            fade.fillMode = .backwards
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(fade, forKey: "notchiWindowContent")
+        }
+        if let veil {
+            let leave = CABasicAnimation(keyPath: "opacity")
+            leave.fromValue = 1
+            leave.toValue = 0
+            leave.duration = 0.2
+            leave.beginTime = CACurrentMediaTime() + WindowGenie.contentFade.delay + WindowGenie.contentFade.duration
+            leave.fillMode = .both
+            leave.isRemovedOnCompletion = false
+            veil.layer?.add(leave, forKey: "notchiWindowVeil")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { veil.removeFromSuperview() }
+        }
+        CATransaction.flush()
+    }
+
+    /// The card has faded into the window.
+    private func cardIsGone() {
+        guard let source = leaving else { return }
+        leaving = nil
+        source.leave(true)
+        genie?.releaseCard()
+    }
+
+    /// The card is opened again before it was gone: it takes its own shape.
+    func returnCard() {
+        leaving = nil
+        genie?.releaseCard()
+    }
+
+    /// Ends the opening at once, with the window where it belongs.
+    private func endGenie() {
+        genie?.finish()
+        cardIsGone()
+    }
+
     /// The window comes up out of the island: it fades in while its content
     /// settles from a little smaller, drawn toward the point it left the
     /// island from. Run on the content's layer in the render server, so the
@@ -241,6 +381,7 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
         window.contentView?.wantsLayer = true
         window.alphaValue = 0
         window.makeKeyAndOrderFront(nil)
+        let genie = self.genie.flatMap { $0.isRunning ? $0 : nil }
         // The window draws its first frame unseen, and the animation starts
         // after it. Started before, its time ran out while that frame held the
         // main thread, and the window appeared without it.
@@ -248,6 +389,17 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
             guard let self, let window else { return }
             window.displayIfNeeded()
             CATransaction.flush()
+            if let genie {
+                if !genie.pours {
+                    Self.fadeInContent(window, veil: self.openingVeil)
+                    self.openingVeil = nil
+                }
+                genie.windowReady()
+                #if DEBUG
+                TMPClickProbe.log("genie window ready")
+                #endif
+                return
+            }
             self.animateReveal(window, from: spawn, reduceMotion: reduceMotion)
             #if DEBUG
             TMPClickProbe.log("reveal started")
@@ -313,6 +465,7 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        endGenie()
         dropPage(animated: false)
         guard let model else { return }
         model.workspaceShown = false
@@ -326,6 +479,8 @@ final class WorkspaceWindowController: NSObject, NSWindowDelegate {
 
     /// Sized by hand while a page is up: that size stays.
     func windowDidEndLiveResize(_ notification: Notification) { sizeBeforePage = nil }
+
+    func windowWillMiniaturize(_ notification: Notification) { endGenie() }
 
     func windowDidMiniaturize(_ notification: Notification) {
         guard let model else { return }
@@ -373,6 +528,17 @@ enum WorkspaceMetrics {
     static let titlebarHeight: CGFloat = 52
     /// Room the traffic lights take at the row's leading end.
     static let trafficLightsWidth: CGFloat = 78
+
+    /// The column's width in an area `width` wide.
+    static func columnWidth(in width: CGFloat) -> CGFloat {
+        max(280, min(maxColumnWidth, width - columnMargin * 2))
+    }
+
+    /// The column's leading edge in an area `width` wide. The bubbles and the
+    /// composer are centred, not the column: they leave its trailing part empty.
+    @MainActor static func conversationLeading(in width: CGFloat) -> CGFloat {
+        max(0, (width - MenuBarChat.windowContentWidth(column: columnWidth(in: width))) / 2)
+    }
 }
 
 /// The window. It answers ⌘C on selected answer text and the answer's own
@@ -416,6 +582,14 @@ final class WorkspaceNSWindow: NSWindow {
 
 // MARK: - Content
 
+/// Whether the window's sidebar lies over the conversation, and whether the
+/// window is wide enough to dock it instead.
+@MainActor
+final class WorkspaceSidebar: ObservableObject {
+    @Published var over = false
+    @Published var fits = true
+}
+
 /// The window's layout: the conversation, centred in its area, and the
 /// Threads column docked on the right. The titlebar row carries the traffic
 /// lights and the header chips.
@@ -433,13 +607,14 @@ struct WorkspaceRootView: View {
     /// The ⋯ menu is down. This window's own: the card's flag on the model
     /// would open the card's menu too.
     @State private var moreOpen = false
+    @State private var moreCursor = LGMenuCursor()
     /// Too narrow to dock the Threads column, the toggle slides it in over
     /// the conversation instead, as the card's side page does.
-    @State private var overlaySidebar = false
-    /// The window is wide enough to dock the Threads column.
-    @State private var fitsSidebar = true
+    @StateObject private var side: WorkspaceSidebar
 
-    init(model: NotchModel, sidePage: NotchModel.SidePageStore, store: UserDefaults = .standard) {
+    init(model: NotchModel, sidePage: NotchModel.SidePageStore, store: UserDefaults = .standard,
+         side: WorkspaceSidebar? = nil) {
+        _side = StateObject(wrappedValue: side ?? WorkspaceSidebar())
         _model = SurfaceObserved(wrappedValue: model)
         self.sidePage = sidePage
         _sidebarShown = AppStorage(wrappedValue: true, "workspaceSidebarShown", store: store) // internal-state: window layout, not a setting
@@ -458,7 +633,7 @@ struct WorkspaceRootView: View {
             let size = proxy.size
             let fits = size.width >= WorkspaceMetrics.sidebarMinWindowWidth
             let sidebar = sidebarShown && fits
-            let floating = overlaySidebar && !fits
+            let floating = side.over && !fits
             let chatWidth = size.width - (sidebar ? WorkspaceMetrics.sidebarWidth : 0)
             // The conversation takes its new width at once and slides to its
             // place: at a width of its own on every frame, each message on
@@ -470,6 +645,9 @@ struct WorkspaceRootView: View {
                     .background(ScrollsMessages())
             }
             .frame(width: size.width, height: size.height)
+            // Beside the column that lies over the conversation: a click only
+            // closes it.
+            .overlay { if floating { ClickAway { _ = closeOverSidebar() } } }
             .overlay(alignment: .trailing) {
                 ThreadsColumnHost(open: sidebar || floating, animated: !reduceMotion) {
                     threadsColumn(docked: fits)
@@ -488,8 +666,8 @@ struct WorkspaceRootView: View {
             }
             // Wide enough again: the docked column takes over from the overlay.
             .onChange(of: fits, initial: true) { _, fits in
-                fitsSidebar = fits
-                if fits { overlaySidebar = false }
+                side.fits = fits
+                if fits { side.over = false }
             }
         }
         .environment(\.notchMetrics, metrics)
@@ -505,39 +683,60 @@ struct WorkspaceRootView: View {
             // The page over the conversation has the keyboard
             // (`WorkspaceWindowController.handlePageKey`).
             guard WorkspacePages.shared.page == nil else { return false }
-            return PanelKeyHandler(model: model, metrics: metrics, reduceMotion: reduceMotion).handle(event)
-        })
-        // Files dropped on the window go with the next message, as on the
-        // island (`handleFileDrop`).
-        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-            WorkspaceFileDrop.load(providers) { urls in
-                if !model.holdsWorkspace { model.claimWorkspace() }
-                model.handleFileDrop(urls)
+            if AppShortcutStore.matchesSidebar(event), !ShortcutRecording.isActive {
+                toggleSidebar()
+                return true
             }
-        }
+            return PanelKeyHandler(model: model, metrics: metrics, reduceMotion: reduceMotion,
+                                   closeSidebar: closeOverSidebar).handle(event)
+        })
+        // Files dropped on the window join the message being written
+        // (`handleWindowFileDrop`).
+        .onDrop(of: [.fileURL], delegate: WindowFileDropDelegate(deliver: takeDroppedFiles))
+        .onAppear { WindowFileDrop.shared.deliver = takeDroppedFiles }
         // Under a page the conversation takes no clicks, hovers or drops.
         .allowsHitTesting(pages.page == nil)
+        .onReceive(NotificationCenter.default.publisher(for: .sidebarToggleRequested)) { _ in
+            if pages.page == nil { toggleSidebar() }
+        }
         // A task's row goes to its line in the conversation, which the
         // Threads column covers when it has no room of its own.
-        .onReceive(model.jumpToTurn) { _ in overlaySidebar = false }
+        .onReceive(model.jumpToTurn) { _ in side.over = false }
         // A sub-thread opened from a message shows in the Threads column.
         .onChange(of: sidePage.activeSubThreadID) { _, id in
             guard id != nil else { return }
-            if fitsSidebar { sidebarShown = true } else { overlaySidebar = true }
+            if side.fits { sidebarShown = true } else { side.over = true }
         }
+    }
+
+    private static let sidebarSpring = Animation.spring(response: 0.36, dampingFraction: 0.88)
+
+    private func toggleSidebar() {
+        withAnimation(Self.sidebarSpring) {
+            if side.fits { sidebarShown.toggle() } else { side.over.toggle() }
+        }
+    }
+
+    /// Closes the sidebar while it lies over the conversation; false when it
+    /// does not.
+    private func closeOverSidebar() -> Bool {
+        guard side.over, !side.fits else { return false }
+        withAnimation(Self.sidebarSpring) { side.over = false }
+        return true
+    }
+
+    private func takeDroppedFiles(_ urls: [URL]) {
+        if !model.holdsWorkspace { model.claimWorkspace() }
+        model.handleWindowFileDrop(urls)
     }
 
     // MARK: Conversation
 
     /// The column's width in an area `width` wide.
-    private func columnWidth(in width: CGFloat) -> CGFloat {
-        max(280, min(WorkspaceMetrics.maxColumnWidth, width - WorkspaceMetrics.columnMargin * 2))
-    }
+    private func columnWidth(in width: CGFloat) -> CGFloat { WorkspaceMetrics.columnWidth(in: width) }
 
-    /// The column's leading edge in an area `width` wide. The bubbles and the
-    /// composer are centred, not the column: they leave its trailing part empty.
     private func conversationLeading(in width: CGFloat) -> CGFloat {
-        max(0, (width - MenuBarChat.windowContentWidth(column: columnWidth(in: width))) / 2)
+        WorkspaceMetrics.conversationLeading(in: width)
     }
 
     @ViewBuilder
@@ -630,28 +829,51 @@ struct WorkspaceRootView: View {
             LiquidGlassGrowMenu(isOpen: $moreOpen, triggerSize: 32) {
                 Image(icon: "ellipsis")
                     .foregroundStyle(Tokens.ink)
+                    .accessibilityLabel(L("window.more"))
             } content: {
                 LGMenuList(entries: MenuBarChat.moreMenuEntries(model: model, opensWindow: false),
+                           cursor: moreCursor,
                            onClose: { moreOpen = false })
             }
+            .modifier(LGMenuKeys(isOpen: moreOpen, cursor: moreCursor,
+                                 entries: { MenuBarChat.moreMenuEntries(model: model, opensWindow: false) },
+                                 close: { moreOpen = false }, escapes: false))
             .onHover { if $0 { UpdaterService.shared.check(ifOlderThan: 60) } }
+            .notchTooltip(L("window.more"), edge: .bottom, shows: !moreOpen)
             .zIndex(1)
             GlassSegmentCluster(segments: [
                 .init(id: "sidebar",
                       engaged: sidebar,
-                      tooltip: L("copyThread.tab"),
+                      tooltip: shortcutHelp("window.sidebar", action: .sidebar),
                       action: {
-                          withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
-                              if fits { sidebarShown.toggle() } else { overlaySidebar.toggle() }
-                          }
+                          toggleSidebar()
                       }) {
                     SidebarGlyph(open: sidebar, size: 12.5)
                 },
-            ], glass: true)
+            ], showsTooltips: true, glass: true)
             // The glyph animates by itself; its place is the row's.
             .geometryGroup()
         }
         .padding(.horizontal, 4)
+    }
+}
+
+/// Takes the clicks beside the sidebar while it lies over the conversation. It
+/// takes no keyboard focus, so the caret stays in the message being written.
+private struct ClickAway: NSViewRepresentable {
+    let close: () -> Void
+
+    func makeNSView(context: Context) -> Catcher { Catcher() }
+    func updateNSView(_ view: Catcher, context: Context) { view.close = close }
+
+    final class Catcher: NSView {
+        var close: (() -> Void)?
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
+        override func mouseDown(with event: NSEvent) { close?() }
+        override func rightMouseDown(with event: NSEvent) { close?() }
+        override func scrollWheel(with event: NSEvent) {}
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
     }
 }
 

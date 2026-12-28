@@ -122,7 +122,7 @@ final class UpdaterService: ObservableObject {
         checking = true
         Task {
             defer { checking = false }
-            guard let release = try? await Self.fetchLatest() else { return }
+            guard let release = try? await Self.fetchLatest(byItself: true) else { return }
             UserDefaults.standard.set(Date(), forKey: lastCheckKey)
             // A check landing mid-update must not flip the phase under the swap.
             guard phase != .updating else { return }
@@ -390,7 +390,7 @@ final class UpdaterService: ObservableObject {
         prefetching = true
         Task {
             defer { prefetching = false }
-            guard let release = try? await Self.fetchLatest(), release.version == version,
+            guard let release = try? await Self.fetchLatest(byItself: true), release.version == version,
                   let asset = release.assets.first(where: { $0.name.hasSuffix(".zip") }),
                   let url = URL(string: Self.token != nil ? asset.url : asset.browser_download_url),
                   let download = try? await Downloader.run(
@@ -448,11 +448,21 @@ final class UpdaterService: ObservableObject {
             let downloader = Downloader(onFraction: onFraction)
             let session = ProxyConfig.session(delegate: downloader)
             defer { session.finishTasksAndInvalidate() }
-            return try await withCheckedThrowingContinuation { continuation in
-                downloader.lock.lock()
-                downloader.continuation = continuation
-                downloader.lock.unlock()
-                session.downloadTask(with: request).resume()
+            let started = Date()
+            do {
+                let done = try await withCheckedThrowingContinuation { continuation in
+                    downloader.lock.lock()
+                    downloader.continuation = continuation
+                    downloader.lock.unlock()
+                    session.downloadTask(with: request).resume()
+                }
+                let size = (try? done.0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                RequestAudit.shared.record(.updateDownload, host: request.url?.host, at: started,
+                                           response: done.1, received: size)
+                return done
+            } catch {
+                RequestAudit.shared.record(.updateDownload, host: request.url?.host, at: started, error: error)
+                throw error
             }
         }
 
@@ -534,11 +544,14 @@ final class UpdaterService: ObservableObject {
         return req
     }
 
-    private static func fetchLatest() async throws -> Release {
+    /// `byItself` is a check the user did not ask for: a day's share one record
+    /// in Audit.
+    private static func fetchLatest(byItself: Bool = false) async throws -> Release {
         let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
         var req = request(url, accept: "application/vnd.github+json")
         req.timeoutInterval = checkTimeout
-        let (data, resp) = try await ProxyConfig.urlSession.data(for: req)
+        let (data, resp) = try await RequestAudit.shared.data(for: req, as: .updateCheck,
+                                                              mergedOver: byItself ? 86400 : nil)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             throw UpdateError.badResponse
         }

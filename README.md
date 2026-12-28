@@ -51,7 +51,7 @@ Or copy a prompt for Claude Code:
 
 <img src=".github/shots/site/hero/agent.jpg" width="860" alt="An agent task typed into the notch, with the folder and model chips" />
 
-**Audit** — Every request Notchi sends
+**Audit** — Requests Notchi sends to models and other listed services
 
 <img src=".github/shots/site/hero/audit.jpg" width="860" alt="Settings → Audit, listing a request sent to the user’s own provider" />
 
@@ -60,7 +60,7 @@ Or copy a prompt for Claude Code:
 - **Local data** — Chats and memory stay on your Mac
 - **No sign-up** — No email, no password
 - **Bring your own key** — Connect your model provider directly, without Notchi in between
-- **Auditable requests** — Settings → Audit lists every request Notchi sends
+- **Auditable requests** — Settings → Privacy → Audit lists requests to models, text recognition, voice input, updates, Telegram and Feishu
 
 [Open source on GitHub ↗](https://github.com/cyrus-cai/notchi) · [Privacy policy →](https://notch.website/privacy)
 

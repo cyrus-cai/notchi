@@ -56,7 +56,13 @@ struct WrittenDates: Sendable {
     private static func key(_ line: String) -> String? {
         let body = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.hasPrefix("#"), body.contains(where: \.isLetter) else { return nil }
-        return SHA256.hash(data: Data(body.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        return id(ofLine: body)
+    }
+
+    /// Tells a line apart without holding its text.
+    static func id(ofLine line: String) -> String {
+        SHA256.hash(data: Data(line.trimmingCharacters(in: .whitespacesAndNewlines).utf8))
+            .prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -296,6 +302,24 @@ final class UserMemory: ObservableObject {
         saveDates()
         reload()
         return nil
+    }
+
+    /// The line of `name` with this id (`WrittenDates.id`); nil once it was
+    /// changed or taken out.
+    func line(_ id: String, in name: String) -> String? {
+        read(name)?.components(separatedBy: "\n").first { WrittenDates.id(ofLine: $0) == id }
+    }
+
+    /// Takes one line out. A file left with nothing but its title goes too.
+    /// False when the line is not there as it was written.
+    @discardableResult
+    func removeLine(_ id: String, in name: String) -> Bool {
+        guard var lines = read(name)?.components(separatedBy: "\n"),
+              let i = lines.firstIndex(where: { WrittenDates.id(ofLine: $0) == id }) else { return false }
+        lines.remove(at: i)
+        let left = lines.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if left.isEmpty || (left.count == 1 && left[0].hasPrefix("#")) { return remove(name) }
+        return write(name, content: lines.joined(separator: "\n")) == nil
     }
 
     /// Returns whether a file was deleted.

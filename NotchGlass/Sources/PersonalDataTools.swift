@@ -353,7 +353,8 @@ struct ManageReminderTool: NotchTool {
             f.dateFormat = "yyyy-MM-dd HH:mm"
             there = " (\(f.string(from: due)) in \(zone.identifier))"
         }
-        return "Moved \"\(title)\" to \(due.map(PersonalDataFormat.dayAndTime) ?? "the new time") this Mac's time\(there)."
+        return "Moved \"\(title)\" to \(due.map(PersonalDataFormat.dayAndTime) ?? "the new time") this Mac's time\(there). "
+            + "This is its only time now: it no longer fires at the old one."
     }
 
     /// Local wall-clock `YYYY-MM-DDTHH:MM` (or with a space), or a full ISO
@@ -488,33 +489,42 @@ struct ManageEventTool: NotchTool {
 
 /// `schedule_action`: run a shell command once, some minutes from now — "mute
 /// for an hour, then unmute". A command `ShellRisk` flags is confirmed when
-/// it is scheduled; the wait lives in the app and ends with it.
+/// it is scheduled; `ScheduledActions` keeps it over updates and restarts.
 struct ScheduleActionTool: NotchTool {
     static let toolName = "schedule_action"
     let name = toolName
     let description = """
     Runs one shell command on this Mac once, `minutes` from now (1 to 1440) — \
     to undo something later ("mute for an hour, then unmute") or do it at a set \
-    time. A risky command is confirmed by the user now. It runs only while the app stays \
-    open. Use run_shell for anything to do right away.
+    time. A risky command is confirmed by the user now. It survives a restart or update of \
+    this app; it cannot wake the Mac. When its time comes and goes with the app closed or the \
+    Mac asleep, only volume, brightness, a reminder or opening something is still done, up to an \
+    hour late; the rest is reported as not done. The conversation gets a line with the outcome. \
+    `cancel`: true drops what this conversation scheduled. \
+    Use run_shell for anything to do right away.
     """
     let schema: [String: Any] = [
         "type": "object",
         "properties": [
             "command": ["type": "string", "description": "The zsh command to run later."],
             "minutes": ["type": "integer", "minimum": 1, "maximum": 1440],
+            "title": ["type": "string", "description": "What it does in 2 to 6 words, in the user's language."],
+            "cancel": ["type": "boolean", "description": "Drop waiting actions instead of adding one: all of this conversation's, or those whose command contains `command`."],
         ],
-        "required": ["command", "minutes"],
     ]
 
-    let schedule: @Sendable (_ command: String, _ minutes: Int) async throws -> String
+    let schedule: @Sendable (_ command: String, _ minutes: Int, _ title: String?) async throws -> String
+    let cancel: @Sendable (_ part: String?) async -> String
 
     func execute(_ input: [String: Any]) async throws -> String {
+        if (input["cancel"] as? Bool) == true || (input["cancel"] as? String) == "true" {
+            return await cancel(PersonalDataFormat.string(input["command"]))
+        }
         guard let command = PersonalDataFormat.string(input["command"]) else { return "Error: give the command." }
         guard let minutes = PersonalDataFormat.int(input["minutes"]), (1...1440).contains(minutes) else {
             return "Error: minutes must be 1 to 1440."
         }
-        return try await schedule(command, minutes)
+        return try await schedule(command, minutes, PersonalDataFormat.string(input["title"]))
     }
 }
 
@@ -1312,8 +1322,10 @@ struct SendMessageTool: NotchTool {
     Sends a message from the Messages app on this Mac: iMessage, or SMS when \
     iMessage cannot reach the number. `to` is a phone number with country code \
     or the email address of the recipient's Apple Account; when the user names \
-    a person, look the number up in Contacts first (run_shell with osascript). \
-    Use this, \
+    a person, look the number up in Contacts first (run_shell with osascript) \
+    and pass `name`. Several contacts or several numbers fit → pass `unsure`: true. \
+    The first message to a number is confirmed by the user on a card; call this \
+    directly, without asking in text first. Use this, \
     never osascript in run_shell, to send a message. Never say it was sent \
     until the result says Sent.
     """
@@ -1322,9 +1334,21 @@ struct SendMessageTool: NotchTool {
         "properties": [
             "to": ["type": "string", "description": "Phone number (+49…) or Apple Account email."],
             "text": ["type": "string", "description": "The message, in the words and language the user asked for."],
+            "name": ["type": "string", "description": "The person, as the user named them. Always when they named one."],
+            "unsure": ["type": "boolean", "description": "The name fits several contacts, or the contact has several numbers."],
         ],
         "required": ["to", "text"],
     ]
+
+    /// Whether this message may go out: at once to a number the user agreed to
+    /// before, else after the card. Nil when nobody answered.
+    let confirm: @Sendable (_ to: String, _ name: String?, _ text: String, _ unsure: Bool) async throws -> Bool?
+    var deliver: @Sendable (_ text: String, _ to: String) async -> String? = { await SendMessageTool.send($0, to: $1) }
+
+    static let declined = "The user did not approve this message. It was not sent. Do not retry it."
+    static let unanswered = "The user did not answer the confirmation in time. The message was NOT sent. Do not send it, "
+        + "retry it or reach them another way now. The confirmation is left waiting under your reply. Say in your "
+        + "reply that the message was not sent and waits for the user's confirmation."
 
     /// iMessage first, then SMS. Arguments come in as `argv`, so the text
     /// needs no escaping.
@@ -1347,19 +1371,36 @@ struct SendMessageTool: NotchTool {
     func execute(_ input: [String: Any]) async throws -> String {
         guard let to = PersonalDataFormat.string(input["to"]) else { return "Error: give to." }
         guard let text = PersonalDataFormat.string(input["text"]) else { return "Error: give text." }
-        if let error = await Self.send(text, to: to) { return error }
+        guard MessageRecipients.key(to) != nil else {
+            return "Error: `to` must be a phone number or an email address. Nothing was sent."
+        }
+        let unsure = (input["unsure"] as? Bool) == true || (input["unsure"] as? String) == "true"
+        switch try await confirm(to, PersonalDataFormat.string(input["name"]), text, unsure) {
+        case true?: break
+        case false?: return Self.declined
+        case nil: return Self.unanswered
+        }
+        try Task.checkCancellation()
+        if let error = await deliver(text, to) { return error }
         return "Sent to \(to)."
     }
 
     /// Sends one message through Messages. Returns nil when Messages took it,
     /// or the error line for the model.
     static func send(_ text: String, to: String) async -> String? {
+        let ran = await script(Self.script, [text, to])
+        guard let status = ran.status else { return "Error: osascript did not start." }
+        return status == 0 ? nil : "Error: Messages did not send it. \(ran.error)"
+    }
+
+    /// Runs an AppleScript with its arguments. `output` is nil unless it ended well.
+    static func script(_ source: String, _ arguments: [String]) async -> (status: Int32?, output: String?, error: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", Self.script, text, to]
-        let errors = Pipe()
+        process.arguments = ["-e", source] + arguments
+        let errors = Pipe(), output = Pipe()
         process.standardError = errors
-        process.standardOutput = Pipe()
+        process.standardOutput = output
         let status: Int32? = await withCheckedContinuation { done in
             process.terminationHandler = { done.resume(returning: $0.terminationStatus) }
             do {
@@ -1369,13 +1410,12 @@ struct SendMessageTool: NotchTool {
                 done.resume(returning: nil)
             }
         }
-        guard let status else { return "Error: osascript did not start." }
-        guard status == 0 else {
-            let detail = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return "Error: Messages did not send it. \(detail)"
+        guard let status else { return (nil, nil, "") }
+        func text(_ pipe: Pipe) -> String {
+            String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return nil
+        return status == 0 ? (status, text(output), "") : (status, nil, text(errors))
     }
 }
 

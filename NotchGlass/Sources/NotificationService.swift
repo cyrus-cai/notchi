@@ -34,6 +34,13 @@ final class NotificationService: NSObject {
     /// to the panel's idle view (where the result card lives) instead of a thread.
     private static let agentCategory = "agentDone"
 
+    /// Category for a calendar event's reminder that carries its meeting's
+    /// link: the banner has a Join button.
+    private static let meetingCategory = "meetingReminder"
+    private static let joinAction = "join"
+    private static let joinURLKey = "joinURL"
+    private static let joinUntilKey = "joinUntil"
+
     /// Posted when the user taps an agent-task banner. `AppDelegate` observes
     /// it and summons the panel on its idle prompt, where the result card shows.
     static let agentTapped = Notification.Name("notchAgentNotificationTapped")
@@ -71,7 +78,9 @@ final class NotificationService: NSObject {
             let info = note.userInfo ?? [:]
             let category = info[Self.forwardedCategoryKey] as? String
             let raw = info[Self.threadIDKey] as? String
+            let join = Self.join(info)
             Task { @MainActor in
+                if let join { return Self.open(join, threadID: raw) }
                 Self.route(category: category, threadID: raw)
             }
         }
@@ -85,6 +94,19 @@ final class NotificationService: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
             NSApp.terminate(nil)
         }
+    }
+
+    /// The meeting a banner's Join was pressed for, from its `userInfo`.
+    private nonisolated static func join(_ info: [AnyHashable: Any]) -> MeetingJoin? {
+        guard let url = (info[joinURLKey] as? String).flatMap(URL.init(string:)),
+              let until = (info[joinUntilKey] as? String).flatMap(Double.init) else { return nil }
+        return MeetingJoin(url: url, until: Date(timeIntervalSince1970: until))
+    }
+
+    /// Join on a banner still in Notification Center after the meeting began
+    /// opens the conversation, like the banner itself.
+    private static func open(_ join: MeetingJoin, threadID: String?) {
+        if !join.start() { route(category: meetingCategory, threadID: threadID) }
     }
 
     /// Post the local tap notification that `AppDelegate` observes.
@@ -118,7 +140,7 @@ final class NotificationService: NSObject {
     func postAnswerReady(threadID: UUID, title: String?, question: String,
                          answer: String? = nil,
                          subtitle: String? = nil, silent: Bool = false,
-                         proactive: Bool = false) {
+                         proactive: Bool = false, join: MeetingJoin? = nil) {
         ensureAuthorization { [weak self] granted in
             guard granted, let self else { return }
             let content = UNMutableNotificationContent()
@@ -141,6 +163,16 @@ final class NotificationService: NSObject {
             }
             content.categoryIdentifier = Self.answerCategory
             content.userInfo = [Self.threadIDKey: threadID.uuidString]
+            if let join, join.open() {
+                content.categoryIdentifier = Self.meetingCategory
+                content.userInfo[Self.joinURLKey] = join.url.absoluteString
+                content.userInfo[Self.joinUntilKey] = String(join.until.timeIntervalSince1970)
+                // Now, so the button is in the app's current language.
+                self.center.setNotificationCategories([UNNotificationCategory(
+                    identifier: Self.meetingCategory,
+                    actions: [UNNotificationAction(identifier: Self.joinAction, title: L("meeting.join"))],
+                    intentIdentifiers: [])])
+            }
             content.sound = silent ? nil : .default
 
             // Immediate delivery (nil trigger). The id is the thread id so a
@@ -247,11 +279,16 @@ extension NotificationService: UNUserNotificationCenterDelegate {
         let content = response.notification.request.content
         let category = content.categoryIdentifier
         let raw = content.userInfo[Self.threadIDKey] as? String
+        let join = response.actionIdentifier == Self.joinAction ? Self.join(content.userInfo) : nil
         Task { @MainActor in
             if self.forwardsTaps {
                 // Hand the tap to the running copy, then quit this one.
                 var info: [String: String] = [Self.forwardedCategoryKey: category]
                 if let raw { info[Self.threadIDKey] = raw }
+                if let join {
+                    info[Self.joinURLKey] = join.url.absoluteString
+                    info[Self.joinUntilKey] = String(join.until.timeIntervalSince1970)
+                }
                 DistributedNotificationCenter.default().postNotificationName(
                     Self.forwardedTap, object: nil, userInfo: info,
                     deliverImmediately: true)
@@ -259,6 +296,11 @@ extension NotificationService: UNUserNotificationCenterDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                     NSApp.terminate(nil)
                 }
+                return
+            }
+            if let join {
+                Self.open(join, threadID: raw)
+                completionHandler()
                 return
             }
             // Agent-task banner: summon the panel and reopen the run's Recent

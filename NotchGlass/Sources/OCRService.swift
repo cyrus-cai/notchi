@@ -144,7 +144,7 @@ enum OCRService {
         let responseData: Data?
         let httpResponse: HTTPURLResponse?
         do {
-            let (data, response) = try await ProxyConfig.urlSession.data(for: request)
+            let (data, response) = try await RequestAudit.shared.data(for: request, as: .ocr)
             responseData = data
             httpResponse = response as? HTTPURLResponse
         } catch {
@@ -198,7 +198,7 @@ enum OCRService {
         let responseData: Data?
         let httpResponse: HTTPURLResponse?
         do {
-            let (data, response) = try await ProxyConfig.urlSession.data(for: request)
+            let (data, response) = try await RequestAudit.shared.data(for: request, as: .ocr)
             responseData = data
             httpResponse = response as? HTTPURLResponse
         } catch {

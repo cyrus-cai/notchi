@@ -1185,7 +1185,7 @@ struct InlineSettingsView: View {
         /// The sidebar row's glyph.
         var icon: PhosphorIcons.Mark {
             switch self {
-            case .model:      return PhosphorIcons.codeXml
+            case .model:      return PhosphorIcons.cpu
             case .chat:       return PhosphorIcons.messageCircle
             case .proactive:  return PhosphorIcons.activity
             case .memories:   return PhosphorIcons.brain
@@ -1207,13 +1207,13 @@ struct InlineSettingsView: View {
             switch self {
             case .model:
                 return ["nono.pricing.freeModels", "nono.credit", "model.chat", "model.provider", "model.label", "model.keys.section",
-                        "decision.title", "search.backend", "ocr.service", "voice.service"]
+                        "decision.title", "chat.imessageAgentRouting", "search.backend", "ocr.service", "voice.service"]
             case .chat:
-                return ["general.customInstructions", "chat.suggestFollowUp", "proactive.title",
-                        "pages.title", "mail.title", "phone.title", "capture.sources", "general.copySense"]
+                return ["proactive.title", "mail.title", "phone.title", "pages.title",
+                        "general.customInstructions", "chat.suggestFollowUp"]
             case .memories:
                 return ["memory.toggle", "clipboardHistory.toggle",
-                        "clipboardHistory.retention"]
+                        "clipboardHistory.retention", "general.copySense"]
             case .general:
                 return ["general.appLanguage", "general.launchAtLogin", "general.autoUpdate", "telegram.lid",
                         "general.outputFolder", "general.noteDestination", "permissions.title", "general.advanced", "network.proxy"]
@@ -1230,7 +1230,7 @@ struct InlineSettingsView: View {
                 return ["shortcuts.summon", "shortcuts.card", "shortcuts.screenshotGlobal",
                         "shortcuts.send", "shortcuts.cycleIntent", "shortcuts.recall",
                         "shortcuts.slash", "shortcuts.copyAnswer", "shortcuts.pin",
-                        "shortcuts.quote", "shortcuts.newChat", "shortcuts.picker"]
+                        "shortcuts.quote", "shortcuts.newChat", "shortcuts.picker", "shortcuts.sidebar"]
             case .channels:
                 return ["telegram.title", "signal.title"]
             case .privacy:
@@ -1402,6 +1402,9 @@ struct InlineSettingsView: View {
                         "提示词", "自定义指令", "回答偏好", "风格"]
             case "chat.suggestFollowUp":
                 return ["follow up", "next", "suggestions", "追问", "建议"]
+            case "chat.imessageAgentRouting":
+                return ["delegation", "delegate", "imessage", "messages", "instinct", "quest", "grok", "route", "routing", "agent", "jev",
+                        "委托", "委派", "短信", "路由", "直连", "透传"]
             case "proactive.title":
                 return ["proactive", "secretary", "collaborator", "nudge", "auto message", "briefing", "digest",
                         "主动消息", "主动提醒", "秘书", "合作者", "日报", "晚报"]
@@ -1500,6 +1503,8 @@ struct InlineSettingsView: View {
                 return ["quote", "reply", "selection", "引用", "选中"]
             case "shortcuts.newChat":
                 return ["new", "clear", "reset", "fresh", "新对话", "新建"]
+            case "shortcuts.sidebar":
+                return ["sidebar", "side bar", "threads", "toggle", "侧边栏", "側邊欄", "サイドバー", "사이드바"]
             case "shortcuts.picker":
                 return ["model", "agent", "switch", "选择模型", "切换模型"]
             case "telegram.title":
@@ -1732,6 +1737,12 @@ struct InlineSettingsView: View {
     /// `WeatherCity`'s storage; the row edits it in place.
     @AppStorage("weather.city") private var weatherCity: String = ""
     @AppStorage("jev.autoPin") private var jevAutoPinEnabled = false
+    @State private var detectedTextAgents: [TextAgentRegistry.DetectedAgent] = []
+    @State private var scanningTextAgents = false
+    @State private var messagesReadable = true
+    @State private var addingTextAgent = false
+    @State private var newTextAgentName = ""
+    @State private var newTextAgentHandle = ""
     @AppStorage("updater.autoUpdate") private var autoUpdate = true
 
     /// Live macOS authorization state for each protected capability the app
@@ -2351,10 +2362,10 @@ struct InlineSettingsView: View {
                         .transition(.opacity)
                     }
                 }
-                // Web search is the same question this pane already answers
-                // (which backend, and its key). Only the picked backend's key
-                // row shows: one pick, one field to fill.
-                settingsCard {
+                imessageAgentsSection
+                    .searchTarget("chat.imessageAgentRouting", active: highlightedSearchKey)
+                // Web search, OCR, and voice live together under Services.
+                settingsSection(L("model.group.services")) {
                     sourceHeading(L("search.backend"), info: L("search.hint"), own: selectedBackend != .notchi,
                                   notchi: { selectSearchBackend(.notchi) },
                                   byok: { selectSearchBackend(APIKeyStore.lastOwnSearchBackend) })
@@ -2379,8 +2390,7 @@ struct InlineSettingsView: View {
                         }
                         .transition(.opacity)
                     }
-                }
-                settingsCard {
+                    cardDivider
                     sourceHeading(L("ocr.service"), info: L("ocr.hint"), own: ocrBackend != .notchi,
                                   notchi: { selectOCRBackend(.notchi) },
                                   byok: { selectOCRBackend(APIKeyStore.lastOwnOCRBackend) })
@@ -2394,8 +2404,7 @@ struct InlineSettingsView: View {
                         }
                         .transition(.opacity)
                     }
-                }
-                settingsCard {
+                    cardDivider
                     settingRow(label: L("voice.service"), info: L("voice.hint")) {
                         GlassMenu(title: voiceBackendLabel(voiceBackend),
                                   items: APIKeyStore.VoiceBackend.allCases.map { backend in
@@ -2409,21 +2418,8 @@ struct InlineSettingsView: View {
             case .license:
                 licensePane
             case .chat:
-                // Four cards: how Notchi answers and follows up, proactive
-                // initiative, tools it can publish or run with, and what
-                // triggers a chat from copied text.
-                settingsSection(L("chat.group.answers")) {
-                    customInstructionsRow
-                        .searchTarget("general.customInstructions", active: highlightedSearchKey)
-                    cardDivider
-                    suggestFollowUpRow
-                        .searchTarget("chat.suggestFollowUp", active: highlightedSearchKey)
-                }
                 proactiveSection
-                settingsSection(L("chat.group.tools")) {
-                    pagesRow
-                        .searchTarget("pages.title", active: highlightedSearchKey)
-                    cardDivider
+                settingsSection(L("chat.group.identity")) {
                     mailSection
                         .searchTarget("mail.title", active: highlightedSearchKey)
                         // Here, not on the phone row: that row is absent until
@@ -2434,6 +2430,10 @@ struct InlineSettingsView: View {
                         phoneSection
                             .searchTarget("phone.title", active: highlightedSearchKey)
                     }
+                }
+                settingsSection(L("chat.group.cloud")) {
+                    pagesRow
+                        .searchTarget("pages.title", active: highlightedSearchKey)
                     if DebugFeatureFlags.cloudMachine {
                         cardDivider
                         cloudMachineSection
@@ -2444,20 +2444,22 @@ struct InlineSettingsView: View {
                 //     .settingsCaption()
                 //     .padding(.top, 2)
                 // mcpSection
-                settingsSection(L("capture.sources"), searchKey: "capture.sources") {
-                    copySenseRow
-                        .searchTarget("general.copySense", active: highlightedSearchKey)
+                settingsSection(L("chat.group.answers")) {
+                    customInstructionsRow
+                        .searchTarget("general.customInstructions", active: highlightedSearchKey)
+                    cardDivider
+                    suggestFollowUpRow
+                        .searchTarget("chat.suggestFollowUp", active: highlightedSearchKey)
                 }
             case .proactive:
                 proactivePane
             case .memories:
-                // One card: what Notchi writes about you, then the text you
-                // copied, as it was.
                 settingsCard {
                     memoryEnableRow
                         .searchTarget("memory.toggle", active: highlightedSearchKey)
+                }
+                settingsSection(L("memory.group.clipboard")) {
                     if ClipboardHistory.available {
-                        cardDivider
                         clipboardHistoryRow
                             .searchTarget("clipboardHistory.toggle", active: highlightedSearchKey)
                         if clipboardHistory.enabled {
@@ -2467,7 +2469,10 @@ struct InlineSettingsView: View {
                                     .searchTarget("clipboardHistory.retention", active: highlightedSearchKey)
                             }
                         }
+                        cardDivider
                     }
+                    copySenseRow
+                        .searchTarget("general.copySense", active: highlightedSearchKey)
                 }
                 // memoryImportSection
                 //     .task {
@@ -2755,7 +2760,7 @@ struct InlineSettingsView: View {
                 selection: licenseOfferOpen && heldLicense
                     ? .license
                     : Section.sidebarCases.first { section == $0 || section.parent == $0 },
-                title: { $0 == .license ? L("license.state.activated") : $0.title },
+                title: { $0 == .license ? L("license.label") : $0.title },
                 badge: { _ in nil },
                 onSelect: { $0 == .license ? openLicenseOffer() : showSection($0) },
                 vertical: true,
@@ -3033,7 +3038,7 @@ struct InlineSettingsView: View {
                 HistorySearchField(text: $settingsQuery,
                                    placeholder: L("settings.search"),
                                    fontSize: SettingsType.label + metrics.typeBump,
-                                   focusTrigger: settingsSearchFocus,
+                                   focusTrigger: settingsSearchFocus && !measuring,
                                    onSubmit: {
                                        if let first = settingsSearchHits.first?.hits.first {
                                            openSearchHit(first)
@@ -3046,6 +3051,13 @@ struct InlineSettingsView: View {
         .frame(height: 30)
         .contentShape(Capsule(style: .continuous))
         .onTapGesture { settingsSearchFocus = true }
+        // ⌘F in the Notchi window. Off and on: the field takes the caret when
+        // this turns true, and it stays true after the caret has left.
+        .onReceive(NotificationCenter.default.publisher(for: .settingsSearchRequested)) { _ in
+            guard inWindow, !measuring else { return }
+            settingsSearchFocus = false
+            DispatchQueue.main.async { settingsSearchFocus = true }
+        }
         .onExitCommand { settingsQuery = "" }
         .overlay(alignment: .topLeading) {
             if !measuring && !settingsQuery.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -3245,7 +3257,7 @@ struct InlineSettingsView: View {
                 PhosphorIcon(mark: s.icon, size: iconSize)
                     .padding(.trailing, 3)
             }
-            Text(s == .license ? L("license.state.activated") : s.title)
+            Text(s == .license ? L("license.label") : s.title)
                 .modifier(SettingsTypeFont(size: SettingsType.label))
                 .lineLimit(1)
                 .layoutPriority(1)
@@ -3258,11 +3270,10 @@ struct InlineSettingsView: View {
         }
     }
 
-    /// The pinned license entry: "Activated" once this account holds a license
-    /// or is included, "License" otherwise.
+    /// The pinned license entry. Its page says whether the license is active.
     private func sidebarLicenseItem(measuring: Bool) -> some View {
         SidebarItem(
-            title: license.showsHeldLicense ? L("license.state.activated") : L("license.label"),
+            title: L("license.label"),
             icon: Section.license.icon,
             selected: licenseOfferOpen,
             selection: measuring ? nil : sidebarSelection,
@@ -3532,12 +3543,12 @@ struct InlineSettingsView: View {
             let bump: CGFloat = windowPane != nil ? 0.5 : 0
             return VStack(alignment: .leading, spacing: 2) {
                 Text(L("paidCutoff.sidebar.title"))
-                    .font(.sf(11.5 + bump, weight: .medium))
+                    .font(.sf(11.5 + bump))
                     .foregroundStyle(hovering ? Tokens.text1 : Tokens.text2)
                     .lineLimit(1)
                 Text(Self.markdownText(L("paidCutoff.sidebar.subtitle")))
                     .font(.sf(9.5 + bump))
-                    .foregroundStyle(hovering ? Tokens.text3 : Tokens.text4)
+                    .foregroundStyle(hovering ? Tokens.text2 : Tokens.text3)
                     .lineSpacing(1.5)
                     .lineLimit(2)
                     .minimumScaleFactor(0.88)
@@ -5240,19 +5251,14 @@ struct InlineSettingsView: View {
 
     /// The balance. Opened from the prompt's grant chip, the figure starts at
     /// the balance before the grant and rolls up to the current one (see
-    /// `NoNoAccount.claimGrant`). The animation has to ride the Text itself
-    /// for `numericText` to fire (see `StatsFigure`). `prominent` is the
+    /// `NoNoAccount.claimGrant`). `prominent` is the
     /// Balances page's own figure; the Model pane's entry row draws it lighter.
     private func nonoFigure(_ snapshot: NoNoAccount.Snapshot, prominent: Bool) -> some View {
         let shownUSD = nono.rollFromUSD ?? snapshot.credit.remainingUSD
-        return Text(Self.money(shownUSD))
-            .font(.sf(prominent ? Tokens.TypeSize.form + 1 : Tokens.TypeSize.form))
+        let size = prominent ? Tokens.TypeSize.form + 1 : Tokens.TypeSize.form
+        return LiquidGlassCounter(text: Self.money(shownUSD), value: shownUSD, follow: true,
+                                  size: size, font: .sf(size))
             .foregroundStyle(prominent ? Tokens.text1 : Tokens.text2)
-            .monospacedDigit()
-            .contentTransition(.numericText(value: shownUSD))
-            .animation(reduceMotion ? nil : .snappy(duration: 0.6), value: shownUSD)
-            .lineLimit(1)
-            .fixedSize()
             .task(id: nono.rollFromUSD != nil) {
                 guard nono.rollFromUSD != nil else { return }
                 // Let the settings pane finish opening so the roll is seen.
@@ -6018,6 +6024,7 @@ struct InlineSettingsView: View {
                     .accessibilityLabel(L("commandcode.action.redetect"))
                 }
             }
+            .frame(minHeight: metrics.rowMinHeight)
 
             // Chat needs only the sign-in; the CLI matters for agent tasks alone.
             // An install that crashes on launch is neither missing nor working, so it
@@ -7600,7 +7607,7 @@ struct InlineSettingsView: View {
             .padding(.vertical, metrics.cardRowGap)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                SettingsCardSurface(shape: RoundedRectangle(cornerRadius: metrics.cardRadius, style: .continuous))
+                LGFrostedCardSurface(cornerRadius: metrics.cardRadius)
             }
     }
 
@@ -7629,7 +7636,7 @@ struct InlineSettingsView: View {
                 .padding(.vertical, 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background {
-                    SettingsCardSurface(shape: RoundedRectangle(cornerRadius: metrics.cardRadius, style: .continuous))
+                    LGFrostedCardSurface(cornerRadius: metrics.cardRadius)
                 }
         } else {
             LiquidGlassButtonGroup(orientation: .vertical, cornerRadius: 20,
@@ -7872,6 +7879,182 @@ struct InlineSettingsView: View {
         }
     }
 
+    private var imessageAgentsSection: some View {
+        settingsSection(L("chat.imessageAgentRouting")) {
+            HStack(alignment: .center, spacing: 10) {
+                Text(L("chat.imessageAgentRouting.hint"))
+                    .settingsDescription()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                SettingsButton(title: L("chat.imessageAgentRouting.add"), variant: .secondary, size: .sm) {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        addingTextAgent.toggle()
+                    }
+                }
+            }
+            if addingTextAgent {
+                cardDivider
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField(L("chat.imessageAgentRouting.namePlaceholder"), text: $newTextAgentName)
+                            .textFieldStyle(.plain)
+                            .font(.sf(Tokens.TypeSize.form))
+                            .foregroundStyle(Tokens.text1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Tokens.wellFill))
+                        TextField(L("chat.imessageAgentRouting.handlePlaceholder"), text: $newTextAgentHandle)
+                            .textFieldStyle(.plain)
+                            .font(.sf(Tokens.TypeSize.form))
+                            .foregroundStyle(Tokens.text1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Tokens.wellFill))
+                    }
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
+                        SettingsButton(title: L("textAgent.authorize.cancel"), variant: .secondary, size: .sm) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                addingTextAgent = false
+                                newTextAgentName = ""
+                                newTextAgentHandle = ""
+                            }
+                        }
+                        SettingsButton(title: L("chat.imessageAgentRouting.save"), variant: .primary, size: .sm) {
+                            let name = newTextAgentName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let handle = newTextAgentHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !name.isEmpty, !handle.isEmpty else { return }
+                            _ = TextAgentRegistry.connect(id: name, title: name, handle: handle)
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                addingTextAgent = false
+                                newTextAgentName = ""
+                                newTextAgentHandle = ""
+                            }
+                            model.refreshTextAgentRoutingNow()
+                            Task { await reloadDetectedTextAgents(promptContacts: false) }
+                        }
+                    }
+                }
+            }
+            if detectedTextAgents.isEmpty {
+                cardDivider
+                HStack(alignment: .center, spacing: 8) {
+                    Text(scanningTextAgents ? L("telegram.checking") : L("chat.imessageAgentRouting.empty"))
+                        .settingsDescription()
+                    Spacer(minLength: 8)
+                    if !scanningTextAgents {
+                        UnderlineLink(title: L("chat.imessageAgentRouting.scan")) {
+                            Task { await reloadDetectedTextAgents(promptContacts: true) }
+                        }
+                    }
+                }
+            } else {
+                ForEach(detectedTextAgents) { agent in
+                    cardDivider
+                    imessageAgentRow(agent)
+                }
+            }
+            if !messagesReadable && !detectedTextAgents.isEmpty {
+                cardDivider
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.sf(Tokens.TypeSize.meta, weight: .medium))
+                        .foregroundStyle(Tokens.danger)
+                    Text(L("chat.imessageAgentRouting.needsAccess"))
+                        .font(.sf(Tokens.TypeSize.meta))
+                        .foregroundStyle(Tokens.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .task { await reloadDetectedTextAgents(promptContacts: false) }
+    }
+
+    private func imessageAgentRow(_ agent: TextAgentRegistry.DetectedAgent) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Group {
+                if let data = agent.avatarData, let image = NSImage(data: data) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                } else {
+                    Text(String(agent.title.prefix(1)).uppercased())
+                        .font(.sf(11, weight: .semibold))
+                        .foregroundStyle(Tokens.text2)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Tokens.wellFill)
+                }
+            }
+            .frame(width: 28, height: 28)
+            .clipShape(Circle())
+            .overlay(Circle().strokeBorder(Tokens.ink.opacity(0.08), lineWidth: 0.5))
+            .opacity(agent.isDisabled ? 0.45 : 1)
+            VStack(alignment: .leading, spacing: metrics.labelNoteSpacing) {
+                Text(agent.title)
+                    .modifier(SettingsTypeFont(size: SettingsType.label))
+                    .foregroundStyle(agent.isDisabled ? Tokens.text3 : Tokens.text1)
+                    .lineLimit(1)
+                Text(Self.formattedAgentHandle(agent.handle))
+                    .settingsDescription()
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 10) {
+                if agent.isDisabled {
+                    Text(L("chat.imessageAgentRouting.disabled"))
+                        .font(.sf(Tokens.TypeSize.meta))
+                        .foregroundStyle(Tokens.text3)
+                    UnderlineLink(title: L("chat.imessageAgentRouting.enable")) {
+                        Haptics.levelChange()
+                        TextAgentEndpoint(id: agent.id, title: agent.title, aliases: []).setDisabled(false)
+                        Task { await reloadDetectedTextAgents(promptContacts: false) }
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Tokens.accent)
+                            .frame(width: 6, height: 6)
+                        Text(L("decision.test.ok"))
+                            .font(.sf(Tokens.TypeSize.meta))
+                            .foregroundStyle(Tokens.text2)
+                    }
+                    UnderlineLink(title: L("chat.imessageAgentRouting.disable")) {
+                        Haptics.levelChange()
+                        TextAgentEndpoint(id: agent.id, title: agent.title, aliases: []).setDisabled(true)
+                        Task { await reloadDetectedTextAgents(promptContacts: false) }
+                    }
+                }
+                if agent.isCustom {
+                    UnderlineLink(title: L("chat.imessageAgentRouting.remove")) {
+                        Haptics.levelChange()
+                        TextAgentRegistry.removeCustom(id: agent.id)
+                        Task { await reloadDetectedTextAgents(promptContacts: false) }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func formattedAgentHandle(_ raw: String) -> String {
+        let digits = raw.filter(\.isNumber)
+        if raw.hasPrefix("+1"), digits.count == 11 {
+            let a = digits.dropFirst(1).prefix(3)
+            let b = digits.dropFirst(4).prefix(3)
+            let c = digits.dropFirst(7).prefix(4)
+            return "+1 (\(a)) \(b)-\(c)"
+        }
+        return raw
+    }
+
+    private func reloadDetectedTextAgents(promptContacts: Bool) async {
+        scanningTextAgents = true
+        let found = await TextAgentRegistry.detectAvailable(promptContacts: promptContacts)
+        let readable = await Task.detached(priority: .utility) { TextAgentStore.canRead() }.value
+        detectedTextAgents = found
+        messagesReadable = readable
+        scanningTextAgents = false
+    }
+
     /// Standalone Proactive section in Agent, parallel with Answers and Tools:
     /// role/level, decoupled connectors with low-connector notice, and usage.
     private var proactiveSection: some View {
@@ -7895,8 +8078,8 @@ struct InlineSettingsView: View {
                                 Text(L("proactive.sources.title"))
                                     .modifier(SettingsTypeFont(size: SettingsType.label))
                                     .foregroundStyle(Tokens.text1)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                Image(icon: "chevron.right")
+                                    .font(.sf(11, weight: .semibold))
                                     .foregroundStyle(proactiveSourcesOpen ? Tokens.text1 : Tokens.text3)
                                     .rotationEffect(.degrees(proactiveSourcesOpen ? 90 : 0))
                             }
@@ -7992,6 +8175,7 @@ struct InlineSettingsView: View {
     private func proactiveSourceRow(_ source: ProactiveSource) -> some View {
         let subtitle: String = {
             if let note = source.statusNote { return note }
+            if source.scansInBackground, let note = proactive.failureNote(source.id) { return note }
             return source.scansInBackground
                 ? L("proactive.sources.cap.scan")
                 : L("proactive.sources.cap.tools")
@@ -8677,6 +8861,9 @@ struct InlineSettingsView: View {
                             .foregroundStyle(Tokens.text1)
                             .lineLimit(1)
                         SettingsBadge(text: L("signal.tag"), variant: .secondary)
+                            // Taller than the name; the line keeps the name's
+                            // height, as in the other channel rows.
+                            .frame(height: 0)
                     }
                     if case .connected(let account) = signal.state {
                         HStack(spacing: 12) {
@@ -10653,30 +10840,10 @@ struct InlineSettingsView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .background {
-                let tint = PromptShortcutCardPalette.light(binding.paletteSeed ?? binding.id.uuidString)
-                shape
-                    .fill(.ultraThinMaterial)
-                    .overlay(shape.fill(tint.opacity(hovered ? 0.14 : 0.08)))
-                    .overlay(
-                        shape.fill(
-                            LinearGradient(
-                                colors: [Color.white.opacity(hovered ? 0.14 : 0.08), .clear],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                    )
-                    .overlay(
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(hovered ? 0.36 : 0.22), tint.opacity(hovered ? 0.35 : 0.18)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.75
-                        )
-                    )
-                    .shadow(color: .black.opacity(hovered ? 0.14 : 0.06), radius: hovered ? 10 : 5, y: hovered ? 4 : 2)
+                // The action's colour is the card's `tintColor`.
+                LGFrostedCardSurface(cornerRadius: Tokens.Radius.menu,
+                                     tint: PromptShortcutCardPalette.light(binding.paletteSeed ?? binding.id.uuidString),
+                                     tintAmount: hovered ? 0.24 : 0.16)
             }
             .scaleEffect(hovered ? 1.03 : 1.0)
             .animation(.spring(response: 0.32, dampingFraction: 0.62), value: hovered)
@@ -10693,10 +10860,11 @@ struct InlineSettingsView: View {
                 if promptShortcuts.first?.id != binding.id {
                     list.append(.item(
                         title: L("shortcuts.promptAction.moveToFront"),
-                        systemImage: "arrow.up.to.line",
+                        systemImage: "arrow.up",
                         action: { movePromptShortcutToFront(binding.id) }
                     ))
                 }
+                if !list.isEmpty { list.append(.separator()) }
                 list.append(.item(
                     title: L("shortcuts.promptAction.delete"),
                     systemImage: "trash",
@@ -11319,13 +11487,13 @@ struct InlineSettingsView: View {
                 entries: {
                     let title = L("general.shortcut.disable")
                     if target == .summon, summonHotKey.enabled {
-                        return [.item(title: title) { disableSummonHotKey() }]
+                        return [.item(title: title, systemImage: "xmark") { disableSummonHotKey() }]
                     }
                     if target == .card, cardHotKey.enabled {
-                        return [.item(title: title) { commitCardHotKey(.cardDefaultConfig) }]
+                        return [.item(title: title, systemImage: "xmark") { commitCardHotKey(.cardDefaultConfig) }]
                     }
                     if target == .screenshot, screenshotHotKey.enabled {
-                        return [.item(title: title) { disableScreenshotHotKey() }]
+                        return [.item(title: title, systemImage: "xmark") { disableScreenshotHotKey() }]
                     }
                     return []
                 },
@@ -13244,7 +13412,6 @@ struct AmountStepper: View {
     /// The model detail card pushes it in: `onHover` is dead beside a tracking menu.
     var lit: Bool? = nil
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
 
@@ -13276,16 +13443,10 @@ struct AmountStepper: View {
     var body: some View {
         HStack(spacing: 0) {
             button("minus", enabled: value > range.lowerBound) { nudge(-1) }
-            Text(InlineSettingsView.money(value))
-                .font(.brand(13))
+            LiquidGlassCounter(text: InlineSettingsView.money(value), value: value, follow: true,
+                               size: 13, font: .brand(13))
                 .foregroundStyle(Tokens.text1)
                 .frame(width: 54, alignment: .center)
-                // The same digit roll the Stats figures and the island's running
-                // chip use. The animation has to ride the Text for
-                // `numericText` to fire; on the enclosing stack it only moves
-                // the layout, and one string cuts to another.
-                .contentTransition(.numericText(value: value))
-                .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: value)
             button("plus", enabled: value < range.upperBound) { nudge(1) }
         }
         .frame(height: 30)
@@ -13328,14 +13489,12 @@ private enum SettingsType {
 /// stacking live backdrop glass layers inside a masked ScrollView stalls
 private struct SettingsTypeFont: ViewModifier {
     var size: CGFloat
-    var panelWeight: Font.Weight = .regular
-    var windowWeight: Font.Weight = .regular
     @Environment(\.settingsWindowPaneHeight) private var windowPane
 
     func body(content: Content) -> some View {
         let inWindow = windowPane != nil
         return content.font(.sf(size + (inWindow ? SettingsMetrics.window.typeBump : 0),
-                                weight: inWindow ? windowWeight : panelWeight))
+                                weight: .regular))
     }
 }
 
@@ -13344,8 +13503,7 @@ private struct SettingsHeadingStyle: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .modifier(SettingsTypeFont(size: windowPane != nil ? SettingsType.label : SettingsType.heading,
-                                       windowWeight: .semibold))
+            .modifier(SettingsTypeFont(size: windowPane != nil ? SettingsType.label : SettingsType.heading))
             .foregroundStyle(Tokens.text2)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -13353,8 +13511,8 @@ private struct SettingsHeadingStyle: ViewModifier {
 
 private extension View {
     /// A group heading, always sentence case — the app's copy is written that
-    /// way. In the window it is the rows' size, heavier and dimmer, under the
-    /// page's own title.
+    /// way. In the window it is the rows' size and dimmer, under the page's
+    /// own title.
     func settingsHeading() -> some View {
         modifier(SettingsHeadingStyle())
     }
@@ -13442,6 +13600,7 @@ struct SettingInfoPopover<Content: View>: View {
     var hit: CGFloat = 20
     @ViewBuilder var content: () -> Content
 
+    @Environment(\.colorScheme) private var scheme
     @State private var showing = false
     @State private var hovering = false
 
@@ -13457,13 +13616,17 @@ struct SettingInfoPopover<Content: View>: View {
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: Tokens.hoverFade), value: hovering)
         .holdsPanelWhilePresented(showing)
-        .popover(isPresented: $showing, arrowEdge: .bottom) {
-            LiquidGlassPopupChrome(cornerRadius: 22) {
+        // Grown out of the mark in a window of its own, as the menus are: a system popover
+        // drew its own frame and arrow round the glass.
+        .modifier(MenuCardWindow(open: showing, onDismiss: { _ in showing = false }, card: {
+            AnyView(LiquidGlassPopupChrome {
                 content()
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
             }
-        }
+            .environment(\.colorScheme, scheme))
+        }))
+        .environment(\.menuCardLight, scheme == .light)
     }
 }
 
@@ -13480,7 +13643,7 @@ struct TokenBreakdown: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(L("proactive.usage.breakdown.title"))
-                    .font(.sf(Tokens.TypeSize.label, weight: .medium))
+                    .font(.sf(Tokens.TypeSize.label))
                 Spacer(minLength: 12)
                 Text(StatsFormat.compact(usage.totalTokens))
                     .font(.sf(Tokens.TypeSize.label))
@@ -13568,7 +13731,9 @@ struct UnderlineLink: View {
             label
                 .underline(hovering)
                 .lineLimit(1)
-                .foregroundStyle(hovering ? Tokens.text1 : Tokens.text3)
+                // Full ink: these sit in lines of `text3` facts (an account, a
+                // handle), and in the same grey they read as one more fact.
+                .foregroundStyle(Tokens.text1)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain).exemptsDoubleClickPin()
@@ -13698,7 +13863,10 @@ private struct AcknowledgementsList: View {
             get: { open == credit.id },
             set: { open = $0 ? credit.id : nil }
         )
-        return LiquidGlassAccordion(variant: .tiles, horizontalPadding: SettingsMetrics.cardInset, isOpen: binding) {
+        return LiquidGlassAccordion(variant: .tiles, horizontalPadding: SettingsMetrics.cardInset, isOpen: binding, onHover: { inside in
+            if inside { hovered = credit.id }
+            else if hovered == credit.id { hovered = nil }
+        }) {
             HStack(spacing: 8) {
                 Image(icon: "chevron.right")
                     .font(.sf(Tokens.TypeSize.badge, weight: .regular))
@@ -13734,10 +13902,6 @@ private struct AcknowledgementsList: View {
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
-            .onHover { inside in
-                if inside { hovered = credit.id }
-                else if hovered == credit.id { hovered = nil }
-            }
         } content: {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 14) {
@@ -13784,7 +13948,7 @@ private struct NonoPrivacyNote: View {
         VStack(alignment: .leading, spacing: 6) {
             group("route", count: 3)
             group("stored", count: 5)
-            group("sent", count: 5)
+            group("sent", count: 6)
             group("thirdParty", count: 3)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -13801,10 +13965,13 @@ private struct NonoPrivacyNote: View {
                 else { expanded.remove(key) }
             }
         )
-        LiquidGlassAccordion(variant: .tiles, horizontalPadding: SettingsMetrics.cardInset, isOpen: binding) {
+        LiquidGlassAccordion(variant: .tiles, horizontalPadding: SettingsMetrics.cardInset, isOpen: binding, onHover: { inside in
+            if inside { hovered = key }
+            else if hovered == key { hovered = nil }
+        }) {
             HStack(spacing: 8) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10.5, weight: .semibold))
+                Image(icon: "chevron.right")
+                    .font(.sf(11, weight: .semibold))
                     .foregroundStyle(isOpen || isHover ? Tokens.text1 : Tokens.text3)
                     .rotationEffect(.degrees(isOpen ? 90 : 0))
                 Text(L("nono.privacy.\(key).title"))
@@ -13814,10 +13981,6 @@ private struct NonoPrivacyNote: View {
                 Spacer(minLength: 8)
             }
             .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
-            .onHover { inside in
-                if inside { hovered = key }
-                else if hovered == key { hovered = nil }
-            }
         } content: {
             VStack(alignment: .leading, spacing: 9) {
                 ForEach(1...count, id: \.self) { i in
@@ -13835,6 +13998,7 @@ private struct NonoPrivacyNote: View {
         ("OpenAI", URL(string: "https://openai.com/policies/privacy-policy")!),
         ("Stripe", URL(string: "https://stripe.com/privacy")!),
         ("Composio", URL(string: "https://composio.dev/privacy")!),
+        ("Deepgram", URL(string: "https://deepgram.com/privacy")!),
     ]
 
     private func paragraph(_ text: String, emphasized: Bool = false) -> some View {
@@ -14078,12 +14242,11 @@ private struct GlassMenuCard: View {
                         .padding(.bottom, 3)
                 }
                 MenuCardRow(title: item.title,
-                            emphasized: true,
                             selected: item.selected,
                             haptic: false,
                             action: { pick(index) })
                     .disabled(item.disabled)
-                    .opacity(item.disabled ? 0.5 : (itemsRevealed ? 1 : 0))
+                    .opacity(item.disabled ? 0.4 : (itemsRevealed ? 1 : 0))
                     .offset(y: itemsRevealed ? 0 : 6)
                     .animation(
                         // glass-popup.tsx: `--glass-in` rises linearly over GOOEY.itemsFade,
@@ -14166,7 +14329,7 @@ private struct PickerCard<Content: View>: View {
                     .animation(.spring(response: 0.34, dampingFraction: 0.72), value: selected)
                     .animation(.spring(response: 0.28, dampingFraction: 0.78), value: hovering)
                 Text(label)
-                    .font(.sf(Tokens.TypeSize.meta, weight: selected ? .medium : .regular))
+                    .font(.sf(Tokens.TypeSize.meta, weight: .regular))
                     .foregroundStyle(selected ? Tokens.text1 : Tokens.text3)
                     .lineLimit(1)
             }

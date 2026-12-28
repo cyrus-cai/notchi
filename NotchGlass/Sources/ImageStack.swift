@@ -642,6 +642,8 @@ private struct ImageLightbox: View {
                             }
                         }
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture {}
                 }
             }
             .padding(16)
@@ -735,6 +737,8 @@ private struct ImageLightbox: View {
                         .strokeBorder(Tokens.hairline, lineWidth: 0.5)
                 )
                 .shadow(color: .black.opacity(colorScheme == .light ? 0.18 : 0.45), radius: 24, y: 10)
+                .contentShape(RoundedRectangle.window)
+                .onTapGesture {}
         } else {
             ProgressView().controlSize(.small).tint(.white.opacity(0.4))
         }

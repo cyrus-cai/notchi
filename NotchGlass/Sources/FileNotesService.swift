@@ -128,6 +128,38 @@ enum FileNotesService {
         }
     }
 
+    /// Copies `pictures` into the notes folder, named after the time they came.
+    /// Returns the names of those copied.
+    static func keepPictures(_ pictures: [URL]) async -> [String] {
+        let folder = folderPath
+        return await withCheckedContinuation { cont in
+            queue.async {
+                let fm = FileManager.default
+                let dir = URL(fileURLWithPath: folder, isDirectory: true)
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let now = Date()
+                let stamp = dayStamp(now) + "-" + timeStamp(now).replacingOccurrences(of: ":", with: "")
+                var names: [String] = []
+                var number = 1
+                for picture in pictures {
+                    let ext = picture.pathExtension.isEmpty ? "jpg" : picture.pathExtension.lowercased()
+                    while fm.fileExists(atPath: dir.appendingPathComponent("\(stamp)-\(number).\(ext)").path) { number += 1 }
+                    let name = "\(stamp)-\(number).\(ext)"
+                    if (try? fm.copyItem(at: picture, to: dir.appendingPathComponent(name))) != nil { names.append(name) }
+                }
+                cont.resume(returning: names)
+            }
+        }
+    }
+
+    /// Takes back pictures `keepPictures` copied for a note that was not written.
+    static func dropPictures(_ names: [String]) {
+        let dir = URL(fileURLWithPath: folderPath, isDirectory: true)
+        queue.async {
+            for name in names { try? FileManager.default.removeItem(at: dir.appendingPathComponent(name)) }
+        }
+    }
+
     /// Reveal the notes folder in Finder — the no-deep-link fallback for file-mode
     /// captures (mirrors `openApp("com.apple.Notes")` on the Apple Notes side).
     /// Creates the folder first so the jump can't dead-end on a missing target.

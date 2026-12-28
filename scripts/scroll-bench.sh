@@ -10,8 +10,13 @@
 #   PUSH=resize scripts/scroll-bench.sh flick  # the window changing height while the list moves
 #   PUSH=beside scripts/scroll-bench.sh sidebar  # a stroke on the blank window beside the messages
 #   scripts/scroll-bench.sh island          # the island opening, pulling into the thread and closing (CYCLES, default 3)
+#   SAMPLE=closeThread OUT=/tmp/x scripts/scroll-bench.sh island  # a call graph of that phase, at /tmp/x.<cycle>.sample
 #   SET=pages scripts/scroll-bench.sh island  # the model menu, Settings and the side page opening and closing
+#   FRAMES=<dir> SPAN=420 WIDTH=1080 SET=light scripts/scroll-bench.sh grow  # pictures of the Notchi window growing out of the card
 #   scripts/scroll-bench.sh changes         # the model changing CHURN times a second (default 20) with nothing open
+#   CHURN=30 scripts/scroll-bench.sh stream  # an answer arriving, written to the thread CHURN times a second (default 4)
+#   scripts/scroll-bench.sh save            # one save of the archive with the main thread on screen, in ms (temporary folder)
+#   scripts/scroll-bench.sh firstshow       # bubbles in view without their glass when the Notchi window first comes up
 #   FRAMES=<dir> scripts/scroll-bench.sh shots  # pictures of the list at five places
 #
 # Environment: SURFACE=window|card|notch (default window; card is the same list
@@ -25,6 +30,8 @@
 # frame pacing or the window server.
 set -u
 WAIT=$(( (${SECS:-8} + 22) * 4 ))
+# A cycle of the island takes 8 s, and one of its pages 12.
+case " $* " in *" island "*) WAIT=$(( (${CYCLES:-3} * 13 + 10) * 4 )) ;; esac
 MODES=("$@")
 [ ${#MODES[@]} -eq 0 ] && MODES=(steady flick)
 pgrep -x Notchi >/dev/null || { echo "Notchi is not running" >&2; exit 1; }
@@ -35,9 +42,9 @@ if [ ! -x "$POST" ] || [ "$SRC" -nt "$POST" ]; then
 fi
 for _ in $(seq 1 "${RUNS:-1}"); do
   for mode in "${MODES[@]}"; do
-    out=$(mktemp)
+    out="${OUT:-$(mktemp)}"
     rm -f "$out"
-    "$POST" out="$out" mode="$mode" surface="${SURFACE:-window}" span="${SPAN:-}" churn="${CHURN:-}" rest="${REST:-}" width="${WIDTH:-}" frames="${FRAMES:-}" secs="${SECS:-8}" cycles="${CYCLES:-}" set="${SET:-}" nap="${NAP:-}" push="${PUSH:-}" \
+    "$POST" out="$out" mode="$mode" surface="${SURFACE:-window}" span="${SPAN:-}" churn="${CHURN:-}" rest="${REST:-}" width="${WIDTH:-}" frames="${FRAMES:-}" secs="${SECS:-8}" cycles="${CYCLES:-}" set="${SET:-}" sample="${SAMPLE:-}" log="${LOG:-}" speed="${SPEED:-}" nap="${NAP:-}" push="${PUSH:-}" \
       table="${TABLE:-1}" native="${NATIVE:-1}" tuck="${TUCK:-1}"
     for _ in $(seq 1 "$WAIT"); do [ -s "$out" ] && break; sleep 0.25; done
     cat "$out" 2>/dev/null || echo "mode=$mode error=timeout (is the running Notchi a Debug build with OffscreenScrollBench?)"

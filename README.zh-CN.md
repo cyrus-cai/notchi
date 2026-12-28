@@ -51,7 +51,7 @@ brew install --cask cyrus-cai/lofi-lab/notchi
 
 <img src=".github/shots/site/hero/agent.jpg" width="860" alt="An agent task typed into the notch, with the folder and model chips" />
 
-**审计** — 查看 Notchi 发出的每个请求
+**审计** — 查看 Notchi 发给模型和其他所列服务的请求
 
 <img src=".github/shots/site/hero/audit.jpg" width="860" alt="Settings → Audit, listing a request sent to the user’s own provider" />
 
@@ -60,7 +60,7 @@ brew install --cask cyrus-cai/lofi-lab/notchi
 - **数据留在本机** — 对话和记忆仅存于本机
 - **无需注册** — 无需邮箱和密码
 - **自带 API Key** — 支持直连模型服务商，不经过 Notchi
-- **请求可审计** — 「设置 → 审计」列出 Notchi 发出的每个请求
+- **请求可审计** — 「设置 → 隐私 → 审计」列出发给模型的请求，以及文字识别、语音输入、更新、Telegram 和飞书的请求
 
 [在 GitHub 上开源 ↗](https://github.com/cyrus-cai/notchi) · [隐私政策 →](https://notch.website/privacy)
 

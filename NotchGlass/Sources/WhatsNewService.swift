@@ -131,6 +131,33 @@ final class WhatsNewService: ObservableObject {
     /// version first. Each string is one bullet; no leading `•`.
     private static let bundled: [Entry] = [
         Entry(
+            version: "0.9.80",
+            date: "2026-12-28",
+            features: [
+                "Connect built-in or custom iMessage AI agents in Settings → Chat to message them with @agent or let Notchi route matching requests automatically after a one-time authorization.",
+                "Calendar reminders for Zoom, Google Meet, Teams, Webex, Feishu, and Tencent Meeting now show a one-click Join button on the banner and under the message until the meeting starts.",
+                "Timed-out confirmations stay under the message and in the sidebar's Approvals tab for 24 hours so you can continue or dismiss them later.",
+                "Drag files or photos into the Notchi window to attach them, or drag a folder to start a task in that folder.",
+                "Settings → Privacy → Audit now includes an Other services lane covering text recognition, voice input, updates, Telegram, and Feishu requests.",
+                "Scheduled actions persist across restarts and report when they finish, fail, or miss their time, and background shell commands report their results in the conversation when done.",
+                "Proactive check entries in the sidebar let you inspect and remove any memories they added, and published pages now confirm before deleting and report visibility or delete status.",
+            ],
+            improvements: [
+                "The menu bar card now folds out of and back into the menu bar icon, opening the Notchi window uses a genie transition from the card or notch, and the sidebar uses a draggable Liquid Glass tab bar.",
+                "Daily and scheduled loops stay on their fixed clock time, keep attached files and images across rounds, recall recent silent checks, and resume automatically once credit or a license is restored.",
+                "Sending via Messages only asks for confirmation the first time you message a phone number or address; follow-up messages to the same recipient send right away.",
+                "Feishu replies now preserve quoted message context, Telegram /note and /remind save attached photos and forward photos or files to running tasks, and Keep Mac Awake covers all paired channels.",
+                "Long conversations save incrementally, and notch rim lighting, wait shimmer, and cloud indicator animations run off the main thread for smoother performance.",
+                "Long proactive messages now split cleanly into up to three parts instead of being dropped, interrupted checks resume after a restart, and failing sources show when they were last read.",
+            ],
+            fixes: [
+                "Fixed an unreadable history index causing saved conversations to be cleared at launch; unreadable files are now backed up and recoverable conversations are preserved.",
+                "Fixed late voice dictation results spilling into the next input after sending a message or closing the panel.",
+                "Fixed finished task or loop notices occasionally being treated as a new message about the frontmost app, and prevented read-only loop rounds from claiming external changes.",
+                "Fixed Esc not staying active throughout multi-step Mac control and confirmations, and verified that filled browser form fields keep their entered value.",
+            ]
+        ),
+        Entry(
             version: "0.9.79",
             date: "2026-12-24",
             headline: "Notchi scrolls with 79% fewer slow frames.",

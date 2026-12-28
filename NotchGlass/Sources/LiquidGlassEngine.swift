@@ -218,6 +218,8 @@ enum LGGather {
     static let inMs: Double = 360
     static let releaseMs: Double = 220
     static let runMs: Double = 1100
+    static let ramp: Double = 140
+    static let ringIn: Double = 120
     static let peek: Double = 0.08
     static let tight: Double = 28
     static let pull: Double = 0.16
@@ -501,6 +503,7 @@ final class LiquidGlassMetalContext {
     let commandQueue: MTLCommandQueue?
     let controlPipeline: MTLRenderPipelineState?
     let enginePipeline: MTLRenderPipelineState?
+    let tabPipeline: MTLRenderPipelineState?
     let gatherPipeline: MTLRenderPipelineState?
     let sweepPipeline: MTLRenderPipelineState?
     let sampler: MTLSamplerState?
@@ -593,6 +596,8 @@ fragment float4 liquidGlassControlFragment(
     float2 uHalf = u.half_radius_bevel.xy;
     float uRadius = u.half_radius_bevel.z;
     float uBevel = u.half_radius_bevel.w;
+    // The 0.65 / 0.72 / 0.60 factors here, and 0.58 / 0.62 / 0.55 in the engine shader, are not
+    // upstream's: Cyrus asked for less refraction and edge light on every glass (2026-12-07).
     float uRefract = u.refract_mag_disp_sh.x * 0.65;
     float uMag = u.refract_mag_disp_sh.y * 0.72;
     float uDisp = u.refract_mag_disp_sh.z * 0.65;
@@ -639,10 +644,12 @@ fragment float4 liquidGlassControlFragment(
     float edge = smoothstep(uBevel * 0.35, 0.0, -dist);
     float2 qDx = (abs(local + float2(1.25, 0.0)) - uHalf) + float2(uRadius);
     float2 qDy = (abs(local + float2(0.0, 1.25)) - uHalf) + float2(uRadius);
-    float2 sdfDir = normalize(float2(
+    // On the flat middle's diagonal the slope is (0, 0): the glass faces nowhere there.
+    float2 sdfSlope = float2(
         ((length(max(qDx, 0.0)) + min(max(qDx.x, qDx.y), 0.0)) - uRadius) - dist,
         ((length(max(qDy, 0.0)) + min(max(qDy.x, qDy.y), 0.0)) - uRadius) - dist
-    ) + 1e-6);
+    );
+    float2 sdfDir = dot(sdfSlope, sdfSlope) > 0.0 ? normalize(sdfSlope) : float2(0.0);
 
     // Refraction with chromatic dispersion
     float2 refr = -((sdfDir * float2(uRefract)) * float2(pow(edge, 1.6)));
@@ -679,7 +686,7 @@ fragment float4 liquidGlassControlFragment(
     float down = clamp(sdfDir.y, 0.0, 1.0);
     glass = glass * float3(pow(clamp(1.0 - (((smoothstep(uBevel * -0.19, uBevel * -0.024, dist) * (((up + (left * 0.6)) + (right * 0.3)) + (down * 0.15))) * uInner) * 2.2), 0.0, 1.0), 0.45454545454545453));
     glass = glass * float3(pow(clamp(1.0 - (((smoothstep(uBevel * -0.73, uBevel * -0.13, dist) * left) * uInner) * 2.0), 0.0, 1.0), 0.45454545454545453));
-    glass = glass * float3(pow(clamp(1.0 - (((exp(-pow((dist + (uBevel * 0.45)) / (uBevel * 0.26), 2.0)) * ((((right * 0.9) + (up * 0.5)) + (left * 0.4)) + (down * 0.3))) * uInner) * 1.5), 0.0, 1.0), 0.45454545454545453));
+    glass = glass * float3(pow(clamp(1.0 - (((exp(-pow(abs((dist + (uBevel * 0.45)) / (uBevel * 0.26)), 2.0)) * ((((right * 0.9) + (up * 0.5)) + (left * 0.4)) + (down * 0.3))) * uInner) * 1.5), 0.0, 1.0), 0.45454545454545453));
 
     // Rim light + fresnel
     float lightCos = dot(sdfDir, uLightDir);
@@ -690,7 +697,7 @@ fragment float4 liquidGlassControlFragment(
     rimCol = mix(rimCol, float3(0.12, 0.6, 1.2), mix(left, away, lean) * 0.85);
     float rimW = max(uDevicePx * 1.1, 1.0);
     glass = glass + (rimCol * float3(
-        ((smoothstep(rimW * 1.6, 0.0, abs(dist + (rimW * 1.8))) * mix((((pow(right, 2.0) * exp(-pow(local.y / 30.0, 2.0))) * 0.9) + (pow(down, 2.0) * 0.2)) + (pow(left, 2.0) * 0.55), (pow(facing, 2.0) * 0.9) + (pow(away, 2.0) * 0.55), lean)) * uRim)
+        ((smoothstep(rimW * 1.6, 0.0, abs(dist + (rimW * 1.8))) * mix((((pow(right, 2.0) * exp(-pow(abs(local.y / 30.0), 2.0))) * 0.9) + (pow(down, 2.0) * 0.2)) + (pow(left, 2.0) * 0.55), (pow(facing, 2.0) * 0.9) + (pow(away, 2.0) * 0.55), lean)) * uRim)
         + ((pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0) * mix(right, facing, lean)) * 0.02)
     ));
 
@@ -1103,9 +1110,9 @@ fragment float4 liquidGlassGatherFragment(
 
     float uu = (dist - uFront) / uWidth;
     float crest = exp(-uu * uu);
-    float trough = exp(-pow((uu + 2.6) / 1.4, 2.0));
+    float trough = exp(-pow(abs((uu + 2.6) / 1.4), 2.0));
     move -= dir * (crest * uWave.y - trough * uWave.z) * uRing * uScale;
-    blur += uWave.w * uScale * uRing * exp(-pow((uu * 0.5 + 0.2) / 0.9, 2.0));
+    blur += uWave.w * uScale * uRing * exp(-pow(abs((uu * 0.5 + 0.2) / 0.9), 2.0));
 
     move *= within;
     blur *= within;
@@ -1234,7 +1241,7 @@ fragment float4 liquidGlassSweepFragment(
     private struct Compiled: @unchecked Sendable {
         let device: MTLDevice
         let queue: MTLCommandQueue
-        let control, engine, gather, sweep: MTLRenderPipelineState?
+        let control, engine, tab, gather, sweep: MTLRenderPipelineState?
     }
     nonisolated private static let compiled: Compiled? = compile()
 
@@ -1247,7 +1254,7 @@ fragment float4 liquidGlassSweepFragment(
     nonisolated private static func compile() -> Compiled? {
         guard let dev = MTLCreateSystemDefaultDevice(),
               let queue = dev.makeCommandQueue(),
-              let library = try? dev.makeLibrary(source: mslSource, options: nil) else { return nil }
+              let library = try? dev.makeLibrary(source: mslSource + LGTabLensShader.source, options: nil) else { return nil }
         let makePipeline = { (fragName: String) -> MTLRenderPipelineState? in
             guard let vf = library.makeFunction(name: "liquidGlassVertex"),
                   let ff = library.makeFunction(name: fragName) else { return nil }
@@ -1261,6 +1268,7 @@ fragment float4 liquidGlassSweepFragment(
         return Compiled(device: dev, queue: queue,
                         control: makePipeline("liquidGlassControlFragment"),
                         engine: makePipeline("liquidGlassEngineFragment"),
+                        tab: makePipeline("liquidGlassTabFragment"),
                         gather: makePipeline("liquidGlassGatherFragment"),
                         sweep: makePipeline("liquidGlassSweepFragment"))
     }
@@ -1271,6 +1279,7 @@ fragment float4 liquidGlassSweepFragment(
             self.commandQueue = nil
             self.controlPipeline = nil
             self.enginePipeline = nil
+            self.tabPipeline = nil
             self.gatherPipeline = nil
             self.sweepPipeline = nil
             self.sampler = nil
@@ -1282,6 +1291,7 @@ fragment float4 liquidGlassSweepFragment(
         self.commandQueue = compiled.queue
         self.controlPipeline = compiled.control
         self.enginePipeline = compiled.engine
+        self.tabPipeline = compiled.tab
         self.gatherPipeline = compiled.gather
         self.sweepPipeline = compiled.sweep
 
@@ -1344,6 +1354,8 @@ final class LiquidGlassSurfaceView: NSView {
     enum Mode {
         case control
         case engine
+        /// A tab bar's lifted lens (LGTabLensShader).
+        case tabLens
     }
 
     let mode: Mode
@@ -1397,13 +1409,29 @@ final class LiquidGlassSurfaceView: NSView {
     /// is lit at once and fades on the light's own fade.
     func flashPressLight() {
         pressLightGlow = LGSpring(x: LGLight.press, v: 0)
+        pressLightAt = .zero // The glass's centre: no pointer lit it.
         wake()
     }
-    private var pressLightPos: CGPoint = .zero
+    /// Where the held pointer lit the glass, from the lens centre, pt; nil until it is on
+    /// the glass. The light stays at that point of the glass until the pointer lets go: it
+    /// goes along with a lens that moves, and follows nothing (`lit.x`, `lit.y` in engine.ts).
+    private var pressLightAt: CGPoint?
+    /// Where the lighting pointer is, in this view, top-left origin (`beam`).
+    private var beam: CGPoint = .zero
     var isPointerPressed: Bool = false {
-        didSet { if isPointerPressed != oldValue { wake() } }
+        didSet {
+            guard isPointerPressed != oldValue else { return }
+            if isPointerPressed {
+                pressLightAt = nil
+                beam = pressOriginInView
+            }
+            wake()
+        }
     }
     var pressOriginInView: CGPoint = .zero
+    /// Where the cursor light last pointed, in half degrees; it stays there as the light
+    /// fades out (`aimLight` in runtime.ts).
+    private var aim: Double = -180
     var cursorLightEnabled: Bool = true
     var fgUnderLens: Float = 0
     /// Set to `false` for solid/tinted glass controls that never draw into `bg`/`fg`,
@@ -1770,6 +1798,30 @@ final class LiquidGlassSurfaceView: NSView {
         }
     }
 
+    /// The cursor light's direction for a lens at `center` (pt). It turns in half-degree
+    /// steps, less than a level of rim light each, so a cursor far off leaves the glass as it is.
+    private func aimLight(center: CGPoint) -> SIMD2<Float> {
+        if let pt = pointerLocal {
+            let dx = Double(pt.x - center.x), dy = Double(pt.y - center.y)
+            if hypot(dx, dy) > 0.5 { aim = (atan2(dy, dx) * (360 / Double.pi)).rounded() }
+        }
+        return SIMD2<Float>(Float(cos(aim * .pi / 360)), Float(sin(aim * .pi / 360)))
+    }
+
+    /// A held pointer lights the glass it is on, or comes onto (a lens arriving under it).
+    /// `center` and `half` of the glass, pt. Returns the light's place from the centre.
+    private func pressLight(center: CGPoint, half: CGSize) -> CGPoint? {
+        if isPointerPressed, pressLightAt == nil {
+            if NSEvent.pressedMouseButtons & 1 != 0, let window, window.screen != nil {
+                let pt = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                beam = CGPoint(x: pt.x, y: bounds.height - pt.y)
+            }
+            let dx = beam.x - center.x, dy = beam.y - center.y
+            if abs(dx) <= half.width, abs(dy) <= half.height { pressLightAt = CGPoint(x: dx, y: dy) }
+        }
+        return pressLightAt
+    }
+
     /// Draws the current state unless the layer already shows it. False when it
     /// could not be drawn.
     /// - Parameters:
@@ -1851,30 +1903,34 @@ final class LiquidGlassSurfaceView: NSView {
                 u.frostCenter_frost = SIMD4<Float>(fc.x, fc.y, fc.z, Float(lens.frost))
                 u.frostEdge_inner = SIMD4<Float>(fe.x, fe.y, fe.z, Float(lens.inner))
 
-                var dirX: Float = 0, dirY: Float = -1
-                if let pt = pointerLocal {
-                    let dx = Double(pt.x) - lens.x * unit
-                    let dy = Double(pt.y) - lens.y * unit
-                    let d = hypot(dx, dy)
-                    if d > 0.5 {
-                        dirX = Float(dx / d)
-                        dirY = Float(dy / d)
-                    }
-                }
-                u.lightDir_mix_rim = SIMD4<Float>(dirX, dirY, Float(cursorLightEnabled ? pointerMix : 0), Float(lens.rim))
+                let center = CGPoint(x: lens.x * unit, y: lens.y * unit)
+                let dir = aimLight(center: center)
+                u.lightDir_mix_rim = SIMD4<Float>(dir.x, dir.y, Float(cursorLightEnabled ? pointerMix : 0), Float(lens.rim))
 
+                let at = lens.visible
+                    ? pressLight(center: center, half: CGSize(width: lens.hx * lens.stretchX * unit, height: lens.hy * lens.stretchY * unit))
+                    : pressLightAt
                 let shine = lgClamp(pressLightGlow.x)
-                if shine > 0 {
+                if shine > 0, let at {
                     let strength = isDark ? LGLight.strengthDark : LGLight.strength
-                    let span = min(max(LGLight.sizeMin, LGLight.sizeMax), max(LGLight.sizeMin, LGLight.size * 2.0 * max(hx, hy) * unit))
-                    let lx = (Double(pressOriginInView.x) - lens.x * unit) / max(unit, 1e-4)
-                    let ly = (Double(pressOriginInView.y) - lens.y * unit) / max(unit, 1e-4)
-                    u.light = SIMD4<Float>(Float(lx), Float(ly), Float(span / max(unit, 1e-4)), Float(shine * strength))
+                    let span = min(max(LGLight.sizeMin, LGLight.sizeMax), max(LGLight.sizeMin, LGLight.size * 2.0 * max(hx * lens.stretchX, hy * lens.stretchY) * unit))
+                    let k = max(unit, 1e-4)
+                    u.light = SIMD4<Float>(Float(Double(at.x) / k), Float(Double(at.y) / k), Float(span / k), Float(shine * strength))
                 }
 
                 u.caustic_on_fg_shOp = SIMD4<Float>(Float(lens.caustic), lens.visible ? 1 : 0, fgUnderLens, Float(lens.shadowOpacity))
                 u.shSoft_shOff = SIMD4<Float>(Float(lens.shadowSoftness), Float(lens.shadowOffset), 0, 0)
                 controlUniforms = u
+            }
+
+        case .tabLens:
+            if var u = onDrawEngine?(activeBgCtx, activeFgCtx, tokens, isDark, sizePt) {
+                // One design unit is one point, and it takes no light but its own.
+                u.size_center.x = Float(devW)
+                u.size_center.y = Float(devH)
+                u.unit_devPx_rad_bev.x = Float(scale)
+                u.unit_devPx_rad_bev.y = Float(1.0 / scale)
+                engineUniforms = u
             }
 
         case .engine:
@@ -1892,27 +1948,24 @@ final class LiquidGlassSurfaceView: NSView {
                 u.bodyX_band_css_fRad.z = Float(Double(scale) / max(unitPx, 1e-4))
                 u.disp_blurC_blurE_sh.w = Float(log2(max(unitPx / Self.shaderDprRef, 1e-3)))
 
-                if let pt = pointerLocal, cursorLightEnabled {
-                    let unit = Double(u.unit_devPx_rad_bev.x) / Double(scale)
-                    let dx = Double(pt.x) - Double(u.size_center.z) * unit
-                    let dy = Double(pt.y) - Double(u.size_center.w) * unit
-                    let d = hypot(dx, dy)
-                    if d > 0.5 {
-                        u.half_lightDir.z = Float(dx / d)
-                        u.half_lightDir.w = Float(dy / d)
-                    }
+                let unit = Double(u.unit_devPx_rad_bev.x) / Double(scale)
+                let center = CGPoint(x: Double(u.size_center.z) * unit, y: Double(u.size_center.w) * unit)
+                if cursorLightEnabled {
+                    let dir = aimLight(center: center)
+                    u.half_lightDir.z = dir.x
+                    u.half_lightDir.w = dir.y
                     u.topBase_rimW_fres_lm.w = Float(pointerMix)
                 }
 
+                let half = CGSize(width: Double(u.half_lightDir.x) * unit, height: Double(u.half_lightDir.y) * unit)
+                let bodyX = Double(u.bodyX_band_css_fRad.x) * unit
+                let at = pressLight(center: CGPoint(x: center.x + bodyX, y: center.y), half: half)
                 let shine = lgClamp(pressLightGlow.x)
-                if shine > 0 && u.light.w == 0 {
-                    let unit = Double(u.unit_devPx_rad_bev.x) / Double(scale)
+                if shine > 0, u.light.w == 0, let at {
                     let strength = isDark ? LGLight.strengthDark : LGLight.strength
-                    let maxSide = 2.0 * max(Double(u.half_lightDir.x), Double(u.half_lightDir.y)) * unit
-                    let span = min(LGLight.sizeMax, max(LGLight.sizeMin, LGLight.size * maxSide))
-                    let lx = (Double(pressOriginInView.x) - Double(u.size_center.z) * unit) / max(unit, 1e-4)
-                    let ly = (Double(pressOriginInView.y) - Double(u.size_center.w) * unit) / max(unit, 1e-4)
-                    u.light = SIMD4<Float>(Float(lx), Float(ly), Float(span / max(unit, 1e-4)), Float(shine * strength))
+                    let span = min(LGLight.sizeMax, max(LGLight.sizeMin, LGLight.size * 2.0 * Double(max(half.width, half.height))))
+                    let k = max(unit, 1e-4)
+                    u.light = SIMD4<Float>(Float((Double(at.x) + bodyX) / k), Float(Double(at.y) / k), Float(span / k), Float(shine * strength))
                 }
                 engineUniforms = u
             }
@@ -1970,7 +2023,7 @@ final class LiquidGlassSurfaceView: NSView {
                 enc.setRenderPipelineState(pipe)
                 enc.setFragmentBytes(&cu, length: MemoryLayout<LGControlUniforms>.stride, index: 0)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
-            } else if var eu = engineUniforms, let pipe = LiquidGlassMetalContext.shared.enginePipeline {
+            } else if var eu = engineUniforms, let pipe = mode == .tabLens ? LiquidGlassMetalContext.shared.tabPipeline : LiquidGlassMetalContext.shared.enginePipeline {
                 enc.setRenderPipelineState(pipe)
                 enc.setFragmentBytes(&eu, length: MemoryLayout<LGEngineUniforms>.stride, index: 0)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
@@ -2136,7 +2189,8 @@ struct LGFlash {
     var brief = false
 
     /// A press at (x, y) from the host's centre, pt; nil = its centre.
-    mutating func fire(x px: Double?, y py: Double?, w: Double, h: Double, brief b: Bool = false) {
+    /// `share`: how much of a button's flash this glass takes (`flash` on GlassLayer).
+    mutating func fire(x px: Double?, y py: Double?, w: Double, h: Double, brief b: Bool = false, share: Double = 1) {
         if glow.x < 0.08 { spread = LGSpring(x: 0, v: 0) }
         x = px.map { lgClamp($0, -w / 2, w / 2) } ?? 0
         y = py.map { lgClamp($0, -h / 2, h / 2) } ?? 0
@@ -2144,7 +2198,7 @@ struct LGFlash {
         height = h
         small = 1 - lgSmooth(2, 2.4, w / max(h, 1))
         let t = LGGlowTune.of(small: small, brief: brief)
-        level = min(max(glow.x, 0) + 1, t.stack)
+        level = min(max(glow.x, 0) + share, t.stack * share)
         hold = t.hold
     }
 

@@ -55,23 +55,27 @@ struct AuditPane: View {
 
     private func reload() {
         guard preset == nil else { return }
-        entries = Array(RequestAudit.shared.recent.reversed())
+        RequestAudit.shared.loadRecent { list in
+            entries = Array(list.reversed())
+        }
     }
 }
 
 // MARK: - Flow
 
-/// The chart itself: five lanes over one day.
+/// The chart itself: six lanes over one day.
 ///
 /// `Input` is the wait between sending and the first token — prefill, queueing,
 /// connect. `Customize Models` is what follows, up to the last token, on a key
 /// or CLI the user set up. `Notchi Models` is Notchi's own models, Jev included. `Tools` is the tool
 /// runs a turn made, in their own lane so they read as work happening beside the
 /// model calls, not as more waiting. `Permissions` marks local sensitive
-/// permission accesses (such as Screen Recording and Accessibility).
+/// permission accesses (such as Screen Recording and Accessibility). `Other
+/// services` is what is not a model: text recognition, voice, updates, channels.
 private struct AuditFlow: View {
     /// Newest first.
     let entries: [RequestAudit.Entry]
+    private let merged: Int
     let onInAppCopy: (() -> Void)?
     /// The bar under the pointer. Kept here, not in the settings view: every
     /// pointer move over the lanes changes it, and only the chart and its card
@@ -83,6 +87,7 @@ private struct AuditFlow: View {
 
     init(entries: [RequestAudit.Entry], onInAppCopy: (() -> Void)?, laidOut: Bool = false) {
         self.entries = entries
+        self.merged = entries.reduce(0) { $0 + ($1.count ?? 0) }
         self.onInAppCopy = onInAppCopy
         if laidOut { _chart = State(initialValue: Chart(entries: entries, page: 0, viewport: 0)) }
     }
@@ -91,7 +96,7 @@ private struct AuditFlow: View {
     /// width is the same duration on every day; a day longer than the pane
     /// scrolls sideways instead of being squeezed to fit.
     fileprivate static let pointsPerSecond: CGFloat = 2
-    fileprivate static let laneCount = 5
+    fileprivate static let laneCount = 6
     private static let laneHeight: CGFloat = 14
     private static let laneGap: CGFloat = 5
     /// Idle gaps are drawn no wider than this. Without the cap, a chart of a
@@ -139,12 +144,14 @@ private struct AuditFlow: View {
     private struct ChartKey: Equatable {
         let count: Int
         let newest: UUID?
+        /// Requests in merged records, which grow without a new record.
+        let merged: Int
         let page: Int
         let viewport: CGFloat
     }
 
     private var chartKey: ChartKey {
-        ChartKey(count: entries.count, newest: entries.first?.id, page: page, viewport: viewport)
+        ChartKey(count: entries.count, newest: entries.first?.id, merged: merged, page: page, viewport: viewport)
     }
 
     /// Paging back clears the selection: the bar it named may not be on the page
@@ -180,6 +187,7 @@ private struct AuditFlow: View {
                         laneLabel(L("audit.lane.notchi"))
                         laneLabel(L("audit.lane.tools"))
                         laneLabel(L("audit.lane.permissions"), showNew: Self.showsPermissionsNewTag)
+                        laneLabel(L("audit.lane.services"))
                     }
                     .fixedSize()
                     .background(GeometryReader { geo in
@@ -428,7 +436,7 @@ private struct AuditFlow: View {
         var items: [RequestAudit.Entry] = []
         var placements: [Placement] = []
         var axisLength: TimeInterval = 1
-        /// Input, Customize Models, Notchi Models, Tools, Permissions.
+        /// Input, Customize Models, Notchi Models, Tools, Permissions, Other services.
         var lanes: [[Segment]] = Array(repeating: [], count: AuditFlow.laneCount)
 
         static let empty = Chart()
@@ -463,7 +471,9 @@ private struct AuditFlow: View {
             for (index, entry) in items.enumerated() {
                 let real = entry.at.timeIntervalSinceReferenceDate
                 if index > 0 { cursor += min(max(real - previousEnd, 0), AuditFlow.maxGap) }
-                let seconds = max(Double(entry.milliseconds) / 1000, 0.001)
+                // A record of many requests spans up to a day, and a channel's
+                // poll waits most of a minute: one short bar.
+                let seconds = entry.count != nil ? 1 : max(Double(entry.milliseconds) / 1000, 0.001)
                 placements.append(Placement(entry: entry, start: cursor, seconds: seconds))
                 cursor += seconds
                 previousEnd = real + seconds
@@ -481,6 +491,10 @@ private struct AuditFlow: View {
                     let barWidth = min(width, max(3, hi - lo))
                     return Segment(entry: entry, x: min(lo, max(0, width - barWidth)),
                                    width: barWidth, color: ink)
+                }
+                if entry.service != nil {
+                    lanes[5].append(bar(placement.start, placement.seconds))
+                    continue
                 }
                 switch entry.transport {
                 case .tool:
@@ -534,7 +548,10 @@ private struct AuditFlow: View {
     }
 
     private func barLabel(_ entry: RequestAudit.Entry) -> String {
-        (entry.transport == .tool || entry.transport == .permission)
+        if let service = entry.service {
+            return "\(L("audit.service.\(service)")), \(entry.count ?? 1)"
+        }
+        return (entry.transport == .tool || entry.transport == .permission)
             ? "\(entry.model), \(AuditDetail.duration(entry.milliseconds))"
             : "\(entry.provider), \(AuditDetail.duration(entry.milliseconds))"
     }
@@ -580,7 +597,7 @@ private struct AuditDetail: View, Equatable {
     let onInAppCopy: (() -> Void)?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.entry.id == rhs.entry.id && lhs.defaultDetailed == rhs.defaultDetailed
+        lhs.entry == rhs.entry && lhs.defaultDetailed == rhs.defaultDetailed
     }
 
     /// Whether the secondary half is unfolded. Expanded by default.
@@ -612,7 +629,14 @@ private struct AuditDetail: View, Equatable {
                     field(L("audit.from"), surfaceText)
                 }
                 field(L("audit.status"), statusText, tint: statusTint)
-                field(L("audit.duration"), Self.duration(entry.milliseconds))
+                if let count = entry.count {
+                    field(L("audit.count"), "\(count)")
+                } else {
+                    field(L("audit.duration"), Self.duration(entry.milliseconds))
+                }
+                if entry.service != nil {
+                    field(L("audit.size"), L("audit.sizeValue", Self.size(entry.sentBytes), Self.size(entry.receivedBytes)))
+                }
                 if !isLocalEntry, entry.tokens > 0 {
                     field(L("audit.tokens"), tokensText)
                 }
@@ -620,7 +644,10 @@ private struct AuditDetail: View, Equatable {
                     field(L("audit.source"), sourceText)
                 }
                 if detailed {
-                    field(L("audit.started"), startText)
+                    field(L("audit.started"), Self.time(entry.at))
+                    if let last = entry.lastAt, (entry.count ?? 1) > 1 {
+                        field(L("audit.last"), Self.time(last))
+                    }
                     if let ttft = entry.firstToken {
                         field(L("audit.ttfb"), Self.duration(ttft))
                         field(L("audit.generation"), Self.duration(max(entry.milliseconds - ttft, 0)))
@@ -737,6 +764,7 @@ private struct AuditDetail: View, Equatable {
     }
 
     private var nameText: String {
+        if let service = entry.service { return L("audit.service.\(service)") }
         switch entry.transport {
         case .tool, .permission: return entry.model
         case .jev:               return entry.provider
@@ -749,7 +777,7 @@ private struct AuditDetail: View, Equatable {
         "audit.status", "audit.duration",
         "audit.tokens", "audit.source", "audit.started", "audit.ttfb",
         "audit.generation", "audit.throughput", "audit.from", "audit.modelID",
-        "audit.attempts", "audit.error", "audit.call.query", "audit.call.url",
+        "audit.attempts", "audit.error", "audit.count", "audit.size", "audit.last", "audit.call.query", "audit.call.url",
         "audit.call.command", "audit.call.path", "audit.call.pattern",
         "audit.call.target", "audit.call.app", "audit.call.action", "audit.call.input",
     ]
@@ -804,8 +832,12 @@ private struct AuditDetail: View, Equatable {
         return entry.model
     }
 
-    private var startText: String {
-        entry.at.formatted(.dateTime.year().month(.abbreviated).day()
+    private static func size(_ bytes: Int?) -> String {
+        Int64(bytes ?? 0).formatted(.byteCount(style: .file, spellsOutZero: false))
+    }
+
+    private static func time(_ date: Date) -> String {
+        date.formatted(.dateTime.year().month(.abbreviated).day()
             .hour().minute().second().timeZone(.localizedGMT(.short)))
     }
 

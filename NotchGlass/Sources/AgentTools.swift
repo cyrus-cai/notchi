@@ -801,8 +801,8 @@ struct AskUserTool: NotchTool {
     Shows one multiple-choice question and returns the option they pick. Call \
     only when a wrong guess would send, delete, spend, or change something that \
     cannot be undone; otherwise go with the most likely option yourself. At most \
-    once per reply. 2-4 short options. If they do not pick, proceed with your \
-    best judgment.
+    once per reply. 2-4 short options. If they do not pick, take no irreversible \
+    action and put the question in your reply.
     """
     let schema: [String: Any] = [
         "type": "object",
@@ -2558,7 +2558,9 @@ struct ReadPageTool: NotchTool {
     snippet is too short. Pass the http(s) URL. A page that needs JavaScript \
     (x.com, single-page apps) or answers with a browser check (Cloudflare) is \
     read in the cloud browser when the cloud machine is on, in the same call: \
-    do not open it again with cloud_machine. If it can't be fetched, say so.
+    do not open it again with cloud_machine. A public GitHub Actions page (a run, or a \
+    workflow's list of runs) comes back as each job's result and its error. \
+    If it can't be fetched, say so.
     """
     let schema: [String: Any] = [
         "type": "object",
@@ -2587,6 +2589,8 @@ struct ReadPageTool: NotchTool {
               scheme == "http" || scheme == "https" else {
             return "Error: \"\(raw)\" is not a valid http(s) URL."
         }
+
+        if let actions = await Self.githubActions(url) { return "Content of \(raw):\n\n\(actions)" }
 
         var req = URLRequest(url: url)
         req.timeoutInterval = Self.timeout
@@ -2671,6 +2675,63 @@ struct ReadPageTool: NotchTool {
         } catch {
             return "Error fetching \(url.host ?? raw): \(error.localizedDescription)"
         }
+    }
+
+    /// `/<owner>/<repo>/actions/runs/<id>` and `/actions/workflows/<file>` of
+    /// github.com, as the API paths that hold what the page shows.
+    static func githubActionsPath(_ url: URL) -> (repo: String, run: String?, workflow: String?)? {
+        guard let host = url.host?.lowercased(), host == "github.com" || host == "www.github.com" else { return nil }
+        let parts = url.path.split(separator: "/").map(String.init)
+        guard parts.count >= 5, parts[2] == "actions" else { return nil }
+        let repo = "\(parts[0])/\(parts[1])"
+        if parts[3] == "runs", parts[4].allSatisfy(\.isNumber) { return (repo, parts[4], nil) }
+        if parts[3] == "workflows" { return (repo, nil, parts[4]) }
+        return nil
+    }
+
+    /// A public GitHub Actions page. Its HTML draws the job list and the error
+    /// lines with scripts, so a plain fetch has neither; GitHub's public API
+    /// has both without a sign-in. Nil for any other page, a private
+    /// repository or a failed request: the page is then fetched as usual.
+    private static func githubActions(_ url: URL) async -> String? {
+        guard let path = githubActionsPath(url) else { return nil }
+        func get(_ suffix: String) async -> Any? {
+            guard let api = URL(string: "https://api.github.com/repos/\(path.repo)/\(suffix)") else { return nil }
+            var req = URLRequest(url: api)
+            req.timeoutInterval = timeout
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            guard let (data, response) = try? await ProxyConfig.urlSession.data(for: req),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return try? JSONSerialization.jsonObject(with: data)
+        }
+        func result(_ item: [String: Any]) -> String {
+            item["conclusion"] as? String ?? item["status"] as? String ?? "unknown"
+        }
+        if let workflow = path.workflow {
+            guard let body = await get("actions/workflows/\(workflow)/runs?per_page=8") as? [String: Any],
+                  let runs = body["workflow_runs"] as? [[String: Any]], !runs.isEmpty else { return nil }
+            return "Latest runs of \(workflow), newest first. Read a run's own page for its jobs and errors:\n"
+                + runs.map { run in
+                    "- \(run["created_at"] as? String ?? "") \(result(run)): \(run["display_title"] as? String ?? "") "
+                        + "\(run["html_url"] as? String ?? "")"
+                }.joined(separator: "\n")
+        }
+        guard let id = path.run, let body = await get("actions/runs/\(id)/jobs?per_page=50") as? [String: Any],
+              let jobs = body["jobs"] as? [[String: Any]], !jobs.isEmpty else { return nil }
+        var lines = ["Jobs of this GitHub Actions run:"]
+        for job in jobs {
+            let outcome = result(job)
+            lines.append("- \(job["name"] as? String ?? "job"): \(outcome)")
+            guard !["success", "skipped", "neutral", "queued", "in_progress"].contains(outcome) else { continue }
+            let steps = (job["steps"] as? [[String: Any]] ?? []).filter { $0["conclusion"] as? String == "failure" }
+            lines += steps.map { "  failed step: \($0["name"] as? String ?? "")" }
+            guard let jobID = job["id"] as? Int,
+                  let notes = await get("check-runs/\(jobID)/annotations") as? [[String: Any]] else { continue }
+            lines += notes.filter { $0["annotation_level"] as? String == "failure" }
+                .compactMap { $0["message"] as? String }.prefix(5)
+                .map { "  error: \($0.prefix(600))" }
+        }
+        return String(lines.joined(separator: "\n").prefix(maxChars))
     }
 
     /// One cloud-browser read at a time: calls in one round run in parallel,
@@ -3181,6 +3242,11 @@ enum ShellRunner {
             .appendingPathComponent("Notchi/jobs", isDirectory: true)
     }
 
+    /// 128 and the signal's number when a signal ended it, as a shell gives it.
+    private static func exitCode(_ process: Process) -> Int32 {
+        process.terminationReason == .uncaughtSignal ? 128 + process.terminationStatus : process.terminationStatus
+    }
+
     /// Start `command` without waiting for it. Its output goes to a log file;
     /// the result names the file and the process id.
     static func runInBackground(_ command: String) -> String {
@@ -3201,7 +3267,7 @@ enum ShellRunner {
             let line = "\n[exit code: \(finished.terminationStatus)]\n"
             try? handle.write(contentsOf: Data(line.utf8))
             try? handle.close()
-            BackgroundJobs.shared.finish(pid: finished.processIdentifier, status: finished.terminationStatus)
+            BackgroundJobs.shared.finish(pid: finished.processIdentifier, status: exitCode(finished))
         }
         do {
             try process.run()
@@ -3211,12 +3277,13 @@ enum ShellRunner {
         BackgroundJobs.shared.register(pid: process.processIdentifier, log: log, command: command)
         // A command that ended before it was registered.
         if !process.isRunning {
-            BackgroundJobs.shared.finish(pid: process.processIdentifier, status: process.terminationStatus)
+            BackgroundJobs.shared.finish(pid: process.processIdentifier, status: exitCode(process))
         }
         return """
         Started in the background, pid \(process.processIdentifier). Output goes to \(log.path). \
         When it ends, its exit code and last lines come with your next tool result; to wait for it, \
-        call wait_job (not sleep). Stop it with kill \(process.processIdentifier).
+        call wait_job (not sleep). If your answer is over by then, the app itself tells the user in this \
+        conversation that it ended. Stop it with kill \(process.processIdentifier).
         """
     }
 
@@ -3341,7 +3408,10 @@ struct RunShellTool: NotchTool {
     through osascript: Calendar events, Reminders, Contacts, Notes, Mail, Music. \
     The working directory is the home folder. \
     There is no terminal: nothing can prompt for input, so sudo and interactive \
-    programs fail. rm, rmdir and unlink move files to the Trash. Long output \
+    programs fail. It runs as the user, not root: lsof leaves out the ports and \
+    files of root's processes (VPN and proxy cores, system services) without an \
+    error, so an empty result there does not mean closed; netstat -anv -p tcp lists \
+    every listening port. rm, rmdir and unlink move files to the Trash. Long output \
     is saved to a file and the result shows its start, end and path. Chain \
     steps that belong together with && in one call. When analyzing large \
     spreadsheets or data files (.xlsx/.json) across multiple queries, convert \
@@ -3374,7 +3444,10 @@ struct RunShellTool: NotchTool {
 
     /// Shows the confirmation card for a flagged command; true when the user
     /// chose to run it.
-    let confirm: @Sendable (String) async throws -> Bool
+    /// Nil when nobody answered.
+    let confirm: @Sendable (String) async throws -> Bool?
+    static let unanswered = "The user did not answer the confirmation in time. It was not run. Do not run it, "
+        + "retry it or work around it now. Say in your reply what was not done and is waiting for them."
 
     func execute(_ input: [String: Any]) async throws -> String {
         guard let command = (input["command"] as? String)?
@@ -3389,9 +3462,11 @@ struct RunShellTool: NotchTool {
         if let refusal = ShellRisk.mailByScript(command, connectors: mailConnectors)
             ?? ShellRisk.unboundedMailQuery(command) { return refusal }
         if let refusal = ShellRisk.windowScripting(command) ?? ShellRisk.credentialHunt(command) { return refusal }
-        if ShellRisk.needsConfirmation(command) {
-            guard try await confirm(command) else {
-                return "The user did not approve this command. It was not run. Do not retry it."
+        if ShellRisk.needsConfirmation(command) || MessageRecipients.shared.mustAsk(command) {
+            switch try await confirm(command) {
+            case true?: break
+            case false?: return "The user did not approve this command. It was not run. Do not retry it."
+            case nil: return Self.unanswered
             }
         }
         if (input["background"] as? Bool) == true || (input["background"] as? String) == "true" {

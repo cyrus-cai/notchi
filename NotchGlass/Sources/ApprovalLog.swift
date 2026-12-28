@@ -37,6 +37,16 @@ final class ApprovalLog: ObservableObject {
         var kind: SensitiveUse.Kind? = nil
         /// On `.used`: how many times that day.
         var count: Int? = nil
+        /// On a background check that wrote to memory: the lines it added.
+        /// `kind` is nil then, so a build from before this keeps the file.
+        var memory: [MemoryLine]? = nil
+    }
+
+    /// Where a remembered line is, not what it says.
+    struct MemoryLine: Codable, Equatable, Hashable {
+        let file: String
+        /// `WrittenDates.id` of the line.
+        let line: String
     }
 
     /// The file. Until the uses were added it was the bare list.
@@ -111,6 +121,14 @@ final class ApprovalLog: ObservableObject {
         save()
     }
 
+    /// What one background check added to memory.
+    func record(memory lines: [MemoryLine]) {
+        guard !lines.isEmpty else { return }
+        entries = Self.trimmed([Entry(id: UUID(), at: Date(), threadID: nil, title: "", detail: nil,
+                                      outcome: .used, choice: nil, memory: lines)] + entries)
+        save()
+    }
+
     /// Reads the uses of the last 90 days out of the task records already on
     /// this Mac, once. Only `threads`, so a deleted thread does not come back.
     func readPastUses(threads: Set<UUID>) {
@@ -168,12 +186,13 @@ final class ApprovalLog: ObservableObject {
     }
 
     /// The uses as the Approvals tab lists them: the same thing on the same
-    /// day is one row, whichever thread did it.
+    /// day is one row, whichever thread did it. Memory is one row per check.
     static func usesByDay(_ entries: [Entry]) -> [Entry] {
         struct Key: Hashable { let kind: SensitiveUse.Kind; let target: String; let day: Date }
         var places: [Key: Int] = [:]
         var out: [Entry] = []
         for entry in entries {
+            if entry.memory != nil { out.append(entry) }
             guard let kind = entry.kind else { continue }
             let key = Key(kind: kind, target: entry.title, day: Calendar.current.startOfDay(for: entry.at))
             if let place = places[key] {

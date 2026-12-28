@@ -296,6 +296,114 @@ struct ToolInvocation: Sendable {
     var searchFailure: SearchServiceError? = nil
 }
 
+/// Counts failed calls within one answer and says when a tool has failed
+/// often enough to be taken away.
+struct FailureCount {
+    /// Times the same call may fail the same way before its tool is withdrawn.
+    static let sameCallLimit = 3
+    /// Failed shell commands in a row, any command, before run_shell is withdrawn.
+    static let shellLimit = 8
+
+    private var sameCall: [String: Int] = [:]
+    private var shellRow = 0
+
+    /// Counts one finished call. Returns why its tool should be withdrawn, or
+    /// nil while it may still be used.
+    mutating func note(_ call: ToolInvocation) -> String? {
+        let key = AgentHarness.failureKey(call)
+        let shell = call.capability == RunShellTool.toolName
+        let declined = ToolTrail.declined(call)
+        guard ToolTrail.failed(call), !(shell && ShellExit.foundNothing(call)) else {
+            sameCall[key] = 0
+            // A command that was refused or not answered did not run, so it
+            // says nothing about whether commands work.
+            if shell, ShellExit.ran(call) { shellRow = 0 }
+            return nil
+        }
+        sameCall[key, default: 0] += 1
+        if shell, !declined { shellRow += 1 }
+        if sameCall[key, default: 0] >= Self.sameCallLimit {
+            return declined ? "the user did not approve the same call \(Self.sameCallLimit) times"
+                : "the same call failed \(Self.sameCallLimit) times"
+        }
+        if call.name == RunShellTool.toolName, !declined, shellRow >= Self.shellLimit {
+            return "\(shellRow) commands in a row failed"
+        }
+        return nil
+    }
+}
+
+/// What the exit code of a run_shell result means.
+enum ShellExit {
+    /// Commands that exit 1 when they found nothing, or found differences.
+    private static let searchers: Set<String> = [
+        "grep", "egrep", "fgrep", "zgrep", "bzgrep", "xzgrep", "rg", "ag", "ack", "pgrep",
+        "diff", "cmp", "zdiff", "zcmp",
+    ]
+    private static let gitSearchers: Set<String> = ["grep", "diff"]
+    /// Commands that may stand before `&&` without being what the line is for.
+    private static let setup: Set<String> = ["cd", "echo", "printf", "export", "pwd", "true", "ls", "cat", "sort"]
+
+    /// The command ran and ended by itself, or was started in the background.
+    static func ran(_ call: ToolInvocation) -> Bool {
+        !call.isError && (call.result.hasPrefix("exit code: ") || call.result.hasPrefix("Started in the background"))
+    }
+
+    /// Exit 1 from a line whose last command is a search without a match or a
+    /// comparison that found differences.
+    static func foundNothing(_ call: ToolInvocation) -> Bool {
+        guard !call.isError, call.result == "exit code: 1" || call.result.hasPrefix("exit code: 1\n"),
+              let command = call.input["command"] as? String else { return false }
+        let segments = CloudMachineTool.splitShell(command)
+        guard let last = segments.last else { return false }
+        let (tool, throughXargs) = searcher(last)
+        guard let tool else { return false }
+        // After `&&` or under `set -e` the 1 can be an earlier command's.
+        if command.contains("&&") || command.contains("set -") {
+            guard segments.dropLast().allSatisfy({ setup.contains(name($0)) || searcher($0).tool != nil }) else { return false }
+            if output(call).contains(where: { $0.range(of: #"^(zsh|cd|ls|cat|sort):"#, options: .regularExpression) != nil }) { return false }
+        }
+        // xargs turns every failure of the command it runs into 1.
+        if throughXargs, output(call).contains(where: { $0.hasPrefix(tool + ":") || $0.hasPrefix("xargs:") }) { return false }
+        return true
+    }
+
+    private static func output(_ call: ToolInvocation) -> [Substring] {
+        call.result.split(separator: "\n").dropFirst().map { $0 }
+    }
+
+    private static func words(_ segment: String) -> [String] {
+        var words = CloudMachineTool.shellWords(segment)[...]
+        while let first = words.first, first == "command" || first == "env"
+                || first.range(of: #"^[A-Za-z_][A-Za-z0-9_]*="#, options: .regularExpression) != nil {
+            words = words.dropFirst()
+        }
+        return Array(words)
+    }
+
+    private static func name(_ segment: String) -> String {
+        words(segment).first.map { ($0 as NSString).lastPathComponent } ?? "true"
+    }
+
+    private static func searcher(_ segment: String) -> (tool: String?, throughXargs: Bool) {
+        let words = words(segment)
+        let first = name(segment)
+        if first == "xargs" {
+            let inner = words.dropFirst().map { ($0 as NSString).lastPathComponent }.first(where: searchers.contains)
+            return (inner, true)
+        }
+        if first == "git" {
+            // `git -C folder diff`: the subcommand is the first word past the options.
+            var rest = words.dropFirst()
+            while let word = rest.first, word.hasPrefix("-") {
+                rest = rest.dropFirst(word == "-C" || word == "-c" ? 2 : 1)
+            }
+            return (rest.first.map(gitSearchers.contains) == true ? "git" : nil, false)
+        }
+        return (searchers.contains(first) ? first : nil, false)
+    }
+}
+
 /// What a finished tool call did, in the few forms the harness and the next
 /// round's wire need: one trail line, whether it failed, and whether it changes
 /// something on the Mac.
@@ -534,6 +642,9 @@ enum ToolTrail {
         return clip(first, 120)
     }
 
+    /// The user turned the call down.
+    static func declined(_ call: ToolInvocation) -> Bool { call.result.hasPrefix("The user did not approve") }
+
     /// The call did not do what it was asked: an error, a non-zero exit, or a
     /// command the user turned down.
     static func failed(_ call: ToolInvocation) -> Bool {
@@ -682,9 +793,60 @@ extension NotchTool {
     }
 }
 
+/// The lines that say what is running now, in the wait row and in the menu
+/// bar's capsule. Each fits whole: at most 10 Chinese characters or 20 letters.
+/// A line that is longer is replaced by a shorter one, never cut.
+enum StatusLine {
+    static let limit = 20
+
+    /// In letters; a Chinese, Japanese or Korean character counts as two.
+    static func width(_ text: String) -> Int {
+        text.unicodeScalars.reduce(0) { sum, scalar in
+            switch scalar.value {
+            case 0x1100...0x115F, 0x2E80...0xA4CF, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE6F,
+                 0xFF00...0xFF60, 0xFFE0...0xFFE6, 0x1F300...0x1FAFF, 0x20000...0x3FFFD: return sum + 2
+            default: return sum + 1
+            }
+        }
+    }
+
+    /// The line without its trailing dots.
+    static func bare(_ text: String) -> String {
+        var line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = line.last, "….。".contains(last) { line.removeLast() }
+        return line
+    }
+
+    static func fits(_ text: String) -> Bool { width(bare(text)) <= limit }
+
+    /// Lines that name no work.
+    static func isVague(_ line: String) -> Bool {
+        ["agent.activity.thinking", "agent.activity.stillThinking", "agent.activity.working", "agent.thinking"]
+            .contains { bare(L($0)) == bare(line) }
+    }
+
+    /// What the user asked for, when its first clause is short enough to be a
+    /// line; nil otherwise.
+    static func brief(_ question: String) -> String? {
+        var clause = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let leadIns = ["麻烦", "麻煩", "请", "請", "你", "帮我", "幫我", "给我", "給我", "please ", "can you ", "could you "]
+        while let leadIn = leadIns.first(where: { clause.lowercased().hasPrefix($0) }) {
+            clause = String(clause.dropFirst(leadIn.count)).trimmingCharacters(in: .whitespaces)
+        }
+        clause = String(clause.prefix { !",，;；.。!！?？\n".contains($0) }).trimmingCharacters(in: .whitespaces)
+        return width(clause) >= 4 && fits(clause) ? clause : nil
+    }
+
+    /// The line that names `subject`, or the plain one when that is too long.
+    static func naming(_ key: String, _ subject: String, else plain: String) -> String {
+        let line = L(key, subject)
+        return fits(line) ? line : L(plain)
+    }
+}
+
 /// Optional `activity` parameter injected into advertised tool schemas so the
-/// model can supply a short, conversational first-person line ("Let me check
-/// which CLIs are installed", "我看看本机装了哪些 CLI") instead of surfacing raw commands.
+/// model can say what a call does in a few words ("Installed CLIs",
+/// "查本机装的 CLI") instead of surfacing raw commands.
 /// Stripped before `tool.execute` whenever the tool itself didn't declare it,
 /// so strict schemas (such as MCP servers) never reject the extra key.
 enum ToolActivityParam {
@@ -702,7 +864,7 @@ enum ToolActivityParam {
         var props = (out["properties"] as? [String: Any]) ?? [:]
         props[key] = [
             "type": "string",
-            "description": "One short, conversational first-person sentence spoken directly to the user in their language, naming what you're checking or working on (e.g. \"Let me check flights from Shanghai to Tokyo across these airlines\" or \"我查一下上海到东京各家航司的航班\"). Talk to the user naturally like in chat (\"我查一下…\", \"我先看看…\", \"Let me check…\"), not like a stiff status log (\"我在查…\", \"正在查…\", \"Checking…\"). Shown to the user while they wait. No raw commands or paths.",
+            "description": "What this call does, as a status label in the user's language. Chinese, Japanese, Korean: 5 to 8 characters, never more than 10 (\"查上海飞东京航班\", \"看帖子最新回复\"). Other languages: 2 to 3 words, never more than 20 letters (\"Flights to Tokyo\", \"Latest replies\"). Start with the verb, name the subject, and leave out \"我\", \"一下\", \"正在\", \"Let me\" and the ending punctuation. A longer label is not shown. No raw commands or paths.",
         ]
         out["properties"] = props
         // Required, so every call carries the line the wait row shows.
@@ -730,12 +892,9 @@ enum ToolActivityParam {
                 .first
                 .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
             guard !line.isEmpty else { continue }
-            let clean = line.hasSuffix(".") && !line.hasSuffix("...")
-                ? String(line.dropLast())
-                : line
-            if clean.count > 60 {
-                return String(clean.prefix(59)) + "…"
-            }
+            let clean = StatusLine.bare(line)
+            // Too long to show whole: the tool's own line stands in.
+            guard !clean.isEmpty, StatusLine.fits(clean) else { continue }
             return clean
         }
         return nil
@@ -795,6 +954,23 @@ struct ToolRegistry: Sendable {
     }
 
     var isEmpty: Bool { tools.isEmpty }
+
+    /// Built-in tools that only read.
+    private static let readers: Set<String> = [
+        "current_datetime", "read_page", "search_history", "calculate", "read_clipboard",
+        WebSearchTool.toolName, LoadToolsTool.toolName, TelegramChannelTool.toolName,
+        MemoryListTool.toolName, MemoryReadTool.toolName, ReadCalendarTool.toolName,
+        ReadRemindersTool.toolName, ReadMailTool.toolName, ReadNotesTool.toolName,
+        ListFilesTool.toolName, ReadFileTool.toolName, FindFilesTool.toolName, GrepFilesTool.toolName,
+    ]
+
+    /// The call changes nothing: a built-in tool that only reads, or a
+    /// connector's tool its server marks read-only. Any other tool is taken to
+    /// be able to act.
+    func onlyReads(_ call: ToolInvocation) -> Bool {
+        if Self.readers.contains(call.capability) { return true }
+        return (tool(named: call.name) as? MCPTool)?.info.readOnly ?? false
+    }
 
     /// What goes on the wire this turn: every tool not held back, in order,
     /// then the ones loaded so far, in load order. Within a run the list only
@@ -1086,6 +1262,11 @@ struct AgentHarness {
     /// the reply that ends the run say something was done, or say it will be
     /// done now? Nil falls back to the lexical `ToolTrail.claimsDone`.
     var checkService: AIService?
+    /// What the user asked, for that check, when the wire text ends in the
+    /// harness's own notes. A loop round's ends in its schedule and rules: on
+    /// 2026-12-27 the check read the last 1,200 characters of that, and never
+    /// the task itself.
+    var checkQuestion: String?
     /// The user's own parts of `system` (saved memories, custom
     /// instructions), cut from the record when it is exported.
     var trajectoryPrivate: [String] = []
@@ -1121,6 +1302,21 @@ struct AgentHarness {
     /// questioned as a claim with no tool, and the next reply said nothing had
     /// been running (`replyIntent`).
     var stoppedByMessage = false
+
+    /// The run's last text is its report to someone who saw none of the work (a
+    /// background task, a loop round): the line before its first tool call never
+    /// stands in for it. On 2026-12-25 a sign-up task stopped at a human check,
+    /// ended with an empty turn, and its report was "我先查看 Sakana Chat 的登录页".
+    var mustConclude = false
+
+    /// Set when code reads the run's last text instead of a person: what that
+    /// text has to hold. The notes that close a run then ask for it, and text
+    /// written next to a tool call is reported to the model as not delivered.
+    /// On 2026-12-26 10:06 a proactive check that called a tool in its first,
+    /// 3,353-token turn ended with no message and the note "morning brief sent";
+    /// at 00:26 the next day one was told to "reply to the user" and its reply
+    /// could not be read.
+    var replyFormat: String?
 
     /// Whether work handed off earlier (a background task) is still running.
     /// A reply saying the work is under way is then true without a call.
@@ -1194,6 +1390,30 @@ struct AgentHarness {
     /// from the main actor, like the plain single-shot stream loop.
     @MainActor
     func run(system: String,
+             messages: [AgentMessage],
+             onText rawOnText: @escaping TextSink,
+             onActivity: @escaping ActivitySink,
+             onSources: @escaping SourcesSink,
+             onModel: ModelSink? = nil,
+             onReasoning: ReasoningSink? = nil,
+             onLinks: LinksSink? = nil,
+             onTools: ToolsSink? = nil,
+             onRetract: RetractSink? = nil,
+             onLead: LeadSink? = nil) async throws {
+        BackgroundJobs.shared.runBegan(jobOwner)
+        do {
+            try await runSteps(system: system, messages: messages, onText: rawOnText, onActivity: onActivity,
+                               onSources: onSources, onModel: onModel, onReasoning: onReasoning, onLinks: onLinks,
+                               onTools: onTools, onRetract: onRetract, onLead: onLead)
+            BackgroundJobs.shared.runEnded(jobOwner, finished: !Task.isCancelled)
+        } catch {
+            BackgroundJobs.shared.runEnded(jobOwner, finished: false)
+            throw error
+        }
+    }
+
+    @MainActor
+    private func runSteps(system: String,
              messages: [AgentMessage],
              onText rawOnText: @escaping TextSink,
              onActivity: @escaping ActivitySink,
@@ -1310,6 +1530,11 @@ struct AgentHarness {
         // told so instead of seeing it as a model failure.
         var searchFailure: SearchServiceError? = nil
         var searchWorked = false
+        // An empty or failed search in a run with other work, or one nobody
+        // waits on, went back to the model as a step like any other. It may
+        // search this many more times, then finishes without.
+        var searchMissed = false
+        var searchesLeft = Self.searchesAfterMiss
         // Everything the model has said across the rounds, and the pages the
         // search returned — a link line naming one of those is already trusted.
         var spokenText = ""
@@ -1334,11 +1559,10 @@ struct AgentHarness {
         // The held reply was judged to say something was done with no tool run
         // at all: it is never shown again, whatever the check round answers.
         var heldReplyFalse = false
-        // Tools taken off the wire after failing the same way again and again
-        // (`repeatFailureLimit`), and the failure counts that decide it.
+        // Tools taken off the wire after failing again and again, and the
+        // counts that decide it.
         var withdrawn: Set<String> = []
-        var failureStreaks: [String: Int] = [:]
-        var shellFailures = 0
+        var failures = FailureCount()
         let question: String = messages.reversed().lazy.compactMap { message -> String? in
             if case .text(let role, let text) = message.kind, role == "user" { return text }
             return nil
@@ -1568,7 +1792,7 @@ struct AgentHarness {
                 }
                 }
             } catch {
-                if !(error is CancellationError), let searchFailure, !searchWorked {
+                if !(error is CancellationError), let searchFailure, !searchWorked, !searchMissed {
                     throw searchFailure
                 }
                 // The connection dropped after this turn had started streaming.
@@ -1740,9 +1964,11 @@ struct AgentHarness {
                     // came before memory_write and "明白了，这事就放着，后面不再提。"
                     // after it; an empty turn here was sent back as "An empty
                     // reply is not" a valid answer, which asks for a second one.
-                    if leadKept, didTool, !ack.used, heldReply == nil { return }
-                    if let searchFailure, !searchWorked { throw searchFailure }
-                    if searchRounds > 0, !searchWorked {
+                    if leadKept, didTool, !ack.used, heldReply == nil, !mustConclude { return }
+                    // With other work done, the model is asked once to say so.
+                    let mayEnd = !searchMissed || emptyCloseRetried
+                    if mayEnd, let searchFailure, !searchWorked { throw searchFailure }
+                    if mayEnd, searchRounds > 0, !searchWorked {
                         onText(L("search.error.noResults"))
                         return
                     }
@@ -1765,7 +1991,7 @@ struct AgentHarness {
                     // truncation replay below.
                     convo.append(AgentMessage(kind: .text(role: "assistant", text: "[no output]")))
                     convo.append(AgentMessage(kind: .text(role: "user",
-                                                          text: Self.emptyTurnNote(leaked: leaked))))
+                                                          text: Self.emptyTurnNote(leaked: leaked, format: replyFormat))))
                     iteration += 1
                     continue
                 }
@@ -1781,7 +2007,7 @@ struct AgentHarness {
                 if !claimCheckDone, !truncated, !forceNoTools, iteration < maxIterations,
                    !registry.isEmpty {
                     let (intent, judged) = await Self.replyIntent(service: checkService,
-                                                                  question: question,
+                                                                  question: checkQuestion ?? question,
                                                                   answer: assistantText,
                                                                   stoppedPrevious: stoppedByMessage)
                     // Also after calls in the same answer: on 2026-12-10 15:57 two
@@ -1833,7 +2059,9 @@ struct AgentHarness {
                     let backing = await backingCalls?() ?? []
                     if intent == .done, onRetract != nil,
                        let note = Self.unbackedClaimNote(answer: assistantText, calls: ranCalls + backing,
-                                                         judged: judged) {
+                                                         judged: judged,
+                                                         onlyRead: backing.isEmpty
+                                                             && ranCalls.allSatisfy(registry.onlyReads)) {
                         claimCheckDone = true
                         heldReply = assistantText
                         heldReplyFalse = judged && (ranCalls + backing).isEmpty
@@ -1875,7 +2103,8 @@ struct AgentHarness {
                 if truncated {
                     onText(L("error.truncated"))
                 }
-                if let searchFailure, !searchWorked {
+                // A silent loop round stays silent.
+                if let searchFailure, !searchWorked, !assistantText.contains(LoopInterval.silentMarker) {
                     onText(L("search.error.notice", searchFailure.service, searchFailure.detail))
                 }
                 await finishLinks()
@@ -1930,9 +2159,23 @@ struct AgentHarness {
             }
             // Under the turn's context, so each tool run's record names the
             // part of the app that asked for it.
-            let completed = await NoNoRequestContext.$current.withValue(requestContext) {
-                await runConcurrently(pendingCalls)
+            var refused: [Int: ToolInvocation] = [:]
+            if searchMissed, !searchWorked {
+                for (i, call) in pendingCalls.enumerated() where Self.isSearchTool(call.name) {
+                    if searchesLeft > 0 { searchesLeft -= 1; continue }
+                    var out = call
+                    out.result = "Not run: this run has no searches left."
+                    out.isError = true
+                    refused[i] = out
+                }
             }
+            let allowed = pendingCalls.indices.filter { refused[$0] == nil }
+            let ran = await NoNoRequestContext.$current.withValue(requestContext) {
+                await runConcurrently(allowed.map { pendingCalls[$0] })
+            }
+            var completed = pendingCalls
+            for (i, call) in refused { completed[i] = call }
+            for (i, call) in zip(allowed, ran) { completed[i] = call }
             ranCalls += completed
             onTools?(completed)
             // What touched private data or the outside without a card.
@@ -1945,23 +2188,13 @@ struct AgentHarness {
             // leaves the wire for the rest of this answer, and the model is told
             // to say so. One iMessage request ran the same broken AppleScript 9
             // times in 17 rounds before this existed.
-            var exhausted: [String] = []
+            var exhausted: [(name: String, reason: String)] = []
             for call in completed {
-                let key = Self.failureKey(call)
-                if ToolTrail.failed(call) {
-                    failureStreaks[key, default: 0] += 1
-                    if call.capability == RunShellTool.toolName { shellFailures += 1 }
-                    if failureStreaks[key, default: 0] >= Self.repeatFailureLimit
-                        || (call.name == RunShellTool.toolName && shellFailures >= Self.shellFailureLimit),
-                       !withdrawn.contains(call.name) {
-                        withdrawn.insert(call.name)
-                        exhausted.append(call.name)
-                    }
-                } else {
-                    failureStreaks[key] = 0
-                }
+                guard let reason = failures.note(call), !withdrawn.contains(call.name) else { continue }
+                withdrawn.insert(call.name)
+                exhausted.append((call.name, reason))
             }
-            for call in completed where Self.isSearchTool(call.name) {
+            for call in ran where Self.isSearchTool(call.name) {
                 if let failure = call.searchFailure {
                     searchFailure = failure
                 } else if !call.isError, !SearchMiss.isMiss(call.result) {
@@ -1976,11 +2209,17 @@ struct AgentHarness {
             try Task.checkCancellation()
             if let endsRound, endsRound(completed) { return }
 
-            // Empty or failed search: tell the user that, now. Feeding the miss
-            // back into another model round waits ~30s and then surfaces as a
-            // model 429 ("timeout waiting for first response").
+            // Empty or failed search as the first step of a question: tell the
+            // user that, now. Feeding the miss back into another model round
+            // waits ~30s and then surfaces as a model 429 ("timeout waiting for
+            // first response"). Once other work was done, or in a task or loop,
+            // ending here would throw that work away: the model goes on.
             let didSearchThisRound = pendingCalls.contains { Self.isSearchTool($0.name) }
-            if didSearchThisRound, !searchWorked {
+            if didSearchThisRound, !searchWorked, mustConclude || ranCalls.contains(where: Self.isWork) {
+                searchMissed = true
+                if searchesLeft == 0 { withdrawn.insert(WebSearchTool.toolName) }
+            }
+            if didSearchThisRound, !searchWorked, !searchMissed {
                 holdingToolActivity = false
                 onActivity(nil, .composing)
                 if let searchFailure {
@@ -2069,10 +2308,13 @@ struct AgentHarness {
             // result, or the model reaches for another call it can only write as
             // text (`<tool_call>…`).
             if iteration + 1 >= maxIterations, !resultsToSend.isEmpty {
-                resultsToSend[resultsToSend.count - 1].result += Self.stepCapNote
+                resultsToSend[resultsToSend.count - 1].result += replyFormat.map(Self.stepCapNote(format:)) ?? Self.stepCapNote
             }
             if let capWarning, iteration + 2 == maxIterations, !resultsToSend.isEmpty {
                 resultsToSend[resultsToSend.count - 1].result += capWarning
+            }
+            if didSearchThisRound, !searchWorked, !resultsToSend.isEmpty {
+                resultsToSend[resultsToSend.count - 1].result += Self.searchMissNote(left: searchesLeft)
             }
             if !exhausted.isEmpty, !resultsToSend.isEmpty {
                 resultsToSend[resultsToSend.count - 1].result += Self.withdrawnNote(exhausted)
@@ -2095,6 +2337,11 @@ struct AgentHarness {
                     + "what is left for the user, and the links for it."
             }
 
+            if replyFormat != nil, !resultsToSend.isEmpty,
+               !assistantText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resultsToSend[resultsToSend.count - 1].result += Self.undeliveredNote
+            }
+
             if let pendingInput, !resultsToSend.isEmpty {
                 let sent = pendingInput()
                 if !sent.isEmpty {
@@ -2112,7 +2359,8 @@ struct AgentHarness {
                 let own = leadUntold != nil
                 resultsToSend[resultsToSend.count - 1].result += "\n\n[The user already sees this line from you, "
                     + "and your next text appears right under it: \"\(shown)\". Do not say it again; "
-                    + (own ? "add only what is new, or write nothing when that line already answers them.]"
+                    + (own && mustConclude ? "it is not your report: end with what you found or did.]"
+                        : own ? "add only what is new, or write nothing when that line already answers them.]"
                            : "add the answer under it.]")
                 leadUntold = nil
                 ack.line = nil
@@ -2318,7 +2566,8 @@ struct AgentHarness {
     /// returned array (a `tool_result` must map back to its `tool_use` by id, and
     /// some providers also care about order).
     private func runConcurrently(_ calls: [ToolInvocation]) async -> [ToolInvocation] {
-        await BackgroundJobs.$owner.withValue(jobOwner) {
+        BackgroundJobs.shared.stepBegan(jobOwner)
+        return await BackgroundJobs.$thread.withValue(trajectoryThread) { await BackgroundJobs.$owner.withValue(jobOwner) {
             // Shell commands run one after another in the order the model
             // wrote them, so one confirmation card is up at a time; the other
             // calls of the turn run beside them.
@@ -2378,7 +2627,7 @@ struct AgentHarness {
                 for await batch in group { for (i, done) in batch { out[i] = done } }
                 return out.compactMap { $0 }
             }
-        }
+        } }
     }
 
     /// Tool names that hit the network for fresh information — the ones whose
@@ -2387,6 +2636,24 @@ struct AgentHarness {
     /// so the harness only consumes the stable capability name.
     private static func isSearchTool(_ name: String) -> Bool {
         name == WebSearchTool.toolName
+    }
+
+    /// Searches a run may still make after one came back with nothing.
+    static let searchesAfterMiss = 2
+
+    /// A step whose result the user would lose if the answer ended now. The
+    /// clock and loading tools only prepare a search.
+    private static func isWork(_ call: ToolInvocation) -> Bool {
+        !isSearchTool(call.name) && call.name != LoadToolsTool.toolName && call.name != "current_datetime"
+            && !ToolTrail.failed(call)
+    }
+
+    static func searchMissNote(left: Int) -> String {
+        "\n\n[System note] The search found nothing or failed. That does not end this work. "
+            + (left > 0 ? "You may search at most \(left) more time\(left == 1 ? "" : "s"), with different words. "
+                        : "Do not search again. ")
+            + "Do what is left that does not need it. In your final reply say what was done and name what "
+            + "was not found; do not present anything as a search result."
     }
 
     /// The `![alt](url)` images in an answer, in order, without repeats.
@@ -2409,11 +2676,6 @@ struct AgentHarness {
             + "one short line. Do not repeat the rest of the answer."
     }
 
-    /// Times the same call may fail the same way before its tool is withdrawn.
-    static let repeatFailureLimit = 3
-    /// Failed shell commands, any command, before run_shell is withdrawn.
-    static let shellFailureLimit = 8
-
     /// The same call, for counting repeats: the tool and its arguments with
     /// whitespace evened out.
     static func failureKey(_ call: ToolInvocation) -> String {
@@ -2428,10 +2690,10 @@ struct AgentHarness {
     }
 
     /// Appended to the round's last result when tools were withdrawn.
-    private static func withdrawnNote(_ names: [String]) -> String {
-        "\n\n[System note] " + names.map { "`\($0)`" }.joined(separator: ", ")
-            + " kept failing the same way and is no longer available in this answer. "
-            + "Do not try it another way. Tell the user plainly that it did not work and "
+    static func withdrawnNote(_ tools: [(name: String, reason: String)]) -> String {
+        "\n\n[System note] " + tools.map { "`\($0.name)` is no longer available in this answer: \($0.reason)." }
+            .joined(separator: " ")
+            + " Do not try it another way. Tell the user plainly that it did not work and "
             + "what the error said, then give the steps they can take themselves."
     }
 
@@ -2446,7 +2708,13 @@ struct AgentHarness {
     /// tool for" rule. The prompt rule alone does not hold on the small models.
     /// `judged`: a model read the reply and said it claims work done; then a
     /// reply with no call at all is not kept.
-    static func unbackedClaimNote(answer: String, calls: [ToolInvocation], judged: Bool = false) -> String? {
+    /// `onlyRead`: every call of the answer only read something, so nothing the
+    /// reply says it changed was changed. On 2026-12-27 12:30 a loop round read
+    /// six X profiles and wrote that one account was "已从扫描名单中移除"; a round
+    /// has no tool to change its list, and the check let it pass because no
+    /// call had failed.
+    static func unbackedClaimNote(answer: String, calls: [ToolInvocation], judged: Bool = false,
+                                  onlyRead: Bool = false) -> String? {
         let keep = "If your reply did not say that anything was done, reply with exactly "
             + ToolTrail.keepMarker + " and nothing else."
         if calls.isEmpty {
@@ -2454,6 +2722,14 @@ struct AgentHarness {
                 + "tool in this answer, so nothing was done. If the user asked you to do "
                 + "something, do it now with a tool and then report what the result says, "
                 + "or tell them plainly that it was not done." + (judged ? "" : " " + keep)
+        }
+        if judged, onlyRead {
+            return "[System note] Your reply says something was done or changed, but every call in this "
+                + "answer only read:\n" + calls.suffix(8).map { "- " + ToolTrail.line(for: $0) }.joined(separator: "\n")
+                + "\nNothing was changed by them. If the user asked for that change and you have a tool for it, "
+                + "make it now. Otherwise write your whole reply again without the statement, or say plainly "
+                + "that it was not done. If the reply only reports what you read, reply with exactly "
+                + ToolTrail.keepMarker + " and nothing else."
         }
         let acting = calls.filter(ToolTrail.acts)
         guard let last = acting.lastIndex(where: ToolTrail.failed),
@@ -2480,8 +2756,10 @@ struct AgentHarness {
         You read the last reply an assistant sent to a user. The assistant can act with tools. \
         Answer with one word:
         DONE if the reply says the assistant has already done, changed, saved or sent something \
-        while answering this user message. A reply that only refers to work done before this \
-        message (the user quotes it, asks about it, or objects to it) is NONE.
+        while answering this user message, also when only one sentence of it says so ("已从名单中移除"). \
+        A reply that only refers to work done before this message (the user quotes it, asks about \
+        it, or objects to it) is NONE. Looking, reading, searching or checking changes nothing: a \
+        reply that says only that is NONE.
         WILL if the reply says the assistant itself is doing or going to do something now or next \
         (for example "按这个改表格。", "我这就去改", "I'll update the sheet now"), without waiting for \
         the user to answer first. A reply that says a loop, reminder or task already set up will \
@@ -2581,6 +2859,17 @@ struct AgentHarness {
         + "Next, reply to the user without calling tools: what you did, what you found, "
         + "and what is still left for them to do or to ask you for."
 
+    /// `stepCapNote` for a run with a `replyFormat`.
+    private static func stepCapNote(format: String) -> String {
+        "\n\n[System note] This was the last tool call this round allows. "
+            + "Next, write your reply without calling tools, from what you already have. It must hold \(format)."
+    }
+
+    /// For a run with a `replyFormat`: what the model wrote next to its calls
+    /// went nowhere.
+    private static let undeliveredNote = "\n\n[System note] The text you wrote next to these calls was not "
+        + "delivered to anyone. Only your last reply, the one without tool calls, is read: write all of it there."
+
     /// The note handed to a model whose turn produced no answer at all: what we saw,
     /// and what to do instead. English for the same reason `runFacts` is —
     /// every provider, CJK models included, follows an English directive most
@@ -2595,13 +2884,18 @@ struct AgentHarness {
     /// found nothing will sometimes rather say nothing than admit the miss, and
     /// silence is precisely the failure we're closing. So "I couldn't find it" is
     /// named explicitly as an acceptable answer.
-    private static func emptyTurnNote(leaked name: String?) -> String {
+    private static func emptyTurnNote(leaked name: String?, format: String? = nil) -> String {
         let seen: String
         if let name {
             seen = "Your previous message contained no answer — only a `\(name)` tool call "
                  + "written as plain text, which cannot be executed."
         } else {
             seen = "Your previous message contained no answer text at all."
+        }
+        if let format {
+            return "[System note] " + seen
+                + " No tools are available on this turn. Write your reply now, from what you "
+                + "already have. It must hold \(format). An empty reply is not valid."
         }
         return "[System note] " + seen
              + " No tools are available on this turn. Reply to the user now, in your own "
@@ -2786,26 +3080,23 @@ struct AgentHarness {
     /// 2026-11-27 a sign-up showed "Using the cloud browser…" for 22 minutes
     /// across 40 calls, and the rotating mood words in the gaps between them.
     static func cloudActivityLabel(_ input: [String: Any]) -> String? {
-        let site = CloudMachineTool.lastBrowsedHost
         switch input["action"] as? String {
         case "browse":
             guard let raw = input["url"] as? String else { return nil }
             let url = URL(string: raw.contains("://") ? raw : "https://" + raw)
             guard var host = url?.host else { return nil }
             if host.hasPrefix("www.") { host.removeFirst(4) }
-            return L("agent.activity.browser.open", host)
+            return StatusLine.naming("agent.activity.browser.open", host, else: "agent.activity.browser.read")
         case "fill_form":
             return L(input["submit"] == nil ? "agent.activity.browser.form" : "agent.activity.browser.submit")
         case "click", "select", "back", "key":
-            return site.map { L("agent.activity.browser.click", $0) } ?? L("agent.activity.cloudBrowser")
+            return L("agent.activity.browser.click")
         case "fill", "type":
-            return site.map { L("agent.activity.browser.type", $0) } ?? L("agent.activity.cloudBrowser")
+            return L("agent.activity.browser.type")
         case "page_state", "scroll", "show_element":
-            return site.map { L("agent.activity.browser.read", $0) } ?? L("agent.activity.cloudBrowser")
+            return L("agent.activity.browser.read")
         case "shell":
-            guard let raw = input["command"] as? String else { return nil }
-            let line = raw.split(separator: "\n").first.map(String.init) ?? raw
-            return L("agent.activity.browser.shell", line.count > 40 ? line.prefix(40) + "…" : line)
+            return L("agent.activity.browser.shell")
         case "read", "write", "upload", "download", "publish_port", "show_image":
             return L("agent.activity.cloudMachine")
         default:
@@ -2850,7 +3141,7 @@ struct AgentHarness {
                 return L(isRepeatRound ? "agent.activity.refining" : "agent.activity.search")
             case SocialSearchTool.toolName:
                 let platform = SocialSearchTool.displayName((first.input["platform"] as? String) ?? "")
-                return L("agent.activity.socialSearchPlain", platform)
+                return StatusLine.naming("agent.activity.socialSearchPlain", platform, else: "agent.activity.search")
             case "ask_user": return L("agent.activity.askUser")
             case "read_clipboard": return L("agent.activity.clipboard")
             case "current_datetime": return L("agent.activity.time")
@@ -2872,7 +3163,7 @@ struct AgentHarness {
             case CurrentContextTool.toolName: return L("agent.activity.screen")
             case MacControlTool.toolName:
                 if let app = (first.input["app"] as? String)?.trimmingCharacters(in: .whitespaces), !app.isEmpty {
-                    return L("agent.activity.macControl", app)
+                    return StatusLine.naming("agent.activity.macControl", app, else: "agent.activity.macControlPlain")
                 }
                 return L("agent.activity.macControlPlain")
             case ListFilesTool.toolName, RecentProjectsTool.toolName, ToolCatalog.files.name:
@@ -2897,11 +3188,10 @@ struct AgentHarness {
             case ReadFileTool.toolName, NotchiSourceTool.toolName: return L("agent.activity.readFile")
             case OCRTool.toolName: return L("agent.activity.ocr")
             case RunShellTool.toolName:
-                // Name the command itself, cut to fit the one-line wait slot.
+                // A short command by itself ("git status"), a longer one unnamed.
                 if let raw = first.input["command"] as? String {
-                    let line = raw.split(separator: "\n").first.map(String.init) ?? raw
-                    let shown = line.count > 48 ? String(line.prefix(48)) : line
-                    return L("agent.activity.runningTool", shown)
+                    return StatusLine.naming("agent.activity.runningTool", raw.trimmingCharacters(in: .whitespacesAndNewlines),
+                                             else: "agent.activity.command")
                 }
                 return nil
             case "read_page":
@@ -2910,7 +3200,7 @@ struct AgentHarness {
                 if let raw = first.input["url"] as? String,
                    var host = URL(string: raw)?.host {
                     if host.hasPrefix("www.") { host.removeFirst(4) }
-                    return L("agent.activity.readingPage", host)
+                    return StatusLine.naming("agent.activity.readingPage", host, else: "agent.activity.readingPagePlain")
                 }
                 return nil
             default:
@@ -2923,7 +3213,7 @@ struct AgentHarness {
                     .replacingOccurrences(of: "_", with: " ")
                     .replacingOccurrences(of: "-", with: " ")
                 if !pretty.isEmpty {
-                    return L("agent.activity.runningTool", pretty)
+                    return StatusLine.naming("agent.activity.runningTool", pretty, else: "agent.activity.working")
                 }
             }
         }

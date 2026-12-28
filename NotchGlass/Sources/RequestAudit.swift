@@ -1,6 +1,9 @@
-import Foundation
+import AppKit
 
-/// Settings → **Audit**: one line per model request the app sent, newest first.
+/// Settings → **Audit**: one line per model request the app sent, newest first,
+/// and per request to the services in `Service` (text recognition, voice input,
+/// updates, Telegram, Feishu). Of those it keeps the time, purpose, host, sizes
+/// and outcome, never the address or anything that was sent.
 ///
 /// Local-only. A record says which part of the app sent the request, which
 /// provider, model and endpoint were asked, what came back (an HTTP status, or
@@ -72,6 +75,16 @@ final class RequestAudit: @unchecked Sendable {
         /// Input tokens the provider read from its prompt cache, when its usage
         /// said (Command Code's `cacheReadTokens`); part of `inputTokens`.
         var cachedInputTokens: Int? = nil
+        /// What a request that was not to a model was for (`Service`). Its
+        /// `transport` is `http`, the value builds from before services were
+        /// logged can read.
+        var service: String? = nil
+        var sentBytes: Int? = nil
+        var receivedBytes: Int? = nil
+        /// How many requests this record stands for, and when the last of them
+        /// was, when requests of its kind share one (`mergeWindow`).
+        var count: Int? = nil
+        var lastAt: Date? = nil
 
         var tokens: Int { inputTokens + outputTokens }
 
@@ -90,6 +103,41 @@ final class RequestAudit: @unchecked Sendable {
     enum Transport: String, Codable { case http, cli, tool, jev, permission }
 
     enum Outcome: String, Codable { case ok, failed, cancelled }
+
+    /// A service other than a model that the app sends requests to.
+    enum Service: String, CaseIterable {
+        case ocr, voice
+        case updateCheck = "update.check"
+        case updateDownload = "update.download"
+        case telegramReceive = "telegram.receive"
+        case telegramSend = "telegram.send"
+        case telegramFile = "telegram.file"
+        case telegramStatus = "telegram.status"
+        case feishuReceive = "feishu.receive"
+        case feishuSend = "feishu.send"
+        case feishuFile = "feishu.file"
+        case feishuStatus = "feishu.status"
+
+        /// How long requests of this kind share one record. A channel polls and
+        /// edits all day; a record each would fill the log.
+        var mergeWindow: TimeInterval? {
+            switch self {
+            case .ocr, .voice, .updateCheck, .updateDownload: return nil
+            default: return 3600
+            }
+        }
+
+        /// What a Telegram Bot API method is for.
+        static func telegram(_ method: String) -> Service {
+            switch method {
+            case "getUpdates": return .telegramReceive
+            case "getFile": return .telegramFile
+            case "answerCallbackQuery": return .telegramSend
+            default:
+                return ["send", "edit", "deleteMessage"].contains { method.hasPrefix($0) } ? .telegramSend : .telegramStatus
+            }
+        }
+    }
 
     /// The ticket of the request a wrapper is running, for code below it that
     /// builds the actual `URLRequest` (Jev's shared `send`).
@@ -272,6 +320,9 @@ final class RequestAudit: @unchecked Sendable {
     /// file. The pair bounds both the file and how far back the chart can page.
     private let maxEntries = 1000
     private let maxAge: TimeInterval = 90 * 24 * 60 * 60
+    /// Service records have a cap of their own, so they never push out the
+    /// record of a model request.
+    private let maxServiceEntries = 200
     /// How many of the newest records keep their copy of what was sent. A chat
     /// body is the whole conversation, so a copy per record for all 1,000 runs
     /// past 60 MB; older records keep their line and lose the copy.
@@ -303,6 +354,135 @@ final class RequestAudit: @unchecked Sendable {
 
     private init() {
         writes.async { self.sweepPayloads() }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                               object: nil, queue: nil) { [weak self] _ in
+            self?.writes.sync { self?.flush() }
+        }
+    }
+
+    // MARK: - Services
+
+    /// Merged records being added to, by kind. Used on `writes`. They reach the
+    /// disk when they start, then every ten minutes, when Audit is read and on quit.
+    private var open: [String: Entry] = [:]
+    private var unsaved: Set<String> = []
+
+    /// Sends `request` and files what it was for, how large, and how it went.
+    /// `mergedOver` puts it in one record with the others of its kind.
+    func data(for request: URLRequest, as service: Service,
+              mergedOver window: TimeInterval? = nil) async throws -> (Data, URLResponse) {
+        let started = Date()
+        do {
+            let (data, response) = try await ProxyConfig.urlSession.data(for: request)
+            record(service, host: request.url?.host, at: started, response: response,
+                   refused: Self.refused(data, by: service),
+                   sent: request.httpBody?.count ?? 0, received: data.count, mergedOver: window)
+            return (data, response)
+        } catch {
+            record(service, host: request.url?.host, at: started, error: error,
+                   sent: request.httpBody?.count ?? 0, mergedOver: window)
+            throw error
+        }
+    }
+
+    /// Feishu answers a refused request with 200 and a code in the body.
+    private static func refused(_ data: Data, by service: Service) -> Bool {
+        guard service.rawValue.hasPrefix("feishu"), data.count < 65_536,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = json["code"] as? Int else { return false }
+        return code != 0
+    }
+
+    func record(_ service: Service, host: String?, at started: Date, ended: Date = Date(),
+                response: URLResponse? = nil, error: Error? = nil, refused: Bool = false,
+                cancelled: Bool = false, sent: Int = 0, received: Int = 0,
+                mergedOver window: TimeInterval? = nil) {
+        let status = (response as? HTTPURLResponse)?.statusCode
+        let outcome: Outcome
+        if cancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+            outcome = .cancelled
+        } else {
+            // 101: a WebSocket.
+            outcome = error == nil && !refused && (status.map { (200..<300).contains($0) || $0 == 101 } ?? true)
+                ? .ok : .failed
+        }
+        // Never reached the host: nothing was sent.
+        let unreached: [URLError.Code] = [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed]
+        let sent = (error as? URLError).map { unreached.contains($0.code) } == true ? 0 : sent
+        let host = host ?? ""
+        let window = window ?? service.mergeWindow
+        let provider: String
+        switch service {
+        case .updateCheck, .updateDownload: provider = host
+        case .ocr: provider = host == Self.notchiHost ? "Notchi" : "Google"
+        case .voice: provider = "Notchi"
+        case .telegramReceive, .telegramSend, .telegramFile, .telegramStatus: provider = "Telegram"
+        case .feishuReceive, .feishuSend, .feishuFile, .feishuStatus: provider = "Feishu"
+        }
+        // The outcome's kind only: an error's own words can hold the address,
+        // and a Telegram address holds the bot's token.
+        let entry = Entry(id: UUID(), at: started, provider: provider, model: "", host: host,
+                          transport: .http, outcome: outcome, status: status,
+                          kind: outcome == .failed ? (error == nil ? "http" : DiagnosticsLog.categorize(error)) : nil,
+                          milliseconds: Int(ended.timeIntervalSince(started) * 1000), firstToken: nil,
+                          inputTokens: 0, outputTokens: 0, attempts: 1,
+                          viaNotchi: host == Self.notchiHost, service: service.rawValue,
+                          sentBytes: sent, receivedBytes: received,
+                          count: window == nil ? nil : 1, lastAt: window == nil ? nil : started)
+        writes.async { self.file(entry, window: window) }
+    }
+
+    private func file(_ entry: Entry, window: TimeInterval?) {
+        guard let window else { return store(entry) }
+        let key = "\(entry.service ?? "") \(entry.host) \(entry.outcome.rawValue) \(entry.status ?? 0)"
+        func takes(_ kept: Entry) -> Bool {
+            entry.at.timeIntervalSince(kept.at) < window && Calendar.current.isDate(entry.at, inSameDayAs: kept.at)
+        }
+        // After a restart the record started before it goes on.
+        if open[key] == nil {
+            open[key] = loadFromDisk().last {
+                $0.count != nil && $0.service == entry.service && $0.host == entry.host
+                    && $0.outcome == entry.outcome && $0.status == entry.status
+            }
+        }
+        guard var kept = open[key], takes(kept) else {
+            flush()
+            open[key] = entry
+            return store(entry)
+        }
+        kept.count = (kept.count ?? 1) + 1
+        kept.lastAt = entry.at
+        kept.sentBytes = (kept.sentBytes ?? 0) + (entry.sentBytes ?? 0)
+        kept.receivedBytes = (kept.receivedBytes ?? 0) + (entry.receivedBytes ?? 0)
+        open[key] = kept
+        if unsaved.isEmpty { writes.asyncAfter(deadline: .now() + 600) { self.flush() } }
+        unsaved.insert(key)
+    }
+
+    private func store(_ entry: Entry) {
+        var current = loadFromDisk()
+        current.append(entry)
+        prune(&current, now: entry.at)
+        save(current)
+    }
+
+    private func flush() {
+        guard !unsaved.isEmpty else { return }
+        var current = loadFromDisk()
+        for entry in unsaved.compactMap({ open[$0] }) {
+            if let i = current.lastIndex(where: { $0.id == entry.id }) { current[i] = entry }
+        }
+        unsaved = []
+        save(current)
+    }
+
+    private func save(_ entries: [Entry]) {
+        if let url = fileURL, let data = try? JSONEncoder().encode(entries) {
+            try? data.write(to: url, options: .atomic)
+        }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: RequestAudit.didChange, object: nil)
+        }
     }
 
     // MARK: - Recording
@@ -368,10 +548,10 @@ final class RequestAudit: @unchecked Sendable {
         writes.async { [fileURL, payloadDirectory] in
             var current = self.loadFromDisk()
             self.addToLedger(entry)
-            let before = Set(current.suffix(self.maxPayloads).map(\.id))
+            let before = self.withCopies(current)
             current.append(entry)
             self.prune(&current, now: entry.at)
-            let dropped = before.subtracting(current.suffix(self.maxPayloads).map(\.id))
+            let dropped = before.subtracting(self.withCopies(current))
             self.markPayloadless(&current)
 
             if let dir = payloadDirectory {
@@ -390,19 +570,32 @@ final class RequestAudit: @unchecked Sendable {
                     try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(id.uuidString).json"))
                 }
             }
-            if let url = fileURL, let data = try? JSONEncoder().encode(current) {
-                try? data.write(to: url, options: .atomic)
-            }
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: RequestAudit.didChange, object: nil)
-            }
+            self.save(current)
         }
+    }
+
+    /// The newest `maxPayloads` records that can have a copy.
+    private func withCopies(_ list: [Entry]) -> Set<UUID> {
+        Set(list.lazy.filter { $0.service == nil }.suffix(maxPayloads).map(\.id))
     }
 
     /// Oldest first, newest last. Loaded on demand from disk so the audit log
     /// costs zero resident RAM while Settings → Audit is closed.
     var recent: [Entry] {
-        writes.sync { loadFromDisk() }
+        writes.sync { flush(); return loadFromDisk() }
+    }
+
+    /// Async variant for UI callers (such as `AuditPane` inside SwiftUI's
+    /// `.onReceive` / `UpdateGroup` lock) so the main thread never blocks on
+    /// `writes.sync` or disk decoding.
+    func loadRecent(_ completion: @escaping @MainActor ([Entry]) -> Void) {
+        writes.async {
+            self.flush()
+            let list = self.loadFromDisk()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(list) }
+            }
+        }
     }
 
     /// Summary of proactive token usage over a rolling window.
@@ -474,13 +667,28 @@ final class RequestAudit: @unchecked Sendable {
 
     private static func dayKey(_ date: Date) -> String { dayFormatter.string(from: date) }
 
+    /// In-memory ledger cache on `writes`. Keeps `UserDefaults.standard.set`
+    /// off the serial write queue: writing `UserDefaults` synchronously posts
+    /// `didChangeNotification`, which SwiftUI's `UserDefaultObserver` handles
+    /// by locking `UpdateGroup` — deadlocking if the main thread is inside
+    /// `UpdateGroup` waiting on `writes.sync`.
+    private var cachedLedger: [String: [String: Int]]?
+
     /// Called on `writes`.
     private func loadLedger(seedingRunsBefore cutoff: Date = .distantFuture) -> [String: [String: Int]] {
+        if let cachedLedger { return cachedLedger }
+        let loaded: [String: [String: Int]]
         if let ledger = UserDefaults.standard.dictionary(forKey: Self.ledgerKey) as? [String: [String: Int]] { // internal-state: usage ledger
-            guard !UserDefaults.standard.bool(forKey: Self.ledgerSurfacesKey) else { return ledger } // internal-state: usage ledger
-            return addSurfaces(to: ledger)
+            if UserDefaults.standard.bool(forKey: Self.ledgerSurfacesKey) { // internal-state: usage ledger
+                loaded = ledger
+            } else {
+                loaded = addSurfaces(to: ledger)
+            }
+        } else {
+            loaded = seedLedger(runsBefore: cutoff)
         }
-        return seedLedger(runsBefore: cutoff)
+        cachedLedger = loaded
+        return loaded
     }
 
     /// A ledger from before per-surface counts: take them from the records the
@@ -496,8 +704,7 @@ final class RequestAudit: @unchecked Sendable {
                 ledger[day]?[key] = tokens
             }
         }
-        UserDefaults.standard.set(ledger, forKey: Self.ledgerKey) // internal-state: usage ledger
-        UserDefaults.standard.set(true, forKey: Self.ledgerSurfacesKey) // internal-state: usage ledger
+        persistLedgerToDefaults(ledger)
         return ledger
     }
 
@@ -536,8 +743,16 @@ final class RequestAudit: @unchecked Sendable {
     private func saveLedger(_ ledger: [String: [String: Int]], now: Date) {
         let oldest = Self.dayKey(now.addingTimeInterval(-Double(Self.ledgerDays) * 24 * 60 * 60))
         let kept = ledger.filter { $0.key >= oldest }
-        UserDefaults.standard.set(kept, forKey: Self.ledgerKey) // internal-state: usage ledger
-        UserDefaults.standard.set(true, forKey: Self.ledgerSurfacesKey) // internal-state: usage ledger
+        cachedLedger = kept
+        persistLedgerToDefaults(kept)
+    }
+
+    /// Persist the ledger to `UserDefaults` on the main queue, never on `writes`.
+    private func persistLedgerToDefaults(_ ledger: [String: [String: Int]]) {
+        DispatchQueue.main.async {
+            UserDefaults.standard.set(ledger, forKey: Self.ledgerKey) // internal-state: usage ledger
+            UserDefaults.standard.set(true, forKey: Self.ledgerSurfacesKey) // internal-state: usage ledger
+        }
     }
 
     fileprivate func addToLedger(_ entry: Entry) {
@@ -607,6 +822,8 @@ final class RequestAudit: @unchecked Sendable {
 
     func clear() {
         writes.async { [fileURL, payloadDirectory] in
+            self.open = [:]
+            self.unsaved = []
             if let dir = payloadDirectory { try? FileManager.default.removeItem(at: dir) }
             if let url = fileURL { try? FileManager.default.removeItem(at: url) }
             DispatchQueue.main.async {
@@ -727,9 +944,8 @@ final class RequestAudit: @unchecked Sendable {
     private func loadFromDisk() -> [Entry] {
         guard let url = fileURL,
               let data = try? Data(contentsOf: url),
-              let restored = try? JSONDecoder().decode([Entry].self, from: data)
+              var kept = try? JSONDecoder().decode([Entry].self, from: data)
         else { return [] }
-        var kept = Array(restored.suffix(maxEntries))
         prune(&kept, now: Date())
         return kept
     }
@@ -737,8 +953,8 @@ final class RequestAudit: @unchecked Sendable {
     /// Records older than the newest `maxPayloads` no longer have a copy on
     /// disk; say so, so Details doesn't offer one.
     private func markPayloadless(_ list: inout [Entry]) {
-        let firstWithCopy = max(0, list.count - maxPayloads)
-        for i in 0..<firstWithCopy where list[i].hasPayload == true {
+        let copies = withCopies(list)
+        for i in list.indices where list[i].hasPayload == true && !copies.contains(list[i].id) {
             list[i].hasPayload = false
         }
     }
@@ -753,7 +969,7 @@ final class RequestAudit: @unchecked Sendable {
                   at: dir, includingPropertiesForKeys: nil)
         else { return }
         var current = loadFromDisk()
-        let keep = Set(current.suffix(maxPayloads).map { $0.id.uuidString })
+        let keep = Set(withCopies(current).map(\.uuidString))
         for file in files where file.pathExtension == "json" {
             let name = file.deletingPathExtension().lastPathComponent
             if !keep.contains(name) { try? FileManager.default.removeItem(at: file) }
@@ -769,7 +985,22 @@ final class RequestAudit: @unchecked Sendable {
     /// Drop the tail past the count cap and anything past the age cap. Oldest
     /// first, so both cuts are from the front.
     private func prune(_ list: inout [Entry], now: Date) {
-        if list.count > maxEntries { list.removeFirst(list.count - maxEntries) }
+        var services = list.lazy.filter { $0.service != nil }.count - maxServiceEntries
+        if services > 0 {
+            list.removeAll { entry in
+                guard services > 0, entry.service != nil else { return false }
+                services -= 1
+                return true
+            }
+        }
+        var requests = list.lazy.filter { $0.service == nil }.count - maxEntries
+        if requests > 0 {
+            list.removeAll { entry in
+                guard requests > 0, entry.service == nil else { return false }
+                requests -= 1
+                return true
+            }
+        }
         let cutoff = now.addingTimeInterval(-maxAge)
         if let firstKept = list.firstIndex(where: { $0.at >= cutoff }) {
             if firstKept > 0 { list.removeFirst(firstKept) }

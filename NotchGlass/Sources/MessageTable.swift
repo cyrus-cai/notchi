@@ -83,6 +83,8 @@ struct MessageTable: NSViewRepresentable {
         var arriving: Bool
         var followsUser: Bool
         var media: URL?
+        /// The unanswered confirmations under it.
+        var unanswered: [UUID] = []
     }
 
     /// The parts of the environment the rows draw from.
@@ -655,6 +657,7 @@ struct MessageTable: NSViewRepresentable {
             }
             // Rows above or below may have shrunk, with no scroll to say that
             // others came near.
+            drawAhead(budget: 0)
             parkGlass()
             placeTexts(ahead: 0)
         }
@@ -908,7 +911,9 @@ struct MessageTable: NSViewRepresentable {
                     let onScreen = rect.intersects(visible)
                     if live, !onScreen, cells[id] == nil, let native = config?.native(id), !textsReady(id, native) { continue }
                     if cells[id] == nil, config?.native(id)?.isHeavy ?? true {
-                        if hostedBuilt >= 1 && !onScreen { continue }
+                        // While the panel opens, one off screen waits for the
+                        // motion to end (`idleStep`): building it held the first frame.
+                        if hostedBuilt >= 1 || PanelMotion.active, !onScreen { continue }
                         hostedBuilt += 1
                         if live, !onScreen, let native = config?.native(id), !benchTime("nativeBegin", { beginRow(id, native) }) { continue }
                     }
@@ -945,7 +950,14 @@ struct MessageTable: NSViewRepresentable {
             // A closed list has the rows it opens with. The rest are built
             // once it is open: each costs a picture of its bubble's glass and a
             // view graph, for a page that may not open for hours.
-            guard active || isBenched else { return }
+            guard active || isBenched else {
+                // Only the glass of those rows, one step at a time.
+                if undrawn.isEmpty { return }
+                if PanelMotion.active { idleAgain(after: PanelMotion.remaining + 0.05); return }
+                drawAhead(budget: 0.001)
+                idleAgain()
+                return
+            }
             guard let scroller, controller?.isLiveScrolling != true, contentWidth > 0, !ids.isEmpty else { return }
             // Rows off screen wait for the panel's motion to end.
             if PanelMotion.active { idleAgain(after: PanelMotion.remaining + 0.05); return }
@@ -971,7 +983,8 @@ struct MessageTable: NSViewRepresentable {
             begun = begun.filter { id, _ in index[id].map(keep.contains) ?? false }
             laidOut = laidOut.filter { id, _ in cells[id] == nil && index[id].map(keep.contains) ?? false }
             // A SwiftUI row built in one step joins the list in the next, as
-            // while scrolling: the next stroke can begin between two steps.
+            // while scrolling: a stroke, or a page's motion, can begin between
+            // the two, and together they held the main thread for 0.13 s.
             if cells.contains(where: { $0.value.superview == nil }) {
                 applyLayout()
                 idleAgain()
@@ -985,9 +998,7 @@ struct MessageTable: NSViewRepresentable {
             var shift: CGFloat = 0
             var progressed = false
             passes += 1
-            // Before the first stroke nothing moves: a row is built and joins
-            // the list in one step, to be ready sooner.
-            pass = scrolled ? passes : nil
+            pass = passes
             defer { pass = nil }
             // After a scroll the next one may begin between two steps, so a
             // row is made ready off the main thread and a part at a time.
@@ -1048,6 +1059,8 @@ struct MessageTable: NSViewRepresentable {
 
         /// The list is about to be seen.
         func wake() {
+            wokenAt = CACurrentMediaTime()
+            drawAhead(budget: 0)
             guard resting else { return }
             resting = false
             parkGlass()
@@ -1148,33 +1161,53 @@ struct MessageTable: NSViewRepresentable {
         private var undrawn: [Undrawn] = []
         private struct Undrawn { weak var glass: StaticGlassSnapshot.LayerView? }
 
-        /// Whether `glass` is off screen in a list that is moving: `drawAhead`
-        /// draws it, at the latest when it comes into view.
+        /// Whether `glass` can wait for `drawAhead`: off screen in an open list,
+        /// drawn at the latest when it comes into view, or in a window that is
+        /// not up, drawn at the latest when the window is about to be (`wake`).
         func drawsLater(_ glass: StaticGlassSnapshot.LayerView) -> Bool {
-            guard controller?.isLiveScrolling == true, let doc, let clip = scroller?.contentView.bounds,
-                  !glass.convert(glass.bounds, to: doc).intersects(clip) else { return false }
+            guard let doc, let clip = scroller?.contentView.bounds else { return false }
+            if isUnseen {
+                ChatMemory.shared.holds(self)
+            } else {
+                guard active || isBenched || controller?.isLiveScrolling == true,
+                      !glass.convert(glass.bounds, to: doc).intersects(clip) else { return false }
+            }
             if !undrawn.contains(where: { $0.glass === glass }) { undrawn.append(Undrawn(glass: glass)) }
+            if !idlePending { idleAgain() }
             return true
         }
+
+        /// In a window that is not on screen and not about to be. The Notchi
+        /// window is built 4 s after launch: its bubbles' glass, drawn in that
+        /// one layout, was a quarter of the time it held the main thread.
+        private var isUnseen: Bool {
+            !active && !isBenched && scroller?.window?.isVisible != true && CACurrentMediaTime() - wokenAt > 1
+        }
+        private var wokenAt: CFTimeInterval = 0
 
         /// Draws the glass that has come into view, then the nearest off screen
         /// until `budget` seconds are gone.
         private func drawAhead(budget: CFTimeInterval) {
             guard !undrawn.isEmpty, let doc, let clip = scroller?.contentView.bounds else { return }
             let start = CACurrentMediaTime()
+            let unseen = isUnseen
             var waiting: [(glass: StaticGlassSnapshot.LayerView, away: CGFloat)] = []
             for glass in undrawn.compactMap(\.glass) where glass.isDescendant(of: doc) {
                 let frame = glass.convert(glass.bounds, to: doc)
                 let away = max(clip.minY - frame.maxY, frame.minY - clip.maxY)
-                if away < 0 { glass.drawNow() } else { waiting.append((glass, away)) }
+                if away < 0, !unseen { glass.drawNow() } else { waiting.append((glass, away)) }
             }
             waiting.sort { $0.away < $1.away }
+            var undrawable: Set<ObjectIdentifier> = []
             for next in waiting where !next.glass.isFilling {
                 guard CACurrentMediaTime() - start < budget else { break }
                 next.glass.drawAhead()
+                // Nothing to draw it at (no size any more): its next layout
+                // asks again. Waiting for it would keep a closed list awake.
+                if !next.glass.isDrawn, !next.glass.isFilling { undrawable.insert(ObjectIdentifier(next.glass)) }
             }
             // One being filled stays until its picture is in.
-            undrawn = waiting.filter { !$0.glass.isDrawn }.map { Undrawn(glass: $0.glass) }
+            undrawn = waiting.filter { !$0.glass.isDrawn && !undrawable.contains(ObjectIdentifier($0.glass)) }.map { Undrawn(glass: $0.glass) }
         }
 
         private func idleAgain(after delay: Double = 0.03) {
@@ -1270,6 +1303,8 @@ struct MessageTable: NSViewRepresentable {
             invalidate()
             applyLayout()
             prepare(live: false)
+            // The panel opening uncovers rows without a scroll.
+            drawAhead(budget: 0)
             parkGlass()
             scheduleIdle()
         }

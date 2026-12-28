@@ -25,6 +25,22 @@ struct ChannelLine: Equatable {
     enum Channel { case telegram, signal, feishu }
 }
 
+/// The main thread's lines in order. Every save asks each channel what it is
+/// missing, and it is almost always nothing, so a line's text is put together
+/// only for a channel that has to send it.
+struct ChannelLines {
+    /// Each line's turn, and its place in the thread.
+    let places: [(id: UUID, index: Int)]
+    private let make: (Int) -> ChannelLine
+
+    init(places: [(UUID, Int)], make: @escaping (Int) -> ChannelLine) {
+        self.places = places.map { (id: $0.0, index: $0.1) }
+        self.make = make
+    }
+
+    func line(at index: Int) -> ChannelLine { make(index) }
+}
+
 /// Which main-thread lines one channel holds, and the messages each was sent
 /// as. Each bridge owns one and is the only writer: a line is recorded when
 /// the channel answered that it took the message, so a send that failed is
@@ -79,34 +95,38 @@ final class ChannelLedger {
     /// channel held that left the main thread, with their message refs;
     /// their entries are removed. `send` are lines to send now; each must
     /// end in `delivered` or `failed`.
-    func plan(threadID: UUID, lines current: [ChannelLine], mode: Mode)
+    func plan(threadID: UUID, lines current: ChannelLines, mode: Mode)
         -> (send: [ChannelLine], gone: [(UUID, [String])]) {
         // A main thread the ledger has not seen (first run, or a new main
         // thread): its lines are history, not new answers.
         if self.threadID != threadID {
             self.threadID = threadID
-            lines = Dictionary(current.map { ($0.turnID, legacy[$0.turnID] ?? []) },
+            lines = Dictionary(current.places.map { ($0.id, legacy[$0.id] ?? []) },
                                uniquingKeysWith: { a, _ in a })
             legacy = [:]
             inFlight.removeAll()
             save()
             return ([], [])
         }
-        let present = Set(current.map(\.turnID))
+        let missing = current.places.filter { lines.index(forKey: $0.id) == nil }
         var gone: [(UUID, [String])] = []
-        for (id, refs) in lines where !present.contains(id) {
-            gone.append((id, refs))
+        // Every entry has its line when the counts match, as almost always.
+        if current.places.count - missing.count != lines.count {
+            let present = Set(current.places.map(\.id))
+            for (id, refs) in lines where !present.contains(id) {
+                gone.append((id, refs))
+            }
         }
         for (id, _) in gone { lines[id] = nil }
         var send: [ChannelLine] = []
         var changed = !gone.isEmpty
-        for line in current where lines[line.turnID] == nil && !inFlight.contains(line.turnID) {
+        for (id, index) in missing where !inFlight.contains(id) {
             switch mode {
             case .send:
-                inFlight.insert(line.turnID)
-                send.append(line)
+                inFlight.insert(id)
+                send.append(current.line(at: index))
             case .hold:
-                lines[line.turnID] = []
+                lines[id] = []
                 changed = true
             case .wait:
                 break
@@ -114,6 +134,11 @@ final class ChannelLedger {
         }
         if changed { save() }
         return (send, gone)
+    }
+
+    /// The line a channel message carries, when the ledger sent it.
+    func turnID(sentAs ref: String) -> UUID? {
+        lines.first(where: { $0.value.contains(ref) })?.key
     }
 
     /// A line the channel holds without sending it.

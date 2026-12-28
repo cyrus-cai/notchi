@@ -2316,7 +2316,7 @@ struct AgentFolderPickerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             ForEach(folders, id: \.self) { f in
-                MenuCardRow(title: f.lastPathComponent, emphasized: true,
+                MenuCardRow(title: f.lastPathComponent,
                             selected: f == current) {
                     // Menu semantics: one click picks and dismisses. Clicking the
                     // already-armed row just dismisses.
@@ -2664,7 +2664,6 @@ struct AskRecentModelPickerView: View {
                                 fontSize: Self.fontSize,
                                 height: Self.rowHeight,
                                 horizontalPadding: Self.rowPad,
-                                emphasized: true,
                                 selected: leading.isSelected,
                                 haptic: false) {
                                     leading.onSelect()
@@ -2750,9 +2749,8 @@ struct AskRecentModelPickerView: View {
             height: Self.rowHeight,
             horizontalPadding: Self.rowPad,
             // Settings' glass menus (`GlassMenuCard`): the model in effect
-            // carries the wash and the emphasized weight, so every word starts
+            // carries the wash and the bright ink, so every word starts
             // at the same x with no check column.
-            emphasized: true,
             selected: r == current,
             haptic: false) {
                 guard !unavailable else { return }
@@ -3107,7 +3105,6 @@ private struct AskModelSubmenuCard: View {
             fontSize: V.fontSize,
             height: V.rowHeight,
             horizontalPadding: V.rowPad,
-            emphasized: true,
             selected: r == selected,
             haptic: false) {
                 guard !unavailable else { return }
@@ -3254,11 +3251,16 @@ struct ModelSearchRow: View {
             view.configure(height: height, reduceMotion: reduceMotion)
         }
 
+        static func dismantleNSView(_ view: CaretView, coordinator: ()) {
+            view.stopObserving()
+        }
+
         final class CaretView: NSView {
             private static let animKey = "modelSearchCaret.blink"
             private let barLayer = CALayer()
             private var caretHeight: CGFloat
             private var reduceMotion = false
+            private var occlusionObserver: NSObjectProtocol?
 
             init(height: CGFloat) {
                 self.caretHeight = height
@@ -3271,6 +3273,20 @@ struct ModelSearchRow: View {
 
             required init?(coder: NSCoder) { fatalError() }
 
+            deinit {
+                if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+            }
+
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+            func stopObserving() {
+                if let occlusionObserver {
+                    NotificationCenter.default.removeObserver(occlusionObserver)
+                    self.occlusionObserver = nil
+                }
+                barLayer.removeAnimation(forKey: Self.animKey)
+            }
+
             override func layout() {
                 super.layout()
                 barLayer.frame = CGRect(x: 0, y: 0, width: 1, height: caretHeight)
@@ -3278,6 +3294,19 @@ struct ModelSearchRow: View {
 
             override func viewDidMoveToWindow() {
                 super.viewDidMoveToWindow()
+                if let occlusionObserver {
+                    NotificationCenter.default.removeObserver(occlusionObserver)
+                    self.occlusionObserver = nil
+                }
+                if let window {
+                    occlusionObserver = NotificationCenter.default.addObserver(
+                        forName: NSWindow.didChangeOcclusionStateNotification,
+                        object: window,
+                        queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.syncAnimation() }
+                    }
+                }
                 updateColor()
                 syncAnimation()
             }
@@ -3305,10 +3334,18 @@ struct ModelSearchRow: View {
                 }
             }
 
+            private var canAnimate: Bool {
+                guard !reduceMotion, let window else { return false }
+                #if DEBUG
+                if window.screen == nil { return true }
+                #endif
+                return window.isVisible && window.occlusionState.contains(.visible)
+            }
+
             private func syncAnimation() {
                 barLayer.removeAnimation(forKey: Self.animKey)
                 barLayer.opacity = 1
-                guard window != nil, !reduceMotion else { return }
+                guard canAnimate else { return }
                 let anim = CABasicAnimation(keyPath: "opacity")
                 anim.fromValue = 1.0
                 anim.toValue = 0.0
@@ -3970,7 +4007,6 @@ struct AgentModelPickerView: View {
                     fontSize: MenuCard.pickerFontSize,
                     height: MenuCard.pickerRowHeight,
                     horizontalPadding: MenuCard.pickerRowPad,
-                    emphasized: true,
                     selected: isSelected(c), wash: false, haptic: false) {
             // Menu semantics, same as the Ask recents menu: one click picks the
             // model AND closes — no lingering card after the choice is made. The

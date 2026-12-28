@@ -4,29 +4,75 @@ import Foundation
 /// web preview (`https://t.me/s/<channel>`): no login, no joining the channel,
 /// no adding the bot, and zero visible footprint.
 ///
-/// Tracks the highest seen message ID per channel in UserDefaults so callers
-/// (and `/loop` rounds) can request `only_new: true` to read only posts newer
-/// than the previous check.
+/// Keeps, for each conversation or loop, how far it has read a channel with
+/// `only_new: true`. Only those reads move it, and only to the last post they
+/// handed over. Until 2026-12-26 there was one mark per channel for the whole
+/// app, moved to the newest post by any read: a question about a channel, or a
+/// loop that got its newest 15, passed over posts no loop had seen.
 enum TelegramChannelCursorStore {
-    private static let key = "telegramChannel.lastSeenMessageID"
+    /// The marks from before, one per channel: where a conversation that has
+    /// none of its own yet starts.
+    private static let oldKey = "telegramChannel.lastSeenMessageID"
+    private static let key = "telegramChannel.progress"
+    private static let maxMarks = 500
     private static let lock = NSLock()
+    /// The marks as they were before the running round of each reader moved
+    /// them (0: there was none).
+    nonisolated(unsafe) private static var before: [String: [String: Int]] = [:]
 
-    static func lastSeen(for handle: String) -> Int? {
-        lock.lock()
-        defer { lock.unlock() }
-        let map = UserDefaults.standard.dictionary(forKey: key) as? [String: Int]
-        return map?[handle.lowercased()]
+    private static func marks() -> [String: [String: Double]] {
+        UserDefaults.standard.dictionary(forKey: key) as? [String: [String: Double]] ?? [:] // internal-state: channel reading progress
     }
 
-    static func record(handle: String, maxID: Int) {
-        guard maxID > 0 else { return }
+    private static func save(_ marks: [String: [String: Double]]) {
+        var marks = marks
+        if marks.count > maxMarks {
+            let oldest = marks.sorted { ($0.value["at"] ?? 0) < ($1.value["at"] ?? 0) }.prefix(marks.count - maxMarks)
+            for (name, _) in oldest { marks[name] = nil }
+        }
+        UserDefaults.standard.set(marks, forKey: key) // internal-state: channel reading progress
+    }
+
+    private static func own(_ handle: String, _ reader: String) -> Int? {
+        marks()["\(reader)|\(handle.lowercased())"]?["id"].map { Int($0) }
+    }
+
+    static func lastSeen(for handle: String, reader: String) -> Int? {
         lock.lock()
         defer { lock.unlock() }
-        var map = (UserDefaults.standard.dictionary(forKey: key) as? [String: Int]) ?? [:]
-        let lower = handle.lowercased()
-        if let existing = map[lower], existing >= maxID { return }
-        map[lower] = maxID
-        UserDefaults.standard.set(map, forKey: key)
+        return own(handle, reader)
+            ?? (UserDefaults.standard.dictionary(forKey: oldKey) as? [String: Int])?[handle.lowercased()] // internal-state: channel reading progress
+    }
+
+    static func record(handle: String, reader: String, id: Int) {
+        guard id > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let was = own(handle, reader)
+        if let was, was >= id { return }
+        if before[reader]?[handle.lowercased()] == nil { before[reader, default: [:]][handle.lowercased()] = was ?? 0 }
+        var all = marks()
+        all["\(reader)|\(handle.lowercased())"] = ["id": Double(id), "at": Date().timeIntervalSince1970]
+        save(all)
+    }
+
+    /// A round of `reader` starts: what it reads can be given back.
+    static func begin(reader: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        before[reader] = nil
+    }
+
+    /// The round failed, so nobody got its posts: the next one gets them.
+    static func giveBack(reader: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let was = before.removeValue(forKey: reader), !was.isEmpty else { return }
+        var all = marks()
+        for (handle, id) in was {
+            all["\(reader)|\(handle)"] = id > 0 ? ["id": Double(id), "at": Date().timeIntervalSince1970] : nil
+        }
+        save(all)
     }
 }
 
@@ -394,11 +440,16 @@ enum TelegramChannelParser {
 struct TelegramChannelTool: NotchTool {
     static let toolName = "telegram_channel"
     let name = toolName
+    /// The conversation or loop that reads, for `only_new`.
+    var reader = "app"
+    typealias Fetch = @Sendable (_ handle: String, _ before: Int?, _ after: Int?) async throws -> TelegramChannelParser.PageResult
+    var fetch: Fetch = { try await TelegramChannelTool.fetchPage(handle: $0, beforeID: $1, afterID: $2) }
     let description = """
     Read posts from one or more public Telegram channels passively via Telegram's public web preview \
     (https://t.me/s/<channel>) — no login, no joining, and zero visible footprint. \
     Accepts @username, username, or t.me URLs. Supports fetching the latest posts, filtering by recent hours, \
-    keyword filtering, or incremental polling with `only_new: true` (tracks the last seen message ID per channel). \
+    keyword filtering, or incremental polling with `only_new: true` (remembers, for this conversation or loop, the last post it was given; \
+    unseen posts come oldest first, and when more are waiting the answer says how many — call again for them). \
     Only works for public channels with web preview enabled; private channels cannot be read this way.
     """
     let schema: [String: Any] = [
@@ -423,7 +474,7 @@ struct TelegramChannelTool: NotchTool {
             ],
             "only_new": [
                 "type": "boolean",
-                "description": "When true, only return posts newer than the last seen message ID for each channel. Ideal for recurring /loop checks.",
+                "description": "When true, only return posts this conversation or loop has not been given yet, oldest first. Ideal for recurring /loop checks. With `query`, posts that do not match count as seen.",
             ],
             "query": [
                 "type": "string",
@@ -476,7 +527,7 @@ struct TelegramChannelTool: NotchTool {
         let results: [(Int, ChannelOutcome)] = await withTaskGroup(of: (Int, ChannelOutcome).self) { group in
             for (idx, raw) in targets.enumerated() {
                 group.addTask {
-                    let outcome = await Self.fetchChannel(
+                    let outcome = await fetchChannel(
                         raw: raw,
                         limit: limit,
                         cutoffDate: cutoffDate,
@@ -494,7 +545,7 @@ struct TelegramChannelTool: NotchTool {
         let outcomes = results.map(\.1)
         if onlyNew {
             let anyPosts = outcomes.contains {
-                if case .ok(let data) = $0 { return !data.posts.isEmpty }
+                if case .ok(let data) = $0 { return !data.posts.isEmpty || data.waiting > 0 || data.gap != nil }
                 return false
             }
             let anyErrors = outcomes.contains {
@@ -527,9 +578,14 @@ struct TelegramChannelTool: NotchTool {
                     header += " [first check — cursor saved]"
                 }
                 lines.append(header)
+                if let gap = data.gap {
+                    lines.append("Posts \(gap.lowerBound) to \(gap.upperBound) of this channel could not be reached and are not below. Say so.")
+                }
 
                 if data.posts.isEmpty {
-                    if onlyNew {
+                    if data.waiting > 0 {
+                        lines.append("None of the posts looked at match.")
+                    } else if onlyNew {
                         lines.append("No new messages since last check.")
                     } else if let filterQuery {
                         lines.append("No recent messages matching \"\(filterQuery)\".")
@@ -560,6 +616,10 @@ struct TelegramChannelTool: NotchTool {
                         }
                     }
                 }
+                if data.waiting > 0 {
+                    lines.append("[\(data.waitingIsExact ? "" : "about ")\(data.waiting) newer posts are still waiting: "
+                        + "call again with only_new for the next ones, or tell the user how many are left.]")
+                }
                 sections.append(lines.joined(separator: "\n"))
             }
         }
@@ -572,6 +632,11 @@ struct TelegramChannelTool: NotchTool {
         let title: String?
         let posts: [TelegramChannelPost]
         let firstCursorSeed: Bool
+        /// Unseen posts not handed over yet.
+        var waiting = 0
+        var waitingIsExact = true
+        /// Unseen posts Telegram did not give.
+        var gap: ClosedRange<Int>?
     }
 
     private enum ChannelOutcome: Sendable {
@@ -579,7 +644,72 @@ struct TelegramChannelTool: NotchTool {
         case error(String)
     }
 
-    private static func fetchChannel(
+    /// The unseen posts of a channel after `cursor`, oldest first.
+    private func fetchUnseen(handle: String, after cursor: Int, limit: Int, cutoff: Date?, query: String?) async -> ChannelOutcome {
+        let latest: TelegramChannelParser.PageResult
+        do { latest = try await fetch(handle, nil, nil) } catch { return .error(error.localizedDescription) }
+        guard latest.hasMessagesWidget else {
+            return .error(TelegramChannelFetchError.previewUnavailable(handle).localizedDescription)
+        }
+        let newest = latest.posts.map(\.id).max() ?? 0
+        guard newest > cursor else {
+            return .ok(ChannelData(handle: handle, title: latest.title, posts: [], firstCursorSeed: false))
+        }
+        // Everything up to `reached` is in `unseen`.
+        var unseen = latest.posts.filter { $0.id > cursor }
+        var reached = newest
+        var gap: ClosedRange<Int>?
+        if let oldest = latest.posts.map(\.id).min(), oldest > cursor + 1 {
+            let page = unseen
+            unseen = []
+            reached = cursor
+            var failure: String?
+            for _ in 0..<Self.maxPagesPerChannel {
+                let next: [TelegramChannelPost]
+                do {
+                    next = try await fetch(handle, nil, reached).posts.filter { $0.id > reached }
+                } catch {
+                    failure = error.localizedDescription
+                    break
+                }
+                guard let last = next.map(\.id).max() else { break }
+                unseen += next
+                reached = last
+                if reached >= oldest - 1 || unseen.filter({ Self.matches($0, cutoff: cutoff, query: query) }).count > limit { break }
+            }
+            if reached == cursor {
+                // Nothing after the mark, and no error: Telegram does not give
+                // what is between the mark and its newest page.
+                if let failure { return .error(failure) }
+                gap = cursor + 1...oldest - 1
+                reached = oldest - 1
+            }
+            if reached >= oldest - 1 {
+                unseen += page.filter { $0.id > reached }
+                reached = newest
+            }
+        }
+        unseen.sort { $0.id < $1.id }
+        let matching = unseen.filter { Self.matches($0, cutoff: cutoff, query: query) }
+        let given = Array(matching.prefix(limit))
+        let left = matching.count - given.count
+        // With posts left over, the mark stays on the last one given; else what
+        // did not match counts as seen.
+        let mark = left > 0 ? given.last?.id ?? cursor : reached
+        TelegramChannelCursorStore.record(handle: handle, reader: reader, id: mark)
+        return .ok(ChannelData(handle: handle, title: latest.title, posts: given, firstCursorSeed: false,
+                               waiting: left + max(0, newest - reached), waitingIsExact: reached >= newest, gap: gap))
+    }
+
+    private static func matches(_ post: TelegramChannelPost, cutoff: Date?, query: String?) -> Bool {
+        if let cutoff, let date = post.date, date < cutoff { return false }
+        guard let needle = query?.lowercased() else { return true }
+        return post.text.lowercased().contains(needle)
+            || (post.forwardedFrom?.lowercased().contains(needle) ?? false)
+            || post.mediaTags.contains { $0.lowercased().contains(needle) }
+    }
+
+    private func fetchChannel(
         raw: String,
         limit: Int,
         cutoffDate: Date?,
@@ -595,9 +725,9 @@ struct TelegramChannelTool: NotchTool {
             return .error(TelegramChannelFetchError.invalidHandle(raw).localizedDescription)
         }
 
-        let previousCursor = TelegramChannelCursorStore.lastSeen(for: handle)
-        let effectiveCursor = onlyNew ? previousCursor : nil
-        let firstCursorSeed = onlyNew && previousCursor == nil
+        if onlyNew, let cursor = TelegramChannelCursorStore.lastSeen(for: handle, reader: reader) {
+            return await fetchUnseen(handle: handle, after: cursor, limit: limit, cutoff: cutoffDate, query: query)
+        }
 
         var allByID: [Int: TelegramChannelPost] = [:]
         var channelTitle: String?
@@ -606,7 +736,7 @@ struct TelegramChannelTool: NotchTool {
         for pageIndex in 0..<Self.maxPagesPerChannel {
             let page: TelegramChannelParser.PageResult
             do {
-                page = try await fetchPage(handle: handle, beforeID: beforeID)
+                page = try await fetch(handle, beforeID, nil)
             } catch {
                 if pageIndex == 0 {
                     return .error(error.localizedDescription)
@@ -627,58 +757,43 @@ struct TelegramChannelTool: NotchTool {
             let minID = page.posts.map(\.id).min() ?? 0
             if minID <= 1 { break }
 
-            // Stop paging once we have crossed the cursor or cutoff date, or collected enough.
-            if let cursor = effectiveCursor, minID <= cursor { break }
+            // Stop paging once we have crossed the cutoff date, or collected enough.
             if let cutoff = cutoffDate {
                 let oldestDate = page.posts.compactMap(\.date).min()
                 if let oldestDate, oldestDate < cutoff { break }
             }
-            if cutoffDate == nil && effectiveCursor == nil && query == nil && allByID.count >= limit {
+            if cutoffDate == nil && query == nil && allByID.count >= limit {
                 break
             }
             if beforeID == minID { break }
             beforeID = minID
         }
 
-        if let maxSeen = allByID.keys.max() {
-            TelegramChannelCursorStore.record(handle: handle, maxID: maxSeen)
-        }
-
         var filtered = allByID.values.sorted { $0.id < $1.id }
-        if let cursor = effectiveCursor {
-            filtered = filtered.filter { $0.id > cursor }
-        }
-        if let cutoff = cutoffDate {
-            filtered = filtered.filter { post in
-                guard let d = post.date else { return true }
-                return d >= cutoff
-            }
-        }
-        if let query {
-            let needle = query.lowercased()
-            filtered = filtered.filter { post in
-                post.text.lowercased().contains(needle)
-                    || (post.forwardedFrom?.lowercased().contains(needle) ?? false)
-                    || post.mediaTags.contains { $0.lowercased().contains(needle) }
-            }
-        }
+            .filter { Self.matches($0, cutoff: cutoffDate, query: query) }
 
         // Keep the newest `limit` posts, ordered chronologically (oldest -> newest) for natural reading.
         if filtered.count > limit {
             filtered = Array(filtered.suffix(limit))
         }
 
+        // The first check starts from the newest posts.
+        if onlyNew, let newest = allByID.keys.max() {
+            TelegramChannelCursorStore.record(handle: handle, reader: reader, id: newest)
+        }
+
         return .ok(ChannelData(
             handle: handle,
             title: channelTitle,
             posts: filtered,
-            firstCursorSeed: firstCursorSeed
+            firstCursorSeed: onlyNew
         ))
     }
 
-    private static func fetchPage(handle: String, beforeID: Int?) async throws -> TelegramChannelParser.PageResult {
+    private static func fetchPage(handle: String, beforeID: Int?, afterID: Int?) async throws -> TelegramChannelParser.PageResult {
         var urlString = "https://t.me/s/\(handle)"
         if let beforeID { urlString += "?before=\(beforeID)" }
+        if let afterID { urlString += "?after=\(afterID)" }
         guard let url = URL(string: urlString) else {
             throw TelegramChannelFetchError.invalidHandle(handle)
         }

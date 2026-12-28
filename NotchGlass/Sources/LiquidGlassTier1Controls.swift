@@ -17,7 +17,7 @@ import SwiftUI
 
 // MARK: - Shared NSViewRepresentable Host
 
-private struct LiquidGlassCanvasHost: NSViewRepresentable {
+struct LiquidGlassCanvasHost: NSViewRepresentable {
     let mode: LiquidGlassSurfaceView.Mode
     let configure: (LiquidGlassSurfaceView) -> Void
 
@@ -213,6 +213,12 @@ struct LiquidGlassSwitch: View {
                         let first = sim.trail.first ?? (lx, nowMs)
                         let span = nowMs - first.tMs
                         let speed = (span > 0 && span <= Self.flickWindowMs * 2) ? (lx - first.x) / span : 0
+                        // A disabled switch must not toggle.
+                        guard isEnabled else {
+                            sim.dragPos = nil
+                            sim.surface?.wake()
+                            return
+                        }
                         let next: Bool
                         if !sim.moved {
                             next = !isOn
@@ -233,6 +239,10 @@ struct LiquidGlassSwitch: View {
                 sim.targetOn = newValue
                 sim.surface?.wake()
             }
+            .accessibilityElement()
+            .accessibilityAddTraits(.isToggle)
+            .accessibilityValue(isOn ? "1" : "0")
+            .accessibilityAction { if isEnabled { isOn.toggle() } }
     }
 }
 
@@ -266,6 +276,9 @@ struct LiquidGlassRangeSlider: View {
     var clickSnap: (value: Double, within: Double)? = nil
     var color: NSColor? = nil
     var restFrost: Double = 1
+    /// Size of the lens while held: 1 is the full lens, down to `MIN_LENS`, where it is no
+    /// taller than the thumb at rest. Its optics shrink with it.
+    var lensScale: Double = 1
     var refraction: Double = 37
     var dispersion: Double = 0.12
     var rimIntensity: Double = 0.55
@@ -282,6 +295,7 @@ struct LiquidGlassRangeSlider: View {
     private static let restW: Double = 132
     private static let restH: Double = 68
     private static let pressLead: Double = 22
+    private static let minLens: Double = restH / lensH
     private static let marginX: Double = 80
     private static let marginTop: Double = 80
     private static let marginBottom: Double = 220
@@ -318,16 +332,18 @@ struct LiquidGlassRangeSlider: View {
         o.dispersion = dispersion
         o.rimIntensity = rimIntensity
         o.magnification = magnification
+        let scale = min(1, max(Self.minLens, lensScale))
+        if scale != 1 { o = o.scaled(by: scale) }
         let lens = lgPressedLens(
             press: s.press.x,
             restW: Self.restW, restH: Self.restH,
-            lensW: Self.lensW, lensH: Self.lensH,
+            lensW: Self.lensW * scale, lensH: Self.lensH * scale,
             frostAtRest: restFrost,
             optics: o
         )
         let pc = lgSaturate(s.press.x)
         let inset = lens.hx * (1 - 0.44 * pc)
-        let x = min(length - inset, max(inset, s.value.x * length - Self.pressLead * pc))
+        let x = min(length - inset, max(inset, s.value.x * length - Self.pressLead * scale * pc))
         return (lens, x)
     }
 
@@ -344,7 +360,8 @@ struct LiquidGlassRangeSlider: View {
 
     private func setFraction(_ f: Double) {
         let raw = range.lowerBound + lgSaturate(f) * (range.upperBound - range.lowerBound)
-        let snapped = step > 0 ? (round(raw / step) * step) : raw
+        // Steps count from the start of the range (`scrubTo`).
+        let snapped = step > 0 ? range.lowerBound + ((raw - range.lowerBound) / step).rounded() * step : raw
         let clamped = min(range.upperBound, max(range.lowerBound, snapped))
         if clamped != value {
             value = clamped
@@ -473,6 +490,13 @@ struct LiquidGlassRangeSlider: View {
             sim.targetFraction = fraction
             sim.surface?.wake()
         }
+        .accessibilityElement()
+        .accessibilityValue("\(Int((fraction * 100).rounded()))%")
+        .accessibilityAdjustableAction { direction in
+            let by = step > 0 ? step : (range.upperBound - range.lowerBound) / 10
+            let next = direction == .increment ? value + by : value - by
+            value = min(range.upperBound, max(range.lowerBound, next))
+        }
     }
 }
 
@@ -495,12 +519,15 @@ struct LiquidGlassCheckbox: View {
     private static let cap: Double = 1.2
     private static let restBend: Double = 0.55
 
+    @Environment(\.isEnabled) private var isEnabled
     @StateObject private var sim = CheckboxSim()
 
     final class CheckboxSim: ObservableObject {
         var fill = LGSpring(x: 0, v: 0)
         var press = LGSpring(x: 0, v: 0)
         var pressed = false
+        /// The pointer went down on the box and has not come up yet.
+        var down = false
         var targetOn = false
         var initialized = false
         weak var surface: LiquidGlassSurfaceView?
@@ -602,19 +629,31 @@ struct LiquidGlassCheckbox: View {
                 .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
+            .opacity(isEnabled ? 1 : 0.4)
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        if !sim.pressed {
+                    .onChanged { value in
+                        guard isEnabled else { return }
+                        if !sim.down {
                             NotchPanel.exemptNextDoubleClick()
+                            sim.down = true
                             sim.pressed = true
+                            sim.surface?.pressOriginInView = CGPoint(x: value.location.x + CGFloat(Self.marginX * unit),
+                                                                     y: value.location.y + CGFloat(Self.marginTop * unit))
                             sim.surface?.isPointerPressed = true
+                            sim.surface?.wake()
+                        } else if sim.pressed, !CGRect(x: 0, y: 0, width: boxSize, height: boxSize).contains(value.location) {
+                            // Off the box the press is let go of, and stays so (`onPointerLeave`).
+                            sim.pressed = false
                             sim.surface?.wake()
                         }
                     }
                     .onEnded { value in
+                        guard sim.down else { return }
+                        sim.down = false
                         sim.pressed = false
                         sim.surface?.isPointerPressed = false
+                        guard isEnabled else { return }
                         let inside = value.location.x >= -6 && value.location.x <= boxSize + 6 &&
                                      value.location.y >= -6 && value.location.y <= boxSize + 6
                         if inside {
@@ -627,6 +666,10 @@ struct LiquidGlassCheckbox: View {
                 sim.targetOn = newValue
                 sim.surface?.wake()
             }
+            .accessibilityElement()
+            .accessibilityAddTraits(.isToggle)
+            .accessibilityValue(isOn ? "1" : "0")
+            .accessibilityAction { if isEnabled { isOn.toggle() } }
     }
 }
 
@@ -657,7 +700,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
     /// Lays out the options with no glass (a hidden copy that only holds the size).
     var staticOnly = false
     /// One weight for every option, selected or not.
-    var weight: Font.Weight = .medium
+    var weight: Font.Weight = .regular
 
     // Verbatim constants from glass-lens.tsx
     private static var optionUnits: Double { 80 }
@@ -816,6 +859,11 @@ struct LiquidGlassTabs<Item: Hashable>: View {
         dark ? AppearanceStore.shared.palette.dark(0.251, 0.251, 0.251) : .white
     }
 
+    /// `Tokens.text1` in the given look, the selected option's ink, for the glass's texture.
+    private static func selectedInk(dark: Bool) -> NSColor {
+        NSColor(white: dark ? 1 : 0.16, alpha: 0.96)
+    }
+
     /// Track padding (`p-1` in glass-tabs.tsx; 3 here, as the horizontal tabs).
     private static var trackPad: CGFloat { 3 }
     /// Vertical: the room between two groups' rows; their tracks stand 8pt apart.
@@ -915,6 +963,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
             (rowLabel?(item) ?? AnyView(Text(title(item))))
                 .foregroundStyle(rowInk(selected: active, hover: isHover))
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .modifier(TabOption(label: title(item), value: nil, selected: active) { onSelect(item) })
             if let accessory { accessory.fixedSize() }
         }
             .padding(.leading, 10)
@@ -945,8 +994,8 @@ struct LiquidGlassTabs<Item: Hashable>: View {
         let key = "\(isDark)|\(sim.boxes.map { "\(Int($0.w * 2))x\(Int($0.h * 2))" }.joined(separator: ","))|\(items.map(title).joined(separator: ","))"
         guard key != sim.rowImagesKey else { return }
         let scale = NSScreen.main?.backingScaleFactor ?? 2
-        let back = isDark ? Color(white: 1, opacity: 0.55) : Color(white: 0, opacity: 0.55)
-        let front = isDark ? Color.white : Color.black
+        let front = Color(nsColor: Self.selectedInk(dark: isDark))
+        let back = front
         var out: [(back: NSImage, front: NSImage)] = []
         for (i, item) in items.enumerated() {
             let box = sim.boxes[i]
@@ -1033,6 +1082,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                     if inside { hovered = item }
                     else if hovered == item { hovered = nil }
                 }
+                .modifier(TabOption(label: title(item), value: badgeText, selected: active) { onSelect(item) })
               }
             }
         }
@@ -1058,7 +1108,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                     view.cursorLightEnabled = true
                     view.shouldRedrawCanvasTextures = { [weak sim] isDark, sizePt in
                         guard let s = sim else { return false }
-                        let boxSig = s.boxes.map { "\(Int($0.x * 2)),\(Int($0.w * 2))" }.joined(separator: ";")
+                        let boxSig = s.boxes.map { "\(Int($0.x * 2)),\(Int($0.y * 2)),\(Int($0.w * 2))" }.joined(separator: ";")
                         let key = "\(isDark)|\(Int(sizePt.width))x\(Int(sizePt.height))|\(s.titles.joined(separator: ","))|\(s.badges.map { $0 ?? "" }.joined(separator: ","))|\(boxSig)|\(s.rowImagesKey)|\(s.groupRects.count)"
                         return key != s.lastCanvasKey
                     }
@@ -1140,7 +1190,7 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                         let hy = hyPx / unit
                         let bevel = lgLerp(Self.optionUnits * 0.42, 62.0 * Self.opticsScale, pc)
 
-                        let boxSig = s.boxes.map { "\(Int($0.x * 2)),\(Int($0.w * 2))" }.joined(separator: ";")
+                        let boxSig = s.boxes.map { "\(Int($0.x * 2)),\(Int($0.y * 2)),\(Int($0.w * 2))" }.joined(separator: ";")
                         let canvasKey = "\(isDark)|\(Int(sizePt.width))x\(Int(sizePt.height))|\(s.titles.joined(separator: ","))|\(s.badges.map { $0 ?? "" }.joined(separator: ","))|\(boxSig)|\(s.rowImagesKey)|\(s.groupRects.count)"
                         if repaint && s.vertical {
                             s.lastCanvasKey = canvasKey
@@ -1171,10 +1221,12 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                             bg.setFillColor(NSColor(white: isDark ? 1 : 0, alpha: 0.05).cgColor)
                             bg.fillPath()
 
-                            let unselectedColor = isDark ? NSColor(white: 1, alpha: 0.55) : NSColor(white: 0, alpha: 0.55)
-                            let selectedColor = isDark ? NSColor.white : NSColor.black
+                            // A label under the clear lens is in whichever ink reads best on the
+                            // track (`through` in glass-lens.tsx): on these tracks the selected one.
+                            let selectedColor = Self.selectedInk(dark: isDark)
+                            let unselectedColor = selectedColor
                             let font = NSFont.systemFont(ofSize: Tokens.TypeSize.meta, weight: weight == .regular ? .regular : .medium)
-                            let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: Tokens.TypeSize.caption, weight: .medium)
+                            let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: Tokens.TypeSize.caption, weight: .regular)
 
                             for (i, box) in s.boxes.enumerated() where i < s.titles.count {
                                 let str = s.titles[i]
@@ -1189,9 +1241,8 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                                     let cy = CGFloat(pTop + box.y)
 
                                     if let badgeStr, !badgeStr.isEmpty {
-                                        let badgeCol = isSel
-                                            ? (isDark ? NSColor(white: 1, alpha: 0.78) : NSColor(white: 0, alpha: 0.72))
-                                            : (isDark ? NSColor(white: 1, alpha: 0.48) : NSColor(white: 0, alpha: 0.48))
+                                        // `Tokens.text2`, the selected badge's ink.
+                                        let badgeCol = NSColor(white: isDark ? 1 : 0.16, alpha: 0.74)
                                         let badgeAttr = NSAttributedString(string: badgeStr, attributes: [
                                             .font: badgeFont,
                                             .foregroundColor: badgeCol,
@@ -1336,6 +1387,21 @@ struct LiquidGlassTabs<Item: Hashable>: View {
                     sim.surface?.wake()
                 }
         )
+        // The arrows move the selection, round past the ends (UI SDK's segmented control
+        // upstream). Taken only by keyboard navigation: a click leaves the focus where it is.
+        .focusable(!staticOnly && items.count > 1, interactions: .activate)
+        .focusEffectDisabled(vertical)
+        .contentShape(.focusEffect, RoundedRectangle(cornerRadius: vertical ? rowHeight / 2 : 15, style: .continuous))
+        .onMoveCommand { way in
+            let on: MoveCommandDirection = vertical ? .down : .right, back: MoveCommandDirection = vertical ? .up : .left
+            guard !items.isEmpty, way == on || way == back else { return }
+            let at = selection.flatMap { items.firstIndex(of: $0) }
+            let next = way == on ? (at ?? -1) + 1 : (at ?? items.count) - 1
+            let i = (next + items.count) % items.count
+            if items[i] != selection { onSelect(items[i]) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityHidden(staticOnly)
         .onChange(of: selection) { _, _ in
             syncBoxes(slide: true)
         }
@@ -1385,6 +1451,23 @@ struct LiquidGlassTabs<Item: Hashable>: View {
         sim.start()
         sim.target = next
         sim.surface?.wake()
+    }
+}
+
+/// One option as a screen reader has it: a choice of the control, selected or not.
+private struct TabOption: ViewModifier {
+    let label: String
+    let value: String?
+    let selected: Bool
+    let choose: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityValue(value ?? "")
+            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction { choose() }
     }
 }
 
@@ -1438,7 +1521,6 @@ struct LiquidGlassSlideToConfirm: View {
     static let POP: Double = 0.12, POP_KICK_X: Double = 29, POP_KICK_Y: Double = 18.7
     static let DRAWN: Double = 0.99
     static let DRAW = LGSpringSpec(omega: 13.4, zeta: 1)
-    static let HOME = LGSpringSpec(omega: 22, zeta: 1)
     static let CHEVRON: [Double] = [9.5, 5.5, 16, 12, 9.5, 18.5]
     static let CHECK: [Double] = [4.5, 12.75, 10.5, 18.75, 19.5, 5.25]
 
@@ -1467,7 +1549,6 @@ struct LiquidGlassSlideToConfirm: View {
         var morph = LGSpring(x: 0, v: 0)
         var popX = LGSpring(x: 0, v: 0)
         var popY = LGSpring(x: 0, v: 0)
-        var homing = false
         var success = false
         var greeted = false
         var stretchX: Double = 1, stretchY: Double = 1
@@ -1495,9 +1576,9 @@ struct LiquidGlassSlideToConfirm: View {
             s.x = LGSpring(x: goal, v: 0); s.tail = LGSpring(x: goal, v: 0); s.swell = LGSpring(x: 0, v: 0)
         } else {
             let following = s.input == .drag
-            if s.input != .none { s.homing = false }
-            let a = lgStepSpring(&s.x, target: goal, spec: following ? LGSprings.drag : s.homing ? HOME : LGSprings.slide, dt: dt)
-            if !a { s.homing = false }
+            // Let go short of the end, it goes back on the slide's own spring and squashes
+            // against the start; HOME upstream is for a track that has reopened, which this one never does.
+            let a = lgStepSpring(&s.x, target: goal, spec: following ? LGSprings.drag : LGSprings.slide, dt: dt)
             // The lens stays clear until it is within 6% of the thumb's width from its target.
             let open = following || abs(s.x.x - goal) > s.d * 0.06
             let b = lgStepSpring(&s.press, target: open ? 1 : 0, spec: LGSprings.press, dt: dt)
@@ -1758,7 +1839,7 @@ struct LiquidGlassSlideToConfirm: View {
         let col = base + (fillRGB - base) * Float(u)
         uni.color_textured = SIMD4<Float>(col.x, col.y, col.z, 1)
         let refract = lgLerp(6, 37, pc) * OPTICS * lgLerp(0.06, 1, pc)
-        uni.borderW_outW_ref_mag = SIMD4<Float>(0, 0, Float(refract), Float(0.16 * pc))
+        uni.borderW_outW_ref_mag = SIMD4<Float>(0, 0, Float(refract), Float(0.12 * pc))
         uni.disp_blurC_blurE_sh = SIMD4<Float>(Float(0.12 * pc), Float(lgLerp(0.35, 4, frost)), Float(lgLerp(2.2, 4, frost)), 0)
         uni.frost_fBlur_fMix_fE = SIMD4<Float>(Float(frost), 0, 1, 1)
         uni.sat_curve_eBand_sh = SIMD4<Float>(1, 1.6, 0.35, 0)
@@ -1842,8 +1923,6 @@ struct LiquidGlassSlideToConfirm: View {
                             // Confirms only when released at the end; anywhere short of it, the thumb returns to the start.
                             if way >= threshold {
                                 s.locked = true
-                            } else {
-                                s.homing = true
                             }
                             s.input = .none
                             s.surface?.wake()
@@ -2170,7 +2249,7 @@ struct LiquidGlassFieldChrome: View, Equatable {
             sim.surface?.wake()
         }
         .onChange(of: invalid) { _, isInvalid in
-            guard isInvalid else { return }
+            guard isInvalid, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
             // INPUT_SHAKE: translateX [0, -2, 2, -2, 2, 0] px over 200 ms, easeIn on each step.
             shakeToken += 1
             let token = shakeToken

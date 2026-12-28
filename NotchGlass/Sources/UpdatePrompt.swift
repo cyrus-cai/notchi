@@ -58,7 +58,7 @@ struct UpdatePolicy: Decodable {
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let result = try? await ProxyConfig.urlSession.data(for: req),
+        guard let result = try? await RequestAudit.shared.data(for: req, as: .updateCheck, mergedOver: 86400),
               (result.1 as? HTTPURLResponse)?.statusCode == 200
         else { return nil }
         return try? JSONDecoder().decode(UpdatePolicy.self, from: result.0)
@@ -183,7 +183,8 @@ final class UpdatePrompt: ObservableObject {
         updater.check(ifOlderThan: 6 * 3600)
         if model.open || model.roundsInFlight > 0
             || AgentTaskManager.shared.isRunning
-            || OnboardingService.shared.showIntro {
+            || OnboardingService.shared.showIntro
+            || ScheduledActions.shared.isDue(within: 10 * 60) {
             lastBusyAt = Date()
             return
         }

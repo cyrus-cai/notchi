@@ -38,7 +38,7 @@ enum WorkspacePageMetrics {
 @MainActor
 final class WorkspacePageLayer: NSView {
     private let scrim = Scrim()
-    private let card = NSView()
+    private let card = Card()
     private let clip = NSView()
     private var content: NSView?
     private var generation = 0
@@ -52,6 +52,9 @@ final class WorkspacePageLayer: NSView {
         super.init(frame: frame)
         wantsLayer = true
         scrim.wantsLayer = true
+        scrim.isInsideCard = { [weak self] point in
+            self?.card.frame.contains(point) == true
+        }
         card.wantsLayer = true
         card.shadow = NSShadow()
         card.layer?.shadowColor = NSColor.black.cgColor
@@ -175,10 +178,27 @@ final class WorkspacePageLayer: NSView {
         layer?.opacity == 0 ? nil : super.hitTest(point)
     }
 
+    /// Card container: absorbs unhandled clicks inside the card so blank areas
+    /// in SwiftUI content never fall through to the scrim behind it.
+    private final class Card: NSView {
+        override var isFlipped: Bool { true }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard !isHidden, frame.contains(point) else { return nil }
+            return super.hitTest(point) ?? self
+        }
+
+        override func mouseDown(with event: NSEvent) {}
+        override func rightMouseDown(with event: NSEvent) {}
+        override func otherMouseDown(with event: NSEvent) {}
+        override func scrollWheel(with event: NSEvent) {}
+    }
+
     /// The dim. A click closes the page; over the titlebar row it moves the
     /// window, as the row under it does.
     private final class Scrim: NSView {
         var onClick: (() -> Void)?
+        var isInsideCard: ((NSPoint) -> Bool)?
 
         override var isFlipped: Bool { true }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
@@ -186,7 +206,9 @@ final class WorkspacePageLayer: NSView {
         override func rightMouseDown(with event: NSEvent) {}
 
         override func mouseDown(with event: NSEvent) {
-            guard convert(event.locationInWindow, from: nil).y < WorkspaceMetrics.titlebarHeight else {
+            let point = convert(event.locationInWindow, from: nil)
+            if isInsideCard?(point) == true { return }
+            guard point.y < WorkspaceMetrics.titlebarHeight else {
                 onClick?()
                 return
             }
@@ -256,6 +278,7 @@ enum WorkspacePageContent {
     static func host<V: View>(_ root: V) -> NSView {
         let view = NSHostingView(rootView: root
             .background(WorkspacePageSurface())
+            .contentShape(Rectangle())
             .environment(\.inNotchiWindow, true)
             .environmentObject(Localization.shared)
             .notchTooltipClipBox())
@@ -362,16 +385,15 @@ extension WorkspaceWindowController {
     func handlePageKey(_ event: NSEvent, in window: NSWindow) -> Bool {
         guard let page, event.type == .keyDown, !ShortcutRecording.isActive else { return false }
         if AppShortcutStore.matches(.filter, event: event) {
-            guard page == .history else { return false }
-            historySearch.focusRequest += 1
+            switch page {
+            case .history: historySearch.focusRequest += 1
+            case .settings: NotificationCenter.default.post(name: .settingsSearchRequested, object: nil)
+            }
             return true
         }
-        // Arrow keys carry `.numericPad` and `.function`; a key pressed while an
-        // input method is composing belongs to the input method.
-        let bare = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            .subtracting([.numericPad, .function]).isEmpty
-        let composing = (window.firstResponder as? NSTextView)?.hasMarkedText() ?? false
-        guard bare, !composing else { return false }
+        // A key pressed while an input method is composing belongs to the input
+        // method.
+        guard event.isPlainKey, !window.isComposingText else { return false }
         switch event.keyCode {
         case 123: return ImageLightboxCenter.shared.step(-1, in: window)
         case 124: return ImageLightboxCenter.shared.step(1, in: window)
@@ -415,7 +437,7 @@ extension WorkspaceWindowController {
 
     // MARK: Room for the card
 
-    private func growForPage(_ window: NSWindow) {
+    func growForPage(_ window: NSWindow) {
         let least = WorkspacePageMetrics.minWindowSize
         window.minSize = least
         let old = window.frame

@@ -50,6 +50,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         var isRequired: () -> Bool
         /// What the capsule shows, read four times a second while work runs.
         var activity: () -> MenuBarActivity
+        /// The same while a panel is up, which `activity` calls covered.
+        var work: () -> MenuBarActivity
+        /// When the last answer to the user came to its end.
+        var answerFinishedAt: () -> Date?
     }
 
     private enum ImageState: Equatable {
@@ -105,6 +109,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// Work the capsule may show is running (`setBusy`).
     private var busy = false
     private var activityTimer: Timer?
+    private var presenceObserver: AnyCancellable?
     private var lengthTimer: Timer?
     /// When this stretch of activity began, when the current line came up,
     /// when the capsule last changed width, and when the activity stopped.
@@ -112,15 +117,20 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var lineSince = Date.distantPast
     private var widenedAt = Date.distantPast
     private var quietSince: Date?
-    /// The text area's width now. It only grows while the capsule is open, so
-    /// the icons to the left do not move back and forth.
+    /// The text area's width now. It follows the line, except for a small
+    /// step down, so the icons to the left do not move for every line.
     private var capsuleTextWidth: CGFloat = 0
     /// The widest text area this run's menu bar has room for; nil until measured.
     private var textLimit: CGFloat?
     /// The capsule did not fit in the menu bar: it stays closed for this run.
     private var capsuleBlocked = false
+    /// The capsule has been on screen at its present width.
+    private var capsuleFits = false
     /// The resting item's window width, and its icon's center from the left.
     private var restWidth: CGFloat = 36
+    /// Its right edge before the capsule opened. A longer item first reaches
+    /// past it, until the menu bar slides the item back.
+    private var restMaxX: CGFloat = 0
     private var restInset: CGFloat = 18
     #if DEBUG
     /// Stands in for the real activity (`OffscreenSettingsShot`, `capsule=`).
@@ -138,6 +148,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         pictureObserver = BotAvatar.shared.$image.dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.apply() } }
+        presenceObserver = ScreenPresence.shared.changes.dropFirst()
+            .sink { [weak self] away in
+                MainActor.assumeIsolated { away ? self?.stopReading() : self?.startReading() }
+            }
     }
 
     /// A newly placed status item can show the 2x drawing scaled down on a 1x
@@ -323,6 +337,89 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         eyesAppearance = nil
     }
 
+    // MARK: - The card's flight
+
+    /// When the card last flew back into the icon.
+    private var landedAt = Date.distantPast
+
+    /// Where the card flies out of on `screen`. The item stands the same
+    /// distance from the right edge in every screen's menu bar. Nil when it is
+    /// hidden or behind the notch.
+    func cardOrigin(on screen: NSScreen, barHeight: CGFloat) -> CardOrigin? {
+        guard let button = statusItem?.button, let window = button.window, window.isVisible,
+              let itemScreen = window.screen, let rest = statusItemFrame else { return nil }
+        let here = itemScreen == screen
+        let across = screen.frame.maxX - itemScreen.frame.maxX
+        let midY = here ? window.frame.midY : screen.frame.maxY - barHeight / 2
+        var midX = rest.midX + across
+        if let capsule, !capsuleClosing {
+            // The menu bar keeps the item's right edge; while it still makes
+            // room, this is where the icon ends up. The window goes 5pt past
+            // the button.
+            midX = (capsuleHeld ? restMaxX : rest.maxX) - 5 - capsule.targetLength + capsule.iconInset + across
+        }
+        let picture = BotAvatar.shared.image
+        let side: CGFloat = picture == nil ? 22 : Self.pictureSide
+        let icon = CGRect(x: midX - side / 2, y: midY - side / 2, width: side, height: side)
+        guard icon.minX >= (screen.auxiliaryTopRightArea?.minX ?? screen.frame.minX) else { return nil }
+        return CardOrigin(icon: icon, picture: picture)
+    }
+
+    /// The card pushes off the icon. The capsule goes back into it.
+    func cardLaunched() {
+        capsuleHeld = false
+        if capsule == nil { bounce(-0.32) } else { closeCapsule(launching: true) }
+    }
+
+    /// The card sets off back to the icon. With work running the menu bar makes
+    /// room for the status now, so it can spring out the moment the card lands.
+    func cardFolding() {
+        guard busy, capsule == nil, !capsuleBlocked, isItemVisible,
+              let textLimit, textLimit >= MenuBarCapsuleView.minTextWidth else { return }
+        switch actions.work() {
+        case .step(let line), .question(let line):
+            capsuleHeld = true
+            openCapsule(line)
+        default: return
+        }
+    }
+
+    /// The card is back in the icon, which takes the hit; the status springs
+    /// out of it.
+    func cardLanded() {
+        landedAt = Date()
+        if capsuleHeld, let capsule {
+            capsuleHeld = false
+            widenedAt = Date()
+            capsule.pop()
+        } else {
+            bounce(0.46)
+        }
+    }
+
+    /// The capsule is open behind the icon, waiting for the card to land.
+    private var capsuleHeld = false
+
+    /// The icon swells (or shrinks) and springs back about its middle.
+    private func bounce(_ strength: Double) {
+        guard let button = statusItem?.button, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        button.wantsLayer = true
+        guard let layer = button.layer else { return }
+        let omega = 2 * Double.pi / 0.32, zeta = 0.42
+        let damped = omega * (1 - zeta * zeta).squareRoot(), duration = 0.7
+        let dx = layer.bounds.width * (0.5 - layer.anchorPoint.x), dy = layer.bounds.height * (0.5 - layer.anchorPoint.y)
+        let spring = CAKeyframeAnimation(keyPath: "transform")
+        spring.values = (0...Int(duration * 120)).map { i -> NSValue in
+            let t = Double(i) / 120
+            let scale = CGFloat(1 + strength * exp(-zeta * omega * t) * sin(damped * t))
+            var move = CATransform3DMakeTranslation(dx, dy, 0)
+            move = CATransform3DScale(move, scale, scale, 1)
+            return NSValue(caTransform3D: CATransform3DTranslate(move, -dx, -dy, 0))
+        }
+        spring.duration = duration
+        layer.add(spring, forKey: "bounce")
+    }
+
     // MARK: - Capsule
 
     /// Whether work the capsule may show is running.
@@ -332,7 +429,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         guard on else { return }
         capsuleBlocked = false
         textLimit = capsule == nil ? nil : textLimit
-        guard activityTimer == nil else { return }
+        startReading()
+    }
+
+    /// Reads the activity four times a second while someone can see the menu
+    /// bar. Runs until `endTimerIfIdle` finds nothing more to show.
+    private func startReading() {
+        guard activityTimer == nil, !ScreenPresence.shared.away else { return }
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.readActivity() }
         }
@@ -341,17 +444,33 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         activityTimer = timer
     }
 
+    /// Nobody can see the menu bar: the capsule closes, and opens again on
+    /// their return if work still runs.
+    private func stopReading() {
+        activityTimer?.invalidate()
+        activityTimer = nil
+        activeSince = nil
+        quietSince = nil
+        closeCapsule()
+    }
+
     private func readActivity() {
-        var activity = busy ? actions.activity() : .none
+        var activity = actions.activity()
         #if DEBUG
         if let sampleActivity { activity = sampleActivity }
         #endif
         guard statusItem != nil, !capsuleBlocked else { activity = .covered; return settle(activity) }
         let now = Date()
-        if capsule != nil, !capsuleClosing, now.timeIntervalSince(widenedAt) > MenuBarCapsuleView.motion + 0.6, !isItemVisible {
-            // The system hid the item because it no longer fits.
-            capsuleBlocked = true
-            return closeCapsule()
+        if capsule != nil, !capsuleClosing, now.timeIntervalSince(widenedAt) > MenuBarCapsuleView.motion + 0.6 {
+            if isItemVisible {
+                capsuleFits = true
+            } else {
+                // Never seen at this width: the system hid the item because it
+                // does not fit. Seen before, the menu bar itself went away (a
+                // full-screen app), and the capsule opens again with it.
+                capsuleBlocked = !capsuleFits
+                return closeCapsule()
+            }
         }
         settle(activity)
     }
@@ -361,12 +480,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let line: String, isQuestion: Bool
         switch activity {
         case .covered:
+            // The model closes the card a moment after it has landed.
+            if capsuleHeld || now.timeIntervalSince(landedAt) < 0.3 { return }
+            // Known in time for the card's way back.
+            if busy, capsule == nil { measureRoom() }
             activeSince = nil
             closeCapsule()
             return endTimerIfIdle()
+        case .none where !busy && finishedLineIsDue(now):
+            line = L("busy.finished", BotName.current)
+            isQuestion = true
+            // `isQuestion`: takes the last step's place at once.
         case .none:
-            // A short gap: the answer often writes a line and goes on to
-            // another tool.
+            // A short gap between two pieces of work keeps the capsule.
             let since = quietSince ?? now
             quietSince = since
             if capsule == nil || now.timeIntervalSince(since) >= (busy ? 1.5 : 0.6) {
@@ -382,16 +508,32 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         activeSince = since
         guard !capsuleClosing else { return }
         if let capsule {
+            if capsuleHeld {
+                capsuleHeld = false
+                widenedAt = now
+                capsule.pop()
+            }
             guard line != capsule.text, isQuestion || now.timeIntervalSince(lineSince) >= 1.5 else { return }
             lineSince = now
             widen(for: line)
-            capsule.show(line)
+            capsule.show(line, calls: isQuestion)
         } else {
             measureRoom()
-            guard now.timeIntervalSince(since) >= 1, let textLimit, isItemVisible else { return }
+            // Right after the card flew back into the icon, the status comes
+            // out of it at once.
+            guard now.timeIntervalSince(since) >= 1 || now.timeIntervalSince(landedAt) < 1.5 || !busy,
+                  let textLimit, isItemVisible else { return }
             guard textLimit >= MenuBarCapsuleView.minTextWidth else { capsuleBlocked = true; return }
             openCapsule(line)
         }
+    }
+
+    /// How long "finished" stays: the line runs past once in this time.
+    private static let finishedStay: TimeInterval = 4
+
+    private func finishedLineIsDue(_ now: Date) -> Bool {
+        guard let at = actions.answerFinishedAt() else { return false }
+        return now.timeIntervalSince(at) < Self.finishedStay
     }
 
     private func endTimerIfIdle() {
@@ -439,6 +581,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private func openCapsule(_ line: String) {
         guard let button = statusItem?.button, let window = button.window else { return }
         restWidth = window.frame.width
+        restMaxX = window.frame.maxX
         restInset = button.convert(button.bounds, to: nil).midX
         let view = MenuBarCapsuleView(frame: button.bounds)
         view.autoresizingMask = [.width, .height]
@@ -455,7 +598,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         button.addSubview(view)
         placeEyes()
         eyesAppearance = nil
-        view.open(shift: capsuleShift)
+        if capsuleHeld { view.hold() } else { view.open(shift: capsuleShift) }
         if let eyesLayer {
             MenuBarCapsuleView.slide(eyesLayer, from: capsuleShift, to: 0, after: MenuBarCapsuleView.slideLag)
         }
@@ -464,13 +607,21 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private func widen(for line: String) {
         guard let capsule else { return }
         let width = min(MenuBarCapsuleView.width(of: line), textLimit ?? MenuBarCapsuleView.maxTextWidth)
-        guard width > capsuleTextWidth else { return }
+        guard width > capsuleTextWidth || width < capsuleTextWidth - 6 else { return }
         capsuleTextWidth = width
         widenedAt = Date()
+        capsuleFits = false
         let length = MenuBarCapsuleView.length(textWidth: width, iconInset: capsule.iconInset,
                                                iconHalf: capsule.iconHalf)
         capsule.targetLength = length
-        setLength(to: length)
+        if capsuleHeld {
+            // The room has to be there when the card lands, 0.3s from now.
+            lengthTimer?.invalidate()
+            lengthTimer = nil
+            statusItem?.length = length
+        } else {
+            setLength(to: length)
+        }
     }
 
     /// Moves the item's length to `target` in steps over
@@ -503,13 +654,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         lengthTimer = timer
     }
 
-    private func closeCapsule() {
+    /// `launching`: the card is flying out of the icon at the same time.
+    private func closeCapsule(launching: Bool = false) {
         guard let capsule, !capsuleClosing else { return }
         capsuleClosing = true
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, isItemVisible else { return dropCapsule() }
         capsule.close(shift: capsuleShift)
         if let eyesLayer { MenuBarCapsuleView.slide(eyesLayer, from: 0, to: capsuleShift, after: 0) }
-        setLength(to: restWidth - 10) { [weak self] in self?.dropCapsule() }
+        setLength(to: restWidth - 10) { [weak self] in
+            self?.dropCapsule()
+            // The icon has taken the capsule back in.
+            if !launching { self?.bounce(0.3) }
+        }
     }
 
     private func dropCapsule() {
@@ -519,6 +675,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         capsule.removeFromSuperview()
         self.capsule = nil
         capsuleClosing = false
+        capsuleHeld = false
         activeSince = nil
         quietSince = nil
         // The icons beside it may change before the next one opens.
@@ -652,6 +809,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return icon
     }
 
+    private static let pictureSide: CGFloat = 18
+
     /// The user's own picture as an 18pt circle, in its own colors (not a
     /// template), with a soft glow around it: white on a dark menu bar, a gray
     /// shade on a light one, where white would not show.
@@ -661,7 +820,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             // On a 1x display AppKit rounds the button's half-point offset up,
             // which puts the picture 1px above the other menu bar icons.
             if abs(ctx.userSpaceToDeviceSpaceTransform.d) < 1.5 { ctx.translateBy(x: 0, y: -1) }
-            let radius: CGFloat = 9
+            let radius = pictureSide / 2
             let dark = NSAppearance.currentDrawing()
                 .bestMatch(from: [.aqua, .darkAqua, .vibrantLight, .vibrantDark])
                 .map { $0 == .darkAqua || $0 == .vibrantDark } ?? true

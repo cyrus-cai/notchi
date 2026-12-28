@@ -94,7 +94,6 @@ struct SettingsButton: View {
                     .padding(.horizontal, size.horizontalPadding)
                     .frame(width: size == .icon ? size.height : nil, height: size.height)
             }
-            .opacity(isEnabled ? 1 : 0.45)
         } else if (variant == .secondary || variant == .outline || variant == .destructive) && !fullWidth {
             let destructiveTint = colorScheme == .dark ? lgHexColor(0x4A1E22) : lgHexColor(0xFCE8E8)
             let destructiveBorder = colorScheme == .dark ? lgHexColor(0xFF4245) : lgHexColor(0xFF383C)
@@ -142,11 +141,11 @@ struct SettingsButton: View {
                     .controlSize(.small)
                     .scaleEffect(0.8)
             } else if let systemImage {
-                Image(icon: systemImage)
+                LGSwapIcon(name: systemImage)
                     .font(.sf(size.fontSize, weight: .regular))
             }
             if !title.isEmpty {
-                Text(title)
+                LGSwapText(text: title)
                     .font(.sf(size.fontSize, weight: .regular))
                     .underline(variant == .link && hovering)
                     .lineLimit(1)
@@ -767,7 +766,7 @@ struct SettingsTabs<Item: Hashable>: View {
     /// Off for a short fixed set beside a heading: the tabs take their own
     /// width instead of a horizontal scroll view's.
     var scrolls: Bool = true
-    var weight: Font.Weight = .medium
+    var weight: Font.Weight = .regular
     /// Optional compact secondary label (such as a `connected/total` count)
     /// rendered beside the tab title.
     var badge: (Item) -> String? = { _ in nil }

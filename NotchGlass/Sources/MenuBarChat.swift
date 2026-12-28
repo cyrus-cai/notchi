@@ -109,6 +109,8 @@ struct MenuBarChat: View {
     /// The widest a bubble gets, as a share of the column. The composer is as
     /// wide, so the column has one right edge.
     private static let bubbleWidthFraction: CGFloat = 0.86
+    /// The width of the card's composer and bubbles, for the window's opening (`WindowGenie`).
+    static var cardComposerWidth: CGFloat { NotchMetrics.chatWidth * bubbleWidthFraction }
     /// The column's width right of the bubbles.
     static var trailingSlack: CGFloat { NotchMetrics.chatWidth * (1 - bubbleWidthFraction) }
     /// The chat sets its messages one size under the panel's (`baseFont`).
@@ -194,7 +196,7 @@ struct MenuBarChat: View {
     /// The card is drawn. False while it is closed, so the window comes up
     /// empty and `fold` unfolds the card into it.
     @State private var revealed = false
-    /// The fold down out of the menu bar icon and back up into it.
+    /// The flight out of the menu bar icon and back into it.
     @State private var fold = CardFold()
     /// Redraws the header when the cloud machine turns on or off (its ⋯).
     @ObservedObject private var cloudAccount = CloudMachineAccount.shared
@@ -380,6 +382,13 @@ struct MenuBarChat: View {
         .animation(!reduceMotion && !overflows ? MessageArrivalPacer.pushUpSpring : nil, value: turns.count)
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: noteFeedback)
         .onAppear {
+            if !inWindow {
+                fold.warm(BotAvatar.shared.image)
+                fold.origin = { [weak model] in model?.cardOrigin($0) }
+                fold.launched = { [weak model] in model?.onCardLaunch?() }
+                fold.folding = { [weak model] in model?.onCardFolding?() }
+                fold.landed = { [weak model] in model?.onCardLanding?() }
+            }
             scroll.isOpen = isOpen
             if isOpen { opened() }
             if model.isAnswerPinned && model.pinIsAuto {
@@ -404,32 +413,13 @@ struct MenuBarChat: View {
                 let handoffToWorkspace = !inWindow
                     && model.activeDisplay == NotchModel.workspaceDisplay
                     && !reduceMotion
-                let finishClose = {
-                    var quiet = Transaction()
-                    quiet.disablesAnimations = true
-                    withTransaction(quiet) {
-                        revealed = false
-                        heightPull.uninstall()
-                        heightPull.reset()
-                        // Like leaving the thread in the panel: the next open
-                        // shows the chat, not the side page.
-                        model.showRoutines = false
-                        model.closeThreadSearch()
-                    }
-                    arrivalPacer.clearFlyingUserMessage()
-                    fold.reset()
-                }
-                if handoffToWorkspace {
-                    // Keep the card drawn while `AppDelegate` dissolves the
-                    // panel (`dissolveCorner`).
-                    DispatchQueue.main.asyncAfter(deadline: .now() + NotchModel.cardDissolveDuration) {
-                        guard !isOpen else { return }
-                        finishClose()
-                    }
-                } else {
-                    finishClose()
-                }
+                // The card stays drawn while it turns into the window, until it is
+                // off the screen (`cardLeft`).
+                if !handoffToWorkspace { finishClose() }
             }
+        }
+        .onReceive(model.cardLeft) { _ in
+            if !inWindow, !isOpen { finishClose() }
         }
         .onAppear { openPagesInWindow(whatsNew: false) }
         .onChange(of: model.showHistory) { _, _ in openPagesInWindow() }
@@ -437,13 +427,30 @@ struct MenuBarChat: View {
         .onChange(of: model.cardRetracting) { _, retracting in
             guard !inWindow else { return }
             if retracting {
-                fold.fold(duration: NotchModel.cardFlightDuration * 0.9, reduceMotion: reduceMotion)
+                fold.fold(reduceMotion: reduceMotion)
             } else if isOpen, fold.isFolding {
                 // A reopen turned the fold back: unfold from where it is.
                 show()
                 fold.unfold(fromCurrent: true, reduceMotion: reduceMotion)
             }
         }
+    }
+
+    /// The closed card, off the screen: ready for its next open.
+    private func finishClose() {
+        var quiet = Transaction()
+        quiet.disablesAnimations = true
+        withTransaction(quiet) {
+            revealed = false
+            heightPull.uninstall()
+            heightPull.reset()
+            // Like leaving the thread in the panel: the next open
+            // shows the chat, not the side page.
+            model.showRoutines = false
+            model.closeThreadSearch()
+        }
+        arrivalPacer.clearFlyingUserMessage()
+        fold.reset()
     }
 
     /// The last answer has just settled after being held while it streamed,
@@ -520,7 +527,7 @@ struct MenuBarChat: View {
         }
     }
 
-    /// Unfold down out of the menu bar icon, from folded.
+    /// Fly out of the menu bar icon, from folded.
     private func unfold() {
         // Hold the layer folded while SwiftUI commits the card for the first
         // time since it was hidden, then start the spring on the very next
@@ -653,18 +660,18 @@ struct MenuBarChat: View {
     static func moreMenuEntries(model: NotchModel, opensWindow: Bool) -> [LGDropdownEntry] {
         var entries: [LGDropdownEntry] = []
         if opensWindow, NotchModel.workspaceEnabled {
-            entries.append(.item(title: bare(L("detached.open")), systemImage: "ph.browsers", action: {
+            entries.append(.item(id: "window", title: bare(L("detached.open")), systemImage: "ph.browsers", action: {
                 model.openWorkspace()
             }))
         }
         entries += [
-            .item(title: L("history.window.title"), systemImage: "ph.clock", action: {
+            .item(id: "history", title: L("history.window.title"), systemImage: "ph.clock", action: {
                 model.presentPage(.history)
             }),
-            .item(title: L("recent.menu.releaseNotes"), systemImage: "ph.calendar-star", action: {
+            .item(id: "whatsNew", title: L("recent.menu.releaseNotes"), systemImage: "ph.calendar-star", action: {
                 model.presentWhatsNewPage()
             }),
-            .item(title: L("recent.menu.settings"), systemImage: "ph.gear-six", action: {
+            .item(id: "settings", title: L("recent.menu.settings"), systemImage: "ph.gear-six", action: {
                 model.openSettings()
             }),
         ]
@@ -795,7 +802,8 @@ struct MenuBarChat: View {
                     threadID: threadID,
                     attachedTaskLinks: grouped.attached[id] ?? [],
                     tightTop: grouped.tightTop.contains(id),
-                    threadBusy: busy)
+                    threadBusy: busy,
+                    unanswered: UnansweredConfirmations.shared.lines(under: id))
         }
         // A settled message of plain text is one AppKit view
         // (`NativeMessageRow`). The newest message, and one still arriving,
@@ -882,6 +890,7 @@ struct MenuBarChat: View {
                 scrollRef?.isAnimatingArrival == true
             }
             scrollRef.view = view
+            if !inWindow, isOpen { installHeightPull() }
         }
         let listActive: Bool = isOpen && windowShown
         // The window's long column moves farther per stroke; the card keeps
@@ -1142,24 +1151,35 @@ struct MenuBarChat: View {
         }
     }
 
+    /// Live AppKit hit test against the card's own anchor view, immune to stale
+    /// `panelScreenFrames` / `islandFrames` caches and still valid when the
+    /// thread is empty (`scrollRef.view == nil`).
+    private func isOverCard(_ event: NSEvent) -> Bool {
+        let targetWindow = scrollRef.view?.window ?? fold.anchor?.window
+        guard let window = event.window, window === targetWindow else { return false }
+        if let anchor = fold.anchor, anchor.window === window,
+           anchor.bounds.width > 0, anchor.bounds.height > 0 {
+            let point = anchor.convert(event.locationInWindow, from: nil)
+            return anchor.bounds.insetBy(dx: -2, dy: -2).contains(point)
+        }
+        return model.isPointerOverIsland()
+    }
+
     /// Hands the pull what it judges a gesture by. Reads the view's state
     /// through its storage, so the closures see current values.
     private func installHeightPull() {
         heightPull.span = { expandedCap - messagesCap }
-        heightPull.screen = { [scrollRef] in scrollRef.view?.window?.screen }
-        heightPull.accepts = { [scrollRef] event in
-            overflows && (!model.showRoutines || showsCopies) && model.isPointerOverIsland()
-                && event.window != nil && event.window === scrollRef.view?.window
+        heightPull.screen = { [scrollRef, fold] in (scrollRef.view?.window ?? fold.anchor?.window)?.screen }
+        heightPull.accepts = { event in
+            overflows && (!model.showRoutines || showsCopies) && isOverCard(event)
         }
         heightPull.atEnd = { [scrollRef] in scrollRef.isAtBottom }
-        heightPull.acceptsDismiss = { [scrollRef] event in
-            (!model.showRoutines || showsCopies) && model.isPointerOverIsland()
-                && !model.isFloatingCardOpen
-                && event.window != nil && event.window === scrollRef.view?.window
+        heightPull.acceptsDismiss = { event in
+            (!model.showRoutines || showsCopies) && !model.isFloatingCardOpen && isOverCard(event)
         }
         heightPull.dismiss = { model.fullClose() }
-        heightPull.observed = { [scroll, scrollRef] event in
-            if event.window != nil, event.window === scrollRef.view?.window {
+        heightPull.observed = { [scroll, scrollRef, fold] event in
+            if event.window != nil, event.window === (scrollRef.view?.window ?? fold.anchor?.window) {
                 scroll.lastWheelAt = Date()
             }
         }
@@ -1312,12 +1332,13 @@ struct MenuBarChat: View {
             }
             .modifier(TuckingComposer(tuck: tuck, width: composerWidth, height: composerHeight,
                                       label: (model.threadIsAgentRun ? nil : model.followUpSuggestion)
-                                          ?? L("composer.continue"),
+                                          ?? L(inWindow ? model.windowPlaceholderKey : "composer.continue"),
                                       reduceMotion: reduceMotion,
                                       inWindow: inWindow,
                                       showsJump: overflows && !followsEnd && !showsCopies,
                                       newBelow: newBelow,
                                       jump: { jumpToLatest() }))
+            .overlay { if inWindow { ComposerDropOutline(radius: radius) } }
     }
 
     /// Folded, how far up from the capsule's bottom the messages fade out.
@@ -1428,24 +1449,25 @@ extension MenuBarChat {
     /// field's own Cut / Copy / Paste menu away.
     var chatMenuEntries: [LGDropdownEntry] {
         var list: [LGDropdownEntry] = [
-            .item(title: L("shortcuts.newChat"), disabled: model.turns.isEmpty) {
+            .item(title: L("shortcuts.newChat"), systemImage: "plus", disabled: model.turns.isEmpty) {
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) { model.newChat() }
             },
-            .item(title: Self.bare(L("menuBar.history"))) { model.showHistory = true },
+            .item(title: Self.bare(L("menuBar.history")), systemImage: "ph.clock") { model.showHistory = true },
         ]
         if !model.turns.isEmpty {
-            list.append(.item(title: Self.bare(L(model.isAnswerPinned ? "result.unpin" : "result.pin"))) {
+            list.append(.item(title: Self.bare(L(model.isAnswerPinned ? "result.unpin" : "result.pin")),
+                              systemImage: model.isAnswerPinned ? "pin.fill" : "pin") {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
                     model.toggleAnswerPin()
                 }
             })
             if NotchModel.popOutEnabled, !inWindow {
-                list.append(.item(title: Self.bare(L("detached.open"))) { model.openDetachedWindow() })
+                list.append(.item(title: Self.bare(L("detached.open")), systemImage: "ph.browsers") { model.openDetachedWindow() })
             }
         }
         list.append(.separator())
-        list.append(.item(title: Self.bare(L("menuBar.settings"))) { model.openSettings() })
-        list.append(.item(title: L("menuBar.whatsNew")) { model.showWhatsNew = true })
+        list.append(.item(title: Self.bare(L("menuBar.settings")), systemImage: "ph.gear-six") { model.openSettings() })
+        list.append(.item(title: L("menuBar.whatsNew"), systemImage: "ph.calendar-star") { model.showWhatsNew = true })
         return list
     }
 
@@ -1506,7 +1528,8 @@ struct SubThreadMessages: View {
                                     editable: false, quotable: false,
                                     attachedTaskLinks: grouped.attached[id] ?? [],
                                     tightTop: grouped.tightTop.contains(id),
-                                    threadBusy: model.isStreaming || model.threadIsAgentRun)
+                                    threadBusy: model.isStreaming || model.threadIsAgentRun,
+                                    unanswered: UnansweredConfirmations.shared.lines(under: id))
                                 .equatable()
                         }
                     }
@@ -1586,6 +1609,8 @@ private struct ChatRow: View, Equatable {
     /// and Delete are off then. Part of `==` so a row drawn while an answer
     /// streamed is drawn again when it ends; `model` is not observed here.
     var threadBusy = false
+    /// The unanswered confirmations under this answer.
+    var unanswered: [UUID] = []
     /// The accent, glass and text size the row was drawn with.
     var look = AppearanceStore.shared.look
     /// The user's own messages stand on the trailing side (the window).
@@ -1603,6 +1628,7 @@ private struct ChatRow: View, Equatable {
             && a.attachedTaskLinks == b.attachedTaskLinks
             && a.tightTop == b.tightTop
             && a.threadBusy == b.threadBusy
+            && a.unanswered == b.unanswered
             && a.look == b.look
     }
 
@@ -1822,6 +1848,7 @@ private struct ChatRow: View, Equatable {
             },
             onContinue: onScreen && turn.interrupted && isLast && !streamingNow
                 ? { model.continueAnswer(turnID: turn.id) } : nil,
+            join: turn.join,
             question: question,
             sharedLinks: turn.sharedLinks,
             recentCards: recentCards,
@@ -1842,178 +1869,6 @@ private struct ChatRow: View, Equatable {
             lastProgressAt: turn.streaming ? (turn.lastProgressAt ?? turn.thinkingStartedAt ?? live?.since) : nil,
             waitingOnBackgroundJob: turn.streaming && BackgroundJobs.shared.isWaiting,
             onStopStalled: turn.streaming && editable ? { model.stopAnswer(answerID: turn.id) } : nil)
-    }
-}
-
-/// The chat unfolding down out of the menu bar icon: it grows down from its
-/// top edge while it drops into place and fades in. The spring overshoots, so
-/// the card stretches past its height and springs back. Reduce Motion fades
-/// instead.
-///
-/// The motion runs on the window's content layer, in the render server. As a
-/// SwiftUI scale on the card it was laid out and drawn again on the main
-/// thread for every frame, each bubble's glass included, at 80 to 100 ms a
-/// frame on a long thread. SwiftUI now draws the card once, at rest.
-final class CardFold {
-    /// A view with the card's frame (`CardFoldAnchor`).
-    weak var anchor: NSView?
-    /// A fold back into the icon is running or held.
-    private(set) var isFolding = false
-
-    private static let key = "menuBarChat.fold"
-    /// Underdamped, so the card overshoots its rest size and settles back.
-    private static let response: Double = 0.5
-    private static let dampingFraction: Double = 0.6
-    private static let frame: Double = 1.0 / 120
-
-    /// Unfold to rest: from folded, or with `fromCurrent` from wherever a fold
-    /// under way has got to.
-    func unfold(fromCurrent: Bool, reduceMotion: Bool) {
-        guard let layer else { return }
-        isFolding = false
-        let (start, speed) = fromCurrent ? current(on: layer) : (0, 0)
-        guard start != 1 || speed != 0 else {
-            layer.removeAnimation(forKey: Self.key)
-            return
-        }
-        let omega = 2 * Double.pi / Self.response
-        let zeta = Self.dampingFraction
-        let damped = omega * (1 - zeta * zeta).squareRoot()
-        // Until the spring is within a thousandth of rest.
-        let duration = log(1000) / (zeta * omega)
-        var samples: [CGFloat] = []
-        var t = 0.0
-        let left = Double(1 - start)
-        while t < duration {
-            // Starts at the speed the fold had, so turning it back has no kink.
-            let gap = exp(-zeta * omega * t)
-                * (left * cos(damped * t) + (zeta * omega * left - Double(speed)) / damped * sin(damped * t))
-            samples.append(CGFloat(1 - gap))
-            t += Self.frame
-        }
-        samples.append(1)
-        run(samples, duration: duration, on: layer, holds: false, reduceMotion: reduceMotion)
-    }
-
-    /// Fold back up into the icon, easing in, and stay folded until `reset`.
-    func fold(duration: Double, reduceMotion: Bool) {
-        guard let layer else { return }
-        isFolding = true
-        let (start, speed) = current(on: layer)
-        let ease = CAMediaTimingFunction(name: .easeIn)
-        var c1: [Float] = [0, 0], c2: [Float] = [0, 0]
-        ease.getControlPoint(at: 1, values: &c1)
-        ease.getControlPoint(at: 2, values: &c2)
-        let count = max(2, Int(duration / Self.frame))
-        let samples = (0...count).map { i -> CGFloat in
-            let eased = Self.bezier(Double(i) / Double(count),
-                                    Double(c1[0]), Double(c1[1]), Double(c2[0]), Double(c2[1]))
-            // Carries the unfold's speed over, down to none at the end.
-            let x = Double(i) / Double(count)
-            return start * CGFloat(1 - eased) + speed * CGFloat(duration * x * (1 - x) * (1 - x))
-        }
-        run(samples, duration: duration, on: layer, holds: true, reduceMotion: reduceMotion)
-    }
-
-    /// Drop a held fold: the card is closed and SwiftUI no longer draws it.
-    func reset() {
-        isFolding = false
-        layer?.removeAnimation(forKey: Self.key)
-    }
-
-    /// Keep the card folded and clear until `unfold` replaces this.
-    func holdFolded() {
-        guard let layer else { return }
-        run([0, 0], duration: 1, on: layer, holds: true, reduceMotion: false)
-    }
-
-    private var layer: CALayer? { anchor?.window?.contentView?.layer }
-
-    /// The samples of the motion running or held, spread evenly over `duration`.
-    private var running: (samples: [CGFloat], duration: Double)?
-
-    /// How far unfolded the card is on screen, and how fast that changes a second.
-    private func current(on layer: CALayer) -> (progress: CGFloat, speed: CGFloat) {
-        guard let running, running.samples.count > 1,
-              let group = layer.animation(forKey: Self.key) else { return (1, 0) }
-        // Core Animation fills in the start once the motion is on screen.
-        let elapsed = group.beginTime > 0
-            ? layer.convertTime(CACurrentMediaTime(), from: nil) - group.beginTime : 0
-        let last = running.samples.count - 1
-        let at = min(max(elapsed / running.duration, 0), 1) * Double(last)
-        let i = min(Int(at), last - 1)
-        let step = running.samples[i + 1] - running.samples[i]
-        let progress = running.samples[i] + step * CGFloat(at - Double(i))
-        let moving = at > 0 && at < Double(last)
-        return (progress, moving ? step * CGFloat(Double(last) / running.duration) : 0)
-    }
-
-    private func run(_ samples: [CGFloat], duration: Double, on layer: CALayer,
-                     holds: Bool, reduceMotion: Bool) {
-        guard let anchor, let content = anchor.window?.contentView else { return }
-        // The card's top centre, which the scale holds still, and the layer's
-        // own centre, which the layer's transform is taken about.
-        let top = NSPoint(x: anchor.bounds.midX,
-                          y: anchor.isFlipped ? anchor.bounds.minY : anchor.bounds.maxY)
-        let pivot = content.convert(top, from: anchor)
-        let centre = CGPoint(x: layer.bounds.minX + layer.bounds.width * layer.anchorPoint.x,
-                             y: layer.bounds.minY + layer.bounds.height * layer.anchorPoint.y)
-        // The layer's transform has y up from the bottom edge, whichever way
-        // the view's own coordinates run.
-        let pivotY = content.isFlipped ? layer.bounds.height - pivot.y : pivot.y
-        let up: CGFloat = 1
-        let transforms = samples.map { raw -> CATransform3D in
-            let p = max(0, raw)
-            guard !reduceMotion else { return CATransform3DIdentity }
-            let dx = pivot.x - centre.x, dy = pivotY - centre.y
-            let affine = CGAffineTransform(translationX: -dx, y: -dy)
-                .concatenating(CGAffineTransform(scaleX: 0.92 + 0.08 * p, y: 0.55 + 0.45 * p))
-                .concatenating(CGAffineTransform(translationX: dx, y: dy + up * 30 * (1 - p)))
-            return CATransform3DMakeAffineTransform(affine)
-        }
-        let scale = CAKeyframeAnimation(keyPath: "transform")
-        scale.values = transforms.map { NSValue(caTransform3D: $0) }
-        let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = samples.map { Float(min(1, max(0, $0) * 1.6)) }
-        let group = CAAnimationGroup()
-        group.animations = [scale, fade]
-        group.duration = duration
-        if holds {
-            group.fillMode = .forwards
-            group.isRemovedOnCompletion = false
-        }
-        layer.add(group, forKey: Self.key)
-        running = (samples, duration)
-    }
-
-    /// y of the cubic Bézier through (0,0), (x1,y1), (x2,y2), (1,1) at `x`.
-    private static func bezier(_ x: Double, _ x1: Double, _ y1: Double,
-                               _ x2: Double, _ y2: Double) -> Double {
-        func at(_ t: Double, _ a: Double, _ b: Double) -> Double {
-            3 * (1 - t) * (1 - t) * t * a + 3 * (1 - t) * t * t * b + t * t * t
-        }
-        var low = 0.0, high = 1.0
-        for _ in 0..<24 {
-            let mid = (low + high) / 2
-            if at(mid, x1, x2) < x { low = mid } else { high = mid }
-        }
-        return at((low + high) / 2, y1, y2)
-    }
-}
-
-/// Gives `CardFold` a view with the card's frame, to find the card's window
-/// and its top centre by.
-private struct CardFoldAnchor: NSViewRepresentable {
-    let fold: CardFold
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        fold.anchor = view
-        return view
-    }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        fold.anchor = view
     }
 }
 
@@ -2477,6 +2332,8 @@ final class ChatHeightPull: ObservableObject {
     private var monitor: Any?
     private var ticker: ThreadPullDisplayLink?
     private var settleID = 0
+    private var settleDeadline: CFTimeInterval = 0
+    private var settleTarget: CGFloat = 0
 
     func install() {
         guard monitor == nil else { return }
@@ -2498,9 +2355,14 @@ final class ChatHeightPull: ObservableObject {
     func reset() {
         pendingProgress = nil
         settleID += 1
+        settleDeadline = 0
         ticker?.invalidate()
         ticker = nil
         gesture = .none
+        listHasGesture = false
+        closing = false
+        distance = 0
+        samples = []
         set(0)
     }
 
@@ -2508,14 +2370,28 @@ final class ChatHeightPull: ObservableObject {
     func expand(animated: Bool = false) {
         pendingProgress = nil
         gesture = .none
+        listHasGesture = false
+        closing = false
+        distance = 0
+        samples = []
         if animated {
             settle(open: true, velocity: 0)
         } else {
             settleID += 1
+            settleDeadline = 0
             ticker?.invalidate()
             ticker = nil
             set(1)
         }
+    }
+
+    private func finishStaleSettleIfNeeded() {
+        guard ticker != nil, CACurrentMediaTime() > settleDeadline else { return }
+        settleID += 1
+        settleDeadline = 0
+        ticker?.invalidate()
+        ticker = nil
+        set(settleTarget)
     }
 
     deinit {
@@ -2528,6 +2404,7 @@ final class ChatHeightPull: ObservableObject {
     /// Positive `scrollingDeltaY` moves content down (fingers down, with
     /// natural scrolling): the pull that opens.
     private func handle(_ event: NSEvent) -> Bool {
+        finishStaleSettleIfNeeded()
         // The coast after the fingers lift belongs to the gesture that ended.
         if event.momentumPhase != [] {
             guard gesture == .coasting else { return false }
@@ -2732,6 +2609,8 @@ final class ChatHeightPull: ObservableObject {
         settleID += 1
         let id = settleID
         let start = CACurrentMediaTime()
+        settleDeadline = start + duration + 0.15
+        settleTarget = CGFloat(to)
         ticker?.invalidate()
         ticker = ThreadPullDisplayLink(screen: screen() ?? NSScreen.main) { [weak self] now in
             guard let self, self.settleID == id else { return false }
@@ -2741,6 +2620,7 @@ final class ChatHeightPull: ObservableObject {
             // moves nothing on screen, and a new gesture waits for it.
             if t >= duration || abs(value - to) * Double(max(self.room, 1)) < 0.5 {
                 self.ticker = nil
+                self.settleDeadline = 0
                 self.set(CGFloat(to))
                 return false
             }
@@ -2792,7 +2672,7 @@ private struct JumpToLatestButton: View {
     }
 }
 
-private struct JevPinnedChip: View {
+struct JevPinnedChip: View {
     let action: () -> Void
     @State private var hovering = false
 
@@ -2801,12 +2681,14 @@ private struct JevPinnedChip: View {
             HStack(spacing: 5) {
                 // One line whatever else is in the header.
                 Text(L("result.jevPinned"))
-                    .sfFont(Tokens.TypeSize.label, weight: .medium)
+                    .sfFont(Tokens.TypeSize.label)
                     .lineLimit(1)
                     .fixedSize()
                 PinStateGlyph(pinned: true, size: 11, weight: .regular)
             }
-            .foregroundStyle(Color.primary.opacity(hovering ? 1 : 0.82))
+            // The ink of the buttons beside it (`GlassSegmentCluster`): the
+            // pill brightens under the pointer, the ink stays.
+            .foregroundStyle(Tokens.ink)
             .padding(.horizontal, 10)
             .frame(height: 32)
             .glassCapsule(in: Capsule(style: .continuous), brighter: hovering)
@@ -3307,8 +3189,8 @@ private struct TuckShape: InsettableShape {
 /// first half. The placeholder comes back in the capsule a size smaller. The
 /// box keeps its frame and stays mounted, so it keeps the caret (typing
 /// unfolds it); the list already runs on behind it, and shows as it folds.
-/// The ↓ sits 8pt right of the folded capsule (or right of the open composer
-/// in the window) on the same row.
+/// On the card the ↓ sits 8pt right of the folded capsule on the same row;
+/// in the window it stays centered 8pt above the open composer.
 /// A modifier, not a container: a fold frame re-runs this body, while the
 /// composer it wraps (`content`) is not rebuilt or re-diffed.
 private struct TuckingComposer: ViewModifier {
@@ -3398,13 +3280,12 @@ private struct TuckingComposer: ViewModifier {
                          anchor: UnitPoint(x: 0.5 + shiftX / max(width, 1),
                                            y: 1 - capsule / 2 / max(h, 1)))
             .animation(.spring(response: 0.32, dampingFraction: 0.62), value: capsuleHovered)
-            // The ↓ stands 8pt right of the glass on the same row. On the card
-            // it rides the fold's single spring alongside the capsule (no
-            // second width-resize transition); in the window it sits in the
-            // trailing margin beside the open composer.
+            // On the card the ↓ stands 8pt right of the folded capsule on the
+            // same row, riding the fold's single spring alongside the capsule
+            // (no second width-resize transition); in the window it stays
+            // centered 8pt above the open composer.
             .overlay(alignment: .bottom) {
                 if inWindow {
-                    let openY = -max(min(h, 40) - jumpSize, 0) / 2
                     ZStack {
                         if showsJump {
                             JumpToLatestButton(count: newBelow, action: jump)
@@ -3412,9 +3293,9 @@ private struct TuckingComposer: ViewModifier {
                         }
                     }
                     .frame(width: jumpSize, height: jumpSize)
-                    // It comes up from behind the edge under it.
+                    // It comes up from behind the composer's top edge.
                     .mask { Rectangle().padding([.top, .horizontal], -16).padding(.bottom, -8) }
-                    .offset(x: width / 2 + jumpGap + jumpSize / 2, y: openY)
+                    .offset(y: -(h + jumpGap))
                     .animation(MessageMotion.jumpButton.animation, value: showsJump)
                 } else {
                     let visibleWidth = tuckLerp(width, tuck.capsuleWidth, p)
@@ -3462,3 +3343,47 @@ private struct TuckFade: ViewModifier {
             .allowsHitTesting(p < 0.5)
     }
 }
+
+#if DEBUG
+/// Two settled answers in the real list, the second the newest. A loop round
+/// with nothing to say then hands its line to the first, which was drawn
+/// without it (`UnansweredConfirmations.move`).
+struct UnansweredMoveSheet: View {
+    @ObservedObject var model: NotchModel
+    static let turns: [NotchModel.Turn] = ["The first answer.", "The newest answer."].map {
+        NotchModel.Turn(role: "assistant", text: $0)
+    }
+    private static let thread = UUID()
+    @State private var rows = NativeRowCache()
+    @State private var controller = NotchScrollController()
+    @State private var search = ThreadSearchState(turns: { [] })
+
+    static func move() {
+        let round = UUID()
+        let store = UnansweredConfirmations.shared
+        store.add(id: UUID(), threadID: thread, turnID: round, question: "/bin/rm old-build.zip", isTask: false)
+        store.move(from: round, to: turns[0].id)
+    }
+    static func clear() { UnansweredConfirmations.shared.forget(thread: thread) }
+
+    var body: some View {
+        let row: (UUID) -> ChatRow? = { id in
+            Self.turns.first { $0.id == id }.map {
+                ChatRow(turn: $0, model: model, isLast: id == Self.turns.last?.id, question: "", recentCards: [],
+                        timestamp: nil, onScreen: false, live: nil, streamingNow: false, askFailed: false,
+                        unanswered: UnansweredConfirmations.shared.lines(under: id))
+            }
+        }
+        MessageTable(controller: controller, ids: Self.turns.map(\.id), gap: 8, topInset: 8, bottomInset: 8,
+                     sideInset: 8, minHeight: nil, scrollEnabled: true, trackpadGain: 1, search: search,
+                     estimate: { _ in 44 },
+                     native: { id in id == Self.turns.last?.id ? nil : row(id).flatMap { rows.content(for: $0) } },
+                     row: { id in AnyView(row(id).map { $0.equatable() }) },
+                     rowsHeightChanged: { _ in }, scrollViewReady: { _ in })
+            .environment(\.chatGlassStatic, .window)
+            .environment(\.chatBubbleGlass, true)
+            .background(Color(white: 0.3))
+            .environment(\.colorScheme, .dark)
+    }
+}
+#endif

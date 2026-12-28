@@ -33,8 +33,12 @@ enum Tokens {
     // crisp across both — a flat dim gray reads as broken on this material.
     static let text1 = ink.opacity(0.96)   // primary content (answers)
     static let text2 = ink.opacity(0.74)   // secondary (question echo)
-    static let text3 = ink.opacity(0.55)   // labels (RECENT / Recent)
-    static let text4 = ink.opacity(0.40)   // meta (timestamps)
+    // The two dim levels are darker in light mode: the same opacities read
+    // 3.4:1 and 2.3:1 on a white card, against 4.5:1 and 3:1 here.
+    static let text3 = adaptive(dark: .white.withAlphaComponent(0.55),   // labels (RECENT / Recent)
+                                light: NSColor(white: 0.16, alpha: 0.67))
+    static let text4 = adaptive(dark: .white.withAlphaComponent(0.40),   // meta (timestamps)
+                                light: NSColor(white: 0.16, alpha: 0.51))
     static let hairline = ink.opacity(0.12)
     /// The edge of bubbles and cards in the light Notchi window.
     static let windowRim = ink.opacity(0.09)

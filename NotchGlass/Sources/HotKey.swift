@@ -2239,6 +2239,8 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
     case dictate
     /// Quotes the text selected in a message in the next reply (`SelectionQuote`).
     case quote
+    /// Opens or closes the sidebar of the Notchi window (`WorkspaceRootView`).
+    case sidebar
 
     var id: String { rawValue }
 
@@ -2259,6 +2261,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
         case .askScreen:   return L("shortcuts.askScreen")
         case .dictate:     return L("voice.dictate")
         case .quote:       return L("shortcuts.quote")
+        case .sidebar:     return L("shortcuts.sidebar")
         }
     }
 
@@ -2275,6 +2278,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
         case .askScreen:  return "ask_screen"
         case .dictate:    return "dictate"
         case .quote:      return "quote"
+        case .sidebar:    return "sidebar"
         }
     }
 
@@ -2295,6 +2299,7 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
         case "dictate", "voice", "voice_input", "mic":
             return .dictate
         case "quote", "quote_selection": return .quote
+        case "sidebar", "toggle_sidebar", "side_bar": return .sidebar
         default: return nil
         }
     }
@@ -2319,6 +2324,8 @@ enum AppShortcutAction: String, CaseIterable, Identifiable, Hashable {
         case .quote:
             return ShortcutChord(keyCode: UInt32(kVK_ANSI_L),
                                  modifiers: UInt32(cmdKey) | UInt32(shiftKey))
+        case .sidebar:
+            return ShortcutChord(keyCode: UInt32(kVK_ANSI_B), modifiers: UInt32(cmdKey))
         }
     }
 }
@@ -2373,6 +2380,13 @@ enum AppShortcutStore {
 
     static func matches(_ action: AppShortcutAction, event: NSEvent) -> Bool {
         chord(for: action).matches(event)
+    }
+
+    /// The sidebar's chord, unless something set up before 0.9.80 has it: the
+    /// default came later than the user's own choice, so theirs stays.
+    static func matchesSidebar(_ event: NSEvent) -> Bool {
+        matches(.sidebar, event: event)
+            && conflictOwner(for: chord(for: .sidebar), editingAction: .sidebar) == nil
     }
 
     /// Returns the name of the existing owner when a chord cannot be assigned.
@@ -2539,6 +2553,7 @@ struct AppShortcutReference {
                   entries: (NotchModel.screenAreaAskEnabled ? [editable(.askScreen)] : []) + [
                 editable(.filter),
                 editable(.picker),
+                editable(.sidebar),
             ] + (NotchModel.popOutEnabled ? [editable(.detach)] : [])),
         ]
     }

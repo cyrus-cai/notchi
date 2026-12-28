@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 /// The full transparent canvas. The notch island is pinned to the top-center;
 /// everything else is empty space that lets clicks fall through to apps below.
 struct ContentView: View {
-    @ObservedObject var model: NotchModel
+    @IslandObserved var model: NotchModel
     /// A drag carrying a file URL is hovering the island. Drives open-on-drag:
     /// hover-to-open never fires during a drag (the tracking area sees no
     /// mouseEntered), so the drop target itself unfurls the panel.
@@ -105,6 +105,21 @@ struct ContentView: View {
     }
 }
 
+extension NSWindow {
+    /// An input method is composing in this window: its text is marked and not
+    /// committed yet.
+    var isComposingText: Bool { (firstResponder as? NSTextView)?.hasMarkedText() ?? false }
+}
+
+extension NSEvent {
+    /// No modifier is held. Arrow keys carry `.numericPad` and `.function`,
+    /// and Caps Lock is a state, not a chord.
+    var isPlainKey: Bool {
+        modifierFlags.intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function, .capsLock]).isEmpty
+    }
+}
+
 /// The panel's keyboard: every chord the island, the menu bar card and the
 /// Notchi window answer while their window is key. One handler for every
 /// surface, so a chord does the same thing wherever the conversation is.
@@ -114,6 +129,8 @@ struct PanelKeyHandler {
     let model: NotchModel
     let metrics: NotchMetrics
     let reduceMotion: Bool
+    /// Closes the window's sidebar when it lies over the conversation.
+    var closeSidebar: () -> Bool = { false }
 
     /// The Notchi window is asking. It keeps its conversation on Esc and has
     /// room for the thread search, like the island.
@@ -130,6 +147,11 @@ struct PanelKeyHandler {
         // ignores the keyboard entirely — including Esc, which the recorder
         // uses to cancel.
         if ShortcutRecording.isActive { return false }
+        // A plain key pressed while an input method is composing belongs to the
+        // input method: Esc drops the syllables, the arrows and Tab walk its
+        // candidates. This catcher runs before the field, so it has to let go.
+        let composing = (event.window ?? NSApp.keyWindow)?.isComposingText ?? false
+        if composing, event.isPlainKey { return false }
         // The thread search (⌘F on a conversation) owns Esc and ↑/↓ while
         // it is open; Return in its field steps forward on its own.
         if model.threadSearchOpen {
@@ -334,7 +356,8 @@ struct PanelKeyHandler {
             return true
         }
         // ⌘↑ / ⌘↓ on an empty field move the reply to an older or newer message.
-        if event.keyCode == 126 || event.keyCode == 125,
+        // Marked text is not in `hasText` yet, and the field is not empty then.
+        if event.keyCode == 126 || event.keyCode == 125, !composing,
            event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
            !model.showSettings, !model.showWhatsNew, !model.showHistory,
            model.agentDetailTaskID == nil, !model.hasText, !model.guideLocksInput {
@@ -384,6 +407,9 @@ struct PanelKeyHandler {
             if withAnimation(.spring(response: 0.34, dampingFraction: 0.82), {
                 model.dismissSlashMenu()
             }) { return true }
+            // The sidebar over the conversation: the first Esc closes it, and
+            // an answer being written goes on.
+            if closeSidebar() { return true }
             // A reply streaming, or the open agent run working → first Esc
             // stops it; the next one steps out as usual.
             if !model.showSettings {
@@ -468,12 +494,14 @@ struct PanelKeyHandler {
         // agent-detail page renders in `.idle` mode, so admit it explicitly
         // (via agentDetailTaskID) — otherwise ← is dead there and only the
         // header chevron backs out.
+        // Not in the Notchi window: it has one conversation to stay in, and
+        // there the key threw away the quote being replied to.
         // A *bare* ← only: ⌥←/⌃← are ordinary editing (and recordable) chords,
         // and the settings / what's new pages own no thread to back out of.
         if event.keyCode == 123,
            SummonHotKey.carbonModifiers(from: event.modifierFlags) == 0,
            !model.showSettings, !model.showWhatsNew,
-           model.mode != .idle || model.agentDetailTaskID != nil,
+           (model.mode != .idle && !inWindow) || model.agentDetailTaskID != nil,
            !model.hasText {
             withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
                 model.newChat()
@@ -788,10 +816,14 @@ private struct BackgroundWorkEars: View {
 
 /// The continuous black→glass island that grows out of the notch.
 struct NotchIsland: View {
-    @ObservedObject var model: NotchModel
-    /// Agent runs — minutes-long background tasks the collapsed notch reports
-    /// right alongside detached Ask rounds (same busy ears).
-    @ObservedObject private var agentManager = AgentTaskManager.shared
+    /// Folded, only the changes in `NotchModel.foldedIslandChanges` redraw it.
+    /// A model value read below that shows on the folded island, or keys one of
+    /// its animations, belongs in that list.
+    @IslandObserved var model: NotchModel
+    /// Agent runs, read for the running work's mood. Not observed: the ears
+    /// show for a finished result only (`busy`), and a run's progress changes
+    /// nothing here.
+    private var agentManager: AgentTaskManager { .shared }
     /// The update card the resting notch unfolds into (`UpdatePrompt`).
     @ObservedObject private var updatePrompt = UpdatePrompt.shared
     /// The license card the resting notch unfolds into (`LicensePrompt`).
@@ -1361,7 +1393,7 @@ struct NotchIsland: View {
                     // them back off so the body lays out in exactly `openWidth`,
                     // flush with the form's straight sides.
                     .padding(.horizontal, topFlare)
-                    .scaleEffect(model.closing && !reduceMotion ? 0.97 : 1, anchor: .top)
+                    .modifier(LayerScale(to: model.closing && !reduceMotion ? 0.97 : 1).ignoredByLayout())
                     .animation(.easeOut(duration: NotchModel.closeAnticipation), value: model.closing)
                     // The pre-tear feel: the body gives a few points toward the
                     // pull (tanh-saturated), so the glass reads as grabbed
@@ -1547,11 +1579,17 @@ struct NotchIsland: View {
         // spring the opacity overshot below zero and came back, so the rim
         // flashed in again as the shell settled; this fade is done in the first
         // part of the motion.
-        .overlay(IslandRim(shape: islandShape, fullRing: capsule ? 1 : 0,
-                           inStrips: !metrics.floating)
+        .overlay(Group {
+            if metrics.floating || usesCapsuleStyle {
+                IslandRim(shape: islandShape, fullRing: capsule ? 1 : 0,
+                          inStrips: !metrics.floating)
+            } else {
+                IslandRimLayers(shape: islandShape, lit: isOpen || peeking)
+            }
+        }
             // No `.animation(_:value:)` on the rim: it would carry the rim's size
             // too, and the light would reach the open size ahead of the glass.
-            .animation(.easeOut(duration: 0.16)) {
+            .animation(.easeOut(duration: IslandRimLayers.fade)) {
             $0.opacity(isOpen || peeking || metrics.floating ? 1 : (capsule ? 0.5 : 0))
         })
         .overlay(alignment: .top) {
@@ -1629,7 +1667,7 @@ struct NotchIsland: View {
         // the collapse settles on `closeSpring`.
         // The floating card opens and closes at full size; its window moves it
         // (see `AppDelegate.slideCorner`).
-        .animation(metrics.floating ? nil : (isOpen ? openSpring : closeSpring), value: isOpen)
+        .animation(metrics.floating ? nil : (isOpen ? openSpring : closeSpring).benchSlowed, value: isOpen)
         .animation(metrics.floating ? nil : (capsule ? closeSpring : openSpring), value: capsule)
         // The busy/sense extension's own grow/retract (no open/close involved —
         // e.g. the detached answer lands while the notch rests) must NOT bounce:
@@ -1830,6 +1868,22 @@ struct NotchIsland: View {
     }
 }
 
+#if DEBUG
+/// `scripts/scroll-bench.sh island` with SPEED: the close, slowed.
+enum IslandMotionTrial { nonisolated(unsafe) static var speed = 1.0 }
+#endif
+
+private extension Animation {
+    /// Slower while the bench takes pictures of the motion.
+    var benchSlowed: Animation {
+        #if DEBUG
+        IslandMotionTrial.speed == 1 ? self : speed(IslandMotionTrial.speed)
+        #else
+        self
+        #endif
+    }
+}
+
 /// `foldIntoNotch`'s render, driven by one animated `progress` (0 = open,
 /// 1 = folded). The scale is linear in progress so the content's width tracks the
 /// shell's; opacity falls as 1 − p³ and blur grows as p², so both stay near zero
@@ -1848,11 +1902,46 @@ private struct FoldIntoNotch: ViewModifier, Animatable {
         let p = min(max(progress, 0), 1)
         // Height shrinks half as far as width, so the content isn't flattened
         // on its way into the notch.
+        let x = 1 - (1 - endScale) * p, y = 1 - (1 - endScale) * p * 0.5
+        // The blur is scaled along with the content: 6 p² on screen.
         content
-            .scaleEffect(x: 1 - (1 - endScale) * p,
-                         y: 1 - (1 - endScale) * p * 0.5, anchor: .top)
-            .blur(radius: 6 * p * p)
+            .blur(radius: 6 * p * p / ((x + y) / 2))
             .opacity(1 - p * p * p)
+            .modifier(LayerScale(x: x, y: y).ignoredByLayout())
+    }
+}
+
+/// `scaleEffect(x:y:anchor: .top)` for a whole page in motion. SwiftUI hands an
+/// affine scale down to every view inside, and each is placed, scaled and its
+/// text drawn again on every frame: 11 ms a frame for a conversation. A
+/// transform with any perspective in it stays on one layer around them all.
+struct LayerScale: GeometryEffect {
+    var x: CGFloat
+    var y: CGFloat
+
+    init(x: CGFloat, y: CGFloat) { self.x = x; self.y = y }
+    init(to scale: CGFloat) { self.init(x: scale, y: scale) }
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { .init(x, y) }
+        set { x = newValue.first; y = newValue.second }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        guard x != 1 || y != 1 else { return ProjectionTransform() }
+        var t = CATransform3DMakeTranslation(-size.width / 2, 0, 0)
+        t = CATransform3DConcat(t, CATransform3DMakeScale(x, y, 1))
+        t = CATransform3DConcat(t, CATransform3DMakeTranslation(size.width / 2, 0, 0))
+        // Under a hundredth of a point across a page: not visible.
+        t.m24 = 1e-7
+        return ProjectionTransform(t)
+    }
+}
+
+extension AnyTransition {
+    /// `.scale(scale:anchor: .top)` on one layer (`LayerScale`).
+    static func layerScale(_ scale: CGFloat) -> AnyTransition {
+        .modifier(active: LayerScale(to: scale).ignoredByLayout(), identity: LayerScale(to: 1).ignoredByLayout())
     }
 }
 

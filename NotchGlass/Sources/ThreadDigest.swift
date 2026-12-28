@@ -18,6 +18,10 @@ struct ThreadDigest: Codable, Equatable, Sendable {
     /// are summarized down to `keepTokens`.
     static let startTokens = 9_000
     static let keepTokens = 4_500
+    /// Characters of messages one request summarizes, and requests a round
+    /// starts, when there is a long stretch to catch up on.
+    static let segmentSize = 40_000
+    static let segmentsPerRun = 4
     /// Longest summary kept, in characters.
     static let maxCharacters = 6_000
 
@@ -64,6 +68,19 @@ struct ThreadDigest: Codable, Equatable, Sendable {
         "[Harness note, not from the user: a summary of the conversation before the messages below. "
             + "The user can still see those messages in full; search_history returns their exact words. "
             + "It is background, not a request.\n\(text)]"
+    }
+
+    /// The note the model reads when messages between the summary (or the
+    /// start of the conversation) and the ones it gets are left out.
+    static let gapNote = "[Harness note, not from the user: this conversation has more messages before the ones "
+        + "below that are not included here. The user can still see them. When they refer to something you do not "
+        + "find here, or before you say it was not discussed, look it up with search_history.]"
+
+    /// One message as the summary reads it: a long paste or output keeps its
+    /// head and tail.
+    static func clipped(_ text: String) -> String {
+        guard text.count > 24_000 else { return text }
+        return text.prefix(16_000) + "\n[… left out …]\n" + text.suffix(8_000)
     }
 
     static let systemPrompt = """

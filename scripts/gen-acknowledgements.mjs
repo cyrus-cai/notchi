@@ -19,6 +19,8 @@ const out = join(root, "NotchGlass/Resources/Acknowledgements.json");
 // repo: GitHub owner/name, whose license file is fetched. covers: npm packages the entry stands for.
 const credits = [
   { group: "interface", name: "Liquid Glass", use: "glass", author: "Bilal Abdullah Gürşen", repo: "bilalgursen/liquid-glass" },
+  { group: "interface", name: "unzoid/liquid-glass", use: "glassmotion", author: "Glass HQ, unzoid, ktiays", repo: "unzoid/liquid-glass" },
+  { group: "interface", name: "Transitions.dev", use: "counter", author: "Jakub Antalik", repo: "Jakubantalik/transitions.dev", url: "https://transitions.dev" },
   { group: "interface", name: "Interaction Kit", use: "kit", author: "Armond Schneider", repo: "armondschneider/interactionkit", url: "https://interactionkit.org", license: "MIT" },
   { group: "interface", name: "thinking-orbs", use: "orbs", author: "Jakub Antalik", repo: "Jakubantalik/thinking-orbs" },
   { group: "interface", name: "tool-ui", use: "toolui", author: "assistant-ui", repo: "assistant-ui/tool-ui" },
@@ -53,6 +55,8 @@ const clean = (text) => text.replace(/\r\n?/g, "\n").replace(/[ \t]+$/gm, "").re
 
 /** The SPDX name of a license text. */
 function identify(text) {
+  // Its own terms for the transitions, and MIT for tools the app does not use.
+  if (/^Transitions\.dev License/.test(text)) return "Transitions.dev License";
   if (/SIL OPEN FONT LICENSE/i.test(text)) return "OFL 1.1";
   if (/Apache License\s+Version 2\.0/i.test(text)) return "Apache 2.0";
   if (/CC0 1\.0 Universal/i.test(text)) return "CC0 1.0";

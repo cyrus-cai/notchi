@@ -1169,7 +1169,7 @@ struct NotchiShareCard: View {
         .modifier(OptionalContextMenu(entries: includesContextMenu ? {
             var sections: [[LGDropdownEntry]] = [[
                 .item(title: "Copy Link", systemImage: "doc.on.doc", action: { copyLink() }),
-                .item(title: "Open in Browser", systemImage: "safari", action: { LinkGate.shared.open(url) }),
+                .item(title: "Open in Browser", systemImage: "ph.browser", action: { LinkGate.shared.open(url) }),
             ]]
             if let timestamp {
                 sections.append([

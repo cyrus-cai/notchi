@@ -445,6 +445,108 @@ final class PagesService: ObservableObject {
     }
 }
 
+// MARK: - Changing a page from the sidebar
+
+/// A page's removal, or its switch between public and private, asked for in
+/// the sidebar: the question before a removal, the wait, and what went wrong.
+/// One at a time. Each sidebar has its own.
+@MainActor
+final class PageChange: ObservableObject {
+    enum Kind: Equatable { case delete, show(Bool) }
+    enum Step: Equatable {
+        case asking, working
+        /// The page is as it was.
+        case failed
+        /// The page could not be read after the failure.
+        case unknown
+    }
+
+    @Published private(set) var page: PagesService.PageSummary?
+    @Published private(set) var kind = Kind.delete
+    @Published private(set) var step = Step.asking
+
+    /// `FeatureSelfCheck` puts its own here.
+    var change: (Kind, String) async throws -> Void = { kind, slug in
+        switch kind {
+        case .delete: try await PagesService.shared.delete(slug: slug)
+        case .show(let isPublic): try await PagesService.shared.setVisibility(slug: slug, isPublic: isPublic)
+        }
+    }
+    var pages: () async throws -> [PagesService.PageSummary] = { try await PagesService.shared.list() }
+
+    var isWorking: Bool { page != nil && step == .working }
+
+    func ask(toDelete page: PagesService.PageSummary) {
+        guard !isWorking else { return }
+        self.page = page
+        kind = .delete
+        step = .asking
+    }
+
+    func cancel() {
+        guard !isWorking else { return }
+        page = nil
+    }
+
+    func show(_ page: PagesService.PageSummary, isPublic: Bool) async {
+        guard !isWorking else { return }
+        self.page = page
+        kind = .show(isPublic)
+        await run(readFirst: false)
+    }
+
+    /// The removal the user said yes to, or another try.
+    func go() async {
+        guard page != nil, !isWorking else { return }
+        // The last try may have gone through after all.
+        await run(readFirst: step == .failed || step == .unknown)
+    }
+
+    private func run(readFirst: Bool) async {
+        guard let page else { return }
+        step = .working
+        if readFirst {
+            switch await isDone(page.slug) {
+            case true?: self.page = nil; return
+            case nil: step = .unknown; return
+            case false?: break
+            }
+        }
+        do {
+            try await change(kind, page.slug)
+            self.page = nil
+        } catch {
+            // A request that ran out of time may still have been carried out.
+            switch await isDone(page.slug) {
+            case true?: self.page = nil
+            case false?: step = .failed
+            case nil: step = .unknown
+            }
+        }
+    }
+
+    /// Whether the page is as asked now; nil when that could not be read.
+    private func isDone(_ slug: String) async -> Bool? {
+        guard let pages = try? await pages() else { return nil }
+        let page = pages.first { $0.slug == slug }
+        switch kind {
+        case .delete: return page == nil
+        case .show(let isPublic): return page.map { $0.isPublic == isPublic } ?? true
+        }
+    }
+
+    var message: String {
+        switch (step, kind) {
+        case (.asking, _): return L("pages.delete.confirm")
+        case (.working, .delete): return L("pages.deleting")
+        case (.working, .show): return L("pages.changing")
+        case (.failed, .delete): return L("pages.delete.failed")
+        case (.failed, .show(let isPublic)): return L(isPublic ? "pages.change.failed.private" : "pages.change.failed.public")
+        case (.unknown, _): return L("pages.change.unknown")
+        }
+    }
+}
+
 // MARK: - PageMediumPolicy
 
 /// Single source of truth for deciding when Notchi should publish a standalone
@@ -861,6 +963,9 @@ struct PagesLibraryCard: View {
     let onCopyLink: () -> Void
     let onToggleVisibility: (Bool) -> Void
     let onDelete: () -> Void
+    /// Off where the owner asks before a removal: the trash calls `onDelete`
+    /// at once.
+    var asksItself = true
 
     @State private var isHovered = false
     @State private var confirmingDelete = false
@@ -1050,6 +1155,7 @@ struct PagesLibraryCard: View {
                         disabled: isBusy,
                         action: {
                             Haptics.levelChange()
+                            guard asksItself else { return onDelete() }
                             withAnimation(.easeOut(duration: Tokens.hoverFade)) {
                                 confirmingDelete = true
                             }

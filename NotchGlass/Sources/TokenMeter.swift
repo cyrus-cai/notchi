@@ -76,10 +76,13 @@ final class TokenMeter: @unchecked Sendable {
         let (newTotal, stamp, version) = (total, since, sinceVersion)
         lock.unlock()
 
-        defaults.set(newTotal, forKey: Key.total)
-        if stampNeeded {
-            defaults.set(stamp, forKey: Key.since)
-            defaults.set(version, forKey: Key.sinceVersion)
+        let defaults = self.defaults
+        DispatchQueue.main.async {
+            defaults.set(newTotal, forKey: Key.total)
+            if stampNeeded {
+                defaults.set(stamp, forKey: Key.since)
+                defaults.set(version, forKey: Key.sinceVersion)
+            }
         }
     }
 

@@ -319,6 +319,7 @@ final class NoNoAccount: ObservableObject {
                 fresh.survey = Snapshot.Survey(status: status, amountUSD: 5)
             }
             if fresh != snapshot { snapshot = fresh }
+            ChatLoopManager.shared.creditSeen(remaining: fresh.credit.remainingUSD, bought: fresh.credit.grantedUSD)
             if phase != .idle { phase = .idle }
         } catch {
             phase = .failed(message(for: error))
@@ -532,6 +533,25 @@ final class NoNoAccount: ObservableObject {
         // later, and the row reads whatever `/v1/me` last said rather than
         // assuming failure.
         phase = .idle
+        watchLateCredit()
+    }
+
+    private var lateCreditWatch: Task<Void, Never>?
+
+    /// The payment outlasted `awaitCredit`. Loops paused for credit go on when
+    /// it lands (`ChatLoopManager.creditSeen`), so the account is read every 30
+    /// seconds for 15 minutes more, as long as one waits. After that the next
+    /// refresh finds it.
+    private func watchLateCredit() {
+        lateCreditWatch?.cancel()
+        lateCreditWatch = Task { [weak self] in
+            for _ in 0..<30 {
+                guard ChatLoopManager.shared.waitsForCredit else { return }
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                await self.reloadQuietly()
+            }
+        }
     }
 
     /// Refresh without disturbing a busy phase — used while waiting on Stripe,
@@ -540,6 +560,7 @@ final class NoNoAccount: ObservableObject {
     private func reload() async {
         guard hasToken else { return }
         snapshot = try? await get("/me")
+        if let snapshot { ChatLoopManager.shared.creditSeen(remaining: snapshot.credit.remainingUSD, bought: snapshot.credit.grantedUSD) }
     }
 
     // MARK: - License
@@ -571,6 +592,7 @@ final class NoNoAccount: ObservableObject {
     func reloadQuietly() async {
         guard hasToken, let fresh: Snapshot = try? await get("/me") else { return }
         if fresh != snapshot { snapshot = fresh }
+        ChatLoopManager.shared.creditSeen(remaining: fresh.credit.remainingUSD, bought: fresh.credit.grantedUSD)
     }
 
     /// The gateway's own words for a failed call, or the unreachable line.
@@ -871,6 +893,46 @@ final class NoNoAccount: ObservableObject {
                                              authorized: true) else { return nil }
         request.timeoutInterval = 2.5
         return try? await jev("contextpick") { try await send(request) as ContextPick }
+    }
+
+    // MARK: - Agent routing
+
+    /// One connected iMessage agent offered to Jev (`POST /v1/agentroute`).
+    struct AgentRouteCandidate: Sendable, Equatable {
+        var id: String
+        var title: String
+        var rule: String
+        var hot: String?
+    }
+
+    /// Jev's routing verdict between Notchi and connected iMessage agents.
+    struct AgentRouteVerdict: Decodable, Equatable, Sendable {
+        var target: String
+        var probability: Double
+        var passthrough: Double
+        var probabilities: [String: Double]
+    }
+
+    /// Ask Jev whether `message` should be handled by Notchi itself (`notchi`)
+    /// or routed to one of the connected iMessage agents, and whether it can go
+    /// verbatim (`passthrough`). Nil on any failure. The caller must have run
+    /// `ClipPrivacy` first.
+    func routeAgent(message: String, agents: [AgentRouteCandidate], recent: String? = nil) async -> AgentRouteVerdict? {
+        guard !agents.isEmpty else { return nil }
+        if DecisionModel.current == .jevKey, !TypeSafeKey.value.isEmpty {
+            return await TypeSafeJevClient.routeAgent(message: message, agents: agents, recent: recent)
+        }
+        guard DecisionModel.usesGateway, hasToken else { return nil }
+        let wireAgents: [[String: Any]] = agents.map { agent in
+            var entry: [String: Any] = ["id": agent.id, "title": agent.title, "rule": agent.rule]
+            if let hot = agent.hot, !hot.isEmpty { entry["hot"] = hot }
+            return entry
+        }
+        var body: [String: Any] = ["message": message, "agents": wireAgents]
+        if let recent, !recent.isEmpty { body["recent"] = recent }
+        guard var request = try? jsonRequest("/agentroute", body: body, authorized: true) else { return nil }
+        request.timeoutInterval = 2.5
+        return try? await jev("agentroute") { try await send(request) as AgentRouteVerdict }
     }
 
     // MARK: - Memory check

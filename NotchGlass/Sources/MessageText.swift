@@ -455,6 +455,10 @@ final class MessageTextCache: @unchecked Sendable {
         }
     }
 
+    /// `list` left its glass for later while its window is not up: it has to
+    /// hear of `willShow`, also in the turn of the run loop it was made in.
+    func holds(_ list: MessageTable.Coordinator) { lists.add(list) }
+
     /// `window` is about to come on screen, perhaps before SwiftUI tells its
     /// list so: the first frame needs the glass.
     func willShow(_ window: NSWindow) {
@@ -723,8 +727,16 @@ struct MessageTextRepresentable: NSViewRepresentable {
         }
 
         override func layout() {
-            if let width = owner?.width { adopt(width: width) }
+            // Placed wider than the last width it was asked about: SwiftUI
+            // took the size it had cached, and that question was only a probe.
+            // Laid out at it, the end of the line wrapped out of the view.
+            if let width = owner?.width { adopt(width: max(width, bounds.width.rounded(.up))) }
             super.layout()
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            if newSize.width > layoutWidth + 0.25 { needsLayout = true }
         }
 
         /// Takes the layout for the owner's content at `width`, unless it

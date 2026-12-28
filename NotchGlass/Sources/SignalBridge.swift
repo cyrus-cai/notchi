@@ -195,6 +195,11 @@ final class SignalBridge: ObservableObject {
     private var stoppedThreads: Set<UUID> = []
     /// Steered follow-ups by thread and timestamp.
     private var steered: [UUID: [Int: [IncomingMessage]]] = [:]
+    /// Threads whose running round answers a Signal message. Only such a round
+    /// takes in more text; one started on the Mac sends no reply here.
+    private var answering: Set<UUID> = []
+    /// Batches that wait for their turn, by lane.
+    private var waiting: [String: Int] = [:]
     /// Active `pendingQuestion` waiting for the user's reply in Signal.
     private var activeQuestion: (id: UUID, options: [String])?
     /// Bare command waiting for the next message (or folder/action pick).
@@ -1359,6 +1364,9 @@ final class SignalBridge: ObservableObject {
                                 textStyles: [String] = [],
                                 linkPreview: SignalLinkPreview? = nil,
                                 allowGroupRecreate: Bool = true) async -> Int64? {
+        #if DEBUG
+        if let checkSent { checkSent(text, quoteTimestamp); return Int64(Date().timeIntervalSince1970 * 1000) }
+        #endif
         guard let account else { return nil }
         var params: [String: Any] = ["account": account, "message": text]
         if let groupID = notchiGroupID, !groupID.isEmpty {
@@ -1587,6 +1595,17 @@ final class SignalBridge: ObservableObject {
                                quoteTimestamp: quoteTS, quoteText: quoteText)
     }
 
+    #if DEBUG
+    /// Takes what would be sent, in place of Signal. Only `FeatureSelfCheck` sets it.
+    var checkSent: ((_ text: String, _ replyTo: Int64?) -> Void)?
+
+    func checkReceive(_ text: String, file: String? = nil, at timestamp: Int64) {
+        enqueue(IncomingMessage(timestamp: timestamp, text: text,
+                                attachments: file.map { [IncomingAttachment(id: $0, contentType: "text/plain", filename: "sample.txt")] } ?? [],
+                                quoteTimestamp: nil, quoteText: nil))
+    }
+    #endif
+
     private func enqueue(_ message: IncomingMessage) {
         // 1. If a tool/model question is awaiting an answer, route this reply directly to it.
         if let q = activeQuestion, message.attachments.isEmpty, !message.text.isEmpty {
@@ -1623,13 +1642,17 @@ final class SignalBridge: ObservableObject {
             return
         }
 
-        // 5. If a round is currently running on the target thread, steer it instead of queuing.
+        // 5. If a round is answering Signal on the target thread, steer it instead of
+        //    queuing, unless earlier messages are still waiting for their turn.
         let quotedThread = message.quoteTimestamp.flatMap { threadForTimestamp($0) }
         let targetThread = model?.channelThread(quotedThread) ?? quotedThread ?? defaultThread()
-        if let targetThread, let model, model.liveThread(targetThread) != nil,
+        if let targetThread, let model, model.liveThread(targetThread) != nil, answering.contains(targetThread),
+           burstQueue.isEmpty, waiting[lane(for: quotedThread), default: 0] == 0,
            message.attachments.isEmpty, !message.text.isEmpty {
             let tag = Int(message.timestamp % Int64(Int.max))
-            if model.steer(threadID: targetThread, text: message.text, tag: tag) {
+            let quote = message.quoteText.flatMap(Self.clippedQuote)
+            let steer = quote.map { "[Replying to: \($0)]\n\n\(message.text)" } ?? message.text
+            if model.steer(threadID: targetThread, text: steer, tag: tag) {
                 steered[targetThread, default: [:]][tag, default: []].append(message)
                 TelegramBridge.shared.mirrorSignalMessage(threadID: targetThread, text: message.text, images: [])
                 return
@@ -1649,30 +1672,52 @@ final class SignalBridge: ObservableObject {
         }
     }
 
+    private static func clippedQuote(_ raw: String) -> String? {
+        let quote = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !quote.isEmpty else { return nil }
+        let limit = NotchModel.replyQuoteLimit
+        return quote.count > limit ? String(quote.prefix(limit)) + "…" : quote
+    }
+
     private func dispatch(_ batch: [IncomingMessage], action: PromptShortcut? = nil) {
         let repliedThread = batch.compactMap { $0.quoteTimestamp.flatMap { threadForTimestamp($0) } }.first
-        let laneKey = repliedThread?.uuidString ?? "main"
+        let laneKey = lane(for: repliedThread)
         let previous = chains[laneKey]
+        waiting[laneKey, default: 0] += 1
         chains[laneKey] = Task { [weak self] in
             await previous?.value
             guard let self else { return }
-            await self.answer(batch, repliedThread: repliedThread, action: action)
+            await self.answer(batch, repliedThread: repliedThread, action: action, lane: laneKey)
         }
+    }
+
+    /// Messages that land in the same thread wait in one line.
+    private func lane(for thread: UUID?) -> String {
+        guard let thread, let model else { return "main" }
+        let target = model.channelThread(thread)
+        return target == model.channelThread(defaultThread()) ? "main" : target?.uuidString ?? "main"
     }
 
     // MARK: - Answering via NotchModel
 
+    /// `lane` is the line the batch waited in; `mirrored` says that Telegram
+    /// already has its text.
     private func answer(_ batch: [IncomingMessage], repliedThread: UUID?,
-                        action: PromptShortcut? = nil) async {
+                        action: PromptShortcut? = nil, lane: String? = nil, mirrored: Bool = false) async {
+        var queued = lane
+        func leaveQueue() {
+            if let lane = queued { waiting[lane, default: 1] -= 1 }
+            queued = nil
+        }
+        defer { leaveQueue() }
         guard let model, let last = batch.last else { return }
 
         var textParts: [String] = []
         var images: [NSImage] = []
 
-        if let quote = batch.first?.quoteText?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !quote.isEmpty, repliedThread == nil {
-            let limit = NotchModel.replyQuoteLimit
-            let clipped = quote.count > limit ? String(quote.prefix(limit)) + "…" : quote
+        // Also when the thread is known: the main thread holds every matter, so
+        // the thread alone does not say which message this answers.
+        if let clipped = batch.lazy.compactMap({ $0.quoteText.flatMap(Self.clippedQuote) }).first {
             textParts.append("[Replying to: \(clipped)]")
         }
 
@@ -1720,7 +1765,9 @@ final class SignalBridge: ObservableObject {
             """
         }
 
-        let existingThread = model.channelThread(action != nil ? nil : (repliedThread ?? defaultThread()))
+        // The thread can be answering the Mac, or a message from another lane.
+        let existingThread = await model.freeChannelThread { action != nil ? nil : (repliedThread ?? defaultThread()) }
+        leaveQueue()
         let previousAnswer = existingThread.flatMap { id in
             model.history.first(where: { $0.id == id })?.conversation.last(where: { $0.role == "assistant" })?.text
         } ?? ""
@@ -1737,9 +1784,12 @@ final class SignalBridge: ObservableObject {
         }
         let threadID = round.thread
 
-        TelegramBridge.shared.mirrorSignalMessage(threadID: threadID, text: sentText, images: images)
+        if !mirrored { TelegramBridge.shared.mirrorSignalMessage(threadID: threadID, text: sentText, images: images) }
         if repliedThread == nil && action == nil { currentThread = threadID }
         model.openSteering(threadID: threadID)
+        answering.insert(threadID)
+        // A stop of an earlier round, one started on the Mac, is not of this one.
+        stoppedThreads.remove(threadID)
         for msg in batch { remember(timestamp: msg.timestamp, thread: threadID) }
 
         react(to: question, previous: previousAnswer, thread: threadID, targetTimestamp: last.timestamp)
@@ -1747,13 +1797,14 @@ final class SignalBridge: ObservableObject {
         await stream(thread: threadID, answer: round.answer, replyTo: last.timestamp)
 
         // Answer any steered messages that arrived too late to be read by the round.
-        let unreadTags = Set(model.unreadSteerTags(threadID: threadID))
+        answering.remove(threadID)
+        let unreadTags = Set(model.closeSteering(threadID: threadID))
         let leftovers = (steered.removeValue(forKey: threadID) ?? [:])
             .filter { unreadTags.contains($0.key) }
             .sorted { $0.key < $1.key }
             .flatMap(\.value)
         if !leftovers.isEmpty {
-            await answer(leftovers, repliedThread: repliedThread)
+            await answer(leftovers, repliedThread: repliedThread, mirrored: true)
         }
     }
 
@@ -1931,7 +1982,7 @@ final class SignalBridge: ObservableObject {
     /// Keeps the Notchi chat a copy of the main thread. Called only by
     /// `NotchModel.syncChannels`. A line that left the main thread stays in
     /// Signal, where a deleted message still shows as "deleted this message".
-    func sync(threadID: UUID, lines: [ChannelLine]) {
+    func sync(threadID: UUID, lines: ChannelLines) {
         let mode: ChannelLedger.Mode
         switch state {
         case .connected: mode = .send
@@ -2143,7 +2194,12 @@ final class SignalBridge: ObservableObject {
             lastFailedThread = nil
             guard let thread, let model else { return true }
             Task {
-                guard let round = model.retryTelegramRound(threadID: thread) else { return }
+                guard let round = model.retryTelegramRound(threadID: thread) else {
+                    if model.retryImagesGone(threadID: thread) {
+                        _ = await sendNoteToSelf(L("ask.retryImagesGone"), quoteTimestamp: message.timestamp)
+                    }
+                    return
+                }
                 currentThread = round.thread
                 await sendTyping()
                 await stream(thread: round.thread, answer: round.answer, replyTo: message.timestamp)

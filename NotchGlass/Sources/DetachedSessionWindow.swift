@@ -305,13 +305,9 @@ private final class DetachedWindow: NSPanel, SelectionQuoteTarget {
     /// window answers the equivalent itself — same path as the close chip.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if SelectableTextCopy.copyIfNeeded(event, in: self) { return true }
-        // Arrow keys carry `.numericPad` and `.function`; they are not modifiers
-        // the user held. A key pressed while an input method is composing
-        // belongs to the input method.
-        let bare = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            .subtracting([.numericPad, .function]).isEmpty
-        let composing = (firstResponder as? NSTextView)?.hasMarkedText() ?? false
-        if event.type == .keyDown, bare, !composing {
+        // A key pressed while an input method is composing belongs to the
+        // input method.
+        if event.type == .keyDown, event.isPlainKey, !isComposingText {
             // ← / → page an image opened in this window.
             if event.keyCode == 123, ImageLightboxCenter.shared.step(-1, in: self) { return true }
             if event.keyCode == 124, ImageLightboxCenter.shared.step(1, in: self) { return true }
@@ -5315,6 +5311,7 @@ struct DetachedThreadView: View {
             pendingQuestion: pending,
             onChooseOption: onChooseOption,
             onReplaceOriginal: onReplaceOriginal != nil && isLastTurn ? { _ = replaceLatestAnswer() } : nil,
+            join: turn.join,
             question: store.turns.question(before: turn.id),
             sharedLinks: turn.sharedLinks,
             recentCards: store.turns.recentCards(before: turn.id),

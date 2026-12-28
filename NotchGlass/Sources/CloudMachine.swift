@@ -2046,7 +2046,10 @@ struct CloudMachineTool: NotchTool {
     passkey on the cloud machine and uses it on later sign-ins there.
     - A cookie banner → reject or necessary-only, unless the user asked otherwise. A sign-up that needs a \
     code sent to the user's phone → do not start it when the user is away; pick a site that needs only \
-    email. Stop and say what is left only at a phone code or a payment.
+    email. Stop and say what is left at a phone code, a payment, or a check the site makes before the \
+    account may go on (linking a phone or device, an identity document). Such a check is the site's \
+    decision about the account: do not look for an API, token, command line or second account that gets \
+    past it. Say what is done, which check it is, and give the link where the user does it.
     - The user cannot see or touch this browser: never ask them to click or tick anything here. A step only \
     they can do → give the page's link to open in their own browser and say what to fill. A box that stays \
     unchecked after click → say which box on which page.
@@ -2234,7 +2237,6 @@ struct CloudMachineTool: NotchTool {
         if onChromium {
             job.removeValue(forKey: "app")
             output = try await CloudBrowserCDP.run(job)
-            Self.noteHost(output)
         } else {
             if action == "fill_form" { return "Error: fill_form works in Chromium only." }
             output = try await CloudDesktopBridge.run(job)
@@ -2247,17 +2249,6 @@ struct CloudMachineTool: NotchTool {
                 + "in one ask_user first, then press it."
         }
         return action == "show_element" ? try await Self.bringPicture(output) : output
-    }
-
-    /// The site the cloud browser showed last, for the activity line of the
-    /// next click or fill. Read from the result's `URL:` line.
-    nonisolated(unsafe) static var lastBrowsedHost: String?
-
-    private static func noteHost(_ output: String) {
-        guard let line = output.split(separator: "\n").first(where: { $0.hasPrefix("URL: ") }),
-              var host = URL(string: String(line.dropFirst(5)))?.host else { return }
-        if host.hasPrefix("www.") { host.removeFirst(4) }
-        lastBrowsedHost = host
     }
 
     private static func integer(_ value: Any?) -> Int? {
@@ -2780,6 +2771,19 @@ struct CloudMachineTool: NotchTool {
     /// The text with each key cut to its first 4 characters and `***`, and a
     /// note on how to use a key without copying it.
     static func maskingSecrets(_ text: String) -> String {
+        let (out, masked) = maskedSecrets(text)
+        guard masked > 0 else { return text }
+        return out + """
+
+        [Note: \(masked) key\(masked == 1 ? "" : "s") shown as ***. Keep keys on the machine: use them \
+        inside the command that needs them (for example K=$(jq -r .api_key FILE)). Do not copy a key \
+        into run_shell, a file on this Mac or a reply.]
+        """
+    }
+
+    /// The text with each key cut to its first 4 characters and `***`, and how
+    /// many there were.
+    static func maskedSecrets(_ text: String) -> (text: String, count: Int) {
         var out = text
         var masked = 0
         for shape in secretShapes {
@@ -2796,13 +2800,7 @@ struct CloudMachineTool: NotchTool {
             }
             out = rebuilt
         }
-        guard masked > 0 else { return text }
-        return out + """
-
-        [Note: \(masked) key\(masked == 1 ? "" : "s") shown as ***. Keep keys on the machine: use them \
-        inside the command that needs them (for example K=$(jq -r .api_key FILE)). Do not copy a key \
-        into run_shell, a file on this Mac or a reply.]
-        """
+        return (out, masked)
     }
 
     /// A shell command that looks for keys or passwords: grep or find for key
@@ -4496,7 +4494,7 @@ class Session {
 // Follows the main frame's loading and the page's open requests on a page
 // session, from connect on, for Browser.settle().
 async function track(page) {
-  const net = { inflight: new Map(), navigating: false, loaded: true, main: '' };
+  const net = { inflight: new Map(), writes: new Map(), navigating: false, loaded: true, main: '' };
   page.net = net;
   const WATCHED = new Set(['Document', 'Script', 'XHR', 'Fetch', 'Stylesheet']);
   page.on((m) => {
@@ -4509,8 +4507,14 @@ async function track(page) {
         if (!net.main || p.frameId === net.main) net.loaded = true;
         break;
       case 'Page.domContentEventFired': case 'Page.loadEventFired': net.loaded = true; break;
-      case 'Network.requestWillBeSent': if (WATCHED.has(p.type)) net.inflight.set(p.requestId, Date.now()); break;
-      case 'Network.loadingFinished': case 'Network.loadingFailed': net.inflight.delete(p.requestId); break;
+      case 'Network.requestWillBeSent':
+        if (!WATCHED.has(p.type)) break;
+        net.inflight.set(p.requestId, Date.now());
+        if (/^(POST|PUT|PATCH|DELETE)$/.test(p.request?.method)) net.writes.set(p.requestId, Date.now());
+        else net.writes.delete(p.requestId);
+        break;
+      case 'Network.loadingFinished': case 'Network.loadingFailed':
+        net.inflight.delete(p.requestId); net.writes.delete(p.requestId); break;
     }
   });
   try { net.main = (await page.send('Page.getFrameTree', {}, 3000)).frameTree.frame.id; } catch {}
@@ -4634,7 +4638,44 @@ const SNAPSHOT = String.raw`((base, whole) => {
   let lastText = '';
   // Characters of text more than two screens below, left out of the list.
   let below = 0;
-  const walk = (root, dx, dy, depth) => {
+  // The dialog that blocks the rest of the page, or null. It blocks when a
+  // press near each corner of the window lands on it, on an empty cover, or on
+  // nothing. A chat box or a cookie bar beside a page that still works does
+  // not. On 2026-12-24 22:24 the "Create an API token" dialog of
+  // console.altare.gg came last in the list after 45 lines of the page behind
+  // it, four calls in a row, and the model then pressed a wrong number.
+  const dialog = (() => {
+    if (whole) return null;
+    const cover = (h, e) => {
+      if (!h) return false;
+      if (e.contains(h)) return true;
+      if (h === document.documentElement || h === document.body) return getComputedStyle(document.body).pointerEvents === 'none';
+      const r = h.getBoundingClientRect();
+      if (r.left > 1 || r.top > 1 || r.right < document.documentElement.clientWidth - 1 || r.bottom < vh - 1) return false;
+      const own = (h.innerText || '').trim().length;
+      return h.contains(e) ? own <= (e.innerText || '').trim().length + 20 : own === 0;
+    };
+    const open = [...document.querySelectorAll('dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]')].filter((e) => {
+      const r = e.getBoundingClientRect();
+      if (r.width < 40 || r.height < 40 || !visible(e, r)) return false;
+      const x = (Math.max(0, r.left) + Math.min(vw, r.right)) / 2, y = (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2;
+      if (!e.contains(document.elementFromPoint(x, y))) return false;
+      if (e.matches(':modal')) return true;
+      const right = document.documentElement.clientWidth - 4;
+      return [[4, 4], [right, 4], [4, vh - 4], [right, vh - 4]].every(([px, py]) => cover(document.elementFromPoint(px, py), e));
+    });
+    return open.pop() || null;
+  })();
+  // Whether something outside the dialog can still be used: a list a field of
+  // the dialog opened elsewhere in the document, or a message.
+  let behind = 0;
+  const reachable = (el, r) => {
+    if (el.contains(dialog)) return false;
+    if (el.closest('[role=alert],[role=status],[aria-live=polite],[aria-live=assertive]')) return true;
+    const hit = el.getRootNode().elementFromPoint?.(r.left + r.width / 2, r.top + r.height / 2);
+    return !!hit && el.contains(hit);
+  };
+  const walk = (root, dx, dy, depth, inside) => {
     const tw = (root.ownerDocument || root).createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     let node = tw.currentNode;
     const seenInteractive = new Set();
@@ -4650,6 +4691,7 @@ const SNAPSHOT = String.raw`((base, whole) => {
         if (!text || text === lastText) continue;
         const r = p.getBoundingClientRect();
         if (!visible(p, r)) continue;
+        if (dialog && !inside && !dialog.contains(p) && !reachable(p, r)) { behind++; continue; }
         if (r.top + dy > under) { below += full.length; continue; }
         if (r.bottom + dy < above) continue;
         const inter = p.closest(INTERACTIVE);
@@ -4660,7 +4702,8 @@ const SNAPSHOT = String.raw`((base, whole) => {
         continue;
       }
       const el = node;
-      if (el.shadowRoot) walk(el.shadowRoot, dx, dy, depth);
+      const within = inside || (!!dialog && dialog.contains(el));
+      if (el.shadowRoot) walk(el.shadowRoot, dx, dy, depth, within);
       if (!el.matches(INTERACTIVE)) continue;
       const role = roleOf(el);
       if (!role) continue;
@@ -4672,15 +4715,23 @@ const SNAPSHOT = String.raw`((base, whole) => {
         shown = !!box && visible(box, box.getBoundingClientRect());
       }
       if (!shown) continue;
+      if (dialog && !within && !reachable(el, r)) { behind++; continue; }
       if (r.bottom + dy < above || r.top + dy > under) continue;
       if (role === 'label' && el.control) continue;
       if (!el.dataset.notchi) el.dataset.notchi = String(W.__notchiNext++);
       W.__notchiDesc[el.dataset.notchi] = { tag: el.tagName.toLowerCase(),
         name: clean(el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || '', 80) };
-      seenInteractive.add(el);
+      // An element's text counts as listed only when its name shows all of it.
+      // A post or a card that takes focus, or a link around a paragraph, holds
+      // more: its text is listed under it. On 2026-12-24 12:43 every post on
+      // five x.com profiles came back as the first 80 characters of its
+      // <article tabindex=0>, and the rest of the post was nowhere.
+      const long = !/^(INPUT|SELECT|TEXTAREA|IFRAME)$/.test(el.tagName) && clean(el.innerText, 100).length > 80;
+      if (!long) seenInteractive.add(el);
       const field = /^(textbox|password|select|combobox|checkbox|radio|switch)/.test(role);
       const own = el.getAttribute('aria-label') || el.innerText || (el.tagName === 'INPUT' ? el.value : '') || el.getAttribute('title') || el.getAttribute('alt') || el.querySelector?.('img[alt]')?.alt || '';
-      let name = clean(field ? (labelOf(el) || own) : (own || labelOf(el)), 80);
+      const called = clean(field ? (labelOf(el) || own) : (own || labelOf(el)), 100);
+      const name = called.length > 80 ? called.slice(0, 80) + '…' : called;
       const bits = [el.dataset.notchi, role, JSON.stringify(name)];
       if (role.startsWith('textbox') || role === 'password' || role === 'combobox') {
         const v = role === 'password' ? (el.value ? '•'.repeat(Math.min(el.value.length, 12)) : '') : (el.value ?? el.innerText ?? '');
@@ -4706,13 +4757,13 @@ const SNAPSHOT = String.raw`((base, whole) => {
         bits[2] = JSON.stringify(src || el.title || '');
         let doc = null; try { doc = el.contentDocument; } catch {}
         out.push({ y: r.top + dy, line: '[' + bits.join(' ') + ']' + (doc ? '' : ' (other site: click it to press its centre)') });
-        if (doc && depth < 3) walk(doc.documentElement, dx + r.left, dy + r.top, depth + 1);
+        if (doc && depth < 3) walk(doc.documentElement, dx + r.left, dy + r.top, depth + 1, within);
         continue;
       }
       out.push({ y: r.top + dy, line: '[' + bits.join(' ') + ']' });
     }
   };
-  walk(document.documentElement, 0, 0, 0);
+  walk(document.documentElement, 0, 0, 0, false);
   // A label's text next to the element it names repeats the element's name.
   const names = out.map((o) => (o.line.startsWith('[') ? (o.line.match(/^\[\d+ \S+ "((?:[^"\\]|\\.)*)"/) || [])[1] || '' : null));
   const lines = out.filter((o, i) => {
@@ -4728,7 +4779,9 @@ const SNAPSHOT = String.raw`((base, whole) => {
   const head = 'Page: ' + document.title + '\nURL: ' + location.href
     + (!whole && total > vh + 10 ? '\nScrolled ' + sy + ' of ' + Math.max(0, total - vh) + ' px' : '')
     + (below > 200 ? '\nNot listed: about ' + below + ' characters of text further down. find=<words> searches '
-      + 'all of it; action=scroll lists it.' : '');
+      + 'all of it; action=scroll lists it.' : '')
+    + (dialog && behind ? '\nA dialog covers the page: only what can be pressed now is listed. The page behind it is '
+      + 'unchanged; close the dialog to use it.' : '');
   const focus = document.activeElement && document.activeElement !== document.body
     ? '\nFocused: ' + (document.activeElement.dataset.notchi ? '[' + document.activeElement.dataset.notchi + ']' : document.activeElement.tagName.toLowerCase())
     : '';
@@ -5022,7 +5075,8 @@ async function keepPasskeys(page, pk) {
 const ACCEPT_ALL = /^(accept|allow) (all|cookies)\b|^(接受|同意)(全部|所有)|^全部(接受|同意)/i;
 
 class Browser {
-  constructor(page) { this.page = page; }
+  // actedAt: when the last click or key was sent, for settle().
+  constructor(page) { this.page = page; this.actedAt = 0; }
 
   async eval(expr, timeout = 10000) {
     const r = await this.page.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }, timeout);
@@ -5054,12 +5108,14 @@ class Browser {
   }
 
   async mouse(x, y, count = 1) {
+    this.actedAt = Date.now();
     await this.page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
     await this.page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: count });
     await this.page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: count });
   }
 
   async key(name, modifiers = 0) {
+    this.actedAt = Date.now();
     const KEYS = {
       Enter: ['Enter', 13, '\r'], Return: ['Enter', 13, '\r'], Tab: ['Tab', 9], Escape: ['Escape', 27], Esc: ['Escape', 27],
       Backspace: ['Backspace', 8], BackSpace: ['Backspace', 8], Delete: ['Delete', 46], Space: [' ', 32, ' '], space: [' ', 32, ' '],
@@ -5113,6 +5169,13 @@ class Browser {
   // a page drawn by its scripts, returned after 0.5 and 1.7 s: the old check
   // took two equal innerHTML lengths 150 ms apart as quiet while the bundle
   // was still loading, and each open was followed by a page_state to see it.
+  //
+  // A click or key that sends something to the site (a POST, PUT, PATCH or
+  // DELETE begun within SENT_MS of it) is finished when the site has answered:
+  // the wait goes on up to ANSWER_MS for that, plus DRAW_MS to draw the
+  // answer. On 2026-12-24 22:20 a sign-up's "Verify and create account"
+  // returned at 2.6 s with the button on "Verifying…", and another round was
+  // spent to see the account had been made.
   async settle(maxMs = 8000) {
     const NAV_WAIT_MS = 20000;
     const QUIET_MS = 500;
@@ -5121,8 +5184,12 @@ class Browser {
     const BACKGROUND_MS = 4000;
     // A page with no text is usually still being drawn by its scripts.
     const EMPTY_WAIT_MS = 4000;
-    const net = this.page.net || { inflight: new Map(), navigating: false, loaded: true };
+    const SENT_MS = 1500, ANSWER_MS = 12000, DRAW_MS = 2000;
+    const net = this.page.net || { inflight: new Map(), writes: new Map(), navigating: false, loaded: true };
     const start = Date.now();
+    const acted = maxMs >= 2000 ? this.actedAt || 0 : 0;
+    const unanswered = () => acted > 0 && [...net.writes.values()].some((t0) => t0 >= acted && t0 - acted < SENT_MS);
+    let cap = maxMs;
     let last = '';
     let quietSince = 0;
     // The last check that was not quiet, so a timeout in the timing log says
@@ -5132,13 +5199,15 @@ class Browser {
     let held = '';
     for (;;) {
       const loading = net.navigating && !net.loaded;
-      if (Date.now() - start >= (loading ? Math.max(maxMs, NAV_WAIT_MS) : maxMs)) {
-        return loading ? 'nav-timeout' : `timeout:${held || 'none'}`;
+      const sending = unanswered();
+      if (sending) cap = Math.max(cap, Math.min(ANSWER_MS, Date.now() - start + DRAW_MS));
+      if (Date.now() - start >= (loading ? Math.max(cap, NAV_WAIT_MS) : cap)) {
+        return loading ? 'nav-timeout' : sending ? 'unanswered' : `timeout:${held || 'none'}`;
       }
       await sleep(150);
       if (net.navigating && !net.loaded) { quietSince = 0; continue; }
       const now = Date.now();
-      let busy = false;
+      let busy = sending;
       for (const t0 of net.inflight.values()) if (now - t0 < BACKGROUND_MS) { busy = true; break; }
       let sig = '';
       try {
@@ -5560,6 +5629,10 @@ async function run() {
     }
   }
   if (settleMs) timing.settled = await b.settle(settleMs);
+  if (timing.settled === 'unanswered') {
+    lines.push('The site has not answered this step yet: the page below is from before its answer. Read it again with '
+      + 'action=page_state; do not press the button again.');
+  }
   mark('settle');
 
   // A browser-check page that stands in for the site until its script passes
@@ -6021,65 +6094,156 @@ private struct CloudPointer: View {
     let status: CloudMachineAccount.Status
     let busy: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulse = false
-    /// It breathes only where it can be seen: SwiftUI steps the animation on
-    /// the main thread in a closed window too.
-    @State private var onScreen = false
-    private static let green = Image(nsImage: MacControlPointerArt.monitor(.cloud))
-    private static let red = Image(nsImage: MacControlPointerArt.monitor(.cloudFailed))
-
-    private enum PulseMode: Equatable { case off, connecting, inUse }
+    @Environment(\.surfaceAsleep) private var surfaceAsleep
+    private static let green = MacControlPointerArt.monitor(.cloud)
+    private static let red = MacControlPointerArt.monitor(.cloudFailed)
 
     private var inUse: Bool { status == .connected && busy }
-    private var pulseMode: PulseMode {
-        guard !reduceMotion, onScreen else { return .off }
+    private var pulseMode: CloudPointerMode {
+        guard !reduceMotion, !surfaceAsleep else { return .off }
         if status == .connecting { return .connecting }
         if inUse { return .inUse }
         return .off
     }
 
-    private var opacity: Double {
-        if status == .failed { return 0.75 }
-        if status == .connecting { return reduceMotion ? 0.7 : (pulse ? 0.85 : 0.45) }
-        if inUse { return reduceMotion ? 1 : (pulse ? 1.0 : 0.8) }
-        return 0.85
-    }
-
     var body: some View {
         let scale = ComputerPointerBadges.scale
         let size = MacControlPointerArt.monitorSize
-        (status == .failed ? Self.red : Self.green)
-            .resizable()
-            .opacity(opacity)
-            .frame(width: size.width * scale, height: size.height * scale)
-            .background(WindowVisibility(visible: $onScreen))
-            .onAppear { syncPulse() }
-            .onChange(of: pulseMode) { _, _ in syncPulse() }
+        CloudPointerLayerView(
+            image: status == .failed ? Self.red : Self.green,
+            failed: status == .failed,
+            inUse: inUse,
+            pulseMode: pulseMode
+        )
+        .frame(width: size.width * scale, height: size.height * scale)
+    }
+}
+
+/// Drives `CloudPointer`'s breathing opacity via a Core Animation `CABasicAnimation`
+/// on an AppKit `NSImageView` layer so the render server runs it off the main thread,
+/// and stops it when the host window is hidden or occluded.
+private struct CloudPointerLayerView: NSViewRepresentable {
+    let image: NSImage
+    let failed: Bool
+    let inUse: Bool
+    let pulseMode: CloudPointerPulse
+
+    typealias CloudPointerPulse = CloudPointerMode
+
+    func makeNSView(context: Context) -> MonitorHostView {
+        MonitorHostView()
     }
 
-    // Drive the breathing opacity on the Core Animation render server instead of
-    // re-evaluating SwiftUI body at 30 Hz via TimelineView.
-    private func syncPulse() {
-        switch pulseMode {
-        case .off:
-            if reduceMotion {
-                pulse = false
-            } else {
-                withAnimation(.easeOut(duration: 0.15)) { pulse = false }
+    func updateNSView(_ view: MonitorHostView, context: Context) {
+        view.configure(image: image, failed: failed, inUse: inUse, mode: pulseMode)
+    }
+
+    static func dismantleNSView(_ view: MonitorHostView, coordinator: ()) {
+        view.stopObserving()
+    }
+
+    final class MonitorHostView: NSView {
+        private static let animKey = "cloudPointer.breathe"
+        private let imageView = NSImageView()
+        private var failed = false
+        private var inUse = false
+        private var mode: CloudPointerMode = .off
+        private var occlusionObserver: NSObjectProtocol?
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            imageView.imageScaling = .scaleProportionallyUpOrDown
+            imageView.autoresizingMask = [.width, .height]
+            imageView.frame = bounds
+            addSubview(imageView)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        deinit {
+            if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func stopObserving() {
+            if let occlusionObserver {
+                NotificationCenter.default.removeObserver(occlusionObserver)
+                self.occlusionObserver = nil
             }
-        case .connecting:
-            pulse = false
-            withAnimation(.easeInOut(duration: .pi / 4).repeatForever(autoreverses: true)) {
-                pulse = true
+            layer?.removeAnimation(forKey: Self.animKey)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let occlusionObserver {
+                NotificationCenter.default.removeObserver(occlusionObserver)
+                self.occlusionObserver = nil
             }
-        case .inUse:
-            pulse = false
-            withAnimation(.easeInOut(duration: .pi / 3).repeatForever(autoreverses: true)) {
-                pulse = true
+            if let window {
+                occlusionObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didChangeOcclusionStateNotification,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.syncAnimation() }
+                }
             }
+            syncAnimation()
+        }
+
+        func configure(image: NSImage, failed: Bool, inUse: Bool, mode: CloudPointerMode) {
+            if imageView.image !== image {
+                imageView.image = image
+            }
+            guard self.failed != failed || self.inUse != inUse || self.mode != mode else { return }
+            self.failed = failed
+            self.inUse = inUse
+            self.mode = mode
+            syncAnimation()
+        }
+
+        private var restingOpacity: Float {
+            if failed { return 0.75 }
+            if mode == .connecting { return 0.70 }
+            if inUse { return 1.0 }
+            return 0.85
+        }
+
+        private var canAnimate: Bool {
+            guard mode != .off, let window else { return false }
+            #if DEBUG
+            if window.screen == nil { return true }
+            #endif
+            return window.isVisible && window.occlusionState.contains(.visible)
+        }
+
+        private func syncAnimation() {
+            guard let layer else { return }
+            layer.removeAnimation(forKey: Self.animKey)
+            guard canAnimate else {
+                layer.opacity = restingOpacity
+                return
+            }
+            let (from, to, duration): (Float, Float, CFTimeInterval) = mode == .connecting
+                ? (0.45, 0.85, .pi / 4)
+                : (0.80, 1.00, .pi / 3)
+            layer.opacity = from
+            let anim = CABasicAnimation(keyPath: "opacity")
+            anim.fromValue = from
+            anim.toValue = to
+            anim.duration = duration
+            anim.autoreverses = true
+            anim.repeatCount = .infinity
+            anim.isRemovedOnCompletion = false
+            anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer.add(anim, forKey: Self.animKey)
         }
     }
 }
+
+private enum CloudPointerMode: Equatable { case off, connecting, inUse }
 
 // MARK: - Charts drawn on the machine
 

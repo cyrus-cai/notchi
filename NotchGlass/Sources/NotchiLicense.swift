@@ -2002,6 +2002,7 @@ private struct PassportGuilloche: View {
     /// Reduce Motion.
     var moving = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var onScreen = false
 
     var body: some View {
         ZStack {
@@ -2016,8 +2017,13 @@ private struct PassportGuilloche: View {
                 }
             }
             if rosette {
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !moving || reduceMotion)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !moving || reduceMotion || !onScreen)) { timeline in
                     drawRosette(time: moving && !reduceMotion ? timeline.date.timeIntervalSinceReferenceDate : 0)
+                }
+                .background {
+                    if moving && !reduceMotion {
+                        WindowVisibility(visible: $onScreen)
+                    }
                 }
             }
         }
@@ -2224,12 +2230,13 @@ private struct TiltingMark<Content: View>: View {
     @ViewBuilder var content: Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var start = Date()
+    @State private var onScreen = false
 
     var body: some View {
         if reduceMotion {
             content
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: pointer != nil)) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: pointer != nil || !onScreen)) { timeline in
                 let t = timeline.date.timeIntervalSince(start)
                 let idle = CGSize(width: sin(t * 0.7) * 0.4, height: sin(t * 0.45) * 0.25)
                 let lean = pointer ?? idle
@@ -2240,6 +2247,7 @@ private struct TiltingMark<Content: View>: View {
                             x: -lean.width * 7, y: 7 - lean.height * 4)
                     .animation(.spring(response: 0.5, dampingFraction: 0.75), value: pointer)
             }
+            .background(WindowVisibility(visible: $onScreen))
         }
     }
 }
@@ -2262,17 +2270,19 @@ struct BuyButtonGradient: View {
     var dimmed: Bool
     var shape: RoundedRectangle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var onScreen = false
 
     private static let hues = LicenseTeal.hues
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || !onScreen)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
             let sway = CGFloat(sin(t * 0.4)) * 0.35
             shape.fill(LinearGradient(colors: Self.hues,
                                       startPoint: UnitPoint(x: 0 + sway, y: 1),
                                       endPoint: UnitPoint(x: 1 + sway, y: 0)))
         }
+        .background(WindowVisibility(visible: $onScreen))
         .overlay(shape.fill(Color.white.opacity(dimmed ? 0.10 : 0)))
         // Glass: light pooling on the upper face.
         .overlay(shape.fill(LinearGradient(stops: [
@@ -2292,6 +2302,7 @@ struct BuyButtonGradient: View {
 private struct SparkleField: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var start = Date()
+    @State private var onScreen = false
 
     private static let count = 46
     private static let hues = LicenseTeal.hues
@@ -2318,7 +2329,7 @@ private struct SparkleField: View {
         if reduceMotion {
             Color.clear
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !onScreen)) { timeline in
                 Canvas { context, size in
                     let t = timeline.date.timeIntervalSince(start)
                     let center = CGPoint(x: size.width / 2, y: size.height * 0.42)
@@ -2341,6 +2352,7 @@ private struct SparkleField: View {
                     }
                 }
             }
+            .background(WindowVisibility(visible: $onScreen))
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }

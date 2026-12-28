@@ -102,7 +102,16 @@ enum AgentEngine: String, CaseIterable {
 
     /// The engines that can actually run right now — drives the entry button
     /// (any) and the armed line's engine chip (a toggle only when both).
-    static var available: [AgentEngine] { offered.filter(\.isAvailable) }
+    static var available: [AgentEngine] {
+        #if DEBUG
+        if let sampleAvailable { return sampleAvailable }
+        #endif
+        return offered.filter(\.isAvailable)
+    }
+    #if DEBUG
+    /// Stands in for the installed CLIs in `WindowFileDropCheck`.
+    static var sampleAvailable: [AgentEngine]?
+    #endif
 
     /// The engine to arm by default: the last one used, if it's still available,
     /// else whichever is. Persisted whenever the armed engine changes.
@@ -667,12 +676,18 @@ final class AgentTaskManager: ObservableObject {
         var startedAt: Date
         var rounds = 1
         var nextRoundAt: Date? = nil
+        /// A planned time of a daily loop, as on `ChatLoop.slot`.
+        var slot: Date? = nil
+        /// The loop round a typed one took the place of; it runs after it.
+        var owedAt: Date? = nil
         var active = true
         /// Set while the Routines switch has the loop off: when its next round
         /// was due, so switching it back on keeps the same schedule.
         var pausedSlot: Date? = nil
         /// Why the loop stopped; nil while it runs.
         var endReason: LoopEndReason? = nil
+        /// Set while a failed round is tried again, as on `ChatLoop.retry`.
+        var retry: LoopRetry? = nil
     }
 
     /// One agent task, live or finished. The manager keeps every undismissed
@@ -862,6 +877,9 @@ final class AgentTaskManager: ObservableObject {
         let startedAt: Date
         let rounds: Int
         let nextRoundAt: Date?
+        /// Absent in records written before daily loops kept to their time.
+        var slot: Date? = nil
+        var retry: LoopRetry? = nil
         let finishedAt: Date?
         let exchanges: [CompactExchange]
         struct CompactExchange: Codable {
@@ -929,6 +947,14 @@ final class AgentTaskManager: ObservableObject {
     }
     #endif
 
+    #if DEBUG
+    /// What waits for the running task `id`: each line and its pictures.
+    func checkQueued(_ id: UUID) -> [(prompt: String, images: Int)] {
+        (pendingFollowUps[id] ?? []).map { ($0.prompt, $0.imagesJPEG.count) }
+    }
+    func checkDrop(_ id: UUID) { pendingFollowUps[id] = nil; tasks.removeAll { $0.id == id } }
+    #endif
+
     private func taskIndex(_ id: UUID) -> Int? {
         tasks.firstIndex { $0.id == id }
     }
@@ -962,7 +988,8 @@ final class AgentTaskManager: ObservableObject {
                           prompt: prompt, startedAt: Date(),
                           armedModel: model, armedEffort: effort)
         if let loopMinutes {
-            t.loop = LoopState(intervalMinutes: loopMinutes, startedAt: Date())
+            t.loop = LoopState(intervalMinutes: loopMinutes, startedAt: Date(),
+                               slot: loopMinutes == 1440 ? Date() : nil)
             t.liveLoopRound = 1
         }
         tasks.append(t)
@@ -1030,6 +1057,9 @@ final class AgentTaskManager: ObservableObject {
             persistActiveLoops()
             return
         }
+        // A typed round leaves a loop round at a fixed time still to run.
+        let owed = loopRound == nil && t.loop?.slot != nil ? t.loop?.nextRoundAt ?? t.loop?.owedAt : nil
+        t.loop?.owedAt = owed
         t.loop?.nextRoundAt = nil
         t.liveLoopRound = loopRound
 
@@ -1975,15 +2005,27 @@ final class AgentTaskManager: ObservableObject {
         LoopLog.write("agent loops load \(records.count), \(unreadableLoops.count) unreadable")
         let now = Date()
         for record in records {
-            let next = record.nextRoundAt
-                ?? now.addingTimeInterval(TimeInterval(record.intervalMinutes * 60))
+            var slot = record.slot
+            var saved = record.nextRoundAt
+            if slot == nil {
+                slot = LoopInterval.slotOfOlderLoop(
+                    minutes: record.intervalMinutes,
+                    first: record.exchanges.first { $0.loopRound == 1 }?.startedAt ?? record.startedAt,
+                    rounds: record.rounds, next: saved, now: now)
+                saved = saved.map {
+                    LoopInterval.nextOfOlderLoop(slot: slot, minutes: record.intervalMinutes, next: $0, now: now)
+                }
+            }
+            let next = saved ?? LoopInterval.nextRound(slot: slot, minutes: record.intervalMinutes, now: now)
             if let i = taskIndex(record.id) {
                 if tasks[i].loop == nil {
                     tasks[i].loop = LoopState(intervalMinutes: record.intervalMinutes,
                                               startedAt: record.startedAt,
                                               rounds: record.rounds,
                                               nextRoundAt: tasks[i].isRunning ? nil : next,
-                                              active: true)
+                                              slot: slot,
+                                              owedAt: tasks[i].isRunning && slot != nil ? saved : nil,
+                                              active: true, retry: record.retry)
                     tasks[i].armedModel = record.armedModel ?? tasks[i].armedModel
                     if let effort = record.armedEffort {
                         tasks[i].armedEffort = AgentEffort(rawValue: effort)
@@ -2013,7 +2055,7 @@ final class AgentTaskManager: ObservableObject {
             t.outcome = .success
             t.loop = LoopState(intervalMinutes: record.intervalMinutes,
                                startedAt: record.startedAt, rounds: record.rounds,
-                               nextRoundAt: next, active: true)
+                               nextRoundAt: next, slot: slot, active: true, retry: record.retry)
             tasks.append(t)
             scheduleLoopRound(record.id, at: next)
         }
@@ -2029,7 +2071,8 @@ final class AgentTaskManager: ObservableObject {
                 armedModel: t.armedModel, armedEffort: t.armedEffort?.rawValue,
                 intervalMinutes: loop.intervalMinutes, startedAt: loop.startedAt,
                 rounds: loop.rounds,
-                nextRoundAt: t.isRunning ? nil : loop.nextRoundAt,
+                nextRoundAt: t.isRunning ? loop.owedAt : loop.nextRoundAt,
+                slot: loop.slot, retry: loop.retry,
                 finishedAt: t.finishedAt,
                 exchanges: t.exchanges.map {
                     .init(prompt: $0.prompt, answer: $0.answer, imageFiles: $0.imageFiles,
@@ -2345,6 +2388,9 @@ final class AgentTaskManager: ObservableObject {
         // by hand ends it quietly; the agent's done marker pauses it on its
         // schedule with a banner that asks the user. A failed round does not.
         var loopPaused = false
+        var retryAt: Date?
+        var plannedNext: Date?
+        var triedOut = false
         if var loop = t.loop, loop.active {
             if t.outcome == .cancelled && run.interruptPrompt == nil {
                 loop.active = false
@@ -2359,6 +2405,23 @@ final class AgentTaskManager: ObservableObject {
                 loop.nextRoundAt = nil
                 loop.endReason = .doneSuggested
                 loopPaused = true
+            } else if run.loopRound != nil, t.outcome == .failure, LoopInterval.nextAfterFailure() == nil,
+                      loop.intervalMinutes >= LoopRetry.shortestInterval,
+                      LoopRetry.isServiceFailure(snapshot.failure ?? snapshot.stderrTail),
+                      Self.usedNoTool(roundLog, engine: t.engine) {
+                let slot = loop.retry?.slot ?? LoopInterval.nextRound(slot: loop.slot, minutes: loop.intervalMinutes)
+                if let next = LoopRetry.next(after: loop.retry, slot: slot) {
+                    loop.retry = next.retry
+                    retryAt = next.at
+                    LoopLog.write("agent round \(LoopLog.short(taskID)) #\(run.loopRound ?? 0) failed; "
+                        + "try \(next.retry.tries) of \(LoopRetry.delays.count) in \(Int(next.at.timeIntervalSinceNow / 60)) min")
+                } else {
+                    triedOut = true
+                }
+            }
+            if retryAt == nil, run.loopRound != nil, t.outcome != .failure || LoopInterval.nextAfterFailure() == nil {
+                if let slot = loop.retry?.slot, slot > Date() { plannedNext = slot }
+                loop.retry = nil
             }
             t.loop = loop
         }
@@ -2382,7 +2445,8 @@ final class AgentTaskManager: ObservableObject {
                 t.outcome == .success ? (t.exchanges.last?.prompt ?? t.prompt)
                     : (t.failureReason ?? t.prompt),
                 failed: t.outcome != .success)
-        if t.outcome != .cancelled, !shownInNotch {
+        // A round that is tried again is told of after its last try.
+        if t.outcome != .cancelled, !shownInNotch, retryAt == nil {
             var subtitle: String? = nil
             var silent = false
             if let loop = t.loop {
@@ -2390,7 +2454,7 @@ final class AgentTaskManager: ObservableObject {
                     subtitle = L("notify.loop.doneSuggested")
                 } else if loop.active, run.loopRound != nil {
                     subtitle = ""
-                    silent = true
+                    silent = !triedOut
                 }
             }
             NotificationService.shared.postAgentFinished(
@@ -2432,19 +2496,22 @@ final class AgentTaskManager: ObservableObject {
         }
 
         // Nothing handed over and nothing queued: a live loop waits for its next
-        // round, counted from now. A failed round does not end the loop; only
+        // round (`LoopInterval.nextRound`). A failed round does not end the loop; only
         // Stop does. Offline, the next round runs as soon as the network is back.
         if let i = taskIndex(taskID), tasks[i].loopActive {
-            if t.outcome == .failure, let loop = tasks[i].loop {
-                scheduleLoopRound(taskID, at: LoopInterval.nextAfterFailure(
-                    intervalMinutes: loop.intervalMinutes))
-            } else {
-                scheduleLoopRound(taskID)
-            }
+            scheduleLoopRound(taskID, at: retryAt ?? tasks[i].loop?.owedAt
+                ?? (t.outcome == .failure ? LoopInterval.nextAfterFailure() : nil) ?? plannedNext)
         }
     }
 
-    /// The header chip's new pick. A waiting loop restarts its wait from now;
+    /// Whether a round's trail shows that its agent only wrote text. Any tool
+    /// may have changed files; grok reports none of its tools.
+    nonisolated static func usedNoTool(_ log: [AgentLogEntry], engine: AgentEngine) -> Bool {
+        engine != .grok && log.allSatisfy { !$0.mono && $0.kind != .diff && $0.kind != .todo && $0.detail == nil }
+    }
+
+    /// The header chip's new pick. A waiting loop restarts its wait from now, or
+    /// from its slot if it keeps to one (`LoopInterval.nextRound`);
     /// a round already streaming keeps going and uses the new gap after it.
     func setLoopInterval(taskID: UUID, minutes: Int) {
         guard LoopInterval.typedRange.contains(minutes),
@@ -2452,6 +2519,7 @@ final class AgentTaskManager: ObservableObject {
         else { return }
         LoopInterval.remember(minutes)
         tasks[i].loop?.intervalMinutes = minutes
+        tasks[i].loop?.retry = nil
         persistActiveLoops()
         if tasks[i].isLoopWaiting { scheduleLoopRound(taskID) }
     }
@@ -2466,6 +2534,7 @@ final class AgentTaskManager: ObservableObject {
         tasks[i].loop?.nextRoundAt = nil
         tasks[i].loop?.pausedSlot = nil
         tasks[i].loop?.endReason = .stopped
+        tasks[i].loop?.retry = nil
         persistActiveLoops()
         if tasks[i].isRunning { cancel(taskID: taskID) }
     }
@@ -2489,11 +2558,12 @@ final class AgentTaskManager: ObservableObject {
         guard let i = taskIndex(taskID), let loop = tasks[i].loop, loop.active else { return }
         loopTimers[taskID]?.cancel()
         loopTimers[taskID] = nil
-        tasks[i].loop?.pausedSlot = loop.nextRoundAt
+        tasks[i].loop?.pausedSlot = loop.retry?.slot ?? loop.nextRoundAt
             ?? tasks[i].startedAt.addingTimeInterval(TimeInterval(loop.intervalMinutes * 60))
         tasks[i].loop?.active = false
         tasks[i].loop?.nextRoundAt = nil
         tasks[i].loop?.endReason = .paused
+        tasks[i].loop?.retry = nil
         persistActiveLoops()
     }
 
@@ -2501,7 +2571,9 @@ final class AgentTaskManager: ObservableObject {
     /// round is the paused schedule's next slot.
     func unpauseLoop(taskID: UUID) {
         guard let i = taskIndex(taskID), let loop = tasks[i].loop, !loop.active else { return }
-        let next = LoopInterval.nextSlot(from: loop.pausedSlot, minutes: loop.intervalMinutes)
+        let next = loop.slot == nil
+            ? LoopInterval.nextSlot(from: loop.pausedSlot, minutes: loop.intervalMinutes)
+            : LoopInterval.nextRound(slot: loop.slot, minutes: loop.intervalMinutes)
         tasks[i].loop?.active = true
         tasks[i].loop?.pausedSlot = nil
         tasks[i].loop?.endReason = nil
@@ -2515,10 +2587,12 @@ final class AgentTaskManager: ObservableObject {
     /// the same CLI session and the next round runs now.
     func reviveLoop(taskID: UUID, engine: AgentEngine, folder: URL, headline: String,
                     session: String, priorRounds: [AgentExchange]) {
+        let minutes = stoppedLoopInterval(taskID: taskID) ?? LoopInterval.lastMinutes
         let loop = LoopState(
-            intervalMinutes: stoppedLoopInterval(taskID: taskID) ?? LoopInterval.lastMinutes,
+            intervalMinutes: minutes,
             startedAt: Date(),
-            rounds: priorRounds.compactMap(\.loopRound).max() ?? 1)
+            rounds: priorRounds.compactMap(\.loopRound).max() ?? 1,
+            slot: minutes == 1440 ? priorRounds.first { $0.loopRound != nil }?.startedAt : nil)
         if let i = taskIndex(taskID) {
             guard tasks[i].loop == nil else { resumeLoop(taskID: taskID); return }
             tasks[i].loop = loop
@@ -2540,8 +2614,10 @@ final class AgentTaskManager: ObservableObject {
 
     private func scheduleLoopRound(_ taskID: UUID, at date: Date? = nil) {
         guard let i = taskIndex(taskID), let loop = tasks[i].loop, loop.active else { return }
-        let next = date ?? Date().addingTimeInterval(TimeInterval(loop.intervalMinutes * 60))
+        let next = date ?? LoopInterval.nextRound(slot: loop.slot, minutes: loop.intervalMinutes)
         tasks[i].loop?.nextRoundAt = next
+        tasks[i].loop?.owedAt = nil
+        if loop.slot == nil, loop.intervalMinutes == 1440, loop.retry == nil { tasks[i].loop?.slot = next }
         persistActiveLoops()
         loopTimers[taskID]?.cancel()
         loopTimers[taskID] = Task { [weak self] in
@@ -2553,6 +2629,7 @@ final class AgentTaskManager: ObservableObject {
     private func fireLoopRound(_ taskID: UUID) {
         loopTimers[taskID] = nil
         guard let i = taskIndex(taskID), tasks[i].loopActive, !tasks[i].isRunning else { return }
+        if let retry = tasks[i].loop?.retry, Date() >= retry.slot.addingTimeInterval(-60) { tasks[i].loop?.retry = nil }
         tasks[i].loop?.rounds += 1
         persistActiveLoops()
         let round = tasks[i].loop?.rounds ?? 1

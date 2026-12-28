@@ -3,6 +3,10 @@ import SwiftUI
 /// Notification names shared between the settings UI (`InlineSettingsView`,
 /// rendered inside the notch panel) and `AppDelegate`.
 extension Notification.Name {
+    /// ⌘F while Settings is open in the Notchi window.
+    static let settingsSearchRequested = Notification.Name("settingsSearchRequested")
+    /// The View menu's item for the Notchi window's sidebar.
+    static let sidebarToggleRequested = Notification.Name("sidebarToggleRequested")
     /// Posted after the user saves an API key or switches providers, so
     /// `AppDelegate` can rebuild the AI service and the next question goes live
     /// without a restart.

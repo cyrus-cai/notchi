@@ -1,4 +1,5 @@
 #if DEBUG
+import EventKit
 import AppKit
 import QuartzCore
 import ImageIO
@@ -20,10 +21,13 @@ enum BenchCount {
     /// nest: a glass picture drawn while a row is built counts in both.
     struct Span { var count = 0, total = 0.0, longest = 0.0 }
     nonisolated(unsafe) static var spans: [String: Span] = [:]
+    /// The spans over 4 ms in order, while a bench asks for them.
+    nonisolated(unsafe) static var log: [(at: CFTimeInterval, key: String, ms: Double)]?
     static func add(_ key: String, _ ms: Double) {
         var s = spans[key] ?? Span()
         s.count += 1; s.total += ms; s.longest = max(s.longest, ms)
         spans[key] = s
+        if ms > 4, var log { log.append((CACurrentMediaTime() - ms / 1000, key, ms)); Self.log = log }
     }
 }
 
@@ -298,6 +302,18 @@ final class OffscreenScrollBench {
             MainActor.assumeIsolated {
                 guard current == nil, let out = info["out"] else { return }
                 if info["mode"] == "changes" { ModelChangesBench.run(model: model, info: info, out: out); return }
+                if info["mode"] == "save" {
+                    try? ("mode=save " + model.benchSave() + "\n").write(toFile: out, atomically: true, encoding: .utf8)
+                    return
+                }
+                if info["mode"] == "stream" {
+                    model.benchStream(rate: Double(info["churn"] ?? "") ?? 4, secs: Double(info["secs"] ?? "") ?? 8) {
+                        try? "mode=stream \($0)\n".write(toFile: out, atomically: true, encoding: .utf8)
+                    }
+                    return
+                }
+                if info["mode"] == "firstshow" { FirstShowBench.run(model: model, out: out); return }
+                if info["mode"] == "grow" { WindowGrowBench.run(model: model, info: info, out: out); return }
                 if info["mode"] == "island" { IslandMotionBench.run(model: model, info: info, out: out); return }
                 let bench = OffscreenScrollBench(model: model, info: info, out: out)
                 current = bench
@@ -996,6 +1012,139 @@ private struct MotionSheetView: View {
     }
 }
 
+/// `CardFold` on a stand-in card, off every screen.
+@MainActor
+private final class CardFoldSheet {
+    private let fold = CardFold()
+    private var card: NSWindow?
+    private var recorder: MotionRecorder?
+    private let eyes: Bool
+    private weak var capsule: MenuBarCapsuleView?
+
+    init(eyes: Bool) { self.eyes = eyes }
+
+    func stand(over back: NSWindow) {
+        let card = OffscreenSettingsShot.ParkedWindow(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
+        card.isReleasedWhenClosed = false
+        card.isOpaque = false
+        card.backgroundColor = .clear
+        card.level = NotchPanel.cardLevel
+        let bubbles = VStack(alignment: .leading, spacing: 6) {
+            UserQuestionBubble(text: "eazo 那个语音电话是怎么回事")
+            AssistantTurnView(text: "我只看到微信聊天列表里 eazo-hr-simon 那一行在 21:03 有一条「Voice Call」标记，看不出是对方打的还是你打的，也看不出接没接、谈了多久。")
+            UserQuestionBubble(text: "对比下 eazo 和我们的 app")
+            RoundedRectangle(cornerRadius: 24).fill(.white.opacity(0.8)).frame(width: 327, height: 84)
+        }
+        .environment(\.chatBubbleGlass, true)
+        .environment(\.cardWidthFraction, 0.86)
+        .frame(width: NotchMetrics.chatWidth, alignment: .leading)
+        .background(CardFoldAnchor(fold: fold))
+        .padding(.top, NotchMetrics.chatTopGap + 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .environmentObject(Localization.shared)
+        card.contentView = NSHostingView(rootView: bubbles)
+        self.card = card
+        if !eyes { fold.warm(BotAvatar.shared.image) }
+        fold.origin = { [weak back, eyes] _ in
+            guard let back else { return nil }
+            return CardOrigin(icon: CGRect(x: back.frame.midX + 20, y: back.frame.maxY - 26, width: 18, height: 18),
+                              picture: eyes ? nil : BotAvatar.shared.image)
+        }
+        // The icon in the menu bar, which stays there under the shape.
+        let image = (eyes ? nil : BotAvatar.shared.image).map(MenuBarController.pictureIcon) ?? MenuBarController.statusIcon(.face)
+        let view = MenuBarCapsuleView(frame: NSRect(x: back.frame.width / 2 + 16, y: back.frame.height - 30, width: 160, height: 26))
+        view.targetLength = MenuBarCapsuleView.length(textWidth: 110, iconInset: 13, iconHalf: 11)
+        view.icon = image
+        view.show(L("agent.activity.search"))
+        view.hold()
+        back.contentView?.addSubview(view)
+        capsule = view
+        fold.launched = { view.hold() }
+        fold.landed = { view.pop() }
+        DispatchQueue.main.async {
+            card.orderFrontRegardless()
+            card.setFrame(NSRect(x: back.frame.minX, y: back.frame.minY, width: back.frame.width,
+                                 height: back.frame.height - 33 + 4), display: true)
+        }
+    }
+
+    func close() {
+        card?.orderOut(nil)
+        card?.contentView = nil
+        card = nil
+    }
+
+    /// Every step of the path close to the icon, where a frame is easy to
+    /// miss, then the first moments of several flights.
+    func playLaunch(in back: NSWindow, frames dir: String) {
+        func at(_ t: Double, _ run: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: run) }
+        let steps: [CGFloat] = [0.005, 0.015, 0.03, 0.045, 0.06, 0.08, 0.12, 0.16, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+        for (i, p) in steps.enumerated() {
+            at(Double(i) * 0.25) { self.fold.pose(p) }
+            at(Double(i) * 0.25 + 0.15) { self.recorder = MotionRecorder(window: back, name: dir + String(format: "/step%02d", i), seconds: 0.025) }
+        }
+        for i in 0..<6 {
+            at(5 + Double(i) * 1.2) {
+                self.fold.holdFolded()
+                self.recorder = MotionRecorder(window: back, name: dir + "/fly\(i)", seconds: 0.14)
+                self.fold.unfold(fromCurrent: false, reduceMotion: false)
+            }
+        }
+        at(13) { try? "done".write(toFile: dir + "/done", atomically: true, encoding: .utf8) }
+    }
+
+    /// The capsule from one line to the next: dots to words, longer, shorter,
+    /// and the finished line.
+    func playCapsule(in back: NSWindow, frames dir: String) {
+        func at(_ t: Double, _ run: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: run) }
+        fold.holdFolded()
+        capsule?.pop()
+        let lines = ["", "看注册说明", "对比三家的短信价格", "查余额", L("busy.finished", BotName.current)]
+        for (i, line) in lines.enumerated() {
+            at(0.5 + Double(i) * 1.6) {
+                guard let capsule = self.capsule else { return }
+                self.recorder = MotionRecorder(window: back, name: dir + "/line\(i)", seconds: 0.8)
+                capsule.targetLength = MenuBarCapsuleView.length(textWidth: MenuBarCapsuleView.width(of: line), iconInset: 13, iconHalf: 11)
+                capsule.show(line, calls: i == lines.count - 1)
+            }
+        }
+        at(9) { try? "done".write(toFile: dir + "/done", atomically: true, encoding: .utf8) }
+    }
+
+    func play(in back: NSWindow, frames dir: String) {
+        func at(_ t: Double, _ run: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: run) }
+        func record(_ name: String, _ seconds: Double) {
+            recorder = MotionRecorder(window: back, name: dir + "/" + name, seconds: seconds)
+        }
+        for (i, p) in [0, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 1.04].enumerated() {
+            at(Double(i) * 0.3) { self.fold.pose(p) }
+            at(Double(i) * 0.3 + 0.2) { record("pose\(i)", 0.025) }
+        }
+        // The wordless wait.
+        at(2.5) { self.capsule?.pop(); self.capsule?.show(""); }
+        at(2.55) { record("dots", 0.4) }
+        at(3) { self.capsule?.show(L("agent.activity.search")); self.fold.holdFolded() }
+        at(3.2) { record("out", 0.75); self.fold.unfold(fromCurrent: false, reduceMotion: false) }
+        at(5) { record("back", 0.8); self.fold.fold(reduceMotion: false) }
+        at(6.5) { self.fold.holdFolded(); self.fold.unfold(fromCurrent: false, reduceMotion: false) }
+        at(6) { self.capsule?.show(L("busy.finished", BotName.current)) }
+        at(6.02) { record("swap", 0.3) }
+        // Turned back part way.
+        at(8) {
+            record("turn", 0.8)
+            self.fold.fold(reduceMotion: false)
+            at(0.13) { self.fold.unfold(fromCurrent: true, reduceMotion: false) }
+        }
+        // Where the real card flies out of, per screen.
+        let origins = NSScreen.screens.map { screen in
+            "\(screen.frame) \(MenuBarController.sampled?.cardOrigin(on: screen, barHeight: 33).map { "\($0.icon) picture=\($0.picture != nil)" } ?? "nil")"
+        }
+        try? (origins + ["item \(MenuBarController.sampled?.statusItemFrame ?? .zero)"]).joined(separator: "\n")
+            .write(toFile: dir + "/origin", atomically: true, encoding: .utf8)
+        at(10) { try? "done".write(toFile: dir + "/done", atomically: true, encoding: .utf8) }
+    }
+}
+
 /// Saves the window and the motion panels over it, one picture a frame.
 @MainActor
 private final class MotionRecorder {
@@ -1039,9 +1188,137 @@ private final class MotionRecorder {
 /// the running app, for `scripts/settings-shot.sh`. Nothing on the user's
 /// screens changes and no focus moves.
 @MainActor
+private struct GrowLiveProbe: View {
+    let entries: [LGDropdownEntry]
+    static let at = [0.03, 0.07, 0.12, 0.18, 0.30]
+    @State private var open = false
+    var body: some View {
+        VStack(spacing: 330) {
+            ForEach([false, true], id: \.self) { up in
+                HStack(spacing: 230) {
+                    ForEach(Self.at, id: \.self) { _ in
+                        Circle().fill(.gray).frame(width: 32, height: 32)
+                            .modifier(MenuCardWindow(open: open, upperLeading: up, lowerTrailing: !up, onDismiss: { _ in }, card: {
+                                AnyView(LiquidGlassPopupChrome { LGMenuList(entries: entries) }.environment(\.colorScheme, .dark))
+                            }))
+                    }
+                }
+            }
+        }
+        .onAppear {
+            MenuCardWindow.holds = Self.at + Self.at
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { open = true }
+        }
+    }
+}
+
+private struct ControlsProbe: View {
+    @State private var amount = 20.0
+    @State private var level = 0.4
+    var body: some View {
+        HStack(alignment: .top, spacing: 28) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    LiquidGlassSwitch(isOn: .constant(true), size: .md)
+                    LiquidGlassSwitch(isOn: .constant(false), size: .md)
+                    LiquidGlassSwitch(isOn: .constant(true), size: .md).disabled(true)
+                }
+                HStack(spacing: 12) {
+                    LiquidGlassCheckbox(isOn: .constant(true), boxSize: 28)
+                    LiquidGlassCheckbox(isOn: .constant(false), boxSize: 28)
+                    LiquidGlassCheckbox(isOn: .constant(true), boxSize: 28).disabled(true)
+                }
+                LiquidGlassRangeSlider(value: $level, range: 0...1, step: 0, size: .md).frame(width: 200)
+                AmountStepper(value: $amount, range: 5...500)
+                LiquidGlassSlideToConfirm(title: "Slide to delete", onConfirm: {}).frame(width: 240)
+                HStack(spacing: 10) {
+                    SettingsButton(title: amount == 20 ? "Copy prompt" : "Copied", variant: .outline,
+                                   systemImage: amount == 20 ? "doc.on.doc" : "checkmark") {}
+                    SettingInfoPopover { Text(verbatim: "Tokens by source").foregroundStyle(Tokens.text1) }
+                }
+                SettingsTabs(items: ["Day", "Week", "Month"], selection: amount == 20 ? "Day" : "Week", title: { $0 },
+                             onSelect: { _ in }, scrolls: false, weight: .regular)
+            }
+            VStack(spacing: 10) {
+                GlassToastStill(item: .init(title: "Reminder added", description: "Dentist, Dec 28", actionLabel: "View", action: {}))
+                GlassToastStill(item: .init(kind: .error, title: "Could not save"), hovering: true)
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                amount = amount == 20 ? 137 : 20
+            }
+        }
+    }
+}
+
+/// The calendar event `scripts/settings-shot-post.swift` asks for.
+@MainActor
+private enum MeetingProbe {
+    static let title = "Notchi Join button test"
+
+    static func run(minutes: Double?, link: String, model: NotchModel) -> String {
+        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return "no calendar access" }
+        let store = EKEventStore()
+        let now = Date()
+        let near = store.events(matching: store.predicateForEvents(
+            withStart: now.addingTimeInterval(-86400), end: now.addingTimeInterval(86400), calendars: nil))
+            .filter { $0.title == title }
+        for event in near { try? store.remove(event, span: .thisEvent, commit: true) }
+        let last = model.history.first { $0.mainThread }?.conversation.last { $0.text.contains(title) }
+        let said = last.map { "message: \($0.text)\njoin: \($0.join?.url.absoluteString ?? "none") until \($0.join.map { "\($0.until)" } ?? "-")" } ?? "no message"
+        guard let minutes else { return "removed \(near.count)\n" + said }
+        let event = EKEvent(eventStore: store)
+        event.title = title
+        event.startDate = now.addingTimeInterval(minutes * 60)
+        event.endDate = event.startDate.addingTimeInterval(900)
+        event.notes = "Join: " + link
+        event.calendar = store.calendars(for: .event).first { $0.type == .local && $0.allowsContentModifications }
+            ?? store.defaultCalendarForNewEvents
+        do { try store.save(event, span: .thisEvent, commit: true) } catch { return "not saved: \(error.localizedDescription)" }
+        return "saved in \(event.calendar.type.rawValue) \(event.calendar.title)"
+    }
+}
+
+/// The lines the app writes into the thread by itself, as the panel draws
+/// them, dark and light. Made up: nothing here is saved or acted on.
+private struct MessageLinesSheet: View {
+    var body: some View {
+        HStack(spacing: 0) {
+            column.environment(\.colorScheme, .dark).background(Color(white: 0.1))
+            column.environment(\.colorScheme, .light).background(Color(white: 0.96))
+        }
+    }
+
+    private var column: some View {
+        let meeting = URL(string: "https://zoom.us/j/1112223334")!
+        return VStack(alignment: .leading, spacing: 16) {
+            AssistantTurnView(text: L("loop.resumed.one"), turnID: UUID())
+            AssistantTurnView(text: L("loop.resumed.many", 3), turnID: UUID())
+            AssistantTurnView(text: L("proactive.event", "Weekly sync", "15:00"),
+                              join: MeetingJoin(url: meeting, until: Date().addingTimeInterval(60)), turnID: UUID())
+            AssistantTurnView(text: L("proactive.event", "Already begun", "14:00"),
+                              join: MeetingJoin(url: meeting, until: Date().addingTimeInterval(-60)), turnID: UUID())
+            AssistantTurnView(text: L("proactive.event.at", "No link", "15:00", "Room 3"), turnID: UUID())
+            AssistantTurnView(text: L("proactive.event.at", "Design review", "15:00", "Room 3"),
+                              join: MeetingJoin(url: meeting, until: Date().addingTimeInterval(60)), turnID: UUID())
+            UnansweredLine(title: "rm -rf ~/Downloads/old-builds", font: Tokens.TypeSize.label,
+                           onContinue: {}, onDismiss: {})
+            UnansweredLine(title: L("macControl.ask.grant", "Safari"), font: Tokens.TypeSize.label, bare: true,
+                           busy: true, onContinue: {}, onDismiss: {})
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+
+@MainActor
 final class OffscreenSettingsShot {
     static let request = Notification.Name("notchi.debug.settingsshot")
     private static var window: NSWindow?
+    private static var foldSheet: CardFoldSheet?
 
     /// A titled window AppKit does not pull back onto a screen.
     final class ParkedWindow: NSWindow {
@@ -1052,9 +1329,9 @@ final class OffscreenSettingsShot {
 
     /// Works the drawn page without the user's pointer or keyboard:
     /// `do=click x= y=` (points from the top left), `do=type text=`,
-    /// `do=return`, `do=escape`. Presses go through `NSApp.sendEvent`, so the
+    /// `do=return`, `do=escape`, `do=key code=`. Presses go through `NSApp.sendEvent`, so the
     /// app's event monitors see them.
-    private static func perform(_ act: String, _ info: [String: String], in window: NSWindow) {
+    static func perform(_ act: String, _ info: [String: String], in window: NSWindow) {
         let point = NSPoint(x: Double(info["x"] ?? "") ?? 0,
                             y: window.frame.height - (Double(info["y"] ?? "") ?? 0))
         func event(_ type: NSEvent.EventType) -> NSEvent? {
@@ -1069,10 +1346,27 @@ final class OffscreenSettingsShot {
             // A text field tracks the press until the release, so that is queued first.
             NSApp.postEvent(up, atStart: false)
             NSApp.sendEvent(down)
+        case "hover":
+            // The pointer at x, y, for the pictures: the tracking areas there
+            // are told, as AppKit tells them.
+            guard let move = event(.mouseMoved) else { return }
+            func tell(_ v: NSView) {
+                for area in v.trackingAreas {
+                    guard let owner = area.owner as? NSResponder,
+                          area.options.contains(.inVisibleRect) || area.rect.contains(v.convert(point, from: nil)) else { continue }
+                    if area.options.contains(.mouseEnteredAndExited) { owner.mouseEntered(with: move) }
+                    if area.options.contains(.mouseMoved) { owner.mouseMoved(with: move) }
+                }
+                v.subviews.forEach(tell)
+            }
+            window.contentView.map(tell)
         case "type": editor?.insertText(info["text"] ?? "", replacementRange: editor?.selectedRange() ?? NSRange())
         case "state":
             var lines = ["first \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nil")"]
             func walk(_ v: NSView) {
+                if let t = v as? NSTextView {
+                    lines.append("text \(t.string.prefix(60)) frame=\(t.frame) container=\(t.textContainer?.size ?? .zero)")
+                }
                 if let f = v as? NSTextField {
                     lines.append("field \(f.stringValue) editor=\(f.currentEditor() != nil)")
                 }
@@ -1087,6 +1381,14 @@ final class OffscreenSettingsShot {
             // For the page only: the Signal chat keeps its picture.
             if let path = info["path"] { BotAvatar.shared.set(from: URL(fileURLWithPath: path), tellsSignal: false) }
             else { BotAvatar.shared.restoreStandard(tellsSignal: false) }
+        case "key":
+            // `code=`: a key the app's event monitors see (an open menu's arrows).
+            guard let code = UInt16(info["code"] ?? ""),
+                  let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                              timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                              context: nil, characters: "", charactersIgnoringModifiers: "",
+                                              isARepeat: false, keyCode: code) else { return }
+            NSApp.sendEvent(down)
         case "return": editor?.doCommand(by: #selector(NSResponder.insertNewline(_:)))
         case "escape": editor?.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
         default: break
@@ -1141,13 +1443,35 @@ final class OffscreenSettingsShot {
             window?.orderOut(nil)
             window?.contentView = nil
             window = nil
+            foldSheet?.close()
+            foldSheet = nil
             if let savedSection { model.settingsSection = savedSection }
             savedSection = nil
+            return
+        }
+        if info["unanswered"] != nil {
+            Task {
+                let reply = await model.probeUnanswered()
+                try? reply.write(toFile: info["out"] ?? "/dev/null", atomically: true, encoding: .utf8)
+            }
+            return
+        }
+        // A real reminder end to end: a calendar event of its own that starts
+        // in `meeting` minutes with `link` in its notes. `meeting=clean`
+        // takes it out again, and nothing else.
+        if let minutes = info["meeting"] {
+            let reply = MeetingProbe.run(minutes: Double(minutes), link: info["link"] ?? "", model: model)
+            try? reply.write(toFile: info["out"] ?? "/dev/null", atomically: true, encoding: .utf8)
             return
         }
         // The real menu bar item: `capsule=<text>`, or `capsule=off`.
         if let line = info["capsule"] {
             MenuBarController.sampled?.sampleActivity = line == "off" ? nil : .step(line)
+            return
+        }
+        // Someone at the screen or not: `presence=here`, `away`, or `real`.
+        if let presence = info["presence"] {
+            ScreenPresence.shared.sample = presence == "real" ? nil : presence == "away"
             return
         }
         if let act = info["do"] {
@@ -1173,6 +1497,16 @@ final class OffscreenSettingsShot {
             switch page {
             case "Bubble":
                 parked.contentView = NSHostingView(rootView: SentBubbleSheet().environmentObject(Localization.shared))
+            case "UnansweredMove":
+                // `part=before` is the list as first drawn; else the line moves
+                // in after the rows stand.
+                parked.contentView = NSHostingView(rootView: UnansweredMoveSheet(model: model).environmentObject(Localization.shared))
+                if info["part"] != "before" {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { UnansweredMoveSheet.move() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 14) { UnansweredMoveSheet.clear() }
+                }
+            case "Messages":
+                parked.contentView = NSHostingView(rootView: MessageLinesSheet().environmentObject(Localization.shared))
             case "Wells":
                 parked.contentView = NSHostingView(rootView: WellSheet().environmentObject(Localization.shared))
             case "Motion":
@@ -1189,6 +1523,251 @@ final class OffscreenSettingsShot {
                     .padding(40)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(white: page == "CommandMenu" ? 0.12 : 1))
+                    .environmentObject(Localization.shared))
+            case "ComposerMore":
+                parked.contentView = NSHostingView(rootView: HStack(spacing: 60) {
+                    ComposerMoreStill(model: model).environment(\.colorScheme, .dark)
+                    ComposerMoreStill(model: model, light: true).environment(\.colorScheme, .light)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(white: 0.5))
+                .environmentObject(Localization.shared))
+            case "InfoMenu":
+                // The rows of a run's info menu and the token breakdown, dark and light.
+                let card = { (light: Bool) in
+                    VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: ManageMenuMetrics.rowSpacing) {
+                            ResultMetadataRow(icon: PhosphorIcons.command, title: "Claude Sonnet 5.6")
+                            ResultMetadataRow(icon: PhosphorIcons.play, title: L("loop.continue"), action: {})
+                            ResultMetadataRow(icon: PhosphorIcons.settings, title: "~/Coding/每天早上",
+                                              hoverSymbol: "arrow.up.right", action: {})
+                        }
+                        .padding(ManageMenuMetrics.cardPadding)
+                        .frame(width: MenuCard.pickerCardWidth)
+                        .manageMenuCardBackground()
+                        TokenBreakdown(usage: RequestAudit.shared.proactiveUsageSummary())
+                    }
+                    .environment(\.menuCardLight, light)
+                    .environment(\.colorScheme, light ? .light : .dark)
+                    .padding(20)
+                    .background(Color(white: light ? 0.95 : 0.12))
+                }
+                parked.contentView = NSHostingView(rootView: HStack(spacing: 0) { card(false); card(true) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environmentObject(Localization.shared))
+            case "ManageMenu":
+                // The rows of the Recent list's menu and the word buttons, dark and light.
+                let card = { (light: Bool) in
+                    VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: ManageMenuMetrics.rowSpacing) {
+                            ManageMenuRow(icon: PhosphorIcons.command, title: L("recent.menu.shortcuts")) {}
+                            ManageMenuRow(icon: PhosphorIcons.shieldCheck, title: L("nono.privacy.title")) {}
+                            ManageMenuRow(icon: PhosphorIcons.settings, title: L("recent.menu.settings"), shortcut: "⌘,") {}
+                        }
+                        .padding(ManageMenuMetrics.cardPadding)
+                        .frame(width: 200)
+                        .manageMenuCardBackground()
+                        HStack(spacing: 8) {
+                            GlassTextButton(title: "Clear") {}
+                            GlassTextButton(title: "全部清除", tint: Tokens.askTint) {}
+                        }
+                    }
+                    .environment(\.menuCardLight, light)
+                    .environment(\.colorScheme, light ? .light : .dark)
+                    .padding(20)
+                    .background(Color(white: light ? 0.95 : 0.12))
+                }
+                parked.contentView = NSHostingView(rootView: HStack(spacing: 0) { card(false); card(true) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environmentObject(Localization.shared))
+            case "Tags":
+                // The conversation's and the Recent list's small tags and word buttons, dark and light.
+                let card = { (light: Bool) in
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 8) {
+                            HistoryFooterButton(icon: "clock.arrow.circlepath", title: L("recent.menu.settings")) {}
+                            CaptureJumpButton(title: L("agent.openFolder"), tint: Tokens.agentTint) {}
+                        }
+                        SelectionContextChip(source: "Safari", selection: "some selected text") {}
+                        SelectionContextChip(selection: "a", icon: "doc.text", label: "每天早上.md") {}
+                        HStack(spacing: 8) {
+                            ProcessChip(emoji: "", tip: "", label: L("mailIntro.action")) {}
+                            AgentFollowUpKeyHints(showsInterrupt: true)
+                        }
+                        HStack(spacing: 8) {
+                            ConfirmDialogButton(title: L("message.editing"), kind: .neutral) {}
+                            ConfirmDialogButton(title: "Clear", kind: .destructive) {}
+                        }
+                    }
+                    .environment(\.colorScheme, light ? .light : .dark)
+                    .frame(width: 260, alignment: .leading)
+                    .padding(20)
+                    .background(Color(white: light ? 0.95 : 0.12))
+                }
+                parked.contentView = NSHostingView(rootView: HStack(spacing: 0) { card(false); card(true) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environmentObject(Localization.shared))
+            case "PinChip":
+                // The card header's automatic pin beside its buttons, dark and light.
+                let card = { (light: Bool) in
+                    HStack(spacing: 8) {
+                        JevPinnedChip {}
+                        GlassSegmentCluster(segments: [
+                            .init(id: "maximize", engaged: false, tooltip: "", action: {}) {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 11, weight: .medium))
+                            },
+                            .init(id: "pin", engaged: false, tooltip: "", action: {}) {
+                                PinStateGlyph(pinned: false, size: 12, weight: .light)
+                            },
+                        ])
+                    }
+                    .environment(\.colorScheme, light ? .light : .dark)
+                    .frame(width: 260, height: 100)
+                    .background(Color(white: light ? 0.95 : 0.12))
+                }
+                parked.contentView = NSHostingView(rootView: HStack(spacing: 0) { card(false); card(true) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environmentObject(Localization.shared))
+            case "ThreadSearch":
+                // The ⌘F bar, dark and light: with matches, with none, and empty.
+                let bar = { (query: String) in
+                    let search = ThreadSearchState { (0..<12).map { _ in NotchModel.Turn(role: "user", text: "flight") } }
+                    if !query.isEmpty { search.type(query) }
+                    return ThreadSearchBar(search: search, position: search.position) {}
+                }
+                let bars = [bar("flight"), bar("zzz"), bar("")]
+                let card = { (light: Bool) in
+                    VStack(alignment: .leading, spacing: 24) { ForEach(0..<3, id: \.self) { bars[$0] } }
+                        .environment(\.colorScheme, light ? .light : .dark)
+                        .frame(width: 300, alignment: .leading)
+                        .padding(20)
+                        .background(Color(white: light ? 0.95 : 0.12))
+                }
+                parked.contentView = NSHostingView(rootView: HStack(spacing: 0) { card(false); card(true) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environmentObject(Localization.shared))
+            case "MenuChoice":
+                // A menu with the choice in effect, dark and light.
+                let card = { (light: Bool) in
+                    VStack(alignment: .leading, spacing: MenuCard.rowSpacing) {
+                        ForEach(["Claude Opus 5.6", "Claude Sonnet 5.6", "每天早上"], id: \.self) { title in
+                            MenuCardRow(title: title, fontSize: MenuCard.pickerFontSize,
+                                        height: MenuCard.pickerRowHeight,
+                                        horizontalPadding: MenuCard.pickerRowPad,
+                                        selected: title.hasSuffix("Sonnet 5.6") || title.hasPrefix("每"), haptic: false) {}
+                        }
+                    }
+                    .padding(MenuCard.cardPad)
+                    .frame(width: MenuCard.pickerCardWidth)
+                    .manageMenuCardBackground()
+                    .environment(\.menuCardLight, light)
+                    .environment(\.colorScheme, light ? .light : .dark)
+                }
+                parked.contentView = NSHostingView(rootView: HStack(spacing: 40) { card(false); card(true) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(white: 0.5))
+                    .environmentObject(Localization.shared))
+            case "Cards":
+                // Frosted cards over text and colour as the panel draws them, and
+                // a message's right-click menu.
+                let cards = { (light: Bool) in
+                    HStack(alignment: .top, spacing: 16) {
+                        VStack(spacing: 16) {
+                            HStack(spacing: 8) {
+                                ForEach(0..<3, id: \.self) { i in
+                                    Text(verbatim: "Improve writing").sfFont(Tokens.TypeSize.label)
+                                        .foregroundStyle(Tokens.text1)
+                                        .frame(width: 118, height: 68)
+                                        .background { LGFrostedCardSurface(cornerRadius: Tokens.Radius.menu, tint: PromptShortcutCardPalette.hues[i]) }
+                                }
+                            }
+                            Text(verbatim: "Open Notchi").foregroundStyle(Tokens.text1)
+                                .frame(width: 370, height: 180)
+                                .background { LGFrostedCardSurface(cornerRadius: 32) }
+                        }
+                        LiquidGlassPopupChrome {
+                            LGMenuList(entries: [
+                                .item(title: "Copy", systemImage: "doc.on.doc", action: {}),
+                                .item(title: "Reply", systemImage: "arrowshape.turn.up.left", action: {}),
+                                .item(title: "Edit", systemImage: "pencil", disabled: true, action: {}),
+                                .separator(),
+                                .item(title: "Delete", systemImage: "trash", destructive: true, action: {}),
+                            ])
+                        }
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity)
+                    .background {
+                        ZStack {
+                            Color(white: light ? 0.95 : 0.06)
+                            VStack(spacing: 18) {
+                                Text(String(repeating: "说明有人在拿你的邮箱试，别点邮件里的链接。", count: 12)).foregroundStyle(Tokens.ink)
+                                HStack { ForEach(PromptShortcutCardPalette.hues.indices, id: \.self) { Capsule().fill(PromptShortcutCardPalette.hues[$0]).frame(height: 40) } }
+                            }
+                        }
+                        .clipped()
+                    }
+                    .environment(\.colorScheme, light ? .light : .dark)
+                }
+                parked.contentView = NSHostingView(rootView: VStack(spacing: 0) { cards(false); cards(true) }
+                    .environmentObject(Localization.shared))
+            case "Grow", "GrowLive", "Controls":
+                // The grow menu held at frames of its way; the same from a real
+                // `MenuCardWindow`, whose window stays beside this one; the controls.
+                let entries: [LGDropdownEntry] = [
+                    .item(id: "a", title: "Change picture", systemImage: "photo", action: {}),
+                    .item(id: "b", title: "Copy link", systemImage: "link", action: {}),
+                    .item(id: "c", title: "Rename", systemImage: "pencil", action: {}),
+                    .separator(id: "d"),
+                    .item(id: "e", title: "Delete", systemImage: "trash", destructive: true, action: {}),
+                ]
+                let sheet = { (light: Bool) in
+                    Group {
+                        switch page {
+                        case "Grow":
+                            LGGrowStills(list: CGSize(width: 190, height: 170)) { LGMenuList(entries: entries) }
+                        case "GrowLive":
+                            GrowLiveProbe(entries: entries)
+                        default:
+                            ControlsProbe()
+                        }
+                    }
+                    .padding(30)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .background {
+                        ZStack {
+                            Color(white: light ? 0.95 : 0.09)
+                            Text(String(repeating: "说明有人在拿你的邮箱试，别点邮件里的链接。", count: 90)).foregroundStyle(Tokens.ink)
+                        }
+                        .clipped()
+                    }
+                    .environment(\.colorScheme, light ? .light : .dark)
+                }
+                parked.contentView = NSHostingView(rootView: Group {
+                    if page == "GrowLive" { sheet(info["look"] == "light") } else { VStack(spacing: 0) { sheet(false); sheet(true) } }
+                }.environmentObject(Localization.shared))
+            case "TabBar":
+                // The tab bar at rest, and held between two tabs, over text.
+                let bars = { (light: Bool) in
+                    VStack(spacing: 50) {
+                        ForEach([nil, 0.18, 0.42, 1.2] as [Double?], id: \.self) { held in
+                            LiquidGlassTabBar(items: SidebarHome.Tab.allCases, selection: .activity, title: \.title,
+                                              badge: { $0 == .approvals ? "2" : nil }, onSelect: { _ in }, heldAt: held)
+                        }
+                    }
+                    .padding(40)
+                    .frame(maxWidth: .infinity)
+                    .background {
+                        ZStack {
+                            Color(white: light ? 0.95 : 0.09)
+                            Text(String(repeating: "说明有人在拿你的邮箱试，别点邮件里的链接。", count: 60)).foregroundStyle(Tokens.ink)
+                        }
+                        .clipped()
+                    }
+                    .environment(\.colorScheme, light ? .light : .dark)
+                }
+                parked.contentView = NSHostingView(rootView: HStack(spacing: 0) { bars(false); bars(true) }
                     .environmentObject(Localization.shared))
             case "Activity", "Approvals", "Identity", "Drawer", "DrawerThread", "ApprovalsSheet":
                 // The sidebar on the window's background: a tab of the docked
@@ -1337,6 +1916,19 @@ final class OffscreenSettingsShot {
                     }
                 }
                 parked.contentView = sheet
+            case "CardFold":
+                // The card's flight out of the menu bar and back, over a
+                // stand-in menu bar. `frames=<dir>` saves held poses and the
+                // motion itself; `icon=eyes` flies out of the drawn eyes.
+                let sheet = CardFoldSheet(eyes: info["icon"] == "eyes")
+                parked.contentView = NSView()
+                parked.backgroundColor = NSColor(white: info["look"] == "light" ? 0.85 : 0.25, alpha: 1)
+                sheet.stand(over: parked)
+                foldSheet = sheet
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    guard let dir = info["frames"] else { return }
+                    if info["part"] == "capsule" { sheet.playCapsule(in: parked, frames: dir) } else if info["part"] == "launch" { sheet.playLaunch(in: parked, frames: dir) } else { sheet.play(in: parked, frames: dir) }
+                }
             case "WaitDots":
                 // An answer on its way: with a tool's line, and before any word.
                 let sheet = { (light: Bool) in
@@ -1383,7 +1975,12 @@ final class OffscreenSettingsShot {
                 .background(Color(white: info["look"] == "light" ? 0.95 : 0.12))
                 .environmentObject(Localization.shared))
             case "History":
-                parked.contentView = WorkspacePageContent.history(model: model, search: HistoryArchiveSearch())
+                // `look=` draws it in that look, not the app's; `text=` is typed in the search field.
+                let search = HistoryArchiveSearch()
+                search.query = info["text"] ?? ""
+                parked.contentView = info["look"] == nil
+                    ? WorkspacePageContent.history(model: model, search: search)
+                    : WorkspacePageContent.host(HistoryArchiveView(model: model, search: search))
             case "Window":
                 // The window with Settings over the conversation.
                 model.settingsSection = "Model"
@@ -1408,6 +2005,189 @@ final class OffscreenSettingsShot {
             let hit = window.contentView?.superview?.hitTest(NSPoint(x: 235, y: window.frame.height - 48))
             try? "\(window.windowNumber) \(window.frame) hit=\(hit.map { String(describing: type(of: $0)) } ?? "nil")\n"
                 .write(toFile: out, atomically: true, encoding: .utf8)
+        }
+    }
+}
+
+@MainActor
+enum FirstShowBench {
+    /// The Notchi window built unseen, as at launch, then put up far off
+    /// screen: how many bubbles in view have no glass at each point. `at once`
+    /// goes up in the turn it is built in, `later` after its idle steps.
+    static func run(model: NotchModel, out: String) {
+        guard let screen = NSScreen.screens.first else { return }
+        func make() -> NSWindow {
+            let window = OffscreenSettingsShot.ParkedWindow(
+                contentRect: NSRect(x: -20000, y: screen.frame.maxY + 20000, width: 1080, height: 760),
+                styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.isExcludedFromWindowsMenu = true
+            window.collectionBehavior = [.stationary, .ignoresCycle, .transient]
+            window.contentView = StandaloneWindowStyle.content(
+                WorkspaceRootView(model: model, sidePage: model.sidePage).environmentObject(Localization.shared), sizing: [])
+            window.contentView?.layoutSubtreeIfNeeded()
+            return window
+        }
+        func glass(_ window: NSWindow) -> String {
+            var all = 0, bare = 0
+            func walk(_ view: NSView) {
+                // `visibleRect` is not cut to the scroll view here: it counted
+                // rows several screens away.
+                if let view = view as? StaticGlassSnapshot.LayerView, let clip = view.enclosingScrollView?.contentView,
+                   view.convert(view.bounds, to: clip).intersects(clip.bounds) {
+                    all += 1
+                    if !view.showsPicture { bare += 1 }
+                }
+                view.subviews.forEach(walk)
+            }
+            window.contentView.map(walk)
+            return "\(bare)/\(all)"
+        }
+        func show(_ window: NSWindow) -> String {
+            let start = CACurrentMediaTime()
+            ChatMemory.shared.willShow(window)
+            window.orderFrontRegardless()
+            window.displayIfNeeded()
+            return String(format: "%@ in %.0f ms", glass(window), (CACurrentMediaTime() - start) * 1000)
+        }
+        let first = make()
+        var line = "mode=firstshow bare/all built=\(glass(first))"
+        line += " at-once=\(show(first))"
+        first.orderOut(nil)
+        first.contentView = nil
+        let second = make()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            line += " idle=\(glass(second)) later=\(show(second))\n"
+            second.orderOut(nil)
+            second.contentView = nil
+            try? line.write(toFile: out, atomically: true, encoding: .utf8)
+        }
+    }
+}
+
+/// The Notchi window growing out of the menu bar card (`WindowGenie`), far off
+/// every screen: the window's and the card's own views, bent by the window
+/// server at full speed, with the main thread held for `rest` seconds (default
+/// 0.3) as a real open holds it. Pictures of both together go to `frames`.
+/// `FRAMES=<dir> SPAN=<card height> WIDTH=<window width> scripts/scroll-bench.sh grow`.
+@MainActor
+enum WindowGrowBench {
+    private typealias Create = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+    private static var held: WindowGenie?
+
+    private final class Shots: @unchecked Sendable {
+        let lock = NSLock()
+        /// Each picture's windows, back to front, with their places in the room.
+        var images: [(Int, [(CGImage, CGRect)])] = []
+        var over = false
+    }
+
+    static func run(model: NotchModel, info: [String: String], out: String) {
+        func report(_ line: String) { try? "mode=grow \(line)\n".write(toFile: out, atomically: true, encoding: .utf8) }
+        guard held == nil, let dir = info["frames"], let screen = NSScreen.screens.first,
+              let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else {
+            report("error=no-frames-dir"); return
+        }
+        let create = unsafeBitCast(symbol, to: Create.self)
+        let top = screen.frame.maxY
+        // A 1512 x 982 screen of its own, far away. Rects in it are y down.
+        let room = CGRect(x: -20000, y: -20000, width: 1512, height: 982)
+        func appKit(_ r: CGRect) -> NSRect { NSRect(x: r.minX, y: top - r.maxY, width: r.width, height: r.height) }
+        let width = Double(info["width"] ?? "") ?? 1080, tall = Double(info["span"] ?? "") ?? 420
+        let frame = CGRect(x: room.midX - width / 2, y: room.minY + 90, width: width, height: 760)
+        let look = info["set"].map { NSAppearance(named: $0 == "light" ? .aqua : .darkAqua) } ?? NSApp.effectiveAppearance
+
+        func park(_ rect: CGRect, _ style: NSWindow.StyleMask) -> NSWindow {
+            let window = OffscreenSettingsShot.ParkedWindow(contentRect: appKit(rect), styleMask: style, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.isExcludedFromWindowsMenu = true
+            window.collectionBehavior = [.stationary, .ignoresCycle, .transient]
+            window.appearance = look
+            return window
+        }
+        let window = park(frame, [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
+        StandaloneWindowStyle.apply(to: window, toolbar: "NotchiGrowBenchToolbar")
+        window.appearance = look
+        window.contentView = StandaloneWindowStyle.content(
+            WorkspaceRootView(model: model, sidePage: model.sidePage).environmentObject(Localization.shared), sizing: [])
+        let body = CGRect(x: room.maxX - 340, y: room.minY + 36, width: MenuBarChat.cardComposerWidth, height: tall)
+        let content = WorkspaceWindowController.benchConversation(model: model, size: NSSize(
+            width: NotchMetrics.chatWidth + WorkspaceMetrics.columnMargin * 2, height: WorkspaceMetrics.titlebarHeight + tall))
+        let card = park(CGRect(origin: body.origin, size: content.size), [.borderless])
+        card.isOpaque = false
+        card.backgroundColor = .clear
+        card.level = .statusBar
+        card.contentView = NSHostingView(rootView: content.view.environmentObject(Localization.shared).notchTooltipClipBox())
+        for (w, r) in [(window, frame), (card, CGRect(origin: body.origin, size: content.size))] {
+            w.orderFrontRegardless()
+            w.setFrame(appKit(r), display: true)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            func bottle(_ w: NSWindow, _ body: CGRect) -> WindowGenie.Bottle {
+                .init(number: CGWindowID(w.windowNumber),
+                      frame: CGRect(x: w.frame.minX, y: top - w.frame.maxY, width: w.frame.width, height: w.frame.height), body: body)
+            }
+            let part = WorkspaceWindowController.conversationFrame(in: window, page: false)
+            let shots = Shots()
+            window.alphaValue = 0
+            guard let genie = WindowGenie(card: bottle(card, body),
+                                          window: bottle(window, CGRect(x: part.minX, y: frame.minY, width: part.width, height: frame.height)),
+                                          origin: body, onCardGone: { card.orderOut(nil) },
+                                          onEnd: {
+                                              window.alphaValue = 1
+                                              DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                                  shots.lock.withLock { shots.over = true }
+                                                  held = nil
+                                                  save(shots, room.size, to: dir)
+                                                  report("frames=\(shots.images.count) window=\(window.frame == appKit(frame)) alpha=\(window.alphaValue)")
+                                                  window.orderOut(nil)
+                                                  card.orderOut(nil)
+                                                  window.contentView = nil
+                                                  card.contentView = nil
+                                              }
+                                          }) else { report("error=no-window-server"); return }
+            held = genie
+            let veil = WorkspaceWindowController.layVeil(in: window)
+            window.displayIfNeeded()
+            let ids = [window, card].map { CGWindowID($0.windowNumber) }
+            let start = CACurrentMediaTime()
+            let thread = Thread {
+                while !shots.lock.withLock({ shots.over }) {
+                    let at = Int((CACurrentMediaTime() - start) * 1000)
+                    // The window server's own drawing of each, opacity included.
+                    // A capture of the area itself is empty off the screens.
+                    let layers: [(CGImage, CGRect)] = ids.compactMap { id in
+                        guard let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
+                              let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                              let rect = CGRect(dictionaryRepresentation: bounds),
+                              let image = create(.null, 1 << 3, id, 1 | 1 << 4)?.takeRetainedValue(), image.width > 1 else { return nil }
+                        return (image, rect.offsetBy(dx: -room.minX, dy: -room.minY))
+                    }
+                    shots.lock.withLock { shots.images.append((at, layers)) }
+                    usleep(4000)
+                }
+            }
+            thread.start()
+            genie.begin(on: screen)
+            Thread.sleep(forTimeInterval: Double(info["rest"] ?? "") ?? 0.3)
+            WorkspaceWindowController.fadeInContent(window, veil: veil)
+            genie.windowReady()
+        }
+    }
+
+    private static func save(_ shots: Shots, _ size: CGSize, to dir: String) {
+        for (ms, layers) in shots.images {
+            guard let c = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+            c.setFillColor(CGColor(srgbRed: 0.47, green: 0.59, blue: 0.69, alpha: 1))
+            c.fill(CGRect(origin: .zero, size: size))
+            for (image, rect) in layers {
+                c.draw(image, in: CGRect(x: rect.minX, y: size.height - rect.maxY, width: rect.width, height: rect.height))
+            }
+            guard let out = c.makeImage(), let png = NSBitmapImageRep(cgImage: out).representation(using: .png, properties: [:]) else { continue }
+            try? png.write(to: URL(fileURLWithPath: dir + String(format: "/grow-%04d.png", ms)))
         }
     }
 }
@@ -1480,6 +2260,8 @@ final class IslandMotionBench {
     private var cpuStart: UInt64?
     private var counts: [String: Int] = [:]
     private var spans: [String: [String: Double]] = [:]
+    private var sampledCycle = -1
+    private var timeline: [String] = []
     private var cycle = 0
     private var recorder: MotionRecorder?
     private var cycles: Int { Int(info["cycles"] ?? "") ?? 3 }
@@ -1499,13 +2281,43 @@ final class IslandMotionBench {
     /// The motions of one cycle, in order. `pages`: the menus and pages opened
     /// from the panel instead of the panel's own motions.
     private var phases: [String] {
-        info["set"] == "pages"
+        info["set"] == "thread" ? ["openThread", "closeThread"] : info["set"] == "pages"
             ? ["open", "menuOpen", "menuClose", "settings", "settingsBack", "pull", "sideOpen", "sideClose", "closeThread"]
             : ["open", "pull", "closeThread", "openThread", "fold", "close"]
     }
 
+    /// Times every window's layout pass under the window's class and size, so a
+    /// surface that is laid out along with the moving one shows.
+    private static let timesWindows: Void = {
+        let selector = #selector(NSWindow.layoutIfNeeded)
+        guard let method = class_getInstanceMethod(NSWindow.self, selector) else { return }
+        typealias Layout = @convention(c) (NSWindow, Selector) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: Layout.self)
+        let timed: @convention(block) (NSWindow) -> Void = { window in
+            guard current != nil else { return original(window, selector) }
+            let t0 = CACurrentMediaTime()
+            original(window, selector)
+            let ms = (CACurrentMediaTime() - t0) * 1000
+            if window === current?.window { current?.laidOut(at: t0) }
+            BenchCount.add("window[\(type(of: window)) \(Int(window.frame.width))x\(Int(window.frame.height))]", ms)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(timed))
+    }()
+
+    /// Passes over the moving window itself, the bench's and SwiftUI's own. While
+    /// the thread never sleeps the bench's timer waits, and SwiftUI still draws.
+    private var passes: [String: [Double]] = [:]
+    private var lastPass: CFTimeInterval = 0
+    fileprivate func laidOut(at t: CFTimeInterval) {
+        guard phase != "rest", t - phaseStart < Self.motion, t - lastPass > 0.002 else { return }
+        passes[phase, default: []].append((t - max(lastPass, phaseStart)) * 1000)
+        lastPass = t
+    }
+
     private func start() {
+        _ = Self.timesWindows
         listsAtStart = MessageTable.Document.alive
+        IslandMotionTrial.speed = Double(info["speed"] ?? "") ?? 1
         if info["nap"] != "1" {
             activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "bench")
         }
@@ -1543,6 +2355,7 @@ final class IslandMotionBench {
                     // From the step itself when the turn began before it.
                     if self.phase != "rest", now - self.phaseStart < Self.motion {
                         self.turns[self.phase, default: []].append((self.wokeAt - self.phaseStart, (now - self.wokeAt) * 1000))
+                        BenchCount.add("turn", (now - self.wokeAt) * 1000)
                     }
                     self.wokeAt = 0
                 }
@@ -1594,14 +2407,54 @@ final class IslandMotionBench {
     /// fold it back, close from the prompt.
     private func step(_ index: Int) {
         for (key, n) in BenchCount.counts { counts[phase + "." + key, default: 0] += n }
+        // `log=<phase>`: what its last run did, in order.
+        if info["log"] == phase, let log = BenchCount.log {
+            timeline = log.map { String(format: "    %4.0f %5.0f ms %@", ($0.at - phaseStart) * 1000, $0.ms, $0.key) }
+        }
+        BenchCount.log = nil
+        guard Self.current === self else { return }
         guard cycle < cycles else { finish(error: nil); return }
         // The user opened a panel of their own.
         if model.open, model.activeDisplay != NotchModel.benchDisplay { finish(error: "interrupted"); return }
         let name = phases[index]
+        // `sample=<phase>`: a call graph of that phase alone, at `<out>.<n>.sample`.
+        if info["sample"] == name, sampledCycle != cycle {
+            sampledCycle = cycle
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
+            task.arguments = ["\(ProcessInfo.processInfo.processIdentifier)", "1", "1", "-mayDie", "-file", out + ".\(cycle).sample"]
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            try? task.run()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in self?.step(index) }
+            return
+        }
         enter(name)
+        if info["log"] == name { BenchCount.log = [] }
+        benchTime("step") { perform(name) }
+        let next = (index + 1) % phases.count
+        if next == 0 { cycle += 1 }
+        // `set=thread`: each open finds the thread the last one left.
+        let forgets = info["set"] != "thread"
+        // Its first open is on the idle page, which pulls into the thread.
+        let pulls = !forgets && cycle == 0 && name == "openThread"
+        if pulls {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in self?.model.animateThreadPullOpen() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (pulls ? 2.8 : 1.3)) { [weak self] in
+            guard let self else { return }
+            if next == 0, forgets { self.model.benchForgetPage() }
+            self.step(next)
+        }
+    }
+
+    private func perform(_ name: String) {
         switch name {
         case "open", "openThread": model.openPanel(on: NotchModel.benchDisplay)
-        case "pull": model.animateThreadPullOpen()
+        case "pull":
+            // Without the thread the later phases time the idle page.
+            if let block = model.benchPullBlock { finish(error: "no-pull(\(block))"); return }
+            model.animateThreadPullOpen()
         case "fold": _ = model.benchCollapse()
         case "menuOpen": model.showAskModelPicker = true
         case "menuClose": model.showAskModelPicker = false
@@ -1611,17 +2464,11 @@ final class IslandMotionBench {
         case "sideClose": model.showRoutines = false
         default: model.beginClose()
         }
-        let next = (index + 1) % phases.count
-        if next == 0 { cycle += 1 }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
-            guard let self else { return }
-            if next == 0 { self.model.benchForgetPage() }
-            self.step(next)
-        }
     }
 
     private func finish(error: String?) {
         phase = "rest"
+        IslandMotionTrial.speed = 1
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         timer?.invalidate()
         if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
@@ -1646,12 +2493,19 @@ final class IslandMotionBench {
                                frames[min(frames.count - 1, Int(Double(frames.count) * 0.95))], frames.last ?? 0,
                                Double(frames.filter { $0 > 33.3 }.count) / per)
             }
+            let drawn = (passes[name] ?? []).sorted()
+            if !drawn.isEmpty {
+                text += String(format: " passes=%.0f passP95=%.0f passMax=%.0f passes>20ms=%.1f", Double(drawn.count) / per,
+                               drawn[min(drawn.count - 1, Int(Double(drawn.count) * 0.95))], drawn.last ?? 0,
+                               Double(drawn.filter { $0 > 20 }.count) / per)
+            }
             let slow = all.sorted { $0.ms > $1.ms }.prefix(6).map { String(format: "%.0f@%.0f", $0.ms, $0.at * 1000) }
             text += " slowest(ms@t)=" + slow.joined(separator: ",") + "\n"
             let parts = (spans[name] ?? [:]).sorted { $0.value > $1.value }.filter { $0.value / per > 1 }
             text += "    parts(ms/run) " + parts.map { String(format: "%@=%.0f", $0.key, $0.value / per) }.joined(separator: " ") + "\n"
         }
         text += counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ") + "\n"
+        if !timeline.isEmpty { text += timeline.joined(separator: "\n") + "\n" }
         window?.contentView = nil
         window?.close()
         window = nil

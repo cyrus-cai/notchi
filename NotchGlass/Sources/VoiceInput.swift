@@ -22,6 +22,10 @@ final class VoiceInput: ObservableObject {
     private enum ActiveBackend {
         case notchi(NotchiVoiceSession)
         case apple
+        #if DEBUG
+        /// The self-check's stand-in: no microphone, no network.
+        case stub
+        #endif
     }
 
     /// Used only on `audioQueue`. The first `inputNode` access waits on an XPC
@@ -30,6 +34,15 @@ final class VoiceInput: ObservableObject {
     private let engine = AVAudioEngine()
     private let audioQueue = DispatchQueue(label: "notchi.voice-input.audio", qos: .userInitiated)
     private var isStarting = false
+    /// The surface closed or the line was sent while the microphone was still
+    /// starting: the start ends without recording.
+    private var startCancelled = false
+    /// Goes up when the line is sent. Results of a session begun before that
+    /// belong to the sent line and are dropped.
+    private var draft = 0
+    /// The conversation on screen when a surface closed over a dictation that
+    /// is still finishing.
+    private var closedThread: UUID?
     private var activeBackend: ActiveBackend?
 
     // Apple SFSpeechRecognizer state
@@ -76,7 +89,22 @@ final class VoiceInput: ObservableObject {
     func start(into model: NotchModel) async {
         guard !isRecording, !isStarting, !isTranscribing else { return }
         isStarting = true
+        startCancelled = false
+        closedThread = nil
+        self.model = model
         defer { isStarting = false }
+
+        #if DEBUG
+        if let checkStart {
+            self.checkStart = nil
+            await checkStart()
+            guard !startCancelled else { return }
+            anchor(to: model.text)
+            activeBackend = .stub
+            isRecording = true
+            return
+        }
+        #endif
 
         if APIKeyStore.preferredVoiceBackend == .notchi {
             let token = APIKeyStore.stored(for: .nono)
@@ -97,8 +125,91 @@ final class VoiceInput: ObservableObject {
             stopNotchiVoice(session: session)
         case .apple:
             stopAppleSpeech()
+        #if DEBUG
+        case .stub:
+            activeBackend = nil
+            isRecording = false
+        #endif
+        }
+        // The panel stays open while it records; without text in it, a pointer
+        // that is off it folds it now.
+        if closedThread == nil { model?.resumeLeaveIfOutside() }
+    }
+
+    /// The panel, card or window with the input closed, or the conversation
+    /// moved to another one. The last phrase still finishes into the input.
+    /// Called before the close clears the input.
+    func surfaceClosed(of closing: NotchModel) {
+        guard closing === model else { return }
+        if isStarting { startCancelled = true }
+        guard isRecording || isTranscribing else { return }
+        if closing.text != lastWrittenText { anchor(to: closing.text) }
+        closedThread = closing.threadHistoryID
+        stop()
+    }
+
+    /// The line in the input was sent: nothing recognized after this is
+    /// written into it.
+    func lineSent(from sender: NotchModel) {
+        guard sender === model else { return }
+        if isStarting { startCancelled = true }
+        draft += 1
+        guard isRecording else { return }
+        if case .notchi(let session) = activeBackend {
+            stopNotchiVoice(session: session, sendClose: false)
+            sender.resumeLeaveIfOutside()
+        } else {
+            stop()
         }
     }
+
+    private func anchor(to text: String) {
+        committedBase = text
+        lastWrittenText = text
+    }
+
+    /// Writes one result of the Notchi stream into the input of `draft`.
+    private func receive(_ newFinal: String?, _ interim: String, draft: Int, into model: NotchModel) {
+        guard draft == self.draft else { return }
+        let hasFinal = !(newFinal?.isEmpty ?? true)
+        let hasInterim = !interim.isEmpty
+        guard hasFinal || hasInterim else { return }
+
+        let line = model.dictatedLine
+        if let closedThread, model.open,
+           closedThread != model.threadHistoryID || !line.hasPrefix(lastWrittenText) {
+            // Reopened on something else: that input is not the one dictated into.
+            return
+        }
+        // If the user manually edited or deleted text in the composer,
+        // respect their edit and anchor subsequent dictation to it.
+        if line != lastWrittenText {
+            committedBase = line
+        }
+
+        if let newFinal, !newFinal.isEmpty {
+            committedBase = Self.joinText(committedBase, newFinal)
+        }
+
+        let nextText = hasInterim ? Self.joinText(committedBase, interim) : committedBase
+        model.dictatedLine = nextText
+        lastWrittenText = nextText
+
+        let signature = "\(newFinal ?? "")|\(interim)"
+        if signature != lastTranscript {
+            lastTranscript = signature
+            if isRecording { resetInactivityTimer() }
+        }
+    }
+
+    #if DEBUG
+    /// Takes the place of the next microphone start.
+    var checkStart: (() async -> Void)?
+    var checkDraft: Int { draft }
+    func checkReceive(_ newFinal: String?, _ interim: String = "", draft: Int, into model: NotchModel) {
+        receive(newFinal, interim, draft: draft, into: model)
+    }
+    #endif
 
     // MARK: - Notchi Gateway Voice (Deepgram Nova-3 via /v1/voice/listen)
 
@@ -131,43 +242,18 @@ final class VoiceInput: ObservableObject {
             NSLog("[VoiceInput] microphone not authorized")
             return
         }
+        guard !startCancelled else { return }
 
         // Play start cue immediately so feedback is instant and precedes mic capture.
         MessageTone.playDictation(MessageTone.dictationStart)
 
-        let current = model.text
-        self.committedBase = current
-        self.lastWrittenText = current
+        anchor(to: model.text)
+        let draft = draft
 
         let session = NotchiVoiceSession(url: url, bearerToken: token) { [weak self, weak model] newFinal, interim in
             Task { @MainActor in
                 guard let self, let model else { return }
-                let hasFinal = !(newFinal?.isEmpty ?? true)
-                let hasInterim = !interim.isEmpty
-                guard hasFinal || hasInterim else { return }
-
-                // If the user manually edited or deleted text in the composer,
-                // respect their edit and anchor subsequent dictation to it.
-                if model.text != self.lastWrittenText {
-                    self.committedBase = model.text
-                }
-
-                if let newFinal, !newFinal.isEmpty {
-                    self.committedBase = Self.joinText(self.committedBase, newFinal)
-                }
-
-                let nextText = hasInterim
-                    ? Self.joinText(self.committedBase, interim)
-                    : self.committedBase
-
-                model.text = nextText
-                self.lastWrittenText = nextText
-
-                let signature = "\(newFinal ?? "")|\(interim)"
-                if signature != self.lastTranscript {
-                    self.lastTranscript = signature
-                    if self.isRecording { self.resetInactivityTimer() }
-                }
+                self.receive(newFinal, interim, draft: draft, into: model)
             }
         } onClosed: { [weak self] closedSession, error in
             Task { @MainActor in
@@ -219,8 +305,13 @@ final class VoiceInput: ObservableObject {
             session.cancel()
             return
         }
+        guard !startCancelled else {
+            stopEngine()
+            session.cancel()
+            MessageTone.playDictation(MessageTone.dictationEnd)
+            return
+        }
 
-        self.model = model
         self.lastTranscript = ""
         self.activeBackend = .notchi(session)
         self.isRecording = true
@@ -228,17 +319,20 @@ final class VoiceInput: ObservableObject {
         NSLog("[VoiceInput] streaming via Notchi Voice (/v1/voice/listen)")
     }
 
-    private func stopNotchiVoice(session: NotchiVoiceSession, sendClose: Bool = true) {
+    private func stopEngine() {
         let engine = engine
-        cancelInactivityTimer()
-        activeBackend = nil
-        isRecording = false
-        MessageTone.playDictation(MessageTone.dictationEnd)
-
         audioQueue.async {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
         }
+    }
+
+    private func stopNotchiVoice(session: NotchiVoiceSession, sendClose: Bool = true) {
+        cancelInactivityTimer()
+        activeBackend = nil
+        isRecording = false
+        MessageTone.playDictation(MessageTone.dictationEnd)
+        stopEngine()
 
         if sendClose {
             isTranscribing = true
@@ -258,6 +352,7 @@ final class VoiceInput: ObservableObject {
             NSLog("[VoiceInput] microphone or speech recognition not authorized")
             return
         }
+        guard !startCancelled else { return }
         guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else {
             NSLog("[VoiceInput] no recognizer for the current locale")
             return
@@ -291,14 +386,15 @@ final class VoiceInput: ObservableObject {
             }
         }
         guard started else { return }
+        guard !startCancelled else {
+            stopEngine()
+            return
+        }
 
-        self.model = model
         self.request = request
         self.activeBackend = .apple
         self.lastTranscript = ""
-        let current = model.text
-        committedBase = current
-        lastWrittenText = current
+        anchor(to: model.text)
         isRecording = true
         resetInactivityTimer()
         MessageTone.playDictation(MessageTone.dictationStart)
@@ -339,11 +435,7 @@ final class VoiceInput: ObservableObject {
 
     private func stopAppleSpeech() {
         cancelInactivityTimer()
-        let engine = engine
-        audioQueue.async {
-            engine.stop()
-            engine.inputNode.removeTap(onBus: 0)
-        }
+        stopEngine()
         request?.endAudio()
         // Let the task deliver its last result; the request check in the
         // handler ignores anything after the next start.
@@ -413,6 +505,10 @@ private final class NotchiVoiceSession: @unchecked Sendable {
     private var receiveTask: Task<Void, Never>?
     private var isClosing = false
     private var isClosed = false
+    private let started = Date()
+    private var sentBytes = 0
+    private var receivedBytes = 0
+    private var isRecorded = false
 
     init(url: URL,
          bearerToken: String,
@@ -446,6 +542,7 @@ private final class NotchiVoiceSession: @unchecked Sendable {
     func sendAudio(_ pcmData: Data) {
         lock.lock()
         let task = (isClosing || isClosed) ? nil : socket
+        if task != nil { sentBytes += pcmData.count }
         lock.unlock()
         guard let task else { return }
         task.send(.data(pcmData)) { error in
@@ -494,8 +591,10 @@ private final class NotchiVoiceSession: @unchecked Sendable {
         let reader = receiveTask
         socket = nil
         receiveTask = nil
+        let spoke = sentBytes > 0
         lock.unlock()
 
+        audit(task, cancelled: !spoke)
         reader?.cancel()
         task?.cancel(with: .normalClosure, reason: nil)
     }
@@ -530,11 +629,26 @@ private final class NotchiVoiceSession: @unchecked Sendable {
         receiveTask = nil
         lock.unlock()
 
+        audit(task, error: wasClosing ? nil : streamError)
         onClosed(self, wasClosing ? nil : streamError)
+    }
+
+    /// One Audit record per dictation: its length, host and sizes, never the
+    /// sound or the words.
+    private func audit(_ task: URLSessionWebSocketTask?, error: Error? = nil, cancelled: Bool = false) {
+        lock.lock()
+        let done = isRecorded
+        isRecorded = true
+        let (sent, received) = (sentBytes, receivedBytes)
+        lock.unlock()
+        guard !done else { return }
+        RequestAudit.shared.record(.voice, host: url.host, at: started, response: task?.response, error: error,
+                                   cancelled: cancelled, sent: sent, received: received)
     }
 
     /// Returns `true` when Deepgram signals stream end (`Metadata` after `CloseStream`).
     private func handleServerPayload(_ data: Data) -> Bool {
+        lock.lock(); receivedBytes += data.count; lock.unlock()
         struct Envelope: Decodable {
             let type: String?
             let is_final: Bool?

@@ -328,6 +328,8 @@ struct ProposalTool: NotchTool {
 struct TaskPlanList: View {
     let lines: [TaskProposal.Line]
     let ink: Color
+    @Environment(\.chatBubbleGlass) private var onDesktop
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -340,7 +342,9 @@ struct TaskPlanList: View {
                     Text(line.text)
                         .sfFont(Tokens.TypeSize.meta)
                         .strikethrough(line.state == .met, color: ink.opacity(0.35))
-                        .foregroundStyle(ink.opacity(line.state == .met ? 0.40 : 0.74))
+                        .foregroundStyle(line.state == .met
+                                         ? TaskInk.quiet(ink, scheme: colorScheme, onDesktop: onDesktop)
+                                         : ink.opacity(0.74))
                         .lineLimit(2)
                         .truncationMode(.tail)
                         .fixedSize(horizontal: false, vertical: true)

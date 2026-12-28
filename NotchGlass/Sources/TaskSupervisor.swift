@@ -65,6 +65,7 @@ final class TaskSupervisor {
         let request = NotchModel.taskRequestNote(id)
         let since = model.mainThreadContext(for: id).since.map(NotchModel.contextLine)
         let now = model.runningTaskStep(id)
+        let toldAt = model.taskLastTold[id]?.at
         let told = model.taskLastTold[id].map { "[\(clock.string(from: $0.at))] \($0.text.prefix(300))" }
         let notes = watch.notes.map { "[\(clock.string(from: $0.at))] you \($0.line)" }
 
@@ -81,6 +82,9 @@ final class TaskSupervisor {
             self.watches[id]?.checking = false
             // The task may have ended, or begun another round, meanwhile.
             guard model.taskRuns[id]?.answerID == run.answerID else { return }
+            // The task told the user something while this was being judged, so
+            // the verdict is about an older state. The next check sees it.
+            guard model.taskLastTold[id]?.at == toldAt else { return }
             switch verdict {
             case .fine:
                 break
@@ -111,6 +115,14 @@ final class TaskSupervisor {
     repeated; preparing for minutes while the file, page or answer has not been \
     started; work the user did not ask for. Long work is fine while each step \
     adds something new, and so is one slow command that is still running.
+
+    A check or limit that a service puts on the account or the person (linking \
+    a phone or device, an identity document, a payment, a captcha, a quota, a \
+    ban) is where the task's own part ends, not a wrong turn. Never send the \
+    task to look for a way past it, such as an API, a token, a command line or \
+    another account. When the steps have reached one: OK if the user was told; \
+    otherwise a TASK note to report what is done and the one step left to the \
+    user.
 
     Reply with exactly one of these:
     OK

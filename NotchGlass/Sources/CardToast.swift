@@ -736,6 +736,8 @@ final class GlassToastCenter {
 
     private var panel: NSPanel?
     private let state = State()
+    /// Where the toast stands, while a drag has it away from there.
+    private var home: NSPoint?
     /// Where a window's toasts stand: the header row of the top-right card
     /// (`GlassToastAnchor`), in screen coordinates. A window without one
     /// (the notch) uses the screen's top end.
@@ -795,6 +797,7 @@ final class GlassToastCenter {
         state.leaving = false
         state.shown = false
         state.item = item
+        home = nil
 
         let host = panel.contentView!
         host.layoutSubtreeIfNeeded()
@@ -851,6 +854,32 @@ final class GlassToastCenter {
         }
     }
 
+    /// The panel under a drag, `by` from where the toast stands. Let go far enough, it goes on
+    /// that way and closes (0.3 s, cubic-bezier(.32,.72,0,1)); else it is back in 0.45 s
+    /// (cubic-bezier(.22,1,.36,1)), as MOTION has them.
+    private func swipe(_ by: CGSize, ended: Bool) {
+        guard let panel else { return }
+        let home = home ?? panel.frame.origin
+        self.home = home
+        guard ended else {
+            panel.setFrameOrigin(NSPoint(x: home.x + by.width, y: home.y + by.height))
+            return
+        }
+        let away = abs(by.width) > 60 || by.height > 30
+        let to = !away ? home
+            : by.width != 0 ? NSPoint(x: home.x + (by.width > 0 ? 1.1 : -1.1) * panel.frame.width, y: home.y)
+            : NSPoint(x: home.x, y: home.y + panel.frame.height)
+        self.home = nil
+        if away { dismiss() }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = away ? 0.3 : 0.45
+            ctx.timingFunction = away ? CAMediaTimingFunction(controlPoints: 0.32, 0.72, 0, 1)
+                : CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+            // (The animator moves a window by `setFrame` alone; `setFrameOrigin` does nothing.)
+            panel.animator().setFrame(NSRect(origin: to, size: panel.frame.size), display: true)
+        }
+    }
+
     private func makePanel() -> NSPanel {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: Spec.width, height: 64),
                             styleMask: [.borderless, .nonactivatingPanel],
@@ -862,7 +891,9 @@ final class GlassToastCenter {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        let host = ToastHostingView(rootView: GlassToastView(state: state, close: { [weak self] in self?.dismiss() }))
+        let host = ToastHostingView(rootView: GlassToastView(
+            state: state, close: { [weak self] in self?.dismiss() },
+            swipe: { [weak self] by, ended in self?.swipe(by, ended: ended) }))
         host.wantsLayer = true
         panel.contentView = host
         return panel
@@ -876,15 +907,32 @@ final class GlassToastCenter {
 private struct GlassToastView: View {
     @ObservedObject var state: GlassToastCenter.State
     let close: () -> Void
+    let swipe: (_ by: CGSize, _ ended: Bool) -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var overCorner = false
+    /// Where on the screen a drag took hold.
+    @State private var grabbed: NSPoint?
+
+    /// A swipe goes one way: to a side, or up.
+    private func way(_ d: CGSize) -> CGSize {
+        abs(d.width) >= abs(d.height) ? CGSize(width: d.width, height: 0) : CGSize(width: 0, height: max(d.height, 0))
+    }
+
+    /// neutral-600, 300 on dark glass; under the pointer the strongest ink.
+    private func cornerInk(_ dark: Bool) -> Color {
+        dark ? Color(white: overCorner ? 1 : 0.83) : Color(white: overCorner ? 0.09 : 0.32)
+    }
 
     /// Dialog's spring: mass 1, stiffness 256, damping 19.2.
     private static let arrive = Animation.interpolatingSpring(mass: 1, stiffness: 256, damping: 19.2)
 
     var body: some View {
         if let item = state.item {
-            let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
-            let ink: Color = colorScheme == .dark ? .white : Color(white: 0.09)
+            let dark = colorScheme == .dark
+            // OPTICS `frame`: a frosted Card's corners and rim.
+            let shape = LGSquircle(cornerRadius: 22)
+            let ink: Color = dark ? .white : Color(white: 0.09)
             HStack(spacing: 12) {
                 icon(item.kind)
                     .frame(width: 20, height: 20)
@@ -914,51 +962,72 @@ private struct GlassToastView: View {
             .padding(.vertical, 12)
             .padding(.leading, 16)
             .padding(.trailing, 12)
-            .blur(radius: state.leaving ? 10 : 0)
+            .blur(radius: state.leaving && !reduceMotion ? 10 : 0)
+            .clipShape(shape)
             .background {
                 shape.fill(.clear)
                     .nativeGlass(in: shape, tintOpacity: 0.6,
                                  tint: colorScheme == .dark ? .black : .white,
                                  frosted: colorScheme != .dark)
                     .overlay(shape.fill(colorScheme == .dark ? GlassMaterial.smoke(0.6) : GlassMaterial.mist(0.6)))
-                    .overlay(shape.strokeBorder(colorScheme == .dark ? Color.white.opacity(0.79) : Color.black.opacity(0.08),
-                                                lineWidth: 0.3))
                     .shadow(color: .black.opacity(0.1), radius: 15, y: 10)
             }
-            .clipShape(shape)
+            .overlay { LGCardFrame(cornerRadius: 22) }
             .overlay(alignment: .topLeading) {
                 if state.hovering && !state.leaving {
                     Button(action: close) {
-                        Image(icon: "xmark")
-                            .font(.system(size: 7, weight: .bold))
-                            .foregroundStyle(Color(white: 0.38))
+                        ToastCross()
+                            .stroke(style: StrokeStyle(lineWidth: 2.75 * 10 / 24, lineCap: .round))
+                            .frame(width: 10, height: 10)
+                            .foregroundStyle(cornerInk(dark))
                             .frame(width: 22, height: 22)
-                            .background(Circle().fill(.white))
-                            .shadow(color: .black.opacity(0.12), radius: 3, y: 2)
+                            .background {
+                                Circle().fill(dark ? Color(white: 0.149) : .white)
+                                    .shadow(color: .black.opacity(dark ? 0.3 : 0.12), radius: 3, y: 2)
+                            }
+                            .overlay(Circle().inset(by: -0.5)
+                                .strokeBorder((dark ? Color.white.opacity(0.2) : .black.opacity(0.12)), lineWidth: 0.5))
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ToastPressStyle(scale: 0.92))
+                    .onHover { overCorner = $0 }
                     .offset(x: -6, y: -6)
                     .transition(.opacity)
                 }
             }
             .padding(8)
-            .scaleEffect(state.leaving ? 1.03 : (state.shown ? 1 : 0.8))
-            .opacity(state.leaving ? 0 : (state.shown ? 1 : 0))
+            .scaleEffect(reduceMotion ? 1 : state.leaving ? 1.03 : (state.shown ? 1 : 0.8))
             .animation(state.leaving ? .easeOut(duration: GlassToastCenter.Spec.leave) : Self.arrive,
                        value: state.shown)
+            // The fade has a time of its own: 0.2 s in, LEAVE's out.
+            .opacity(state.leaving ? 0 : (state.shown ? 1 : 0))
+            .animation(.easeOut(duration: state.leaving ? GlassToastCenter.Spec.leave : 0.2), value: state.shown)
             .animation(.easeOut(duration: GlassToastCenter.Spec.leave), value: state.leaving)
             .animation(.easeOut(duration: 0.15), value: state.hovering)
             .onHover { state.hovering = $0 }
-            .gesture(DragGesture(minimumDistance: 8).onEnded { value in
-                if abs(value.translation.width) > 60 || value.translation.height < -30 { close() }
-            })
+            // The toast goes along with the drag, and on the way it was thrown: its window
+            // moves, so the pointer is read from the screen.
+            .gesture(DragGesture(minimumDistance: 8)
+                .onChanged { _ in
+                    let now = NSEvent.mouseLocation
+                    let from = grabbed ?? now
+                    grabbed = from
+                    swipe(way(CGSize(width: now.x - from.x, height: now.y - from.y)), false)
+                }
+                .onEnded { _ in
+                    let now = NSEvent.mouseLocation
+                    let from = grabbed ?? now
+                    grabbed = nil
+                    swipe(way(CGSize(width: now.x - from.x, height: now.y - from.y)), true)
+                })
         }
     }
 
     @ViewBuilder
     private func icon(_ kind: GlassToastItem.Kind) -> some View {
         ZStack {
-            Circle().stroke(lineWidth: 2).opacity(0.35).padding(1.5)
+            // r 9 and a stroke of 2 in a 24 box, drawn 20 pt across.
+            Circle().stroke(lineWidth: 1.67).opacity(0.35).padding(2.5)
             Path { p in
                 if kind == .success {
                     p.move(to: CGPoint(x: 6.67, y: 10.42))
@@ -969,10 +1038,28 @@ private struct GlassToastView: View {
                     p.move(to: CGPoint(x: 12.5, y: 7.5)); p.addLine(to: CGPoint(x: 7.5, y: 12.5))
                 }
             }
+            // `glass-draw`: the check draws itself, 0.42 s after 0.12.
+            .trim(from: 0, to: kind == .success && !reduceMotion && !state.shown ? 0 : 1)
             .stroke(style: StrokeStyle(lineWidth: 1.67, lineCap: .round, lineJoin: .round))
+            .animation(state.shown ? .timingCurve(0.65, 0, 0.35, 1, duration: 0.42).delay(0.12) : nil, value: state.shown)
         }
     }
 }
+
+#if DEBUG
+/// Off-screen pictures: a toast where it stands.
+struct GlassToastStill: View {
+    let item: GlassToastItem
+    var hovering = false
+    var body: some View {
+        let state = GlassToastCenter.State()
+        state.item = item
+        state.shown = true
+        state.hovering = hovering
+        return GlassToastView(state: state, close: {}, swipe: { _, _ in }).frame(width: 376)
+    }
+}
+#endif
 
 /// glass-toast.tsx BUTTON + GlassToastAction: 32 pt tall, 14 pt in, 13 pt
 /// semibold, the toast's own colour at 10% (15% on hover), 97% when pressed.
@@ -998,10 +1085,22 @@ private struct ToastActionPill: View {
     }
 }
 
+/// The corner button's cross: `M6 6l12 12M18 6L6 18` in a 24 box.
+private struct ToastCross: Shape {
+    func path(in rect: CGRect) -> Path {
+        let k = rect.width / 24
+        var p = Path()
+        p.move(to: CGPoint(x: 6 * k, y: 6 * k)); p.addLine(to: CGPoint(x: 18 * k, y: 18 * k))
+        p.move(to: CGPoint(x: 18 * k, y: 6 * k)); p.addLine(to: CGPoint(x: 6 * k, y: 18 * k))
+        return p
+    }
+}
+
 private struct ToastPressStyle: ButtonStyle {
+    var scale: CGFloat = 0.97
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .scaleEffect(configuration.isPressed ? scale : 1)
             .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }

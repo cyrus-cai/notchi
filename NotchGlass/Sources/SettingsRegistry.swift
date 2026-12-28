@@ -226,7 +226,7 @@ private struct ActionShortcutSetting: AppSetting {
     let id = "action_shortcut"
     let section: AppSettingsSection = .shortcuts
     let titleKey = "shortcuts.title"
-    let hint: String? = "scope required: pin, new_chat, filter, picker, detach, dictate, or quote; value is chord (e.g. command+shift+c) or default"
+    let hint: String? = "scope required: pin, new_chat, filter, picker, detach, dictate, quote, or sidebar; value is chord (e.g. command+shift+c) or default"
     let kind: AppSettingKind = .chord
     let defaultsKeys: [String] = ["appShortcuts"]
 
@@ -247,7 +247,7 @@ private struct ActionShortcutSetting: AppSetting {
     ) throws -> PreparedAppSetting {
         guard let scope, let action = AppShortcutAction.parse(scope) else {
             throw AppSettingValidationError.message(
-                "action_shortcut requires scope=pin, new_chat, filter, picker, detach, dictate, or quote.")
+                "action_shortcut requires scope=pin, new_chat, filter, picker, detach, dictate, quote, or sidebar.")
         }
         let dedup = "\(id)[\(action.token)]"
         if ["default", "reset", "restore"].contains(SettingsRegistry.token(value)) {
@@ -1118,7 +1118,7 @@ enum SettingsRegistry {
         ),
         ScalarAppSetting(
             id: "copy_sense",
-            section: .chat,
+            section: .memory,
             titleKey: "general.copySense",
             kind: .bool,
             defaultsKeys: ["copySenseEnabled"],

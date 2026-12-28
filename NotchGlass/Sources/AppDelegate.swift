@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Bumped per scheduled check, so a newer one retires the older follow-ups.
     private var fullScreenUpdateGeneration = 0
     private var fullScreenPoll: Timer?
-    private var displayAsleep = false
+    private var screenPresenceObserver: AnyCancellable?
     /// Retains the explicit Dot Dock artwork. AppKit's default tile can re-read
     /// the bundle icon after an accessory app becomes regular, so Dot owns the
     /// tile content directly; Original removes the view and restores default
@@ -627,7 +627,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // Switching from `.accessory` to `.regular` does a synchronous
                     // Dock / WindowServer handshake; defer it past the window's
                     // reveal so it does not hold the animation back.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                         guard WorkspaceWindowController.shared.isVisible else { return }
                         // The user may have gone to another app since: then
                         // the Dock tile appears without taking it back.
@@ -643,15 +643,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.applyDockIconVisibility()
             }
         }
-        WorkspaceWindowController.shared.onWillTakeConversation = { [weak self] in
-            guard let self, self.model.open, let active = self.model.activeDisplay,
-                  self.cornerDisplays.contains(active),
-                  !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-            self.dissolveCorner(active)
+        WorkspaceWindowController.shared.handoffSource = { [weak self] in
+            guard let self else { return .init(card: nil, body: nil, rest: { $0.frame }, leave: { _ in }) }
+            let active = self.model.open ? self.model.activeDisplay : nil
+            var body = active.flatMap { self.model.islandScreenRect(on: $0) }
+            let panel = active.flatMap { self.cornerDisplays.contains($0) ? self.panels[$0] : nil }
+            let card = body != nil && panel?.isVisible == true ? panel : nil
+            // The chat's column is empty beside its bubbles.
+            if card != nil, MenuBarChat.takesOver(self.model) { body?.size.width = MenuBarChat.cardComposerWidth }
+            return .init(card: card, body: body,
+                         rest: { [weak self] in self?.restingPlace(on: $0) ?? $0.frame },
+                         leave: { [weak self] gone in
+                guard let self, let active, let card,
+                      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+                if gone {
+                    card.orderOut(nil)
+                    self.model.cardLeft.send()
+                } else {
+                    self.dissolveCorner(active)
+                }
+            })
         }
         model.onCardDrag = { [weak self] ended in self?.dragCard(ended: ended) }
         model.onCardPositionReset = { [weak self] in self?.resetCardPosition() }
         model.cardMoved = { [weak self] in self?.cardOffset != .zero }
+        model.cardOrigin = { [weak self] window in
+            guard let self, let screen = window.screen else { return nil }
+            return self.menuBar?.cardOrigin(on: screen, barHeight: Self.menuBarHeight(of: screen))
+        }
+        model.onCardLaunch = { [weak self] in self?.menuBar?.cardLaunched() }
+        model.onCardFolding = { [weak self] in self?.menuBar?.cardFolding() }
+        model.onCardLanding = { [weak self] in self?.menuBar?.cardLanded() }
         model.cardAnchored = { [weak self] in
             guard let self, let id = self.model.activeDisplay else { return false }
             return self.anchoredCorners.contains(id)
@@ -1296,26 +1318,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             selector: #selector(fullScreenStateMaybeChanged(_:)),
             name: NSWorkspace.didActivateApplicationNotification,
             object: nil)
-        workspaceCenter.addObserver(
-            self,
-            selector: #selector(handleDisplaySleep(_:)),
-            name: NSWorkspace.willSleepNotification,
-            object: nil)
-        workspaceCenter.addObserver(
-            self,
-            selector: #selector(handleDisplaySleep(_:)),
-            name: NSWorkspace.screensDidSleepNotification,
-            object: nil)
-        workspaceCenter.addObserver(
-            self,
-            selector: #selector(handleDisplayWake(_:)),
-            name: NSWorkspace.didWakeNotification,
-            object: nil)
-        workspaceCenter.addObserver(
-            self,
-            selector: #selector(handleDisplayWake(_:)),
-            name: NSWorkspace.screensDidWakeNotification,
-            object: nil)
+        screenPresenceObserver = ScreenPresence.shared.changes
+            .dropFirst()
+            .sink { [weak self] away in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if !away { self.updateFullScreenHiding() }
+                    self.syncFullScreenPoll(isOpen: self.model.open)
+                }
+            }
         // The Settings → General "Hide in full screen" toggle re-evaluates now.
         NotificationCenter.default.addObserver(
             forName: .hideNotchInFullscreenChanged,
@@ -1351,6 +1362,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.syncService()
+                if !LicenseLock.isLocked {
+                    ChatLoopManager.shared.licenseUnlocked()
+                    self?.model.resumeInterruptedAskRounds()
+                }
             }
         }
 
@@ -2224,7 +2239,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isRequired: { [weak self] in
                 self?.cornerDisplays.contains { $0 != NotchModel.menuBarCardDisplay } ?? false
             },
-            activity: { [weak self] in self?.model.menuBarActivity ?? .none }
+            activity: { [weak self] in self?.model.menuBarActivity ?? .none },
+            work: { [weak self] in self?.model.menuBarWork ?? .none },
+            answerFinishedAt: { [weak self] in self?.model.answerFinishedAt }
         ))
         menuBar?.apply()
         menuBarBusyObserver = Publishers.CombineLatest3(
@@ -2485,16 +2502,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Where the Notchi window pours out of on `screen` when the card is not
+    /// open: the notch, else the menu bar icon.
+    private func restingPlace(on screen: NSScreen) -> NSRect {
+        let bar = Self.menuBarHeight(of: screen)
+        let icon = menuBar?.cardOrigin(on: screen, barHeight: bar).map {
+            NSRect(x: $0.icon.minX - 4, y: screen.frame.maxY - bar, width: $0.icon.width + 8, height: bar)
+        }
+        let notch = screen.displayID.flatMap { id in
+            cornerDisplays.contains(id) || panels[id]?.isVisible != true ? nil : model.restingNotchScreenRect(on: id)
+        }
+        let middle = NSRect(x: screen.frame.midX - 60, y: screen.frame.maxY - bar, width: 120, height: bar)
+        return notch ?? icon ?? middle
+    }
+
     /// The corner panels dissolving into the Notchi window. The token tells a
     /// finished dissolve from one a reopen has cancelled.
     private var dissolving: [CGDirectDisplayID: UUID] = [:]
     private static let dissolveKey = "workspaceHandoff"
 
-    /// The card leaves for the Notchi window: it blurs and fades where it is.
+    /// The card leaves for a Notchi window that is already up: it blurs and
+    /// fades where it is. One that opens grows out of it (`WindowGenie`).
     /// Runs on the content's layer in the render server, and is committed at
     /// once, so it plays while the main thread builds the window.
     private func dissolveCorner(_ id: CGDirectDisplayID) {
-        guard dissolving[id] == nil, let panel = panels[id], panel.isVisible else { return }
+        guard !WorkspaceWindowController.shared.carriesCard,
+              dissolving[id] == nil, let panel = panels[id], panel.isVisible else { return }
         let token = UUID()
         dissolving[id] = token
         panel.contentView?.wantsLayer = true
@@ -2533,6 +2566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, self.dissolving[id] == token else { return }
             self.panels[id]?.orderOut(nil)
             self.cancelDissolve(id, animated: false)
+            self.model.cardLeft.send()
         }
     }
 
@@ -2571,7 +2605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Core Animation's own blur, which the render server draws. A Core Image
     /// filter on a layer would move the whole window's drawing into this
     /// process. Nil if the class is missing: the card then only fades.
-    private static func gaussianBlur(named name: String) -> NSObject? {
+    static func gaussianBlur(named name: String) -> NSObject? {
         let make = NSSelectorFromString("filterWithType:")
         guard let type = NSClassFromString("CAFilter") as? NSObject.Type, type.responds(to: make),
               let filter = type.perform(make, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject
@@ -2592,6 +2626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let shows = isOpen && (active == id
                 || (active == nil && id != NotchModel.menuBarCardDisplay))
             if shows {
+                WorkspaceWindowController.shared.returnCard()
                 cancelDissolve(id, animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
                 if !panel.isVisible {
                     cornerFlight.stop()
@@ -2644,8 +2679,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// glass behind the card does not follow.
     private func slideCorner(_ id: CGDirectDisplayID, out: Bool) {
         guard let panel = panels[id], let frame = cornerFrame(id, out: out) else { return }
-        // Under the menu bar icon the window stays put: the chat unfolds down
-        // out of the icon and folds back up into it (`MenuBarChat`).
+        // Under the menu bar icon the window stays put: the chat flies out of
+        // the icon and back into it (`CardFold`).
         if anchoredCorners.contains(id) {
             cornerFlight.stop()
             if panel.frame.origin != frame.origin { panel.setFrame(frame, display: false) }
@@ -2744,27 +2779,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// Hide (order out) the panels whose screen is currently covered by a
-    /// full-screen app, and restore the rest — the behaviour behind the Settings →
-    /// General "Hide in full screen" toggle. Scoped to *virtual-notch* screens
-    /// (`safeAreaInsets.top <= 0`): the built-in display's hardware notch is
-    /// physical and always present, so its island never hides here; only the drawn
-    /// notch on external / non-notched screens, which would otherwise float over
-    /// full-screen video like a smudge, steps aside. Idempotent — it only touches a
-    /// panel whose visibility actually needs to change.
-    @objc private func handleDisplaySleep(_ note: Notification) {
-        displayAsleep = true
-        syncFullScreenPoll(isOpen: model.open)
-    }
-
-    @objc private func handleDisplayWake(_ note: Notification) {
-        displayAsleep = false
-        updateFullScreenHiding()
-        syncFullScreenPoll(isOpen: model.open)
-    }
-
     /// Run the 1.5s page-fullscreen fallback poll only when there is actual
-    /// demand: the setting is enabled, the panel is closed, displays are awake,
+    /// demand: the setting is enabled, the panel is closed, someone can see the screen,
     /// and at least one virtual-notch display exists. Stops the timer completely
     /// otherwise so resting on a built-in notched MacBook or while asleep
     /// incurs zero WindowServer IPC.
@@ -2775,7 +2791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else { return false }
             return screen.safeAreaInsets.top <= 0
         }
-        let needed = HideNotchInFullscreen.isEnabled && !isOpen && !displayAsleep && hasVirtualNotch
+        let needed = HideNotchInFullscreen.isEnabled && !isOpen && !ScreenPresence.shared.away && hasVirtualNotch
         if needed {
             guard fullScreenPoll == nil else { return }
             let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -2793,6 +2809,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Hide (order out) the panels whose screen is currently covered by a
+    /// full-screen app, and restore the rest — the behaviour behind the Settings →
+    /// General "Hide in full screen" toggle. Scoped to *virtual-notch* screens
+    /// (`safeAreaInsets.top <= 0`): the built-in display's hardware notch is
+    /// physical and always present, so its island never hides here; only the drawn
+    /// notch on external / non-notched screens, which would otherwise float over
+    /// full-screen video like a smudge, steps aside. Idempotent — it only touches a
+    /// panel whose visibility actually needs to change.
     private func updateFullScreenHiding() {
         let enabled = HideNotchInFullscreen.isEnabled
         for (id, panel) in panels where !cornerDisplays.contains(id) {
@@ -3036,7 +3060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// can route this target all the way to its gesture because no ancestor has
     /// to accept an out-of-bounds hit first.
     private struct TopEdgeClickTarget: View {
-        @ObservedObject var model: NotchModel
+        @IslandObserved var model: NotchModel
         let displayID: CGDirectDisplayID
 
         private var armed: Bool {

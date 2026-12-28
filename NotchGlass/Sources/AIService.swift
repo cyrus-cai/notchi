@@ -516,13 +516,12 @@ after your final tool call. Text you write in the same message as any later \
 tool call is not shown to them, so say nothing about your process between \
 calls and put everything they need in that last message. Don't repeat the \
 opening sentence there; start with the result. When a tool accepts an \
-`activity` field, fill it with one short, natural sentence spoken directly \
-to the user in their language, saying what you're about to look up or work \
-through (e.g. "我查一下 A3426 是什么型号", "我先逐个对比一下这几家的价格和限制", \
-"Let me check what model A3426 is", "I'll compare the pricing and limits for \
-these"). Sound like a person talking to them in chat, not a stiff status log \
-("我在查…", "正在查…", "Checking…"). Name the actual subject so it isn't a bare \
-placeholder, and never paste raw shell commands or file paths there.
+`activity` field, fill it with a status label in the user's language saying \
+what the call does: 5 to 8 characters in Chinese, Japanese or Korean and never \
+more than 10 ("查 A3426 型号", "对比各家价格"), 2 to 3 words elsewhere and \
+never more than 20 letters ("A3426 model", "Comparing prices"). Start with the \
+verb, name the actual subject, and leave out "我", "一下", "正在" and "Let me". \
+A longer label is not shown. Never paste raw shell commands or file paths there.
 
 What you write for the user — a reply, a page, a loop update — is the result, \
 not a report on your work. The user wants to know what is true now and what, \
@@ -961,7 +960,7 @@ instead of moving one.
     (["schedule_action"], """
 - Something to do or undo later on this Mac ("mute for an hour, then unmute") \
 → do the first part with run_shell and schedule the second with \
-schedule_action. Say it runs only while the app stays open.
+schedule_action. "取消刚才定的" → schedule_action cancel=true.
 """),
     (["mail"], """
 - The user's email → mail (codes, unread, search, read). One mail call at a \
@@ -997,7 +996,7 @@ to remember their favorite channels, save the handles in memory so later asks li
 "看看频道" can read them all at once.
 """),
     (["text_agent"], """
-- Quest or Instinct, the user's AI agents in Messages ("让 Instinct 打电话订位", "问问 Quest") → text_agent action=ask, never send_message or run_shell. A phone call or errand in the world that no other tool can do → hand it to instinct the same way and tell the user you did. Report what the agent replied; with no reply yet, say it is working and read later.
+- Connected iMessage AI agents (Quest, Instinct, Grok, or any custom connected endpoint) share one real Messages thread with the user and Notchi → use text_agent (never send_message or run_shell). When the user names one, or a Jev routing hint / connected-agent status shows an active thread or learned delegation fit, call text_agent action=ask (or action=history/read to check their context). Use action=connect to register any new iMessage bot handle, action=list to inspect learned routing rules, and action=correct_rule when the user says not to route a kind of task to an agent. Report only what the agent actually replied; with no reply yet, say it is working and read later.
 """),
     (["wifi_status"], """
 - Which Wi-Fi network, signal strength → wifi_status.
@@ -1231,6 +1230,7 @@ func notchSystemPromptDated(customInstructions: String? = nil,
     // each user message; this line says what to do with it. Same text every day,
     // so it stays above the date and inside the cached prefix.
     prompt += "\n\n" + sentTimeStance
+    prompt += "\n\n" + offerStance
     prompt += "\n\n" + newestMessageStance
     prompt += "\n\n" + replyLanguageStance
     if let provider { prompt += "\n\n" + modelIdentityStance(provider: provider) }
@@ -1293,7 +1293,21 @@ time they were sent and the message's ref (for react_to_message); the newest one
 answers may be days old: "today", "tomorrow", "now" or "this holiday" in them \
 refer to when they were said, not to today. Work out dates from the date below \
 and the newest message's time, not from what earlier turns said.
+A line like [App event at …] opens a notice from the app, not a message: the user wrote \
+nothing and is not showing you anything. Deal with what the notice is about and nothing else.
+Write a deadline as the date and time on the user's own clock. When the source gives it on \
+another place's clock ("Dec 31, 11:59 pm PST"), convert it with current_datetime (moment and \
+time_zone) when you have the tool, and do not copy the source's date.
 \(writtenTimeStance)
+"""
+
+/// On 2026-12-24 a free sandbox was reported as "注册后创建一个 sandbox 即可" from the
+/// help pages alone; signing up for the user then stopped at a phone check.
+let offerStance = """
+Say an offer, trial or free plan can be claimed directly only when you opened the page where it \
+is claimed or signed up for. A help article, a price page or someone's post tells what is \
+offered, not what the sign-up asks for: when those are all you read, say in a few words that \
+you have not seen the sign-up steps.
 """
 
 /// How to read the `[written …]` stamp `WrittenDates` puts on stored text.
@@ -5005,8 +5019,8 @@ enum ModelRatings {
     }
 
     /// A tidy display name from an id: drop the `vendor/` prefix and the `:free`
-    /// suffix, then capitalize the first letter (`opus` → "Opus", `gpt-5.5` →
-    /// "Gpt-5.5") so every model name leads with a capital. The one non-id entry —
+    /// suffix, then write it the vendor's way (`brandedName`), or capitalize the
+    /// first letter (`opus` → "Opus") for a family not known. The one non-id entry —
     /// OpenRouter's free auto-router — gets its product name instead of the bare
     /// slug remainder ("free"). Ids that hide they are the current generation
     /// (see `labeledName`) get `-latest` written in, not a version number.
@@ -5015,7 +5029,35 @@ enum ModelRatings {
         if id == "openrouter/free" { return "Auto Router (Free)" }
         if let labeled = labeledName(for: id) { return labeled }
         let s = slug(from: id)
-        return s.prefix(1).uppercased() + s.dropFirst()
+        return brandedName(for: s) ?? s.prefix(1).uppercased() + s.dropFirst()
+    }
+
+    /// Families whose names the vendor writes with capitals or spaces an id
+    /// leaves out, with the separator the vendor puts between the words.
+    private static let brands: [String: (name: String, separator: String)] = [
+        "deepseek": ("DeepSeek", " "), "claude": ("Claude", " "), "gemini": ("Gemini", " "),
+        "kimi": ("Kimi", " "), "grok": ("Grok", " "), "mimo": ("MiMo", " "),
+        "gpt": ("GPT", " "), "glm": ("GLM", "-"), "minimax": ("MiniMax", "-"),
+    ]
+
+    /// `deepseek-v4.1-flash` → "DeepSeek V4.1 Flash", `claude-opus-4-8` →
+    /// "Claude Opus 4.8", `gpt-5.4-mini` → "GPT-5.4 Mini", `glm-5.3-flash` →
+    /// "GLM-5.3-Flash". nil for a family not listed.
+    private static func brandedName(for slug: String) -> String? {
+        var parts = slug.split(separator: "-").map(String.init)
+        guard parts.count > 1, let brand = brands[parts[0].lowercased()] else { return nil }
+        parts.removeFirst()
+        var words: [String] = []
+        for part in parts {
+            // An id writes a version's dot as a dash; a date is longer than two digits.
+            if let last = words.last, last.count <= 2, part.count <= 2, Int(last) != nil, Int(part) != nil {
+                words[words.count - 1] = last + "." + part
+            } else {
+                words.append(part == "oss" ? part : part.prefix(1).uppercased() + part.dropFirst())
+            }
+        }
+        let first = brand.name == "GPT" ? "-" : brand.separator
+        return brand.name + first + words.joined(separator: brand.separator)
     }
 
     /// Last path segment, no `:suffix` — the bit `prettyName` capitalizes.
@@ -5032,7 +5074,7 @@ enum ModelRatings {
     static func labeledName(for id: String) -> String? {
         switch slug(from: id) {
         case "deepseek-flash", "deepseek-v4-flash":
-            return "Deepseek-flash-latest"
+            return "DeepSeek Flash Latest"
         default:
             return nil
         }

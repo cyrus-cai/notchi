@@ -175,6 +175,24 @@ struct MacControlTool: VisualTool {
     }
 
     private func perform(_ input: [String: Any], images: MacControlImages?) async throws -> String {
+        try await acting { try await run(input, images: images) }
+    }
+
+    /// Keeps Esc and its hint on for the whole of `work`: every step of a
+    /// drive and every confirmation it waits for.
+    private func acting<T>(_ work: () async throws -> T) async rethrows -> T {
+        await MacControlSession.shared.actionBegan(answerID)
+        do {
+            let out = try await MacControlDOM.$answer.withValue(answerID) { try await work() }
+            await MacControlSession.shared.actionEnded(answerID)
+            return out
+        } catch {
+            await MacControlSession.shared.actionEnded(answerID)
+            throw error
+        }
+    }
+
+    private func run(_ input: [String: Any], images: MacControlImages?) async throws -> String {
         guard AXIsProcessTrusted() else {
             await MacControlPermission.requestIfNeeded()
             return """
@@ -403,8 +421,10 @@ struct MacControlTool: VisualTool {
         guard MacControlSession.shared.isGranted(bundle) else { return nil }
         let display = app.localizedName ?? bundle
         let pid = app.processIdentifier
+        guard !Task.isCancelled else { return nil }
         let g = await MacControlGather.gather(pid: pid, bundle: app.bundleIdentifier, window: nil,
                                               picture: picture, wantsTarget: true)
+        guard !Task.isCancelled else { return nil }
         guard g.snapshot.note == nil, Self.windowRefusal(app: app, snapshot: g.snapshot) == nil,
               !g.lines.isEmpty else { return nil }
         let question = MacControlLocate.Question(
@@ -412,15 +432,17 @@ struct MacControlTool: VisualTool {
             app: display, window: g.snapshot.windowTitle ?? "", elements: g.lines, previous: nil,
             text: Array(g.snapshot.texts.prefix(80)), message: request)
         guard let v = await NoNoAccount.shared.locate(question),
+              !Task.isCancelled,
               (v.asksClick ?? 0) >= MacControlLocate.minAsksClick,
               (v.present ?? 0) >= MacControlLocate.minPresent,
               (v.confidence ?? 0) >= MacControlLocate.minConfidence,
               let n = v.index, let source = g.sources[n],
               let line = g.lines.first(where: { $0.n == n })?.line,
               case .success(let step) = MacControlStep.parse(["do": "click", "target": request]) else { return nil }
+        guard !Task.isCancelled else { return nil }
         await MacControlSession.shared.arm(answerID: answerID, app: display, stop: stop)
-        guard case .success = try? await act(step, on: source, line: line, display: display,
-                                             pid: pid, bundle: app.bundleIdentifier) else {
+        guard case .success = try? await acting({ try await act(step, on: source, line: line, display: display,
+                                                                pid: pid, bundle: app.bundleIdentifier) }) else {
             await MacControlCursor.settle()
             return nil
         }
@@ -522,17 +544,29 @@ final class MacControlSession: @unchecked Sendable {
     private var stopped: Set<UUID> = []
     private var postedEscapeAt = Date.distantPast
 
+    /// An answer controlling an app: the app the hint names and how Esc stops
+    /// the answer.
+    private struct Control {
+        let answer: UUID
+        let app: String
+        let stop: @Sendable () async -> Void
+    }
+
     // Main thread only.
     private var monitor: Any?
     private var idle: DispatchWorkItem?
-    private var armedAnswer: UUID?
-    private var stopArmed: (@Sendable () async -> Void)?
+    /// The answers controlling an app, the latest last. Esc stops all of them.
+    private var controls: [Control] = []
+    /// The calls each answer has running, waits for a confirmation included.
+    private var actions: [UUID: Int] = [:]
 
     /// How long the Esc watch, the indicator and Notchi's pointer stay after
     /// the last action when the answer has not ended: a backstop, since the end
     /// of the answer (`answerEnded`) normally puts them away. Longer than a slow
-    /// model round, so the pointer does not fly home between two actions.
-    private static let linger: TimeInterval = 60
+    /// model round, so the pointer does not fly home between two actions. It
+    /// counts only while no action runs: one drive takes minutes, and a
+    /// confirmation waits up to two.
+    var linger: TimeInterval = 60
 
     func remember(_ map: [Int: AXUIElement], pid: pid_t) {
         lock.lock(); defer { lock.unlock() }
@@ -604,43 +638,78 @@ final class MacControlSession: @unchecked Sendable {
     /// Shows the indicator and watches for Esc until the actions stop.
     func arm(answerID: UUID, app: String, stop: @escaping @Sendable () async -> Void) async {
         await MainActor.run {
-            armedAnswer = answerID
-            stopArmed = stop
-            // The capsule shows only while the card is closed: an open card
-            // holds the pointer itself (`ComputerPointerDock`).
-            ComputerPointerDock.shared.controlStarted(reason: L("macControl.escHint"),
-                                                      label: L("macControl.indicator", app))
+            controls.removeAll { $0.answer == answerID }
+            controls.append(Control(answer: answerID, app: app, stop: stop))
+            showHint()
             if monitor == nil {
                 monitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
                     guard event.keyCode == UInt16(kVK_Escape) else { return }
                     MainActor.assumeIsolated { self?.escapePressed() }
                 }
             }
-            idle?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                MainActor.assumeIsolated { self?.disarm() }
-            }
-            idle = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.linger, execute: work)
+            expireWhenIdle()
         }
     }
 
-    /// The answer that was controlling an app has ended (finished, failed or
-    /// stopped): Notchi's pointer flies home and the capsule goes.
     @MainActor
-    func answerEnded(_ answerID: UUID) {
-        guard armedAnswer == answerID else { return }
-        disarm()
+    private func showHint() {
+        guard let app = controls.last?.app else { return }
+        // The capsule shows only while the card is closed: an open card
+        // holds the pointer itself (`ComputerPointerDock`).
+        ComputerPointerDock.shared.controlStarted(reason: L("macControl.escHint"),
+                                                  label: L("macControl.indicator", app))
     }
 
     @MainActor
-    private func escapePressed() {
-        guard !postedEscapeRecently(), let answer = armedAnswer else { return }
-        lock.lock(); stopped.insert(answer); lock.unlock()
-        let stop = stopArmed
-        disarm()
-        if let stop { Task { await stop() } }
+    func actionBegan(_ answerID: UUID) {
+        actions[answerID, default: 0] += 1
+        expireWhenIdle()
     }
+
+    @MainActor
+    func actionEnded(_ answerID: UUID) {
+        let left = (actions[answerID] ?? 1) - 1
+        actions[answerID] = left > 0 ? left : nil
+        expireWhenIdle()
+    }
+
+    /// Starts the time to `disarm` over; no time runs during an action.
+    @MainActor
+    private func expireWhenIdle() {
+        idle?.cancel()
+        idle = nil
+        guard !controls.isEmpty, !controls.contains(where: { actions[$0.answer] != nil }) else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.disarm() }
+        }
+        idle = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + linger, execute: work)
+    }
+
+    /// The answer that was controlling an app has ended (finished, failed or
+    /// stopped): Notchi's pointer flies home and the capsule goes, unless
+    /// another answer still controls an app.
+    @MainActor
+    func answerEnded(_ answerID: UUID) {
+        guard controls.contains(where: { $0.answer == answerID }) else { return }
+        controls.removeAll { $0.answer == answerID }
+        guard !controls.isEmpty else { return disarm() }
+        showHint()
+        expireWhenIdle()
+    }
+
+    @MainActor
+    func escapePressed() {
+        guard !postedEscapeRecently(), !controls.isEmpty else { return }
+        lock.lock(); stopped.formUnion(controls.map(\.answer)); lock.unlock()
+        let stops = controls.map(\.stop)
+        disarm()
+        for stop in stops { Task { await stop() } }
+    }
+
+    /// Esc is watched for and its hint is up.
+    @MainActor
+    var isArmed: Bool { !controls.isEmpty && ComputerPointerDock.shared.localActive }
 
     @MainActor
     private func disarm() {
@@ -648,8 +717,7 @@ final class MacControlSession: @unchecked Sendable {
         idle = nil
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
-        armedAnswer = nil
-        stopArmed = nil
+        controls = []
         ComputerPointerDock.shared.controlEnded()
         MacControlCursor.shared.goHome()
         ScreenWatchIndicator.shared.finish(after: 0.6)
@@ -1878,7 +1946,12 @@ enum MacControlMatch {
     }
 
     static func find(_ template: CGImage, in image: CGImage) -> Hit? {
-        let d = coarse
+        // Spatial convolution (`vDSP_imgfir`) is O(w·h·tw·th). Scale the coarse
+        // stride up for large screenshots so the kernel stays ~40×40 instead of
+        // burning minutes on a full-page attachment (2026-12-28: 1194×1260 took
+        // 137s and froze `firstOutputGate`).
+        let templateArea = Double(max(1, template.width) * max(1, template.height))
+        let d = max(coarse, Int(ceil((templateArea / 1600.0).squareRoot())))
         let w = image.width / d, h = image.height / d
         guard w > 8, h > 8, let pixels = gray(image, width: w, height: h) else { return nil }
         // Integral images of the pixels and their squares.
@@ -1898,12 +1971,14 @@ enum MacControlMatch {
         var scale = 0.4
         var corr = [Float](repeating: 0, count: w * h)
         while scale <= 2.5 {
+            if Task.isCancelled { return nil }
             defer { scale *= 1.12 }
             var tw = Int((Double(template.width) * scale / Double(d)).rounded())
             var th = Int((Double(template.height) * scale / Double(d)).rounded())
             if tw % 2 == 0 { tw -= 1 }
             if th % 2 == 0 { th -= 1 }
-            guard tw >= 7, th >= 7, tw < w, th < h, var t = gray(template, width: tw, height: th) else { continue }
+            guard tw >= 7, th >= 7, tw < w, th < h, tw * th <= 6400,
+                  var t = gray(template, width: tw, height: th) else { continue }
             let k = tw * th
             var mean: Float = 0
             vDSP_meanv(t, 1, &mean, vDSP_Length(k))
@@ -1936,26 +2011,34 @@ enum MacControlMatch {
                 }
             }
         }
-        guard let best else { return nil }
+        guard let best, !Task.isCancelled else { return nil }
         // The coarse scale steps are 12% apart; screenshots are usually at
         // 0.5×, 1× or 2× of the screen.
         var scales = [0.93, 0.965, 1, 1.035, 1.07].map { best.scale * $0 }
         scales += [0.5, 1, 2].filter { abs($0 / best.scale - 1) < 0.13 }
-        return scales.compactMap { refine(template, in: image, x: best.x * d + d / 2, y: best.y * d + d / 2, scale: $0) }
-            .max { $0.score < $1.score }
+        return scales.compactMap {
+            refine(template, in: image, x: best.x * d + d / 2, y: best.y * d + d / 2, scale: $0, coarseStride: d)
+        }.max { $0.score < $1.score }
     }
 
     /// The coarse pass blurs detail away, so a busy background can score
     /// close to a true match there. This scores the best spot again at full
-    /// resolution, a few pixels around it.
-    static func refine(_ template: CGImage, in image: CGImage, x: Int, y: Int, scale: Double) -> Hit? {
-        let tw = max(3, Int((Double(template.width) * scale).rounded()))
-        let th = max(3, Int((Double(template.height) * scale).rounded()))
-        let r = coarse * 2
-        let left = x - tw / 2 - r, top = y - th / 2 - r
+    /// resolution (or lightly downsampled for large templates), a few pixels around it.
+    static func refine(_ template: CGImage, in image: CGImage, x: Int, y: Int, scale: Double,
+                       coarseStride: Int = coarse) -> Hit? {
+        guard !Task.isCancelled else { return nil }
+        let fullW = max(3, Int((Double(template.width) * scale).rounded()))
+        let fullH = max(3, Int((Double(template.height) * scale).rounded()))
+        let rd = max(1, Int(ceil((Double(fullW * fullH) / 40_000.0).squareRoot())))
+        let tw = max(3, fullW / rd)
+        let th = max(3, fullH / rd)
+        let r = rd == 1 ? coarse * 2 : max(2, min(8, (coarseStride + rd - 1) / rd))
+        let rFull = r * rd
+        let left = x - fullW / 2 - rFull, top = y - fullH / 2 - rFull
+        let rwFull = fullW + 2 * rFull, rhFull = fullH + 2 * rFull
         let rw = tw + 2 * r, rh = th + 2 * r
-        guard left >= 0, top >= 0, left + rw <= image.width, top + rh <= image.height,
-              let region = image.cropping(to: CGRect(x: left, y: top, width: rw, height: rh)),
+        guard left >= 0, top >= 0, left + rwFull <= image.width, top + rhFull <= image.height,
+              let region = image.cropping(to: CGRect(x: left, y: top, width: rwFull, height: rhFull)),
               let p = gray(region, width: rw, height: rh), var t = gray(template, width: tw, height: th) else { return nil }
         let k = tw * th
         var mean: Float = 0
@@ -1969,6 +2052,7 @@ enum MacControlMatch {
         var best: (score: Double, x: Int, y: Int)?
         var window = [Float](repeating: 0, count: k)
         for oy in 0...(2 * r) {
+            if Task.isCancelled { return nil }
             for ox in 0...(2 * r) {
                 for row in 0..<th {
                     let start = (oy + row) * rw + ox
@@ -1987,7 +2071,8 @@ enum MacControlMatch {
             }
         }
         guard let best else { return nil }
-        return Hit(center: CGPoint(x: left + best.x + tw / 2, y: top + best.y + th / 2), score: best.score)
+        return Hit(center: CGPoint(x: left + best.x * rd + fullW / 2, y: top + best.y * rd + fullH / 2),
+                   score: best.score)
     }
 }
 
@@ -2014,19 +2099,36 @@ enum MacControlDOM {
     ]
     static let safari: Set<String> = ["com.apple.Safari", "com.apple.SafariTechnologyPreview"]
 
-    private static let unavailableLock = NSLock()
-    private static var unavailableBundles: Set<String> = []
+    /// The answer Notchi is working on (`MacControlTool.acting`).
+    @TaskLocal static var answer: UUID?
+
+    /// Browsers whose page scripting failed, each with the answer it failed
+    /// in. The rest of that answer does without, so its steps do not each wait
+    /// for the timeout; the next answer tries again.
+    private struct Failure: Equatable { let bundle: String; let answer: UUID? }
+    private static let failureLock = NSLock()
+    private static var failures: [Failure] = []
 
     static func supports(_ bundle: String?) -> Bool {
-        guard let bundle else { return false }
-        let blocked = unavailableLock.withLock { unavailableBundles.contains(bundle) }
-        guard !blocked else { return false }
+        guard let bundle, !failed(bundle, in: answer) else { return false }
         return chromium.contains(bundle) || safari.contains(bundle)
     }
 
-    private static func markUnavailable(_ bundle: String) {
-        unavailableLock.withLock { _ = unavailableBundles.insert(bundle) }
+    private static func failed(_ bundle: String, in answer: UUID?) -> Bool {
+        failureLock.withLock { failures.contains(Failure(bundle: bundle, answer: answer)) }
     }
+
+    private static func markFailed(_ bundle: String, in answer: UUID?) {
+        failureLock.withLock {
+            failures.append(Failure(bundle: bundle, answer: answer))
+            if failures.count > 32 { failures.removeFirst() }
+        }
+    }
+
+    #if DEBUG
+    /// Stands in for the browser in `FeatureSelfCheck`; nil is an error.
+    nonisolated(unsafe) static var checkBrowser: (@Sendable (String) -> String?)?
+    #endif
 
     /// Whether Notchi may already send the browser Apple Events, without asking.
     static func automationAllowed(_ bundle: String) -> Bool {
@@ -2048,11 +2150,21 @@ enum MacControlDOM {
         } else {
             source = "with timeout of 3 seconds\ntell application id \"\(bundle)\" to execute active tab of front window javascript \"\(code)\"\nend timeout"
         }
+        let answer = answer
         return await withCheckedContinuation { cont in
             queue.async {
+                // A script queued behind the one that failed does not try again.
+                guard !failed(bundle, in: answer) else { return cont.resume(returning: nil) }
+                #if DEBUG
+                if let checkBrowser {
+                    let result = checkBrowser(js)
+                    if result == nil { markFailed(bundle, in: answer) }
+                    return cont.resume(returning: result)
+                }
+                #endif
                 var error: NSDictionary?
                 let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
-                if error != nil { markUnavailable(bundle) }
+                if error != nil { markFailed(bundle, in: answer) }
                 cont.resume(returning: error == nil ? result?.stringValue : nil)
             }
         }
@@ -2193,14 +2305,143 @@ enum MacControlDOM {
         return await run(js, bundle: bundle) == "ok"
     }
 
-    static func fill(_ n: Int, text: String, bundle: String) async -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: [text]),
-              let literal = String(data: data, encoding: .utf8) else { return false }
-        let js = "(()=>{const e=document.querySelector('[data-notchi-n=\"\(n)\"]');if(!e||e.type==='password')return 'no';e.focus();const v=\(literal)[0];"
-            + "const p=Object.getPrototypeOf(e);const d=Object.getOwnPropertyDescriptor(p,'value');if(d&&d.set)d.set.call(e,v);else if(e.isContentEditable)e.textContent=v;else e.value=v;"
-            + "e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return 'ok'})()"
-        return await run(js, bundle: bundle) == "ok"
+    enum Fill: Equatable {
+        /// Filled, with what the field shows when that is not the text given.
+        case filled(String?)
+        /// Only part of the text fits the field.
+        case partly(String)
+        case password
+        /// The field holds what it held before, unless the message says otherwise.
+        case notFilled(String)
     }
+
+    /// Fills a field, reads it back once the page has reacted, and puts the
+    /// old value back when the page did not keep the new one.
+    static func fill(_ n: Int, text: String, run: (String) async -> String?) async -> Fill {
+        func call(_ function: String, _ arguments: [Any]) async -> [String: Any]? {
+            guard let data = try? JSONSerialization.data(withJSONObject: arguments),
+                  let literal = String(data: data, encoding: .utf8),
+                  let raw = await run("(()=>{const a=\(literal);const n=\(n);\(fieldJS)\(function)})()") else { return nil }
+            return (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+        }
+        guard let set = await call(setJS, [text]) else { return .notFilled("the page did not answer.") }
+        switch set["r"] as? String {
+        case "set": break
+        case "password": return .password
+        case "no": return .notFilled(set["why"] as? String ?? "it takes no text.")
+        default: return .notFilled("the page no longer has it.")
+        }
+        let old = set["old"] ?? NSNull(), wanted = set["want"] ?? ""
+        // A page that corrects a field does it in the moments after the change.
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        guard let read = await call(readJS, [wanted, old]) else {
+            return .notFilled("the text was set, but the page did not answer when it was read back. Check the field before going on.")
+        }
+        let shown = (read["shown"] as? String).map { $0.isEmpty ? "nothing" : "“\(MacControlAX.clip($0, 80))”" }
+        switch read["r"] as? String {
+        case "same":
+            if let kept = set["kept"] as? Int, let full = set["full"] as? Int {
+                return .partly("only the first \(kept) of \(full) characters were filled; the field takes no more.")
+            }
+            return .filled(read["as"] as? String)
+        case "restored":
+            return .notFilled("the page did not keep the text. It shows \(shown ?? "its old value") now.")
+        case "other":
+            return .notFilled("the page did not keep the text, and the old value could not be put back. "
+                + (shown.map { "It shows \($0) now." } ?? "Check the field before going on."))
+        case "password": return .password
+        default: return .notFilled("the text was set, but the page replaced the field before it could be read back. Check it before going on.")
+        }
+    }
+
+    /// Shared by both halves of a fill: the field with number `n`, how its
+    /// value is written and what it shows. A password field's value is never
+    /// returned, also when the page turns the field into one.
+    private static let fieldJS = #"""
+    let e=document.querySelector('[data-notchi-n="'+n+'"]');
+    if(e&&e.tagName==='LABEL'&&e.control)e=e.control;
+    const out=o=>JSON.stringify(o);
+    if(!e)return out({r:'gone'});
+    // Safari has no month and week fields and calls them text.
+    const tag=e.tagName,asked=(e.getAttribute('type')||'').toLowerCase();
+    const type=asked==='month'||asked==='week'?asked:(e.type||'').toLowerCase();
+    if(type==='password'||/password/.test(e.autocomplete||''))return out({r:'password'});
+    const isSelect=tag==='SELECT',isInput=tag==='INPUT',isArea=tag==='TEXTAREA',isRich=!isSelect&&!isInput&&!isArea&&e.isContentEditable;
+    const tell=()=>{e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));};
+    const write=v=>{const d=Object.getOwnPropertyDescriptor(isInput?HTMLInputElement.prototype:HTMLTextAreaElement.prototype,'value');
+    if(d&&d.set)d.set.call(e,v);else e.value=v;};
+    const tidy=s=>(s||'').replace(/\s+/g,' ').trim();
+    const picked=()=>[...e.options].map((o,i)=>o.selected?i:-1).filter(i=>i>=0);
+    const pick=l=>{if(!e.multiple){e.selectedIndex=l.length?l[0]:-1;return;}[...e.options].forEach((o,i)=>{const on=l.includes(i);if(o.selected!==on)o.selected=on;});};
+    const shows=()=>isSelect?picked().map(i=>tidy(e.options[i].text)).join(', '):isRich?e.innerText:e.value;
+
+    """#
+
+    private static let setJS = #"""
+    const text=a[0];const no=why=>out({r:'no',why});
+    if(e.disabled||e.readOnly||e.closest('fieldset:disabled'))return no('it cannot be edited now.');
+    if(isSelect){
+    const all=[...e.options].map((o,i)=>({i,t:tidy(o.text),v:o.value,off:o.disabled||(o.parentElement&&o.parentElement.disabled)}));
+    const w=tidy(text),low=w.toLowerCase(),live=all.filter(o=>!o.off);
+    const hit=live.find(o=>o.t===w)||live.find(o=>o.t.toLowerCase()===low)||live.find(o=>o.v===w);
+    if(!hit){const l=live.map(o=>o.t).filter(Boolean);
+    return no((all.some(o=>o.t===w)?'that option cannot be chosen now.':'it has no option with that text.')+' It shows “'+shows().slice(0,80)+'” now. Options: '+l.slice(0,20).map(t=>t.slice(0,60)).join('; ')+(l.length>20?'; and '+(l.length-20)+' more':'')+'.');}
+    const old=picked();e.focus();pick([hit.i]);tell();
+    return out({r:'set',old,want:{i:hit.i,t:hit.t}});}
+    if(isRich){const old=[...e.childNodes];e.focus();e.textContent=text;e.__notchiOld=old;tell();return out({r:'set',old:null,want:text});}
+    if(!isInput&&!isArea)return no('it is not a field.');
+    if(type==='checkbox'||type==='radio')return no('it is a '+(type==='radio'?'radio button':'check box')+': use a click step.');
+    if(['button','submit','reset','image','file','hidden'].includes(type))return no('it takes no text.');
+    let v=text;
+    const two=x=>String(x).padStart(2,'0');
+    const date=s=>{let m;
+    if(m=s.match(/(\d{4})\s*[-\/.年]\s*(\d{1,2})\s*[-\/.月]\s*(\d{1,2})/))return [m[1],m[2],m[3]];
+    const names=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+    const month=x=>names.indexOf(x.slice(0,3).toLowerCase())+1;
+    if((m=s.match(/(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([A-Za-z]{3,9})\.?,?\s+(\d{4})/))&&month(m[2]))return [m[3],month(m[2]),m[1]];
+    if((m=s.match(/([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})/))&&month(m[1]))return [m[3],month(m[1]),m[2]];
+    if(m=s.match(/(\d{1,2})\s*[-\/.]\s*(\d{1,2})\s*[-\/.]\s*(\d{4})/)){const x=+m[1],y=+m[2];
+    if(x>12&&y<=12)return [m[3],y,x];if(y>12&&x<=12||x===y)return [m[3],x,y];return 'unclear';}
+    return null;};
+    const time=s=>{const m=s.match(/(上午|下午|晚上|凌晨|中午)?\s*(\d{1,2})\s*(?:[:：点时]\s*(\d{1,2})?(?::(\d{2}))?)?\s*分?\s*([ap]\.?m\.?)?\s*$/i);
+    if(!m||(m[3]===undefined&&!m[5]&&!/[点时]/.test(s)))return null;let h=+m[2];const p=(m[5]||'').toLowerCase()[0];
+    if((p==='p'||/下午|晚上/.test(m[1]||''))&&h<12)h+=12;if((p==='a'||m[1]==='凌晨')&&h===12)h=0;
+    return two(h)+':'+two(m[3]||0)+(m[4]?':'+m[4]:'');};
+    const form={date:'YYYY-MM-DD','datetime-local':'YYYY-MM-DDTHH:MM',time:'HH:MM (24 hours)',month:'YYYY-MM',week:'YYYY-Www'}[type];
+    if(form&&v.trim()){const s=v.trim();let d=null,t=null;
+    if(type==='date'||type==='datetime-local'){d=date(s);if(d==='unclear')return no('the day and month in “'+s.slice(0,40)+'” can be read two ways. Give it as '+form+'.');
+    if(d)d=d[0]+'-'+two(d[1])+'-'+two(d[2]);}
+    if(type==='time')t=time(s);
+    if(type==='datetime-local'){const cut=s.replace(/^\d{4}-\d{1,2}-\d{1,2}T/,'');t=time(cut.replace(/\d{4}\s*[-\/.年]\s*\d{1,2}\s*[-\/.月]\s*\d{1,2}\s*日?/,''));}
+    if(type==='date')v=d;else if(type==='time')v=t;else if(type==='datetime-local')v=d&&t?d+'T'+t:null;
+    else if(type==='month'){const m=s.match(/^(\d{4})\s*[-\/.年]\s*(\d{1,2})\s*月?$/);v=m?m[1]+'-'+two(m[2]):null;}
+    else{const m=s.match(/^(\d{4})-?W(\d{1,2})$/i);v=m?m[1]+'-W'+two(m[2]):null;}
+    if(!v)return no('it needs the form '+form+'.');}
+    let kept,full;
+    if(!form&&e.maxLength>=0&&v.length>e.maxLength){full=[...v].length;v=v.slice(0,e.maxLength);
+    if(/[\uD800-\uDBFF]$/.test(v))v=v.slice(0,-1);kept=[...v].length;}
+    const old=e.value;e.focus();write(v);tell();
+    return out({r:'set',old,want:v,kept,full});
+    """#
+
+    private static let readJS = #"""
+    const want=a[0],old=a[1];
+    const plain=s=>(s||'').replace(/\r\n?/g,'\n').replace(/\u00a0/g,' ').trim();
+    // A page that writes 1234567 as 1,234,567 or 5551234567 as (555) 123-4567
+    // kept the text. Only separators the page added are allowed.
+    const bare=s=>plain(s).replace(/,(?=\d{3}(\D|$))/g,'').replace(/(\d)-(?=\d)/g,'$1').replace(/[ ()]/g,'');
+    let same,as=null;
+    if(isSelect){const p=picked();same=p.length===1&&tidy(e.options[p[0]].text)===want.t;}
+    else{const got=isRich?e.innerText:e.value;same=plain(got)===plain(want);
+    if(!same&&!isRich&&/^\d+(\.\d+)?$/.test(plain(want))&&bare(got)===plain(want)){same=true;as=got.slice(0,80);}
+    if(!same&&['time','datetime-local'].includes(type)&&got.replace(/:00(\.0+)?$/,'')===want.replace(/:00$/,''))same=true;}
+    if(same){delete e.__notchiOld;return out({r:'same',as});}
+    let back;
+    if(isSelect){pick(old);tell();back=JSON.stringify(picked())===JSON.stringify(old);}
+    else if(isRich){const o=e.__notchiOld;if(o){e.replaceChildren(...o);delete e.__notchiOld;tell();}back=!!o;}
+    else{write(old);tell();back=e.value===old;}
+    return out({r:back?'restored':'other',shown:shows()});
+    """#
 }
 
 // MARK: - action=run: the main model's plan, done step by step
@@ -2351,7 +2592,14 @@ enum MacControlGather {
         guard case .success(let shot) = await MacControlLook.capture(pid: pid, pixelsPerPoint: density) else {
             return (nil, "The picture the user gave was not looked for: the window could not be captured.")
         }
-        let found = await Task.detached(priority: .userInitiated) { MacControlMatch.find(picture, in: shot.image) }.value
+        let worker = Task.detached(priority: .userInitiated) {
+            MacControlMatch.find(picture, in: shot.image)
+        }
+        let found = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
         guard let found, found.score >= MacControlMatch.minScore else {
             return (nil, "The picture the user gave is not in the window (best match \(String(format: "%.2f", found?.score ?? 0))).")
         }
@@ -2491,6 +2739,10 @@ extension MacControlTool {
             return Self.refusal(try await ask(.press(app: display, control: control)), "pressing “\(control)”")
                 .map { MacControlStepError(message: $0) }
         }
+        // Esc pressed while the control was being picked.
+        if MacControlSession.shared.isStopped(answerID) {
+            return .failure(.init(message: "the user pressed Esc. Do not control apps again in this answer."))
+        }
         switch step.kind {
         case .click:
             switch candidate {
@@ -2575,11 +2827,19 @@ extension MacControlTool {
             case .tab:
                 return .failure(.init(message: "a tab takes no text; pick a field."))
             case .dom(let n):
-                guard let bundle, await MacControlDOM.fill(n, text: text, bundle: bundle) else {
-                    return .failure(.init(message: "could not fill \(line)."))
+                guard let bundle else { return .failure(.init(message: "could not fill \(line).")) }
+                switch await MacControlDOM.fill(n, text: text, run: { await MacControlDOM.run($0, bundle: bundle) }) {
+                case .filled(let shown):
+                    audit("fill", app: display, details: ["element": line, "length": text.count, "via": "dom"])
+                    return .success("Filled \(line)" + (shown.map { ", which now shows “\($0)”" } ?? ""))
+                case .partly(let message):
+                    audit("fill", app: display, details: ["element": line, "length": text.count, "via": "dom"])
+                    return .failure(.init(message: "\(line): \(message)"))
+                case .password:
+                    return .failure(.init(message: Self.secureRefusal))
+                case .notFilled(let message):
+                    return .failure(.init(message: "\(line) was not filled: \(message)"))
                 }
-                audit("fill", app: display, details: ["element": line, "length": text.count, "via": "dom"])
-                return .success("Filled \(line)")
             case .point(let point, let hit):
                 if hit.map({ MacControlAX.describe($0).secure }) == true { return .failure(.init(message: Self.secureRefusal)) }
                 await MacControlCursor.point(at: point, pid: pid)
@@ -2645,7 +2905,6 @@ extension MacControlTool {
                    app: NSRunningApplication, display: String, pid: pid_t,
                    window: String?, find: String?, images: MacControlImages?) async throws -> String {
         let bundle = app.bundleIdentifier
-        let isBrowser = MacControlDOM.supports(bundle)
         var doneLog: [String] = []
         var history: [String] = []
         var lastFingerprint = ""
@@ -2706,7 +2965,7 @@ extension MacControlTool {
                 lines = []
                 sources = [:]
 
-                if isBrowser, let bundle, let page = await MacControlDOM.collectPage(bundle: bundle),
+                if let bundle, MacControlDOM.supports(bundle), let page = await MacControlDOM.collectPage(bundle: bundle),
                    (!page.elements.isEmpty || !page.texts.isEmpty) {
                     title = page.title
                     texts = page.texts
@@ -2848,9 +3107,11 @@ extension MacControlTool {
         let pid = app.processIdentifier
         await MacControlSession.shared.arm(answerID: answerID, app: display, stop: stop)
         let box = MacControlImages()
-        let report = try await driveLoop(goal: context.goal, stopWhen: context.stopWhen, maxSteps: 30,
-                                         app: app, display: display, pid: pid,
-                                         window: nil, find: nil, images: box)
+        let report = try await acting {
+            try await driveLoop(goal: context.goal, stopWhen: context.stopWhen, maxSteps: 30,
+                                app: app, display: display, pid: pid,
+                                window: nil, find: nil, images: box)
+        }
         return (report, box.images)
     }
 }

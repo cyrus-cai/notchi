@@ -427,6 +427,63 @@ enum TypeSafeJevClient {
         return NoNoAccount.ContextPick(keep: keep, probabilities: probabilities)
     }
 
+    private static let agentRouteInstructions = "`message` is the newest message a person sent to their desktop assistant Notchi. `recent_notchi_context` (if present) is the latest exchange in Notchi. Decide whether Notchi itself should handle `message` (`notchi`), or whether it should be routed to one of the user's connected iMessage agents based on that agent's learned usage rules and active thread state. Only pick an iMessage agent when the message clearly matches its learned rules, explicitly names it, or continues its active thread; otherwise pick `notchi`. The text may be in any language."
+    private static let agentRouteNotchiCriterion = "Notchi itself should handle this: local Mac tasks, coding, files, notes, reminders, calendar, general Q&A, web lookups, or anything that does not clearly match a connected iMessage agent's learned rules or active thread."
+    private static let agentPassthroughInstructions = "Assuming `message` is routed to a connected iMessage agent, decide whether `message` can be forwarded verbatim straight to that agent (`true`) without Notchi first rewriting it or gathering local Mac context, or whether Notchi must orchestrate local files, screenshots, calendar, other tools, or prior Notchi conversation context before delegating (`false`). The text may be in any language."
+    private static let agentPassthroughCriteria: [String: String] = [
+        "true": "The message is self-contained for the iMessage agent as-is: a direct question, request, or short reply to the agent's own recent message (e.g. '7pm', 'yes go ahead', 'check what people on X say about ...').",
+        "false": "The message references local Mac files, screenshots, clipboard, calendar, notes, or asks Notchi to combine/compare the agent's answer with something else in Notchi.",
+    ]
+
+    /// Same questions as the gateway's `/v1/agentroute` (`backend/src/agentroute.ts`).
+    static func routeAgent(message: String, agents: [NoNoAccount.AgentRouteCandidate],
+                           recent: String? = nil) async -> NoNoAccount.AgentRouteVerdict? {
+        guard !agents.isEmpty else { return nil }
+        var state: [String: Any] = ["message": message]
+        if let recent, !recent.isEmpty { state["recent_notchi_context"] = recent }
+        var criteria: [String: String] = ["notchi": agentRouteNotchiCriterion]
+        var validChoices: Set<String> = ["notchi"]
+        for agent in agents {
+            var desc = "\(agent.title) (iMessage agent). Learned routing rules: \(agent.rule)"
+            if let hot = agent.hot, !hot.isEmpty { desc += " Active thread right now: \(hot)" }
+            criteria[agent.id] = desc
+            validChoices.insert(agent.id)
+        }
+        let questions: [String: Any] = [
+            "route": [
+                "type": "choice",
+                "instructions": agentRouteInstructions,
+                "criteria": criteria,
+            ],
+            "passthrough": [
+                "type": "noul",
+                "instructions": agentPassthroughInstructions,
+                "criteria": agentPassthroughCriteria,
+            ],
+        ]
+        guard let answers = await ask(surface: "agentroute", state: state,
+                                      questions: questions, timeout: 2.5),
+              let route = answers["route"] as? [String: Any],
+              let choice = route["choice"] as? String,
+              validChoices.contains(choice) else { return nil }
+        var probabilities: [String: Double] = [:]
+        if let rawProbs = route["probabilities"] as? [String: Any] {
+            for (k, v) in rawProbs where validChoices.contains(k) {
+                if let n = (v as? NSNumber)?.doubleValue, n.isFinite {
+                    probabilities[k] = min(1, max(0, n))
+                }
+            }
+        }
+        let probability = probabilities[choice] ?? 1
+        let passthrough = ((answers["passthrough"] as? [String: Any])?["noul"] as? NSNumber)?.doubleValue ?? 0
+        return NoNoAccount.AgentRouteVerdict(
+            target: choice,
+            probability: probability,
+            passthrough: min(1, max(0, passthrough)),
+            probabilities: probabilities
+        )
+    }
+
     static func checkMemory(question: String, answer: String) async -> NoNoAccount.MemoryCheckVerdict? {
         let questions: [String: Any] = ["worth": ["type": "noul", "instructions": memoryCheckInstructions,
                                                   "criteria": memoryCheckCriteria]]
